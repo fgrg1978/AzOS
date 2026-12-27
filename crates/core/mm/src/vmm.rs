@@ -575,9 +575,9 @@ fn l1_peek(slot: &core::sync::atomic::AtomicU64) -> u64 {
     slot.load(Ordering::Acquire)
 }
 
-/// [`l1_load`] for a slot reached by raw pointer.
+/// [`l1_load`] for a slot of a walk.
 #[inline(always)]
-fn l1_read(slot: *const u64) -> u64 {
+fn l1_read(slot: PtSlot) -> u64 {
     l1_load(pt_slot(slot))
 }
 

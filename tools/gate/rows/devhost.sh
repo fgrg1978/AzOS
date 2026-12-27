@@ -1380,7 +1380,7 @@ gate_rows_irq_order_row() {
     # (riscv64's `sstatus` accessors always were). `irq-order-probe` builds
     # `azos_irq_order_probe` (kernel/src/smokes/irq_order_probe.rs): store 1,
     # mask, store 2, restore. Read in the disassembly: two stores, the first
-    # before the masking write (`csrw sstatus` / `msr DAIF`).
+    # before the masking write (`csrrci sstatus` / `msr DAIF`).
     #
     # Canary (both ISAs, in the gate): `irq-nomem-canary` gives the mask asm
     # `nomem` back; the first store is then dead and LLVM drops it, so the
@@ -1392,7 +1392,7 @@ gate_rows_irq_order_row() {
         printf "  %-26s" "${label}..."
         if [ "$isa" = rv ]; then
             kbuild "$feats" || { bad; echo "      riscv64 --features $feats did not build"; return; }
-            elf="$KERNEL"; mask='csrw[[:space:]]+sstatus'
+            elf="$KERNEL"; mask='csrrci[[:space:]]+[a-z0-9]+,[[:space:]]*sstatus'
         elif [ "$isa" = x86 ]; then
             local kimg="$CI_LOG_DIR/kernel-irq-order-$want-x86"
             x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 X86_64_SELECT=$feats did not build"; return; }

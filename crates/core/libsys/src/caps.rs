@@ -261,7 +261,8 @@ pub fn revoke<T: CapTarget>(cap: &mut Cap<T>) -> Result<Revoked, TableError> {
     if pending && cfg!(feature = "revoke-pending-keeps-stale-canary") {
         return Err(table_error(-(Status::Busy as isize)));
     }
-    let _stale = core::mem::replace(cap, unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) }).into_raw();
+    let fresh = Cap::from_raw(r as HandleWord).ok_or(TableError::Invalid)?;
+    let _stale = core::mem::replace(cap, fresh).into_raw();
     Ok(if pending { Revoked::Pending } else { Revoked::Done })
 }
 
@@ -316,11 +317,10 @@ pub fn close(cap: impl Handle) -> Result<(), TableError> {
 
 #[inline(always)]
 fn handle<T: CapTarget>(r: isize) -> Result<Cap<T>, TableError> {
-    if r != 0 && !is_error_word(r) {
-        Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
-    } else {
-        Err(table_error(r))
+    if r == 0 || is_error_word(r) {
+        return Err(table_error(r));
     }
+    Cap::from_raw(r as HandleWord).ok_or(TableError::Invalid)
 }
 
 #[cold]

@@ -80,15 +80,13 @@ fn a_non_retentive_state_waits_for_the_resume_entry() {
 
     fn hook(_: usize) {}
     let table: &'static mut [SaveArea] = Box::leak((0..4).map(|_| SaveArea::EMPTY).collect::<Vec<_>>().into_boxed_slice());
-    let (base, n) = (table.as_mut_ptr(), table.len());
-    // SAFETY: the leaked table is valid for the life of the process and only used here.
-    unsafe { set_resume(0x8020_0000, hook, base, n) };
+    // Slot 2 holds a saved context before the table is given: a pointer kept from the `&mut` would not outlive the hand-over.
+    table[2].pending.store(1, core::sync::atomic::Ordering::Relaxed);
+    let (slot2, n) = ((&raw const table[2]) as usize, table.len());
+    set_resume(0x8020_0000, hook, table);
     assert_eq!(resume_entry(), Some(0x8020_0000));
-    assert!(resume_area(0).is_null(), "nothing was saved");
-    // SAFETY: slot 2 of the leaked table.
-    unsafe { (*base.add(2)).pending.store(1, core::sync::atomic::Ordering::Relaxed) };
-    let a = resume_area(2);
-    assert!(core::ptr::eq(a, unsafe { base.add(2) }));
+    assert!(resume_area(0).is_null(), "nothing was saved there");
+    assert_eq!(resume_area(2) as usize, slot2, "slot 2's saved context");
     assert!(resume_area(2).is_null(), "taken: the next start boots as a fresh secondary");
     assert!(resume_area(n).is_null(), "no slot for an id past the table");
     assert_eq!(l.entry(1), Some(RETENTIVE));

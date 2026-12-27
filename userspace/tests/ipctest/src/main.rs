@@ -992,18 +992,20 @@ fn release_word(cap: azos_abi::cap::HandleWord) -> isize {
     sys::Cap::from_raw(cap).map_or(-(sys::Status::Invalid as isize), |c| sys::call_error::word_of(sys::mem::release(c)))
 }
 
-/// Map/release cycles of a 256 KiB region, more than the shm/MMIO window
-/// holds if a release never returns its addresses. The window was one cursor
-/// for the whole board, and nothing lowered it: about 2,000 cycles used it
-/// up and later shm and MMIO maps failed. Every cycle must map at the first
-/// cycle's address.
+/// Map/release cycles of a 256 KiB region, more than the program's map area
+/// holds if a release never returns its addresses: 2,100 of them walk 525 MiB.
+/// A released range waits in the quarantine (Kconfig `MM_VA_QUARANTINE_MIB`, at
+/// most 64 MiB, 256 cycles) and then serves again, so the next map lands beside
+/// it and not on it. The second half of the run must take no address outside
+/// what the first half used: the window is reused and never runs out.
 const WINDOW_CYCLES: usize = 2100;
 const _: () = assert!(window::WINDOW_REGION_BYTES >= azos_abi::vdso::VDSO_PAGE_SIZE_MAX);
 
 fn phase_c_window_reuse() {
     sys::println(b"[IPCTEST] C: shm window addresses reused across map/release cycles");
+    let span = window::WINDOW_REGION_BYTES as isize;
     let pages = (window::WINDOW_REGION_BYTES / sys::page_size()) as u64;
-    let mut first: isize = 0;
+    let mut seen = [(isize::MAX, 0isize); 2];
     for cycle in 0..WINDOW_CYCLES {
         let cap = sys::call_error::word_of(sys::mem::create(pages, sys::SHM_RW));
         let (va, released) = if cap > 0 {
@@ -1011,20 +1013,28 @@ fn phase_c_window_reuse() {
         } else {
             (cap, 0)
         };
-        if cycle == 0 {
-            first = va;
+        let half = &mut seen[cycle * 2 / WINDOW_CYCLES];
+        if va > 0 {
+            *half = (half.0.min(va), half.1.max(va + span));
         }
-        if cap <= 0 || va <= 0 || va != first || released != 0 {
+        if cap <= 0 || va <= 0 || released != 0 {
             let mut l = Line::new();
             l.s(b"[IPCTEST] C: window cycle ").i(cycle as isize);
-            l.s(b" cap=").i(cap).s(b" va=").i(va);
-            l.s(b" first=").i(first).s(b" release=").i(released);
+            l.s(b" cap=").i(cap).s(b" va=").i(va).s(b" release=").i(released);
             l.flush();
             expect_true(b"C/window addresses reused every cycle", false, va);
             return;
         }
     }
-    expect_true(b"C/window addresses reused every cycle", true, first);
+    let [first, second] = seen;
+    let kept = second.0 >= first.0 && second.1 <= first.1;
+    if !kept {
+        let mut l = Line::new();
+        l.s(b"[IPCTEST] C: window first half ").i(first.0).s(b"..").i(first.1);
+        l.s(b" second half ").i(second.0).s(b"..").i(second.1);
+        l.flush();
+    }
+    expect_true(b"C/window addresses reused every cycle", kept, first.1 - first.0);
 }
 
 /// The parent's exact handle words, told and not lent: each must be stale here.

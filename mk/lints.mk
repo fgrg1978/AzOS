@@ -34,11 +34,14 @@ ifeq ($(filter desktop server,$(CHECK_BASE_PRESET)),)
 CHECK_DEFCONFIG_$(ARCH) ?= config/defconfigs/$(CHECK_BASE_PRESET)-sbc-$(ARCH)-dev+$(CHECK_OVERLAYS).config
 endif
 ifneq ($(CHECK_DEFCONFIG_$(ARCH)),)
-check_seed = cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(CHECK_KCONFIG)"
+seed_config = cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(1)"
 else
-check_seed = $(PYTHON) tools/build/gen_defconfigs.py --print "$(CHECK_BASE_PRESET)-$(CHECK_BASE_PRESET)-$(ARCH)-dev+$(CHECK_OVERLAYS)" > "$(CHECK_KCONFIG)"
+seed_config = $(PYTHON) tools/build/gen_defconfigs.py --print "$(CHECK_BASE_PRESET)-$(CHECK_BASE_PRESET)-$(ARCH)-dev+$(CHECK_OVERLAYS)" > "$(1)"
 endif
-CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET).config
+check_seed = $(call seed_config,$(CHECK_KCONFIG))
+# CHECK_CELL names a cell of the official check (tools/build/check_cells.py): cells of one preset check in parallel.
+CHECK_CELL ?=
+CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET)$(if $(CHECK_CELL),-$(CHECK_CELL)).config
 # The image table the kernel `include!`s. A type-check builds no userspace image: a missing table is made from the ELFs that
 # exist, a program that is not built takes a stand-in (crates/core/topology/build.rs), and the cargo line below says AZOS_TYPECHECK=1.
 # A crate type-checked that way cannot be built: `make build` and the other image targets refuse the variable (mk/vars.mk).
@@ -74,9 +77,11 @@ CHECK_PROFILE_FLAG = $(if $(filter release,$(CHECK_PROFILE)),--release,--profile
 # validate profile, where every checkout shares one per ISA and preset
 # (tools/lib/out_dir.py --shared-target; AZOS_SHARED_TARGET=0 turns it off): build-std and
 # the crates.io dependencies are built once, and the units of this checkout's own
-# packages are tagged (`--cfg azos_wt=<id>`), so no two checkouts share a unit (cargo's
-# staleness check compares mtimes and would take another checkout's older artifact for
-# fresh). The tag changes the code, so only a profile that emits none may use it.
+# packages are tagged (`--cfg azos_wt=<id>`), so no two checkouts share a unit. Freshness
+# is judged by the sources' checksums (`-Zchecksum-freshness`), never by mtimes: a run
+# stopped half-way or a tree moved to another commit can leave a unit newer than sources
+# it never read, and the mtime test would take it for fresh. The tag changes the code, so
+# only a profile that emits none may use it.
 # One per preset because a target dir keeps one run of each build script: the
 # cells (and `make build`) give azos_limits different KCONFIG_CONFIGs, and in one
 # dir each cell reran it and rebuilt every crate above it.
@@ -84,7 +89,7 @@ SHARED_TARGET := $(shell AZOS_SHARED_TARGET='$(AZOS_SHARED_TARGET)' python3 "$(C
 CHECK_SHARED := $(and $(SHARED_TARGET),$(filter validate,$(CHECK_PROFILE)))
 AZOS_WT_TAG ?= $(notdir $(realpath $(CURDIR)))-$(shell printf %s '$(realpath $(CURDIR))' | shasum | cut -c1-8)
 CHECK_TARGET_DIR ?= $(if $(CHECK_SHARED),$(SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
-CHECK_CARGO_CONFIG = $(if $(CHECK_SHARED),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
+CHECK_CARGO_CONFIG = $(if $(CHECK_SHARED),-Zchecksum-freshness -Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
 # What a type-check reads that a build makes: the vDSO object and the image tables.
 .PHONY: check-inputs
 check-inputs: | $(filter-out $(wildcard $(CHECK_VDSO_$(ARCH))),$(CHECK_VDSO_$(ARCH)))
@@ -102,6 +107,32 @@ check: check-inputs
 	if [ -n "$$rf" ]; then export RUSTFLAGS="$$rf"; else unset RUSTFLAGS; fi; \
 	env -u CARGO_BUILD_RUSTFLAGS AZOS_TYPECHECK=1 CARGO_TARGET_DIR="$(CHECK_TARGET_DIR)" KCONFIG_CONFIG="$(CHECK_KCONFIG:.config=-sel.config)" \
 	    $(BUILDQ_BIN) $(CARGO) check $(CHECK_PROFILE_FLAG) $(CHECK_CARGO_CONFIG) -p azos_kernel $$args
+
+# The installed desktop and server systems (CHECK_PRESET desktop-pci, server-pci) really built: the kernel, the ring-3
+# images and the image table the kernel includes from them, with no stand-in, so a renamed or missing image fails here,
+# not only at a boot. An installed system has neither the boot self-tests nor ktest: a configuration that turns one on
+# is refused before the build. Each system has an output root of its own, kept between runs
+# ($(AZOS_OUT)/product/<preset>-<isa>); PRODUCT_CONFIG_ONLY=1 stops after the configuration.
+PRODUCT_ISAS ?= aarch64 x86_64
+PRODUCT_PRESETS ?= desktop-pci server-pci
+PRODUCT_ROOT = $(AZOS_OUT)/product/$(CHECK_PRESET)-$(ARCH)
+PRODUCT_KCONFIG = $(PRODUCT_ROOT)/product.config
+.PHONY: product-images product-image
+product-images:
+	@n=0; for isa in $(PRODUCT_ISAS); do for p in $(PRODUCT_PRESETS); do \
+	    $(MAKE) --no-print-directory product-image ARCH=$$isa CHECK_PRESET=$$p || exit 1; n=$$((n + 1)); done; done; \
+	echo "[PRODUCT] $$n systems built"
+
+product-image:
+	@test -n "$(filter desktop-pci server-pci,$(CHECK_PRESET))" || { echo "[PRODUCT] CHECK_PRESET=$(CHECK_PRESET) is not an installed system (desktop-pci, server-pci)"; exit 1; }
+	@mkdir -p "$(PRODUCT_ROOT)"
+	@$(call seed_config,$(PRODUCT_KCONFIG).new)
+	@if [ -n "$(CHECK_APPEND)" ]; then printf '%s\n' "$(CHECK_APPEND)" >> "$(PRODUCT_KCONFIG).new"; fi
+	@KCONFIG_CONFIG="$(PRODUCT_KCONFIG).new" $(PYTHON) -m olddefconfig > /dev/null
+	@if grep -E '^CONFIG_(BOOT_SELFTESTS|KTEST)=y' "$(PRODUCT_KCONFIG).new"; then \
+	    echo "[PRODUCT] $(CHECK_PRESET) $(ARCH): an installed system has its self-tests on"; exit 1; fi
+	@if cmp -s "$(PRODUCT_KCONFIG).new" "$(PRODUCT_KCONFIG)"; then rm -f "$(PRODUCT_KCONFIG).new"; else mv "$(PRODUCT_KCONFIG).new" "$(PRODUCT_KCONFIG)"; fi
+	$(if $(filter 1,$(PRODUCT_CONFIG_ONLY)),@echo "[PRODUCT] $(CHECK_PRESET) $(ARCH): $(PRODUCT_KCONFIG)",$(MAKE) --no-print-directory build KCONFIG_CONFIG="$(PRODUCT_KCONFIG)" AZOS_OUT="$(PRODUCT_ROOT)/out")
 
 .PHONY: check-image-id
 check-image-id: $(SYSTEM_KERNEL)

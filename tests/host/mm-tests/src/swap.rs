@@ -36,6 +36,7 @@ use super::swap::{
 };
 use super::zpool::{fill_page, Backing, Codec, Error, Fetched, Packed, Pool, SwapPick, SwapSlots, Swapped};
 use azos_arch_api::PAGE_SIZE;
+use super::sync_cell::{Hook, Shared};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -93,30 +94,30 @@ impl<T> Locked<T> for Rc<RefCell<T>> {
 
 /// The swap partition: a byte map, with the counters and the faults a row sets.
 struct Disk {
-    bytes: RefCell<Vec<u8>>,
-    writes: Cell<u32>,
-    reads: Cell<u32>,
-    fail_write: Cell<bool>,
-    fail_read: Cell<bool>,
+    bytes: Shared<Vec<u8>>,
+    writes: Shared<u32>,
+    reads: Shared<u32>,
+    fail_write: Shared<bool>,
+    fail_read: Shared<bool>,
     /// Run once inside the next write: what happens during the device wait.
-    during_write: RefCell<Option<Box<dyn FnOnce()>>>,
+    during_write: Hook,
     /// Run once inside the next discard.
-    during_discard: RefCell<Option<Box<dyn FnOnce()>>>,
+    during_discard: Hook,
     /// Every discard taken: `(sector, sectors)`.
-    discards: RefCell<Vec<(u64, u32)>>,
+    discards: Shared<Vec<(u64, u32)>>,
 }
 
 impl Disk {
     fn new(slots: usize) -> Self {
         Disk {
-            bytes: RefCell::new(vec![0; slots * SEG]),
-            writes: Cell::new(0),
-            reads: Cell::new(0),
-            fail_write: Cell::new(false),
-            fail_read: Cell::new(false),
-            during_write: RefCell::new(None),
-            during_discard: RefCell::new(None),
-            discards: RefCell::new(Vec::new()),
+            bytes: Shared::new(vec![0; slots * SEG]),
+            writes: Shared::new(0),
+            reads: Shared::new(0),
+            fail_write: Shared::new(false),
+            fail_read: Shared::new(false),
+            during_write: Hook::new(),
+            during_discard: Hook::new(),
+            discards: Shared::new(Vec::new()),
         }
     }
     fn slot(&self, n: usize) -> Vec<u8> {
@@ -133,9 +134,7 @@ impl Disk {
 impl SwapDev for Disk {
     fn write(&self, sector: u64, buf: &[u8]) -> Result<(), ()> {
         assert_eq!(buf.len() % SECTOR, 0);
-        if let Some(f) = self.during_write.borrow_mut().take() {
-            f();
-        }
+        self.during_write.run();
         if self.fail_write.get() {
             return Err(());
         }
@@ -155,10 +154,7 @@ impl SwapDev for Disk {
         Ok(())
     }
     fn discard(&self, sector: u64, sectors: u32) -> Result<(), ()> {
-        let hook = self.during_discard.borrow_mut().take();
-        if let Some(f) = hook {
-            f();
-        }
+        self.during_discard.run();
         self.discards.borrow_mut().push((sector, sectors));
         // A TRIM'd flash block reads zeros afterwards.
         let at = sector as usize * SECTOR;
@@ -601,7 +597,7 @@ fn stores_and_a_compaction_during_the_write_do_not_move_the_segment() {
     // and the compactor runs. The pool is free (not borrowed) meanwhile.
     let pool = rig.pool.clone();
     let rig2 = (rig.pool.clone(), a[1]);
-    *disk.during_write.borrow_mut() = Some(Box::new(move || {
+    disk.during_write.set(Box::new(move || {
         for i in 0..30u64 {
             let p = page(900 + i as u32);
             let mut scratch = vec![0u8; PAGE_SIZE];
@@ -636,7 +632,7 @@ fn pages_that_leave_during_the_write_park_nothing() {
     let a = rig.fill_one_segment(1, 7, 0);
     let pool = rig.pool.clone();
     let pgs = a.clone();
-    *disk.during_write.borrow_mut() = Some(Box::new(move || {
+    disk.during_write.set(Box::new(move || {
         assert_eq!(pool.borrow_mut().remove_obj(7), pgs.len());
     }));
     let rec = rig.storm(&swap, 1).unwrap();
@@ -922,7 +918,7 @@ fn a_restored_segments_slot_is_discarded_after_the_commit() {
     // While the discard runs the segment is back in memory and its slot is
     // free: the commit came first.
     let pool = rig.pool.clone();
-    *disk.during_discard.borrow_mut() = Some(Box::new(move || {
+    disk.during_discard.set(Box::new(move || {
         let st = pool.borrow().stats();
         assert_eq!((st.swapped, st.segments), (0, 1), "the slot is free when it is discarded");
     }));
@@ -981,7 +977,7 @@ fn a_storm_cannot_write_the_slot_being_discarded() {
     let b = rig.fill_one_segment(1, 8, 0);
     let writes = disk.writes.get();
     let (pool, heap) = (rig.pool.clone(), rig.heap.clone());
-    *disk.during_discard.borrow_mut() = Some(Box::new(move || {
+    disk.during_discard.set(Box::new(move || {
         let r = swap_out_storm(&pool, swap, &heap, false, 1, &|| false);
         assert!(matches!(r, Err(SwapError::Busy)), "a storm during the discard: {r:?}");
     }));
@@ -1019,7 +1015,7 @@ fn second_swapin_preserves_discarding_slot() {
     let first = rig.pool.borrow().swapped(7, a[0]).unwrap().slot;
     let writes = disk.writes.get();
     let (pool, heap) = (rig.pool.clone(), rig.heap.clone());
-    *disk.during_discard.borrow_mut() = Some(Box::new(move || {
+    disk.during_discard.set(Box::new(move || {
         let sw = pool.borrow().swapped(8, b[0]).unwrap();
         swap_in(&pool, swap, &heap, &sw).unwrap();
         let r = swap_out_storm(&pool, swap, &heap, false, 1, &|| false);

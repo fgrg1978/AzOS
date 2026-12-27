@@ -34,13 +34,15 @@ fn close(_: CapType, at: u32) -> bool {
     crate::file_ops::file_ops().is_none_or(|ops| ops.close_withdrawn(at))
 }
 
-/// The answer of a call whose object got no capability ([`azos_caps::cap_store::grant_under`]): `CapStale` when what it was made
-/// through went meanwhile, `TooDeep` when it takes no more links, `TableFull` without room.
+/// Canary `not-made-folds-canary`: every refusal but `Stale` and `TooDeep` reads as a full table.
+const FOLDS: bool = cfg!(feature = "not-made-folds-canary");
+
+/// The answer of a call whose object got no capability ([`azos_caps::cap_store::grant_under`]), each refusal its own word:
+/// `CapStale` when what it was made through went meanwhile, `Quota` for a share or a window the caller spent, `CapPerms` or
+/// `Contained` for a right it lacks or may not use now, `TooDeep` when it takes no more links, `TableFull` only without room.
 pub(crate) fn not_made(e: CapError) -> i64 {
-    match e {
-        CapError::Stale => Status::CapStale,
-        CapError::TooDeep => Status::TooDeep,
-        _ => Status::TableFull,
+    if FOLDS && !matches!(e, CapError::Stale | CapError::TooDeep) {
+        return Status::TableFull.to_syscall_ret();
     }
-    .to_syscall_ret()
+    crate::invoke::errno_cap(e)
 }

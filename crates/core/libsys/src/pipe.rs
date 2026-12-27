@@ -14,7 +14,7 @@ use azos_bytepipe::{BytePipe, PipeError, SharedMap, Slept, Sys, HEADER_BYTES};
 use core::sync::atomic::AtomicU32;
 
 use azos_abi::call_error::{IoError, MemError};
-use azos_abi::cap::{targets::Shm, Cap, CapError, CapRef};
+use azos_abi::cap::{targets::Shm, CapError, CapRef};
 use azos_abi::error::Status;
 
 /// Data bytes a new pipe aims at. The region is the pages for this plus the header. The ring takes the largest power of two that fits.
@@ -69,6 +69,17 @@ struct Rec {
 
 const FREE: Rec = Rec { used: false, cap: 0, base: 0, capacity: 0, open: [false; 2] };
 
+// The symbol's number is this layout: a change here takes the next number, so a std built before it does not link over it.
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    const W: usize = size_of::<usize>();
+    assert!(size_of::<azos_abi::cap::HandleWord>() == W && align_of::<Rec>() == W);
+    assert!(offset_of!(Rec, used) == 0 && offset_of!(Rec, cap) == W && offset_of!(Rec, base) == 2 * W);
+    assert!(offset_of!(Rec, capacity) == 3 * W && offset_of!(Rec, open) == 3 * W + 4);
+    assert!(size_of::<Rec>() == (3 * W + 6).next_multiple_of(W));
+    assert!(size_of::<Lock<[Rec; MAX_PIPES]>>() == W + MAX_PIPES * size_of::<Rec>());
+};
+
 #[cfg_attr(feature = "rustc-dep-of-std", linkage = "weak")]
 #[export_name = "azos_pipe_table_2"]
 static TABLE: Lock<[Rec; MAX_PIPES]> = Lock::new([FREE; MAX_PIPES]);
@@ -96,19 +107,16 @@ pub fn create() -> Result<[PipeEnd; 2], MemError> {
         with(|t| t[i] = FREE);
         Err(e)
     };
-    let pages = region_pages();
-    let (cap, va) = match mem::create_mapped(pages as u64, mem::SHM_RW) {
+    let made = match mem::mapped(region_pages() * page_size()) {
         Ok(made) => made,
         Err(e) => return fail(e),
     };
-    // SAFETY: a fresh region this process just mapped, `pages` pages long, at a page-aligned address. Nobody else holds it yet.
-    let map = unsafe { SharedMap::from_mapping(va.as_ptr() as usize, pages * page_size()) };
-    let Some(pipe) = map.and_then(|map| BytePipe::init(map, BytePipe::cap_for(map.len())?)) else {
-        let _ = mem::release(cap);
+    let Ok((kept, map)) = made.leak() else { return fail(MemError::Cap(CapError::NoSpace)) };
+    let Some((base, capacity)) = BytePipe::cap_for(map.len()).and_then(|c| BytePipe::init(map, c)).and_then(|p| p.flat_parts()) else {
+        let _ = mem::let_go(kept.region().raw());
         return fail(MemError::Invalid);
     };
-    let (base, capacity) = pipe.flat_parts().expect("flat pipe");
-    with(|t| t[i] = Rec { used: true, cap: cap.leak().raw(), base, capacity, open: [true; 2] });
+    with(|t| t[i] = Rec { used: true, cap: kept.region().raw(), base, capacity, open: [true; 2] });
     Ok(ends)
 }
 
@@ -124,16 +132,19 @@ pub fn adopt(handle: azos_abi::cap::HandleWord, end: End) -> Option<PipeEnd> {
         return t;
     }
     let i = with(|t| t.iter().position(|r| !r.used).inspect(|&i| t[i].used = true))?;
+    if !mem::keep_word(handle) {
+        with(|t| t[i] = FREE);
+        return None;
+    }
     let mapped = mem::acquire(cap).and_then(|region| Ok((region.pages, mem::map(cap)?)));
     let Ok((pages, va)) = mapped else {
+        mem::unrecord(handle);
         with(|t| t[i] = FREE);
         return None;
     };
-    // SAFETY: `va` is the start of this process's mapping of `pages` pages.
+    // SAFETY: `va` is the start of this process's mapping of `pages` pages, which only `let_go` unmaps from now on.
     let Some(pipe) = unsafe { SharedMap::from_mapping(va.as_ptr() as usize, pages * page_size()) }.and_then(BytePipe::open) else {
-        if let Some(shm) = Cap::from_raw(handle) {
-            let _ = mem::release(shm);
-        }
+        let _ = mem::let_go(handle);
         with(|t| t[i] = FREE);
         return None;
     };
@@ -256,9 +267,7 @@ pub fn close(p: PipeEnd) -> Result<(), IoError> {
     // The kernel counts the ends: it drops this process's hold on `end` and wakes the peers when it was the last.
     let _ = mem::end_drop(cap, if end == End::Write { SHM_END_WRITE } else { SHM_END_READ });
     if gone {
-        if let Some(shm) = Cap::from_raw(cap.raw()) {
-            let _ = mem::release(shm);
-        }
+        let _ = mem::let_go(cap.raw());
     }
     Ok(())
 }

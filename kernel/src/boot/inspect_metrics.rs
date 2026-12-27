@@ -777,6 +777,12 @@ impl<const T: usize> SwitchTally<T> {
     pub(crate) fn totals(&self) -> (u64, u64) {
         (self.voluntary, self.preempted)
     }
+
+    /// As [`new`](Self::new), in place: the table is too big for a stack.
+    pub(crate) fn reset(&mut self) {
+        self.seen.fill((0, 0, 0));
+        (self.voluntary, self.preempted) = (0, 0);
+    }
 }
 
 /// What a walk finds at one record id.
@@ -921,8 +927,6 @@ mod kernel {
         m: Metrics,
         snap: Snapshot,
         wide: Widen<WIDE>,
-        /// Too big for `build`'s stack (`MAX_TASKS` slots), so it lives in [`SWITCHES`].
-        switches: &'static mut SwitchTally<{ azos_sched::MAX_TASKS }>,
         rules: RuleTally,
         groups: DomainGroups,
         storage: DomainGroups,
@@ -978,8 +982,8 @@ mod kernel {
     /// A sleeping mutex: `gather` walks every task slot and both rings with interrupts enabled.
     /// Interrupt context does not take it.
     static STATE: Mutex<Option<State>> = Mutex::new(None);
-    /// Storage for [`State::switches`], handed out under `STATE`'s lock.
-    static mut SWITCHES: SwitchTally<{ azos_sched::MAX_TASKS }> = SwitchTally::new();
+    /// Too big for `build`'s stack (`MAX_TASKS` slots). Taken only under `STATE`'s lock.
+    static SWITCHES: Mutex<SwitchTally<{ azos_sched::MAX_TASKS }>> = Mutex::new(SwitchTally::new());
 
     fn rule_name(i: usize) -> &'static str {
         azos_decision::RULES.get(i).map_or("?", |r| r.name)
@@ -1084,20 +1088,11 @@ mod kernel {
         };
         let m = Metrics::build(b, shape)?;
         let mut g = STATE.lock();
-        // Drop the old state first: it holds the `&mut` of the tally.
-        *g = None;
-        // SAFETY: under `STATE`'s lock, with no state alive, and nothing else
-        // names `SWITCHES`. The tally is reset from a constant, in place.
-        let switches = unsafe {
-            let p = core::ptr::addr_of_mut!(SWITCHES);
-            p.write(const { SwitchTally::new() });
-            &mut *p
-        };
+        SWITCHES.lock().reset();
         *g = Some(State {
             m,
             snap: Snapshot::ZERO,
             wide: Widen::new(),
-            switches,
             rules: RuleTally::new(),
             groups: DomainGroups::new(),
             storage: DomainGroups::new(),
@@ -1122,7 +1117,8 @@ mod kernel {
 
     fn gather(st: &mut State) {
         let sh = st.m.shape;
-        let State { snap, wide, switches, rules, groups, storage, woken, wake_rate, .. } = st;
+        let State { snap, wide, rules, groups, storage, woken, wake_rate, .. } = st;
+        let mut switches = SWITCHES.lock();
 
         if sh.trace {
             for cpu in 0..sh.cpus {

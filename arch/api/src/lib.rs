@@ -43,7 +43,7 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 21;
+pub const API_LEVEL: u16 = 22;
 
 pub use azos_percpu::CpuMask;
 
@@ -831,10 +831,9 @@ pub trait Mmu: Send + Sync {
     /// harvest changes the word, if this CPU keeps the state
     /// ([`Self::dirty_in_hardware`]) and the leaf reads clean. A word that is
     /// no longer a valid user leaf is left alone.
-    fn mark_user_written(&self, slot: *const core::sync::atomic::AtomicU64, level: usize) {
+    fn mark_user_written(&self, slot: &core::sync::atomic::AtomicU64, level: usize) {
         if self.store_marks_dirty() {
-            // SAFETY: the caller's contract: `slot` is an aligned entry of a live table.
-            aging::mark_written(self, unsafe { &*slot }, level);
+            aging::mark_written(self, slot, level);
         }
     }
 

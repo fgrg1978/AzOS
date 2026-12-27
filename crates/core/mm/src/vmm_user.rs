@@ -323,7 +323,7 @@ fn write_leaf_word(w: u64, write: bool, level: usize) -> Option<u64> {
 }
 
 /// Rewrites the level-0 leaf at `ptr` to `write` if its permissions allow it. Every attempt starts from the word the entry holds then, so what the MMU (accessed, dirty), a COW break or reclaim did meanwhile is kept or judged again, never overwritten.
-fn rewrite_leaf_write(ptr: *mut u64, write: bool, count: ProtectCount) -> bool {
+fn rewrite_leaf_write(ptr: PtSlot, write: bool, count: ProtectCount) -> bool {
     let slot = pt_slot(ptr);
     // Canary `mprotect-shared-canary`: the bit is set whatever the count.
     let checked = write && !cfg!(feature = "mprotect-shared-canary");
@@ -502,7 +502,7 @@ fn exec_hook() {
 #[inline(always)]
 fn exec_hook() {}
 
-fn user_l0_leaf(pt_phys: usize, vaddr: usize) -> Option<*mut u64> {
+fn user_l0_leaf(pt_phys: usize, vaddr: usize) -> Option<PtSlot> {
     if write_would_enter_kernel_table(pt_phys, vaddr) { return None; }
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return None; }
@@ -510,10 +510,10 @@ fn user_l0_leaf(pt_phys: usize, vaddr: usize) -> Option<*mut u64> {
     let l2: u64 = pt_read(l2t, vpn2);
     if !ARCH.pte_is_valid(l2) || ARCH.pte_is_leaf(l2, 2) { return None; }
     let vpn1 = ARCH.vpn(vaddr, 1);
-    let l1 = l1_read(crate::addr::phys_to_virt(ARCH.pte_phys(l2) + vpn1 * 8) as *const u64);
+    let l1 = l1_read(word_at(ARCH.pte_phys(l2), vpn1));
     if !ARCH.pte_is_valid(l1) || ARCH.pte_is_leaf(l1, 1) { return None; }
     let vpn0 = ARCH.vpn(vaddr, 0);
-    let l0_ptr = (crate::addr::phys_to_virt(ARCH.pte_phys(l1) + vpn0 * 8)) as *mut u64;
+    let l0_ptr = word_at(ARCH.pte_phys(l1), vpn0);
     // A member of a contiguous run is handed out as a plain leaf.
     break_contig_run(pt_phys, vaddr, l0_ptr, false);
     let l0: u64 = pt_peek(l0_ptr);
@@ -548,12 +548,12 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     if ARCH.pte_is_leaf(l2, 2) { return Took::Refused; }
 
     let vpn1 = ARCH.vpn(vaddr, 1);
-    let l1 = l1_read(crate::addr::phys_to_virt(ARCH.pte_phys(l2) + vpn1 * 8) as *const u64);
+    let l1 = l1_read(word_at(ARCH.pte_phys(l2), vpn1));
     if !ARCH.pte_is_valid(l1) { return Took::Absent; }
     if ARCH.pte_is_leaf(l1, 1) { return Took::Refused; }
 
     let vpn0 = ARCH.vpn(vaddr, 0);
-    let l0_ptr = (crate::addr::phys_to_virt(ARCH.pte_phys(l1) + vpn0 * 8)) as *mut u64;
+    let l0_ptr = word_at(ARCH.pte_phys(l1), vpn0);
     // Cleared alone, the rest of the run would keep translating it.
     let split = break_contig_run(pt_phys, vaddr, l0_ptr, defer);
     let l0: u64 = pt_peek(l0_ptr);

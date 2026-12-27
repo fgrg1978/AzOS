@@ -273,6 +273,25 @@ fn a_refused_grant_closes_the_descriptor_it_just_opened() {
     assert_eq!(closes().len(), 1);
 }
 
+/// An object made and given no capability says why: the caller's own share or window, a right it lacks or may not use now, a
+/// table with no room, each its own word. Only `NoSpace` is a full table.
+///
+/// Mutant: `not_made` folds every refusal but `Stale` and `TooDeep` into `TableFull`. Canary `not-made-folds-canary`.
+#[test]
+fn a_refused_grant_names_whose_limit() {
+    use crate::ending::not_made;
+    let word = |s: Status| s.to_syscall_ret();
+    assert_eq!(not_made(CapError::OverQuota), word(Status::Quota), "the receiver's share read as a full table");
+    assert_eq!(not_made(CapError::Spent), word(Status::Quota), "a spent window read as a full table");
+    assert_eq!(not_made(CapError::MissingPerms), word(Status::CapPerms));
+    assert_eq!(not_made(CapError::Contained), word(Status::Contained));
+    assert_eq!(not_made(CapError::WrongKind), word(Status::CapKind));
+    assert_eq!(not_made(CapError::Revoked), word(Status::CapStale));
+    assert_eq!(not_made(CapError::Stale), word(Status::CapStale));
+    assert_eq!(not_made(CapError::TooDeep), word(Status::TooDeep));
+    assert_eq!(not_made(CapError::NoSpace), word(Status::TableFull));
+}
+
 /// A kind with no close here is refused and left valid. The caller holds it;
 /// that is not a capability denial, so nothing is recorded.
 #[test]

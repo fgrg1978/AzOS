@@ -8,13 +8,10 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, O
 use azos_dma::Direction;
 
 use super::{
-    Dma, VirtioDev, Virtq,
+    Dma, Transport, VirtioDev, Virtq,
     VIRTIO_DEV_NET,
-    VIRTQ_DESC_F_WRITE,
-    probe, virtq_init_sized, virtq_reprogram,
-    virtq_alloc_desc, virtq_free_desc, virtq_poll,
-    virtq_publish, virtq_has_used, virtq_set_avail_flags, VIRTQ_AVAIL_F_NO_INTERRUPT,
-    virtq_notify_mmio, virtq_notify_pci, virtq_kick_decision, virtq_set_interrupts,
+    VIRTQ_DESC_F_WRITE, VIRTQ_AVAIL_F_NO_INTERRUPT,
+    probe, virtq_notify_pci,
     init_with as virtio_init_with, VIRTIO_F_EVENT_IDX,
     mmio_ack_irq, mmio_read, mmio_write, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_DRIVER_OK,
 };
@@ -422,8 +419,8 @@ pub fn init_at(base: usize) -> Result<(), ()> {
 
         let dma = Dma::mmio(base);
         map_buffers(&mut net, dma)?;
-        unsafe { virtq_init_sized(&mut dev, 0, &mut net.rxq, NUM_RX_BUFS, &dma) }?;
-        unsafe { virtq_init_sized(&mut dev, 1, &mut net.txq, NUM_TX_BUFS, &dma) }?;
+        net.rxq.init_sized(&dev, 0, NUM_RX_BUFS, &dma)?;
+        net.txq.init_sized(&dev, 1, NUM_TX_BUFS, &dma)?;
         dma.enable()?;
         let ei = accepted & VIRTIO_F_EVENT_IDX != 0;
         net.rxq.event_idx = ei;
@@ -443,7 +440,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
         unsafe { mmio_write(dev.base, VIRTIO_MMIO_STATUS, s | VIRTIO_STATUS_DRIVER_OK) };
 
         post_rx_buffers(&mut net);
-        unsafe { virtq_notify_mmio(&dev, 0) };
+        dev.notify(0);
 
         net.dev   = dev;
         net.ready = true;
@@ -515,24 +512,19 @@ fn stop_confirmed(net: &mut NetState) -> bool {
 /// stale id), and nothing is freed.
 #[cfg(not(feature = "virtio-net-desc-walk-canary"))]
 fn tx_reclaim_chain(net: &mut NetState, head: usize) -> bool {
-    unsafe { super::virtq_reclaim_chain(&mut net.txq, head) }
+    net.txq.reclaim_chain(head)
 }
 
 #[cfg(feature = "virtio-net-desc-walk-canary")]
 fn tx_reclaim_chain(net: &mut NetState, head: usize) -> bool {
     use super::VIRTQ_DESC_F_NEXT;
-    let qsize = net.txq.num as usize;
+    let qsize = net.txq.num() as usize;
     let mut idx = head;
     for _ in 0..qsize {
-        if idx >= qsize { break; }
-        let (flags, next) = unsafe {
-            let d = net.txq.desc.add(idx);
-            let fl = ((*d).flags, (*d).next);
-            virtq_free_desc(&mut net.txq, idx);
-            fl
-        };
-        if flags & VIRTQ_DESC_F_NEXT == 0 { break; }
-        idx = next as usize;
+        let Some(d) = net.txq.desc(idx) else { break };
+        net.txq.free_desc(idx);
+        if d.flags & VIRTQ_DESC_F_NEXT == 0 { break; }
+        idx = d.next as usize;
     }
     true
 }
@@ -557,7 +549,7 @@ pub fn post(data: &[u8]) -> Result<(), ()> {
         return Err(());
     }
     // While someone waits for room, the interrupt is the poller's to turn off.
-    if net.tx_cb_on && net.txq.free_count >= 2 && !TX_STOPPED.load(Ordering::Relaxed) {
+    if net.tx_cb_on && net.txq.free_count() >= 2 && !TX_STOPPED.load(Ordering::Relaxed) {
         net.tx_cb_on = false;
         irqs(&mut net, Q_TX, false);
     }
@@ -565,14 +557,14 @@ pub fn post(data: &[u8]) -> Result<(), ()> {
 }
 
 fn tx_push(net: &mut NetState, data: &[u8]) -> Result<(), ()> {
-    let hdr_idx = match unsafe { virtq_alloc_desc(&mut net.txq) } {
+    let hdr_idx = match net.txq.alloc_desc() {
         Some(i) => i,
         None    => { tx_ring_full(net); return Err(()); }
     };
-    let data_idx = match unsafe { virtq_alloc_desc(&mut net.txq) } {
+    let data_idx = match net.txq.alloc_desc() {
         Some(i) => i,
         None    => {
-            unsafe { virtq_free_desc(&mut net.txq, hdr_idx) };
+            net.txq.free_desc(hdr_idx);
             tx_ring_full(net);
             return Err(());
         }
@@ -589,21 +581,12 @@ fn tx_push(net: &mut NetState, data: &[u8]) -> Result<(), ()> {
     unsafe { net.dma.sync_for_device(tx_buf_ptr(data_idx), len, Direction::ToDevice) };
     let buf_ptr = net.tx_bus + (data_idx * TX_BUF_SIZE) as u64;
 
-    unsafe {
-        (*net.txq.desc.add(hdr_idx)).addr  = net.tx_hdr_bus;
-        (*net.txq.desc.add(hdr_idx)).len   = hdr_len as u32;
-        (*net.txq.desc.add(hdr_idx)).flags = 0;
-
-        (*net.txq.desc.add(data_idx)).addr  = buf_ptr;
-        (*net.txq.desc.add(data_idx)).len   = len as u32;
-        (*net.txq.desc.add(data_idx)).flags = 0;
-        (*net.txq.desc.add(data_idx)).next  = 0;
-        super::virtq_link(&mut net.txq, hdr_idx, data_idx);
-
-        // Published at once (the device may pick it up on its own if it is
-        // already draining); the doorbell is [`ring`]'s.
-        let _ = virtq_publish(&mut net.txq, hdr_idx);
-    }
+    net.txq.set_desc(hdr_idx, net.tx_hdr_bus, hdr_len as u32, 0);
+    net.txq.set_desc(data_idx, buf_ptr, len as u32, 0);
+    net.txq.link(hdr_idx, data_idx);
+    // Published at once (the device may pick it up on its own if it is
+    // already draining); the doorbell is [`ring`]'s.
+    let _ = net.txq.publish(hdr_idx);
     net.stats.tx_frames += 1;
     net.tx_pending = net.tx_pending.saturating_add(1);
     Ok(())
@@ -613,7 +596,7 @@ fn tx_push(net: &mut NetState, data: &[u8]) -> Result<(), ()> {
 fn tx_reclaim(net: &mut NetState) -> Option<(u64, u64)> {
     let mut freed = 0;
     while !net.tx_wedged {
-        let Some(done) = (unsafe { virtq_poll(&mut net.txq) }) else {
+        let Some(done) = net.txq.poll() else {
             if net.txq.bad_completions != 0 {
                 tx_foreign(net, "outside the queue");
                 return None;
@@ -628,7 +611,7 @@ fn tx_reclaim(net: &mut NetState) -> Option<(u64, u64)> {
     }
     // Frames still in the ring (two descriptors each), less those of an
     // open batch, which the device was never told about.
-    let held = (net.txq.num - net.txq.free_count) as usize / 2;
+    let held = (net.txq.num() - net.txq.free_count()) as usize / 2;
     let (t, credit) = look();
     let announced = held.saturating_sub(net.tx_pending as usize);
     net.watch.reclaimed(t, credit, freed, announced);
@@ -656,7 +639,7 @@ static TX_STOPPED: AtomicBool = AtomicBool::new(false);
 /// The poller's half of a full ring, after a reclaim: room, or the completion interrupt armed for the next one (with EVENT_IDX it is
 /// good for one).
 fn look_for_room(net: &mut NetState) {
-    let short = |net: &NetState| net.txq.free_count < (net.txq.num / 4).max(2);
+    let short = |net: &NetState| net.txq.free_count() < (net.txq.num() / 4).max(2);
     if short(net) && net.irq {
         net.tx_cb_on = true;
         irqs(net, Q_TX, true);
@@ -703,7 +686,7 @@ pub fn reap_tx() -> Option<u64> {
 unsafe fn ring_doorbell(net: &NetState, q: u16) {
     let notify = net.notify[q as usize];
     if notify == 0 {
-        virtq_notify_mmio(&net.dev, q as u32);
+        net.dev.notify(q as u32);
     } else {
         virtq_notify_pci(notify, q);
     }
@@ -724,7 +707,7 @@ fn tx_kick(net: &mut NetState) {
     if net.tx_wedged {
         return;
     }
-    if net.kick_every_frame || unsafe { virtq_kick_decision(&mut net.txq) } {
+    if net.kick_every_frame || net.txq.kick_decision() {
         unsafe { ring_doorbell(net, 1) };
         net.stats.tx_doorbells += 1;
     } else {
@@ -736,7 +719,7 @@ fn tx_kick(net: &mut NetState) {
 fn rx_kick(net: &mut NetState) {
     if net.rx_pending == 0 { return; }
     net.rx_pending = 0;
-    if net.kick_every_frame || unsafe { virtq_kick_decision(&mut net.rxq) } {
+    if net.kick_every_frame || net.rxq.kick_decision() {
         unsafe { ring_doorbell(net, 0) };
         net.stats.rx_doorbells += 1;
     } else {
@@ -768,18 +751,16 @@ pub fn queue_stats() -> NetQueueStats {
 const Q_RX: u16 = 0;
 const Q_TX: u16 = 1;
 
-/// Interrupts on queue `q` on or off ([`virtq_set_interrupts`]: `used_event`
+/// Interrupts on queue `q` on or off ([`Virtq::set_interrupts`]: `used_event`
 /// with EVENT_IDX, `avail.flags` without).
 #[inline(always)]
 fn irqs(net: &mut NetState, q: u16, on: bool) {
     let canary = net.ei_flags_canary;
     let vq = if q == Q_RX { &mut net.rxq } else { &mut net.txq };
-    unsafe {
-        if canary {
-            virtq_set_avail_flags(vq, if on { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT });
-        } else {
-            virtq_set_interrupts(vq, on);
-        }
+    if canary {
+        vq.set_avail_flags(if on { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT });
+    } else {
+        vq.set_interrupts(on);
     }
 }
 
@@ -828,14 +809,14 @@ pub fn tx_dropped() -> u32 { NET.lock().tx_dropped }
 /// looking once more (NAPI).
 fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
     loop {
-        match unsafe { crate::virtio::virtq_poll_with_len(&mut net.rxq) } {
+        match net.rxq.poll_with_len() {
             Some((desc_idx, dev_len)) => {
                 if net.irq && net.rx_irq_on {
                     net.rx_irq_on = false;
                     irqs(net, Q_RX, false);
                 }
                 if desc_idx < NUM_RX_BUFS
-                    && unsafe { (*net.rxq.desc.add(desc_idx)).addr } == rx_buf_dma(desc_idx)
+                    && net.rxq.desc(desc_idx).is_some_and(|d| d.addr == rx_buf_dma(desc_idx))
                 {
                     // The device reports the header in the length and can report more than the buffer holds.
                     let hdr_len = net_hdr_size(&net.dev);
@@ -854,7 +835,7 @@ fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
                 if desc_idx < NUM_RX_BUFS {
                     rx_repost(net, desc_idx);
                 } else {
-                    unsafe { virtq_free_desc(&mut net.rxq, desc_idx) };
+                    net.rxq.free_desc(desc_idx);
                 }
             }
             None => {
@@ -864,14 +845,14 @@ fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
                 if !net.rx_irq_on {
                     net.rx_irq_on = true;
                     if net.rx_after > 1 && !net.ei_flags_canary {
-                        unsafe { crate::virtio::virtq_interrupt_after(&mut net.rxq, net.rx_after) };
+                        net.rxq.interrupt_after(net.rx_after);
                     } else {
                         irqs(net, Q_RX, true);
                     }
                 }
                 RX_PENDING.store(false, Ordering::SeqCst);
                 fence(Ordering::SeqCst);
-                if !unsafe { virtq_has_used(&net.rxq) } { return None; }
+                if !net.rxq.has_used() { return None; }
                 RX_PENDING.store(true, Ordering::Relaxed);
             }
         }
@@ -882,17 +863,12 @@ fn rx_pop(net: &mut NetState) -> Option<(usize, usize)> {
 #[inline(always)]
 fn rx_repost(net: &mut NetState, slot: usize) {
     let addr = rx_buf_dma(slot);
-    unsafe {
-        // Behind a non-coherent device the frame the stack just read must not
-        // be written back over what the device is about to store.
-        net.dma.sync_for_device(rx_buf_ptr(slot), RX_BUF_SIZE, Direction::FromDevice);
-        let d = net.rxq.desc.add(slot);
-        (*d).addr  = addr;
-        (*d).len   = RX_BUF_SIZE as u32;
-        (*d).flags = VIRTQ_DESC_F_WRITE;
-        (*d).next  = 0;
-        rx_requeue(net, slot);
-    }
+    // Behind a non-coherent device the frame the stack just read must not
+    // be written back over what the device is about to store.
+    // SAFETY: `slot` is an RX buffer the device gave back.
+    unsafe { net.dma.sync_for_device(rx_buf_ptr(slot), RX_BUF_SIZE, Direction::FromDevice) };
+    net.rxq.set_desc(slot, addr, RX_BUF_SIZE as u32, VIRTQ_DESC_F_WRITE);
+    rx_requeue(net, slot);
 }
 
 /// Lend up to `max` frames to `f` in ring order and return the count. Each borrow lasts one callback.
@@ -942,20 +918,15 @@ pub fn reap_rx(max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
 /// Lent buffers stay off the ring until their borrowers repost them. The caller rings the doorbell.
 fn post_rx_buffers(net: &mut NetState) {
     for b in 0..NUM_RX_BUFS {
-        let Some(desc_idx) = (unsafe { virtq_alloc_desc(&mut net.rxq) }) else { break };
+        let Some(desc_idx) = net.rxq.alloc_desc() else { break };
         if net.rx_lent[b / 64] & (1 << (b % 64)) != 0 {
             continue;
         }
-        // SAFETY: a fresh free list hands out descriptors in order, so
-        // `desc_idx == b`; the descriptor is not the device's until published.
-        unsafe {
-            net.dma.sync_for_device(rx_buf_ptr(b), RX_BUF_SIZE, Direction::FromDevice);
-            (*net.rxq.desc.add(desc_idx)).addr  = rx_buf_dma(b);
-            (*net.rxq.desc.add(desc_idx)).len   = RX_BUF_SIZE as u32;
-            (*net.rxq.desc.add(desc_idx)).flags = VIRTQ_DESC_F_WRITE;
-            (*net.rxq.desc.add(desc_idx)).next  = 0;
-            let _ = virtq_publish(&mut net.rxq, desc_idx);
-        }
+        // A fresh free list hands out descriptors in order, so `desc_idx == b`.
+        // SAFETY: buffer `b` is not the device's until published.
+        unsafe { net.dma.sync_for_device(rx_buf_ptr(b), RX_BUF_SIZE, Direction::FromDevice) };
+        net.rxq.set_desc(desc_idx, rx_buf_dma(b), RX_BUF_SIZE as u32, VIRTQ_DESC_F_WRITE);
+        let _ = net.rxq.publish(desc_idx);
     }
 }
 
@@ -1041,8 +1012,8 @@ fn reset_mmio(net: &mut NetState) -> bool {
             Ok(a) if a == net.accepted => {}
             _ => return false,
         }
-        if virtq_reprogram(&dev, Q_RX as u32, &mut net.rxq).is_err()
-            || virtq_reprogram(&dev, Q_TX as u32, &mut net.txq).is_err()
+        if net.rxq.reprogram(&dev, Q_RX as u32).is_err()
+            || net.txq.reprogram(&dev, Q_TX as u32).is_err()
         {
             return false;
         }
@@ -1067,11 +1038,11 @@ fn reset_pci(net: &mut NetState) -> bool {
     dev.set_msix_config_vector(if irq { VEC_CONFIG } else { VIRTIO_PCI_NO_VECTOR });
     for (qi, vec) in [(Q_RX, VEC_RX), (Q_TX, VEC_TX)] {
         let vq = if qi == Q_RX { &mut net.rxq } else { &mut net.txq };
-        // SAFETY: the device is reset; the rings are the driver's.
-        unsafe { super::virtq_reset_rings(vq, false) };
+        // The device is reset.
+        vq.reset_rings();
         let [d, a, u] = vq.bus;
         let v = if irq { vec } else { VIRTIO_PCI_NO_VECTOR };
-        if dev.setup_queue(qi, vq.num, d, a, u, v) != vq.num || (irq && dev.queue_msix_vector(qi) != vec) {
+        if dev.setup_queue(qi, vq.num(), d, a, u, v) != vq.num() || (irq && dev.queue_msix_vector(qi) != vec) {
             return false;
         }
     }
@@ -1102,8 +1073,8 @@ fn stop_locked(net: &mut NetState) {
 /// published at once, so the ring is never left short of a buffer; the
 /// doorbell is [`ring`]'s (per buffer under the `net-kick-per-frame` canary).
 #[inline(always)]
-unsafe fn rx_requeue(net: &mut NetState, desc_idx: usize) {
-    let _ = virtq_publish(&mut net.rxq, desc_idx);
+fn rx_requeue(net: &mut NetState, desc_idx: usize) {
+    let _ = net.rxq.publish(desc_idx);
     net.rx_pending = net.rx_pending.saturating_add(1);
     if net.kick_every_frame {
         rx_kick(net);
@@ -1362,16 +1333,16 @@ where
     for (qi, vec) in [(0u16, VEC_RX), (1u16, VEC_TX)] {
         let q = if qi == 0 { NUM_RX_BUFS as u16 } else { NUM_TX_BUFS as u16 };
         let vq = if qi == 0 { &mut net.rxq } else { &mut net.txq };
-        let (d, a, u) = unsafe { super::virtq_alloc_rings(vq, q, &dma) }
-            .map_err(|_| PciNetError::NoMemory)?;
+        let (d, a, u) = vq.alloc_rings(q, &dma).map_err(|_| PciNetError::NoMemory)?;
         let v = if irq { vec } else { VIRTIO_PCI_NO_VECTOR };
         let agreed = dev.setup_queue(qi, q, d, a, u, v);
         if agreed < 2 {
             dev.give_up(cfg, info, &azos_time::Timebase);
             return Err(PciNetError::QueueTooSmall);
         }
-        if agreed < q {
-            unsafe { super::virtq_resize(vq, agreed) };
+        if agreed < q && !vq.resize(agreed) {
+            dev.give_up(cfg, info, &azos_time::Timebase);
+            return Err(PciNetError::QueueTooSmall);
         }
         if irq && dev.queue_msix_vector(qi) != vec {
             dev.give_up(cfg, info, &azos_time::Timebase);
@@ -1474,31 +1445,14 @@ pub fn print_msi_counts(tag: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{VirtqAvail, VirtqDesc, VirtqUsed, VirtqUsedElem, VIRTQ_CAPACITY};
     use std::sync::Mutex as StdMutex;
 
     /// `tx_push` stages frames in the shared `TX_BUFS`.
     static SERIAL: StdMutex<()> = StdMutex::new(());
 
     fn ready_net() -> NetState {
-        let desc = Box::leak(Box::new(core::array::from_fn::<VirtqDesc, VIRTQ_CAPACITY, _>(|_| VirtqDesc {
-            addr: 0,
-            len: 0,
-            flags: 0,
-            next: 0,
-        })));
-        let avail = Box::leak(Box::new(VirtqAvail { flags: 0, idx: 0, ring: [0; VIRTQ_CAPACITY] }));
-        let used = Box::leak(Box::new(VirtqUsed {
-            flags: 0,
-            idx: 0,
-            ring: core::array::from_fn::<VirtqUsedElem, VIRTQ_CAPACITY, _>(|_| VirtqUsedElem { id: 0, len: 0 }),
-        }));
         let mut net = NetState::zeroed();
-        net.txq.desc = desc.as_mut_ptr();
-        net.txq.avail = avail;
-        net.txq.used = used;
-        net.txq.num = NUM_TX_BUFS as u16;
-        super::super::init_free_list(&mut net.txq, NUM_TX_BUFS as u16);
+        net.txq = Virtq::leaked(NUM_TX_BUFS as u16);
         net.ready = true;
         net
     }
@@ -1508,17 +1462,14 @@ mod tests {
         assert_eq!(tx_push(net, &[0xA5; 60]), Ok(()));
         assert_eq!(tx_push(net, &[0x5A; 60]), Ok(()));
         core::array::from_fn(|i| {
-            let head = unsafe { (*net.txq.avail).ring[i] } as usize;
-            (head, unsafe { (*net.txq.desc.add(head)).next } as usize)
+            let (desc, avail, _) = net.txq.rings();
+            let head = unsafe { (*avail).ring[i] } as usize;
+            (head, unsafe { (*desc.add(head)).next } as usize)
         })
     }
 
     fn complete(net: &mut NetState, id: usize) {
-        unsafe {
-            let at = (*net.txq.used).idx as usize % NUM_TX_BUFS;
-            (*net.txq.used).ring[at] = VirtqUsedElem { id: id as u32, len: 0 };
-            (*net.txq.used).idx = (*net.txq.used).idx.wrapping_add(1);
-        }
+        net.txq.device_completes(id as u32, 0);
     }
 
     #[test]
@@ -1526,12 +1477,12 @@ mod tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut net = ready_net();
         let [(a, a_data), (b, b_data)] = two_chains(&mut net);
-        unsafe { (*net.txq.desc.add(a)).next = b as u16 };
+        unsafe { (*net.txq.rings().0.add(a)).next = b as u16 };
         complete(&mut net, a);
         let _ = tx_reclaim(&mut net);
-        assert!(net.txq.desc_used[b] && net.txq.desc_used[b_data], "the device still owns chain B");
-        assert!(!net.txq.desc_used[a] && !net.txq.desc_used[a_data], "chain A is back");
-        assert_eq!(net.txq.free_count as usize, NUM_TX_BUFS - 2);
+        assert!(net.txq.in_use(b) && net.txq.in_use(b_data), "the device still owns chain B");
+        assert!(!net.txq.in_use(a) && !net.txq.in_use(a_data), "chain A is back");
+        assert_eq!(net.txq.free_count() as usize, NUM_TX_BUFS - 2);
         assert!(net.ready);
     }
 
@@ -1544,15 +1495,15 @@ mod tests {
         complete(&mut net, a);
         let _ = tx_reclaim(&mut net);
         assert!(!net.ready && !RECOVERY.live(), "a foreign id takes the NIC down");
-        assert!(net.txq.desc_used[b] && net.txq.desc_used[b_data], "a non-head id frees nothing");
-        assert!(net.txq.desc_used[a] && net.txq.desc_used[a_data], "nothing is reclaimed after the latch");
+        assert!(net.txq.in_use(b) && net.txq.in_use(b_data), "a non-head id frees nothing");
+        assert!(net.txq.in_use(a) && net.txq.in_use(a_data), "nothing is reclaimed after the latch");
 
         let mut net = ready_net();
         let [(a, _), _] = two_chains(&mut net);
         complete(&mut net, NUM_TX_BUFS);
         complete(&mut net, a);
         let _ = tx_reclaim(&mut net);
-        assert!(!net.ready && net.txq.desc_used[a], "an out-of-range id also stops reclaim");
+        assert!(!net.ready && net.txq.in_use(a), "an out-of-range id also stops reclaim");
 
         let mut net = ready_net();
         let [(a, _), (b, b_data)] = two_chains(&mut net);
@@ -1560,8 +1511,8 @@ mod tests {
         complete(&mut net, a);
         let _ = tx_reclaim(&mut net);
         assert!(!net.ready, "a repeated head is a bad completion");
-        assert!(net.txq.desc_used[b] && net.txq.desc_used[b_data]);
-        assert_eq!(net.txq.free_count as usize, NUM_TX_BUFS - 2, "chain A is freed once");
+        assert!(net.txq.in_use(b) && net.txq.in_use(b_data));
+        assert_eq!(net.txq.free_count() as usize, NUM_TX_BUFS - 2, "chain A is freed once");
     }
 
     /// A full ring keeps the completion interrupt on until a quarter is free, and finds what completed before it was armed.
@@ -1579,8 +1530,8 @@ mod tests {
         assert_eq!(VirtioNetQueue.tx_room(), Some(true));
         assert_eq!(tx_push(&mut net, &[0xA5; 60]), Err(()));
         assert_eq!(VirtioNetQueue.tx_room(), Some(false));
-        let head = |net: &NetState, i: usize| unsafe { (*net.txq.avail).ring[i] } as usize;
-        let quiet = |net: &NetState| unsafe { (*net.txq.avail).flags } & VIRTQ_AVAIL_F_NO_INTERRUPT != 0;
+        let head = |net: &NetState, i: usize| unsafe { (*net.txq.rings().1).ring[i] } as usize;
+        let quiet = |net: &NetState| unsafe { (*net.txq.rings().1).flags } & VIRTQ_AVAIL_F_NO_INTERRUPT != 0;
         for i in 0..(frames / 4).max(1) {
             assert_eq!(VirtioNetQueue.tx_room(), Some(false), "{i} frames free wake the senders");
             assert!(!quiet(&net), "nothing will say when the ring drains");
@@ -1590,6 +1541,31 @@ mod tests {
         }
         assert_eq!(VirtioNetQueue.tx_room(), Some(true));
         assert!(quiet(&net), "every completion interrupts");
+    }
+
+    /// A receive the device reports longer than its buffer is cut to the buffer, and a buffer it returns twice or an id past
+    /// the ring is lent to nobody.
+    ///
+    /// **Canary.** `virtio-chain-table-walk-canary`: the poll no longer checks the id against the buffers the device holds,
+    /// and the buffer already lent is lent again.
+    #[test]
+    fn rx_from_a_lying_device() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut net = NetState::zeroed();
+        net.rxq = Virtq::leaked(NUM_RX_BUFS as u16);
+        net.ready = true;
+        post_rx_buffers(&mut net);
+        let hdr = net_hdr_size(&net.dev);
+        net.rxq.device_completes(0, u32::MAX);
+        assert_eq!(rx_pop(&mut net), Some((0, RX_BUF_SIZE - hdr)), "a length past the buffer is cut to it");
+        net.rxq.device_completes(0, 64);
+        assert_eq!(rx_pop(&mut net), None, "a buffer already lent is not lent again");
+        net.rxq.device_completes(NUM_RX_BUFS as u32, 64);
+        assert_eq!(rx_pop(&mut net), None, "an id past the ring");
+        assert_eq!(net.rxq.bad_completions, 2);
+        rx_repost(&mut net, 0);
+        net.rxq.device_completes(0, (hdr + 64) as u32);
+        assert_eq!(rx_pop(&mut net), Some((0, 64)), "back in the device's hands, the buffer is taken again");
     }
 
     /// A send that finds the transmit budget spent answers at once and leaves the verdict to `reap_tx` (the poller).

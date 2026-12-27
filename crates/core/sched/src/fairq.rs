@@ -11,8 +11,6 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed},
 };
 
-use azos_arch::Interrupts;
-
 use crate::doorbell::{self, Cover};
 use crate::eevdf_core::{self as eevdf, Avg, Choice, Ent};
 #[cfg(feature = "ktest")]
@@ -29,7 +27,7 @@ use crate::topo::Mask;
 use azos_sched_core::irq_time::move_stamp;
 use super::{
     cpu_enqueue, cpu_enqueue_locked, cpu_queues, cpu_remove, enqueue_remote_aware, hist_reaccount, ncpu,
-    prio_bucket, rt, task_mut, task_ref, cpu_lock_free, cpu_lock_try, CpuLockGuard, CpuLockIrqsOff, MAX_CPUS,
+    prio_bucket, rt, task_mut, task_ref, CpuLockGuard, CpuLockIrqsOff, MAX_CPUS,
     MAX_TASKS, PER_CPU, RQ_LINKS, SCHED_ENQ_REFUSED, TASK_VALID,
 };
 
@@ -70,7 +68,7 @@ const _: () = assert!(cpu_share::UNIT == eevdf::NICE_0_WEIGHT);
 
 struct QueueCell(UnsafeCell<Groups<GROUPS>>);
 
-// SAFETY: a CPU's queue is read and written only with `CPU_LOCKS[cpu]` held.
+// SAFETY: a CPU's queue is reached only through [`queue`], which takes the token of `CPU_LOCKS[cpu]`.
 unsafe impl Sync for QueueCell {}
 
 static QUEUES: [QueueCell; MAX_CPUS] = {
@@ -90,12 +88,62 @@ static NODES: AtomicNodes<{ MAX_TASKS + MAX_CPUS * GROUPS }> = AtomicNodes::new(
 
 static GROUP_ENTS: [[GroupEnt; GROUPS]; MAX_CPUS] = [const { [const { GroupEnt::new() }; GROUPS] }; MAX_CPUS];
 
-/// Caller holds `CPU_LOCKS[cpu]` and must not keep the reference.
+/// The queue of the CPU whose lock `h` proves, for as long as `h` is lent.
 #[inline(always)]
-unsafe fn queue(cpu: usize) -> &'static mut Groups<GROUPS> {
-    // SAFETY: the lock is the exclusion `QueueCell` relies on.
-    unsafe { &mut *QUEUES[cpu].0.get() }
+fn queue<'q>(h: &'q mut CpuHeld<'_>) -> &'q mut Groups<GROUPS> {
+    // SAFETY: the token is the exclusion `QueueCell` relies on, and it stays borrowed while the reference lives.
+    unsafe { &mut *QUEUES[h.cpu()].0.get() }
 }
+
+/// Proof that this hart holds `CPU_LOCKS[cpu]` while it lives. Minted from a guard and borrowed from it, so it cannot outlive the lock,
+/// or assumed by an entry whose caller holds the lock. [`CpuHeld::re`] lends a callee a shorter one and keeps the lender's borrows out
+/// meanwhile. A `usize` at run time, passed as the index was.
+struct CpuHeld<'g> {
+    cpu: usize,
+    _lock: core::marker::PhantomData<&'g mut ()>,
+}
+
+impl CpuHeld<'_> {
+    #[inline(always)]
+    fn cpu(&self) -> usize {
+        self.cpu
+    }
+
+    #[inline(always)]
+    fn re(&mut self) -> CpuHeld<'_> {
+        CpuHeld { cpu: self.cpu, _lock: core::marker::PhantomData }
+    }
+
+    /// # Safety
+    /// This hart holds `CPU_LOCKS[cpu]` while the token lives, and nothing borrowed through another token for `cpu` is live while this
+    /// one is used.
+    #[inline(always)]
+    unsafe fn assume<'g>(cpu: usize) -> CpuHeld<'g> {
+        #[cfg(feature = "ktest")]
+        if super::CPU_LOCKS[cpu].load(Relaxed) == 0 {
+            UNHELD.fetch_add(1, Relaxed);
+        }
+        CpuHeld { cpu, _lock: core::marker::PhantomData }
+    }
+}
+
+impl CpuLockGuard {
+    #[inline(always)]
+    fn held(&mut self) -> CpuHeld<'_> {
+        CpuHeld { cpu: self.cpu(), _lock: core::marker::PhantomData }
+    }
+}
+
+impl CpuLockIrqsOff {
+    #[inline(always)]
+    fn held(&mut self) -> CpuHeld<'_> {
+        CpuHeld { cpu: self.cpu(), _lock: core::marker::PhantomData }
+    }
+}
+
+/// Tokens assumed for a CPU whose lock nobody held. Counted in ktest builds only: a release build reads no lock word for a token.
+#[cfg(feature = "ktest")]
+static UNHELD: AtomicU32 = AtomicU32::new(0);
 
 /// The group whose member runs on each CPU.
 static RUN_GROUP: [core::sync::atomic::AtomicUsize; MAX_CPUS] = [const { core::sync::atomic::AtomicUsize::new(TOP) }; MAX_CPUS];
@@ -318,9 +366,9 @@ fn group_peer(cpu: usize) -> Option<Cur> {
 }
 
 /// The mean `idx` competes against on `cpu`: the queued fair tasks of its group, reservations left out, and the running one.
-/// Caller holds `CPU_LOCKS[cpu]`.
-unsafe fn others(cpu: usize, idx: usize) -> Avg {
-    queue(cpu).others(&ctx(cpu), group_of(idx), Some(idx), running(cpu).as_ref())
+fn others(mut h: CpuHeld<'_>, idx: usize) -> Avg {
+    let cpu = h.cpu();
+    queue(&mut h).others(&ctx(cpu), group_of(idx), Some(idx), running(cpu).as_ref())
 }
 
 pub(super) enum Fair {
@@ -335,43 +383,45 @@ pub(super) enum Fair {
 /// `with_running` lets the running task compete. A drain wants the queue only.
 #[inline(never)]
 pub(super) unsafe fn take(cpu: usize, with_running: bool) -> Fair {
+    // SAFETY: the dispatch calls with `CPU_LOCKS[cpu]` held.
+    let mut h = unsafe { CpuHeld::assume(cpu) };
     let cur = if with_running { cur_cand(cpu) } else { None };
     let (tries, exhausted) = match cur {
         Some(_) => (eevdf_tree::TAKE_TRIES, Choice::Cur),
-        None => (unsafe { queue(cpu) }.len(&ctx(cpu)) + 1, Choice::Empty),
+        None => (queue(&mut h).len(&ctx(cpu)) + 1, Choice::Empty),
     };
     let checked = !cfg!(feature = "eevdf-take-unchecked-canary");
     let choice = eevdf_tree::take(
         tries,
         exhausted,
-        || loop {
-            let pick = unsafe { queue(cpu) }.pick(&ctx(cpu), cur.as_ref());
+        &mut h,
+        |h| loop {
+            let pick = queue(h).pick(&ctx(cpu), cur.as_ref());
             // Each turn holds one group back.
             match pick {
                 Choice::Task(idx) if GROUPS != 0 && any_capped() && group_of(idx) != TOP => {
-                    if unsafe { funded(cpu, group_of(idx), cur.as_ref()) } {
+                    if funded(h.re(), group_of(idx), cur.as_ref()) {
                         break pick;
                     }
                 }
                 _ => break pick,
             }
         },
-        |idx| {
+        |h, idx| {
             if checked && rt::reserved_here(cpu, idx) {
                 return false;
             }
-            unsafe {
-                queue(cpu).while_picking(true);
-                let got = cpu_remove(cpu, idx);
-                queue(cpu).while_picking(false);
-                got
-            }
+            queue(h).while_picking(true);
+            // SAFETY: `h` is the lock the lists need; no borrow of the queue lives across the call, which comes back to `unlink`.
+            let got = unsafe { cpu_remove(cpu, idx) };
+            queue(h).while_picking(false);
+            got
         },
-        |idx| {
+        |h, idx| {
             if !checked {
                 return;
             }
-            unsafe { queue(cpu).unlink(&ctx(cpu), idx, cur.as_ref()) };
+            queue(h).unlink(&ctx(cpu), idx, cur.as_ref());
             TREE_RECOVERED.fetch_add(1, Relaxed);
             let t = task_ref(idx);
             if t.state() == TaskState::Ready && !t.queued.load(Acquire) {
@@ -380,7 +430,7 @@ pub(super) unsafe fn take(cpu: usize, with_running: bool) -> Fair {
         },
     );
     if GROUPS != 0 {
-        ONLY_HELD[cpu].store(matches!(choice, Choice::Empty) && !unsafe { queue(cpu) }.is_empty(&ctx(cpu)), Relaxed);
+        ONLY_HELD[cpu].store(matches!(choice, Choice::Empty) && !queue(&mut h).is_empty(&ctx(cpu)), Relaxed);
     }
     match choice {
         Choice::Empty => Fair::Empty,
@@ -423,13 +473,14 @@ fn charge_ran(cpu: usize, idx: usize, prio: u32, dt: u64) {
     }
 }
 
-/// May group `g` run on `cpu`? If not it is held back until the ceiling's next budget. Caller holds `CPU_LOCKS[cpu]`.
-unsafe fn funded(cpu: usize, g: usize, cur: Option<&Cur>) -> bool {
+/// May group `g` run on the CPU of `h`? If not it is held back until the ceiling's next budget.
+fn funded(mut h: CpuHeld<'_>, g: usize, cur: Option<&Cur>) -> bool {
+    let cpu = h.cpu();
     match CAP_LEFT[cpu][g].fund(cpu_share::pool(g), cpu_share::weigh(g).1, now(), CAP_SLICE) {
         Ok(()) => true,
         Err(at) => {
             REFILL_AT[cpu].fetch_min(at, Relaxed);
-            queue(cpu).hold_back(&ctx(cpu), g, cur);
+            queue(&mut h).hold_back(&ctx(cpu), g, cur);
             false
         }
     }
@@ -441,22 +492,20 @@ pub(super) fn out_of_budget(cpu: usize) -> bool {
     if GROUPS == 0 || !(any_capped() || REFILL_AT[cpu].load(Relaxed) != u64::MAX) {
         return false;
     }
-    let _g = CpuLockIrqsOff::acquire(cpu);
+    let mut lock = CpuLockIrqsOff::acquire(cpu);
+    let mut h = lock.held();
     let cur = cur_cand(cpu);
-    // SAFETY: the guard is the exclusion the queue needs.
-    unsafe {
-        if now() >= REFILL_AT[cpu].load(Relaxed) {
-            REFILL_AT[cpu].store(u64::MAX, Relaxed);
-            for g in (0..GROUPS).filter(|&g| queue(cpu).is_held(g)) {
-                if funded(cpu, g, cur.as_ref()) {
-                    queue(cpu).release(&ctx(cpu), g, cur.as_ref());
-                }
+    if now() >= REFILL_AT[cpu].load(Relaxed) {
+        REFILL_AT[cpu].store(u64::MAX, Relaxed);
+        for g in 0..GROUPS {
+            if queue(&mut h).is_held(g) && funded(h.re(), g, cur.as_ref()) {
+                queue(&mut h).release(&ctx(cpu), g, cur.as_ref());
             }
         }
-        match &cur {
-            Some(c) if c.group != TOP => queue(cpu).is_held(c.group) || !funded(cpu, c.group, Some(c)),
-            _ => false,
-        }
+    }
+    match &cur {
+        Some(c) if c.group != TOP => queue(&mut h).is_held(c.group) || !funded(h, c.group, Some(c)),
+        _ => false,
     }
 }
 
@@ -476,9 +525,10 @@ pub(super) fn budget_instant(cpu: usize, next: usize) -> u64 {
     refill.min(now().saturating_add(CAP_LEFT[cpu][g].left().max(1)))
 }
 
-/// `g` may have no task left on `cpu`: what it drew and did not use goes back. Caller holds `CPU_LOCKS[cpu]`.
-unsafe fn give_back(cpu: usize, g: usize) {
-    if GROUPS != 0 && g != TOP && any_capped() && queue(cpu).vacant(&ctx(cpu), g) {
+/// `g` may have no task left on the CPU of `h`: what it drew and did not use goes back.
+fn give_back(mut h: CpuHeld<'_>, g: usize) {
+    let cpu = h.cpu();
+    if GROUPS != 0 && g != TOP && any_capped() && queue(&mut h).vacant(&ctx(cpu), g) {
         CAP_LEFT[cpu][g].give_back(cpu_share::pool(g), now());
     }
 }
@@ -535,25 +585,24 @@ pub(super) unsafe fn tick(cpu: usize, cur: usize, better_class: bool) -> bool {
     }
     // Before the pick, so the pick sees what another CPU took.
     unsafe { balance_push(cpu) };
-    let _g = CpuLockGuard::acquire(cpu);
-    // SAFETY: the guard is the exclusion the tree and the running task's numbers need.
-    unsafe {
-        let cur = cur_cand(cpu);
-        let pick = queue(cpu).pick(&ctx(cpu), cur.as_ref());
-        match pick {
-            Choice::Task(c) => match &cur {
-                Some(cur) if azos_limits::SCHED_FAIR_WAKE_PREEMPT => beats(cpu, cur, c),
-                _ => true,
-            },
-            _ => false,
-        }
+    let mut lock = CpuLockGuard::acquire(cpu);
+    let mut h = lock.held();
+    let cur = cur_cand(cpu);
+    let pick = queue(&mut h).pick(&ctx(cpu), cur.as_ref());
+    match pick {
+        Choice::Task(c) => match &cur {
+            Some(cur) if azos_limits::SCHED_FAIR_WAKE_PREEMPT => beats(h, cur, c),
+            _ => true,
+        },
+        _ => false,
     }
 }
 
-/// The one rule of a fair wake and of the tick: does queued `cand` take the CPU from the running `cur`? Caller holds `CPU_LOCKS[cpu]`.
-unsafe fn beats(cpu: usize, cur: &Cur, cand: usize) -> bool {
+/// The one rule of a fair wake and of the tick: does queued `cand` take the CPU of `h` from the running `cur`?
+fn beats(mut h: CpuHeld<'_>, cur: &Cur, cand: usize) -> bool {
+    let cpu = h.cpu();
     let e = ent(cand, prio_of(cand));
-    queue(cpu).beats(&ctx(cpu), cur, SLOTS[cur.idx].prot.load(Relaxed), &e, group_of(cand))
+    queue(&mut h).beats(&ctx(cpu), cur, SLOTS[cur.idx].prot.load(Relaxed), &e, group_of(cand))
 }
 
 static CANARY_FAIR_WAKE_NEVER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -570,19 +619,17 @@ pub(super) fn wake_preempts(cpu: usize, cur: usize, idx: usize) -> bool {
     if !azos_limits::SCHED_FAIR_WAKE_PREEMPT || CANARY_FAIR_WAKE_NEVER.load(Relaxed) {
         return false;
     }
-    let _g = CpuLockGuard::acquire(cpu);
-    // SAFETY: the guard is the exclusion the tree and the running task's numbers need.
-    unsafe {
-        if !cur_cand(cpu).is_some_and(|r| r.idx == cur) {
-            return false;
-        }
-        // The tick has not charged the runner since it last ran: its virtual runtime is behind by up to a tick.
-        update_curr(cpu, cur, prio_of(cur));
-        let Some(runner) = cur_cand(cpu).filter(|r| r.idx == cur) else { return false };
-        queue(cpu).settle(&ctx(cpu), runner.group, Some(&runner));
-        if beats(cpu, &runner, idx) {
-            return true;
-        }
+    let mut lock = CpuLockGuard::acquire(cpu);
+    let mut h = lock.held();
+    if !cur_cand(cpu).is_some_and(|r| r.idx == cur) {
+        return false;
+    }
+    // The tick has not charged the runner since it last ran: its virtual runtime is behind by up to a tick.
+    update_curr(cpu, cur, prio_of(cur));
+    let Some(runner) = cur_cand(cpu).filter(|r| r.idx == cur) else { return false };
+    queue(&mut h).settle(&ctx(cpu), runner.group, Some(&runner));
+    if beats(h, &runner, idx) {
+        return true;
     }
     cover_current(cpu, cur);
     false
@@ -635,9 +682,11 @@ pub(super) unsafe fn must_ring(cpu: usize, idx: usize) -> bool {
         tickless: super::tickless(cpu),
         core_scheduled: !super::core_smt(cpu).is_empty(),
     };
+    // SAFETY: the waker calls with `CPU_LOCKS[cpu]` held.
+    let h = unsafe { CpuHeld::assume(cpu) };
     doorbell::must_ring(target, is_fair(prio_of(idx)) && !rt::reserved_here(cpu, idx), || {
         // `None`: not a fair task any more.
-        remote_cur(cpu).is_none_or(|cur| unsafe { beats(cpu, &cur, idx) })
+        remote_cur(cpu).is_none_or(|cur| beats(h, &cur, idx))
     })
 }
 
@@ -659,14 +708,15 @@ pub(super) unsafe fn begin(cpu: usize, voluntary: bool) {
         eevdf::yield_now(&mut e);
         store(idx, &e);
         if GROUPS != 0 {
-            let _g = CpuLockIrqsOff::acquire(cpu);
-            unsafe { queue(cpu) }.yielded(&ctx(cpu), group_of(idx));
+            let mut lock = CpuLockIrqsOff::acquire(cpu);
+            queue(&mut lock.held()).yielded(&ctx(cpu), group_of(idx));
         }
     }
 }
 
+/// Own hart, interrupts masked: every step here is an atomic or takes its own lock.
 #[inline]
-pub(super) unsafe fn on_switch(cpu: usize, prev: usize, next: usize) {
+pub(super) fn on_switch(cpu: usize, prev: usize, next: usize) {
     let prev_fair = prev < MAX_TASKS && is_fair(prio_of(prev));
     let next_fair = next < MAX_TASKS && is_fair(prio_of(next));
     if prev_fair || next_fair {
@@ -684,24 +734,23 @@ pub(super) unsafe fn on_switch(cpu: usize, prev: usize, next: usize) {
         }
     }
     if GROUPS != 0 {
-        unsafe { switch_group(cpu, next, next_fair) };
+        switch_group(cpu, next, next_fair);
     }
 }
 
 /// The group of `next` runs from now on. Every dispatch comes through here, the direct IPC hand-off included, which no pick saw.
 #[inline]
-unsafe fn switch_group(cpu: usize, next: usize, next_fair: bool) {
+fn switch_group(cpu: usize, next: usize, next_fair: bool) {
     let g = if next_fair && !rt::reserved_here(cpu, next) { group_of(next) } else { TOP };
     if ctx(cpu).run() == g {
         return;
     }
-    let _g = CpuLockIrqsOff::acquire(cpu);
+    let mut lock = CpuLockIrqsOff::acquire(cpu);
+    let mut h = lock.held();
     let cur = next_fair.then(|| Cur { idx: next, ent: ent(next, prio_of(next)), group: g, behind: 0 });
-    unsafe {
-        let was = ctx(cpu).run();
-        queue(cpu).settle(&ctx(cpu), g, cur.as_ref());
-        give_back(cpu, was);
-    }
+    let was = ctx(cpu).run();
+    queue(&mut h).settle(&ctx(cpu), g, cur.as_ref());
+    give_back(h, was);
 }
 
 /// When the slice of `next`, dispatched on `cpu`, is due, for the dispatch tail to arm. `u64::MAX`: no timer (Kconfig off, a task that is
@@ -731,19 +780,30 @@ pub(super) unsafe fn sleep(cpu: usize, idx: usize) {
     if !is_fair(p) {
         return;
     }
-    let _g = CpuLockIrqsOff::acquire(cpu);
-    let o = others(cpu, idx);
+    #[cfg(not(feature = "cpu-token-unheld-canary"))]
+    let mut lock = CpuLockIrqsOff::acquire(cpu);
+    #[cfg(not(feature = "cpu-token-unheld-canary"))]
+    let h = lock.held();
+    // SAFETY: none; the gate canary reaches the queue without its lock, as a site that forgot it would, and the token count shows it.
+    #[cfg(feature = "cpu-token-unheld-canary")]
+    let h = unsafe { CpuHeld::assume(cpu) };
+    let o = others(h, idx);
     let lag = eevdf::lag_on_sleep(&o, &ent(idx, p), tick_len());
     SLOTS[idx].lag.store(lag, Relaxed);
 }
 
 /// Caller holds `CPU_LOCKS[cpu]`.
 pub(super) unsafe fn left(cpu: usize, idx: usize) {
+    // SAFETY: the caller's contract.
+    left_held(unsafe { CpuHeld::assume(cpu) }, idx);
+}
+
+fn left_held(h: CpuHeld<'_>, idx: usize) {
     let p = prio_of(idx);
     if !is_fair(p) {
         return;
     }
-    let o = others(cpu, idx);
+    let o = others(h, idx);
     let lag = eevdf::lag_on_sleep(&o, &ent(idx, p), tick_len());
     SLOTS[idx].lag.store(lag, Relaxed);
 }
@@ -753,6 +813,8 @@ pub(super) unsafe fn left(cpu: usize, idx: usize) {
 /// `eevdf-charge-queued-canary`: the switch charges a task still being timed, behind the node's back.
 #[inline(never)]
 pub(super) unsafe fn place(cpu: usize, idx: usize, requeue: bool, bucket: usize) -> bool {
+    // SAFETY: every enqueue calls with `CPU_LOCKS[cpu]` held.
+    let mut h = unsafe { CpuHeld::assume(cpu) };
     let p = if cfg!(feature = "eevdf-place-reread-canary") { prio_of(idx) } else { bucket as u32 };
     if cfg!(feature = "eevdf-place-reread-canary") && !is_fair(p) {
         return true;
@@ -770,12 +832,12 @@ pub(super) unsafe fn place(cpu: usize, idx: usize, requeue: bool, bucket: usize)
     }
     let mut e = ent(idx, p);
     if !requeue {
-        let o = others(cpu, idx);
+        let o = others(h.re(), idx);
         let lag = SLOTS[idx].lag.swap(NO_LAG, Relaxed);
         eevdf::place_wake(&o, &mut e, (lag != NO_LAG).then_some(lag), tick_len());
         store(idx, &e);
     }
-    if !rt::reserved_here(cpu, idx) && !unsafe { queue(cpu).insert(&ctx(cpu), idx, &e, p, group_of(idx), group_peer(cpu).as_ref()) } {
+    if !rt::reserved_here(cpu, idx) && !queue(&mut h).insert(&ctx(cpu), idx, &e, p, group_of(idx), group_peer(cpu).as_ref()) {
         tree_refusal(cpu, idx);
         return false;
     }
@@ -784,11 +846,13 @@ pub(super) unsafe fn place(cpu: usize, idx: usize, requeue: bool, bucket: usize)
 
 #[inline(never)]
 pub(super) unsafe fn unlink(cpu: usize, idx: usize) {
-    if unsafe { queue(cpu).unlink(&ctx(cpu), idx, group_peer(cpu).as_ref()) } == Unlink::Foreign {
+    // SAFETY: every removal calls with `CPU_LOCKS[cpu]` held.
+    let mut h = unsafe { CpuHeld::assume(cpu) };
+    if queue(&mut h).unlink(&ctx(cpu), idx, group_peer(cpu).as_ref()) == Unlink::Foreign {
         tree_refusal(cpu, idx);
     }
     if GROUPS != 0 {
-        give_back(cpu, crate::domain::share_of(task_ref(idx).domain()).unwrap_or(TOP));
+        give_back(h, crate::domain::share_of(task_ref(idx).domain()).unwrap_or(TOP));
     }
 }
 
@@ -818,8 +882,9 @@ pub fn tree_stats() -> TreeStats {
 #[cfg(feature = "ktest")]
 pub fn ktest_check(cpu: usize) -> Result<usize, &'static str> {
     {
-        let _g = CpuLockGuard::acquire(cpu);
-        unsafe { queue(cpu) }.check(&ctx(cpu))?;
+        let mut lock = CpuLockGuard::acquire(cpu);
+        queue(&mut lock.held()).check(&ctx(cpu))?;
+        // SAFETY: the guard is the lock the lists need.
         for (idx, e) in unsafe { members(cpu) } {
             let n = NODES.node(idx);
             if n.vruntime != e.vruntime || n.deadline != e.deadline {
@@ -832,16 +897,20 @@ pub fn ktest_check(cpu: usize) -> Result<usize, &'static str> {
 
 #[cfg(feature = "ktest")]
 pub fn ktest_lists(cpu: usize) -> Result<usize, &'static str> {
-    let _g = CpuLockGuard::acquire(cpu);
+    let mut lock = CpuLockGuard::acquire(cpu);
     let mut listed = 0;
+    // SAFETY: the guard is the lock the lists need.
     for (idx, _) in unsafe { members(cpu) } {
         listed += 1;
         if NODES.node(idx).weight == 0 {
             return Err("a listed fair task has no node");
         }
     }
-    if listed != unsafe { queue(cpu) }.len(&ctx(cpu)) {
+    if listed != queue(&mut lock.held()).len(&ctx(cpu)) {
         return Err("the tree and the lists hold different numbers of tasks");
+    }
+    if UNHELD.load(Relaxed) != 0 {
+        return Err("a fair queue was reached through a token whose CPU lock nobody held");
     }
     Ok(listed)
 }
@@ -987,30 +1056,6 @@ fn levels_of(me: usize, online: Mask, out: &mut [balance::Ring; HOPS]) -> usize 
     }
 }
 
-/// Another CPU's queue is never spun on from the tick or the way to idle.
-struct Held {
-    cpu: usize,
-    prev: azos_arch::InterruptState,
-}
-
-impl Held {
-    fn try_take(cpu: usize) -> Option<Held> {
-        let prev = azos_arch::ARCH.disable_all();
-        if !cpu_lock_try(cpu) {
-            azos_arch::ARCH.restore(prev);
-            return None;
-        }
-        Some(Held { cpu, prev })
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        cpu_lock_free(self.cpu);
-        azos_arch::ARCH.restore(self.prev);
-    }
-}
-
 /// A task whose save is outstanding stays with the CPU that is saving it.
 unsafe fn movable(cpu: usize, idx: usize, level: usize) -> bool {
     if idx >= MAX_TASKS || !TASK_VALID[idx].load(Relaxed) {
@@ -1104,10 +1149,12 @@ impl Rq for Queues {
         scan: &mut u32,
         want: &mut dyn FnMut(u32) -> bool,
     ) -> Take<Self::Task> {
-        let Some(_g) = Held::try_take(src) else {
+        // Another CPU's queue is never spun on from the tick or the way to idle.
+        let Some(mut lock) = CpuLockGuard::try_acquire(src) else {
             return Take::Busy;
         };
-        // SAFETY: `CPU_LOCKS[src]` is held for the whole walk (`_g`), which is
+        let mut h = lock.held();
+        // SAFETY: `CPU_LOCKS[src]` is held for the whole walk (`h`), which is
         // what every list operation and `movable` require.
         unsafe {
             let mut levels = PER_CPU[src].ready_bitmap.load(Relaxed) & rt::LEVELS_NONBAND;
@@ -1127,7 +1174,7 @@ impl Rq for Queues {
                     }
                     // Out of the list now, keeping its lag. The iterator is not used again.
                     if cpu_remove(src, idx) {
-                        left(src, idx);
+                        left_held(h.re(), idx);
                         return Take::Got((idx, src));
                     }
                 }

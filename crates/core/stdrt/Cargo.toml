@@ -34,5 +34,5 @@ rustc-dep-of-std = ["core", "azos_crng/rustc-dep-of-std", "azos_abi/rustc-dep-of
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(target_os, values("azos"))',
     # The host canaries of the azos_libsys files `src/native.rs` compiles.
-    'cfg(feature, values("spawn-copy-tail-canary", "spawned-task-is-tid-canary", "revoke-pending-keeps-stale-canary", "anon-exact-dropped-canary"))',
+    'cfg(feature, values("spawn-copy-tail-canary", "spawned-task-is-tid-canary", "revoke-pending-keeps-stale-canary", "anon-exact-dropped-canary", "kept-region-releasable-canary"))',
 ] }

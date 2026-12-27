@@ -460,7 +460,8 @@ AARCH64_PAGE_SIZE ?= 4096
 # with nothing required (QEMU's default) emits nothing, so the default images
 # and their digests are what this Makefile always built. A board's images:
 #   make AARCH64_USER_KCONFIG=build/rpi5.config userspace-aarch64
-AARCH64_USER_KCONFIG ?= $(OUT_BUILD)/aarch64$(if $(filter 16384,$(AARCH64_PAGE_SIZE)),-16k,$(if $(filter 65536,$(AARCH64_PAGE_SIZE)),-64k)).config
+AARCH64_USER_KCONFIG_DEFAULT := $(OUT_BUILD)/aarch64$(if $(filter 16384,$(AARCH64_PAGE_SIZE)),-16k,$(if $(filter 65536,$(AARCH64_PAGE_SIZE)),-64k)).config
+AARCH64_USER_KCONFIG ?= $(AARCH64_USER_KCONFIG_DEFAULT)
 # Read when a recipe runs, as RV_USER_ISA is.
 AARCH64_USER_ISA = $(if $(wildcard $(AARCH64_USER_KCONFIG)),$(shell python3 tools/build/kconfig_to_cargo.py --user-rustflags --toml $(AARCH64_USER_KCONFIG)))
 ifeq ($(AARCH64_PAGE_SIZE),4096)
@@ -626,11 +627,9 @@ USPACE_METADATA_TAG := $(shell python3 -c 'import hashlib; print(hashlib.sha256(
 # it is an expansion of RISCV64_USER_DEFCONFIG (mk/kernel.mk), so `make check
 # ARCH=riscv64` takes none of the .config's codegen flags (as AARCH64_KCONFIG
 # and X86_64_KCONFIG do for their ISAs).
-ifeq ($(KCONFIG_ISA),riscv64)
-RV_USER_KCONFIG ?= $(OUT_BUILD)/qemu-dev.config
-endif
+RV_USER_KCONFIG_DEFAULT := $(OUT_BUILD)/$(if $(filter riscv64,$(KCONFIG_ISA)),qemu-dev,riscv64).config
 RISCV64_USER_DEFCONFIG ?= config/defconfigs/generic-sbc-riscv64-dev+qemu.config
-RV_USER_KCONFIG ?= $(OUT_BUILD)/riscv64.config
+RV_USER_KCONFIG ?= $(RV_USER_KCONFIG_DEFAULT)
 # Only a riscv64 expansion gives them: the development configuration follows the
 # ISA of .config, and in an out dir last built for another ISA it still holds
 # that ISA's flags when `make azos-guest` reads it. It is read when a recipe
@@ -674,9 +673,12 @@ SDK_SRC := $(shell find sdk -type f -not -name '* [0-9]*') tools/build/sdk_std.p
            userspace/rustc_stable_metadata.py third_party/VENDOR_PIN
 # The SDK of each ISA, built by `make sdk` (tools/build/sdk_build.py) into $AZOS_OUT/sdk/<isa>:
 # the sysroot and a `key` file. A std program is built against it, and waits for its key.
-SDK_DIR_riscv64     = $(AZOS_OUT)/sdk/riscv64
-SDK_DIR_aarch64     = $(AZOS_OUT)/sdk/aarch64$(AARCH64_PG_SUFFIX)
-SDK_DIR_x86_64      = $(AZOS_OUT)/sdk/x86_64
+# A configuration other than the ISA's default (a gate row's own X86_64_KCONFIG) has an SDK of its own,
+# $AZOS_OUT/sdk/<isa>-<its file name>: two configurations never take turns in one folder.
+sdk_dir = $(AZOS_OUT)/sdk/$(1)$(if $(filter-out $(abspath $(2)),$(abspath $(3))),-$(basename $(notdir $(3))))
+SDK_DIR_riscv64     = $(call sdk_dir,riscv64,$(RV_USER_KCONFIG_DEFAULT),$(RV_USER_KCONFIG))
+SDK_DIR_aarch64     = $(call sdk_dir,aarch64$(AARCH64_PG_SUFFIX),$(AARCH64_USER_KCONFIG_DEFAULT),$(AARCH64_USER_KCONFIG))
+SDK_DIR_x86_64      = $(call sdk_dir,x86_64,$(X86_64_KCONFIG_DEFAULT),$(X86_64_KCONFIG))
 SDK_KEY_riscv64     = $(SDK_DIR_riscv64)/key
 SDK_KEY_aarch64     = $(SDK_DIR_aarch64)/key
 SDK_KEY_x86_64      = $(SDK_DIR_x86_64)/key
@@ -1043,7 +1045,8 @@ ifeq ($(KCONFIG_ISA),x86_64)
 X86_64_DEFCONFIG ?= $(QEMU_DEV_KCONFIG)
 endif
 X86_64_DEFCONFIG ?= config/defconfigs/generic-sbc-x86_64-dev+qemu.config
-X86_64_KCONFIG ?= $(OUT_BUILD)/x86_64.config
+X86_64_KCONFIG_DEFAULT := $(OUT_BUILD)/x86_64.config
+X86_64_KCONFIG ?= $(X86_64_KCONFIG_DEFAULT)
 # Where cargo builds this kernel: the Limine variant has its own directory so
 # the two never rebuild each other (RUSTFLAGS differ in the linker script).
 X86_64_TARGET_DIR ?= $(OUT_TARGET)

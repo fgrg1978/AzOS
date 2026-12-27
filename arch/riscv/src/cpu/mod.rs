@@ -54,6 +54,7 @@ core::arch::global_asm!(
 
 unsafe extern "C" {
     fn azos_time_probe() -> usize;
+    static trap_hart_vectors: u8;
 }
 
 #[inline(always)]
@@ -65,7 +66,7 @@ pub fn read_satp() -> usize {
 
 /// Install `val` in `satp` and flush this hart's TLB. Publishes the root first.
 #[inline(always)]
-pub fn write_satp(val: usize) {
+pub(crate) fn write_satp(val: usize) {
     // percpu-hint: callers run with interrupts off, so the published record and the csrw are one hart.
     let hart = hart_id();
     crate::tlb::publish(hart, val);
@@ -76,7 +77,7 @@ pub fn write_satp(val: usize) {
 
 /// [`write_satp`] for a root whose tables end (`tlb_gen::leave_root`).
 #[inline(always)]
-pub fn leave_satp(val: usize) {
+pub(crate) fn leave_satp(val: usize) {
     // percpu-hint: the arch contract: called on the exit path with interrupts off
     let hart = hart_id();
     azos_arch_api::tlb_gen::leave_root(|| load_satp(val), || {
@@ -123,19 +124,35 @@ pub fn sfence_vma_addr_asid(vaddr: usize, asid: usize) {
 pub fn read_sstatus() -> usize {
     let val: usize;
     // No `nomem`: `sstatus` holds `SIE`, so no memory access may cross this. The `irq-nomem-canary` arm exists only for the gate's `irq order` canary.
-    #[cfg(not(feature = "irq-nomem-canary"))]
-    unsafe { core::arch::asm!("csrr {}, sstatus", out(reg) val) };
-    #[cfg(feature = "irq-nomem-canary")]
-    unsafe { core::arch::asm!("csrr {}, sstatus", out(reg) val, options(nomem, nostack)) };
+    unsafe {
+        #[cfg(not(feature = "irq-nomem-canary"))]
+        core::arch::asm!("csrr {}, sstatus", out(reg) val);
+        #[cfg(feature = "irq-nomem-canary")]
+        core::arch::asm!("csrr {}, sstatus", out(reg) val, options(nomem, nostack));
+    }
     val
 }
 
+/// Clears `SIE` in one `csrrci` and returns `sstatus` as it was. No other field is written, so `SUM`, `SPP` and the unit states stay
+/// whatever an interrupt taken meanwhile left them.
 #[inline(always)]
-pub fn write_sstatus(val: usize) {
-    #[cfg(not(feature = "irq-nomem-canary"))]
-    unsafe { core::arch::asm!("csrw sstatus, {}", in(reg) val, options(nostack)) };
-    #[cfg(feature = "irq-nomem-canary")]
-    unsafe { core::arch::asm!("csrw sstatus, {}", in(reg) val, options(nomem, nostack)) };
+pub fn sie_off() -> usize {
+    let prev: usize;
+    unsafe {
+        #[cfg(not(feature = "irq-nomem-canary"))]
+        core::arch::asm!("csrrci {}, sstatus, {}", out(reg) prev, const SSTATUS_SIE, options(nostack));
+        #[cfg(feature = "irq-nomem-canary")]
+        core::arch::asm!("csrrci {}, sstatus, {}", out(reg) prev, const SSTATUS_SIE, options(nomem, nostack));
+    }
+    prev
+}
+
+/// `SIE` set again if `prev` (a [`sie_off`] answer) had it; no other field is written.
+#[inline(always)]
+pub fn sie_restore(prev: usize) {
+    if prev & SSTATUS_SIE != 0 {
+        unsafe { core::arch::asm!("csrsi sstatus, {}", const SSTATUS_SIE, options(nostack)) };
+    }
 }
 
 #[inline(always)]
@@ -145,9 +162,13 @@ pub fn read_stvec() -> usize {
     val
 }
 
-#[inline(always)]
-pub fn write_stvec(val: usize) {
-    unsafe { core::arch::asm!("csrw stvec, {}", in(reg) val, options(nostack)) };
+/// Points `stvec` at slot 0 of `trap_hart_vectors` (`trap_entry.S`), the boot hart's: the entry sits 4 bytes in, after the slot's id
+/// word. A secondary hart installs its own slot in `boot.S`.
+pub fn install_boot_trap_vector() -> usize {
+    let at = (&raw const trap_hart_vectors) as usize + 4;
+    assert!(at & 0x3 == 0, "trap vector not aligned");
+    unsafe { core::arch::asm!("csrw stvec, {}", in(reg) at, options(nostack)) };
+    at
 }
 
 #[inline(always)]

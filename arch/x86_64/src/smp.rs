@@ -383,21 +383,16 @@ static SAVE_SLOTS: core::sync::atomic::AtomicPtr<SaveArea> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static SAVE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// `hook` redoes interrupt and timer state after the CPU is back.
-///
-/// # Safety
-/// `slots` is valid for reads and writes of `count` areas for the life of the
-/// kernel, and nothing else uses them.
-pub unsafe fn set_resume(hook: fn(usize), slots: *mut SaveArea, count: usize) {
-    SAVE_SLOTS.store(slots, Ordering::Release);
-    SAVE_COUNT.store(count, Ordering::Release);
+/// `hook` redoes interrupt and timer state after the CPU is back. `slots` is one [`SaveArea`] per CPU, given for good.
+pub fn set_resume(hook: fn(usize), slots: &'static mut [SaveArea]) {
+    SAVE_SLOTS.store(slots.as_mut_ptr(), Ordering::Release);
+    SAVE_COUNT.store(slots.len(), Ordering::Release);
     RESUME_HOOK.set(hook);
 }
 
 fn slot(cpu: usize) -> Option<*mut SaveArea> {
     if cpu < SAVE_COUNT.load(Ordering::Acquire) {
-        // SAFETY: `set_resume`'s contract: `count` areas from `slots`.
-        Some(unsafe { SAVE_SLOTS.load(Ordering::Acquire).add(cpu) })
+        Some(SAVE_SLOTS.load(Ordering::Acquire).wrapping_add(cpu))
     } else {
         None
     }

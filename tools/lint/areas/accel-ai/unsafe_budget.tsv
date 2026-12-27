@@ -13,5 +13,5 @@
 crates/core/accel	1	0	0	0	0	-
 crates/drivers/accel-soft	0	0	0	0	1	-
 userspace/lib/ml	0	0	0	0	1	-
-userspace/services/infsrv	10	2	0	1	0	-
+userspace/services/infsrv	8	2	0	1	0	-
 userspace/tests/accel	3	0	0	1	0	-

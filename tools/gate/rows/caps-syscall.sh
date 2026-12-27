@@ -58,6 +58,11 @@ host_job host_canary_row "io: a count is not capped canary (syscall)" syscall-te
 host_job host_canary_row "net: udp datagram cut canary (syscall)" syscall-tests udp-clamp-canary datagram_fits_whole
 host_job host_canary_row "net: a long send is not asked again canary (syscall)" syscall-tests send-loop-no-recheck-canary revoked_cap_ends_send
 host_job host_canary_row "io: a bounce page on no ledger canary (syscall)" syscall-tests io-bounce-unbilled-canary a_send_s_bytes_are_in_a_billed_page_not_on_the_stack
+host_job host_canary_row "io: a ring owner in no Domain gets a bounce page canary (syscall)" syscall-tests io-bounce-ownerless-canary a_ring_owner_in_no_domain_gets_no_bounce_page
+# A refusal names whose limit it is: the caller's own descriptor ceiling is Quota, a grant refused for a share, a window or a
+# right is not a full table.
+host_job host_canary_row "caps: a refused grant reads as a full table canary (syscall)" syscall-tests not-made-folds-canary a_refused_grant_names_whose_limit
+host_job host_canary_row "fs: the descriptor ceiling reads as a full table canary (syscall)" syscall-tests fd-quota-as-full-canary a_claim_names_whose_limit
 host_job host_canary_row "io: a short console write asks for a bounce page canary (syscall)" syscall-tests console-short-bounced-canary a_short_console_write_needs_no_kernel_memory
 host_job host_canary_row "net: a long send never yields canary (syscall)" syscall-tests tcp-send-loop-no-preempt-canary send_yields_between_steps
 host_job host_canary_row "linux: a new open keeps the old place canary" syscall-tests linux-place-stays-canary reopened_number_starts_at_zero
@@ -88,6 +93,7 @@ gate_rows_seccomp_scanner_shapes_narrow_canary() {
 # The seccomp derivation sees every shape of a typed call and of a held Cap (turbofish, azos_abi paths, prelude).
 host_job host_canary_row "seccomp: scanner shapes narrow canary" seccomp-tests scan-shapes-narrow-canary every_shape_of_a_held_cap_and_a_typed_call_is_seen
 host_job host_canary_row "seccomp: scanner unknown module canary" seccomp-tests scanner-unknown-module-skip-canary unknown_crate_module_panics
+host_job host_canary_row "seccomp: std port calls followed canary" seccomp-tests stdrt-calls-unfollowed-canary std_port_calls_are_followed_into_libsys
 } # gate rows
 
 # gate-slot: host_cfg_row 550

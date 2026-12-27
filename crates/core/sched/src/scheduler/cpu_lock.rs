@@ -20,6 +20,22 @@ impl CpuLockGuard {
         cpu_lock_spin(cpu);
         CpuLockGuard { cpu, prev_sstatus }
     }
+
+    /// Never spins: the tick and the way to idle look at another CPU's queue only when it is free.
+    pub(super) fn try_acquire(cpu: usize) -> Option<Self> {
+        let prev_sstatus = azos_arch::ARCH.disable_all();
+        if !cpu_lock_try(cpu) {
+            azos_arch::ARCH.restore(prev_sstatus);
+            return None;
+        }
+        Some(CpuLockGuard { cpu, prev_sstatus })
+    }
+
+    /// The CPU whose lock this guard holds: what a token of that lock is minted from.
+    #[inline(always)]
+    pub(super) fn cpu(&self) -> usize {
+        self.cpu
+    }
 }
 
 impl Drop for CpuLockGuard {
@@ -66,6 +82,11 @@ impl CpuLockIrqsOff {
     pub(super) fn acquire(cpu: usize) -> Self {
         cpu_lock_spin(cpu);
         CpuLockIrqsOff { cpu }
+    }
+
+    #[inline(always)]
+    pub(super) fn cpu(&self) -> usize {
+        self.cpu
     }
 }
 

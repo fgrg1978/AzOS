@@ -65,8 +65,21 @@ mod futex {
     pub fn wait(_: &AtomicU32, _: u32, _: Option<u64>) {
         std::thread::yield_now();
     }
+}
 
-    pub fn wake(_: &AtomicU32, _: u32) {}
+mod native {
+    /// The runtime's lock, as this test needs it: one holder at a time.
+    pub struct Lock<T>(std::sync::Mutex<T>);
+
+    impl<T> Lock<T> {
+        pub const fn new(v: T) -> Self {
+            Self(std::sync::Mutex::new(v))
+        }
+
+        pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
 }
 
 mod thread {

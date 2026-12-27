@@ -5,8 +5,8 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 crates/core/libsys-macros/src/lib.rs	2
-crates/core/libsys/src/caps.rs	6
-crates/core/libsys/src/dev.rs	6
+crates/core/libsys/src/caps.rs	5
+crates/core/libsys/src/dev.rs	4
 crates/core/libsys/src/device.rs	6
 crates/core/libsys/src/domain.rs	5
 crates/core/libsys/src/fs.rs	2
@@ -17,7 +17,7 @@ crates/core/libsys/src/mem.rs	8
 crates/core/libsys/src/pi_word.rs	1
 crates/core/libsys/src/pipe.rs	2
 crates/core/libsys/src/port.rs	2
-crates/core/libsys/src/ring.rs	10
+crates/core/libsys/src/ring.rs	6
 crates/core/libsys/src/sched.rs	2
 crates/core/libsys/src/thread.rs	2
 crates/core/libsys/src/time.rs	1
@@ -25,7 +25,6 @@ crates/core/stdrt/src/alloc.rs	2
 crates/core/stdrt/src/console.rs	2
 crates/core/stdrt/src/entropy.rs	1
 crates/core/stdrt/src/fs.rs	2
-crates/core/stdrt/src/futex.rs	1
 crates/core/stdrt/src/mem.rs	2
 crates/core/stdrt/src/net.rs	1
 crates/core/stdrt/src/thread.rs	10

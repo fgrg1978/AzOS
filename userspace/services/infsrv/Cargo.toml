@@ -56,6 +56,10 @@ refused-caps-kept-canary = []
 # Canary: a policy file with no `.SIG` is taken as signed
 # (`absent_sidecar_refuses_policy` goes red).
 policy-unsigned-accepted-canary = []
+# Canary: the journal's records live inside the broker again, so `init` carries
+# them on the stack (`MLSRV_FEATURES=journal-on-stack-canary`; the
+# `ring-3 stacks: server journal canary` row goes red).
+journal-on-stack-canary = []
 
 [[bin]]
 name = "infsrv"

@@ -758,6 +758,7 @@ mod host {
                     crate::boot::usb_hid::arm(k, reach.domain, *mask);
                 }
             }
+            crate::boot::usb_hid::close_if_unarmed();
         }
         #[cfg(feature = "usb-storage")]
         {
@@ -809,6 +810,12 @@ mod host {
             *CAMERA.lock() = Some(cam);
         }
         azos_sched::task_create("usb", usb_task, 0, azos_sched::DEFAULT_PRIORITY);
+    }
+
+    /// A controller started at its probe. Every probe runs before the scheduler.
+    #[cfg(feature = "usb-hid-ring3")]
+    pub(crate) fn controllers_up() -> bool {
+        STATE.lock().iter().any(|s| s.is_some())
     }
 
     /// There is a `usb` task to wake.
@@ -1069,15 +1076,49 @@ mod host {
         /// for [`task`], so nothing is retired or mounted under the check.
         #[cfg(feature = "usb-storage-volume")]
         fn serve_beside(disks: &Disks, holder: &core::cell::RefCell<Holder>) -> bool {
+            if canary!("usb-check-holds") && !HELD.swap(true, Ordering::AcqRel) {
+                return hold(disks, holder);
+            }
+            serve_notes(disks, holder).is_some()
+        }
+
+        /// The notes served, or `None` when the volume's own disk went. Canary `usb-check-deaf`: they wait for the end of the check.
+        #[cfg(feature = "usb-storage-volume")]
+        fn serve_notes(disks: &Disks, holder: &core::cell::RefCell<Holder>) -> Option<u32> {
+            if canary!("usb-check-deaf") {
+                return Some(0);
+            }
             let mut holder = holder.borrow_mut();
-            match take_notes(&PENDING, |what| holder.is_gone(what >> 16)) {
-                None => false,
-                Some(0) => true,
-                Some(what) => {
-                    look(disks, &mut holder, what);
-                    true
+            let what = take_notes(&PENDING, |what| holder.is_gone(what >> 16))?;
+            if what != 0 {
+                look(disks, &mut holder, what);
+            }
+            Some(what)
+        }
+
+        /// The first pause of the check under gate aid `usb-check-holds`.
+        #[cfg(feature = "usb-storage-volume")]
+        static HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        #[cfg(feature = "usb-storage-volume")]
+        const HOLD_MS: u32 = 120_000;
+
+        /// Gate aid `usb-check-holds`: the check waits, up to [`HOLD_MS`], at its first pause for another disk to come and be served under it.
+        #[cfg(feature = "usb-storage-volume")]
+        fn hold(disks: &Disks, holder: &core::cell::RefCell<Holder>) -> bool {
+            crate::kprintln!("[USB] the volume's check waits for another disk");
+            for _ in 0..HOLD_MS / 50 {
+                let own = holder.borrow().disk().map_or(0, |i| 1 << i);
+                match serve_notes(disks, holder) {
+                    None => return false,
+                    Some(what) if what & 0xffff & !own != 0 => {
+                        crate::kprintln!("[USB] another disk was served during the volume's check");
+                        return true;
+                    }
+                    Some(_) => azos_syscall::sleep::sleep_ms(50),
                 }
             }
+            azos_records::kwarn!("[USB] the volume's check waited {} s and no other disk was served", HOLD_MS / 1000);
+            true
         }
 
         /// Serves `what` the `usb` task noted.

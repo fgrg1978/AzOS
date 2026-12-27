@@ -4,8 +4,8 @@
 
 use azos_devif::outcome::{BAD_ARGUMENT, DENIED, FAULT, OK};
 use azos_usb::class::{Claim, Host, Match, UsbDevice};
-use azos_usb::hw::Memory;
-use azos_usb::ring3::Event;
+use azos_usb::hw::{Clock, Memory};
+use azos_usb::ring3::{Bridge, Event};
 use azos_usb::usbcore::pipe::{Completion, Dir, PipeEnd, Status, Transfer};
 
 use crate::devices::*;
@@ -476,6 +476,27 @@ fn slow_close_is_waited_for() {
     f.kernel.borrow_mut().deaf_parks = 100;
     assert_eq!(f.port.session(claim).pipe_close(id as u32).code, OK);
     assert!(f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).is_some());
+}
+
+/// No controller has a slice of the window: the kernel says so, and the driver's hello ends at once instead of waiting
+/// for an ack. An armed bridge says nothing.
+#[test]
+fn unarmed_hello_is_told_nothing_to_serve() {
+    let mut f = Fixture::new(Config::default());
+    {
+        let mut k = f.kernel.borrow_mut();
+        let view = k.view;
+        assert!(!k.bridge.close_if_unarmed(&view), "an armed bridge was taken for one with no window");
+        assert!(!view.nothing_to_serve());
+        let rings = k.rig.rings;
+        k.bridge = Bridge::unarmed(rings);
+        assert!(k.bridge.close_if_unarmed(&view));
+        k.deaf_parks = 16;
+    }
+    let before = f.kernel.borrow().rig.hw.clock().now_us();
+    assert!(!f.restart(), "a hello no window serves was acked");
+    assert!(f.port.view().nothing_to_serve(), "the driver was not told there is nothing to serve");
+    assert_eq!(f.kernel.borrow().rig.hw.clock().now_us(), before, "the driver waited for an ack the kernel never gives");
 }
 
 /// The kernel never answers the close: it may still be stopping the pipe.

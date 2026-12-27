@@ -422,8 +422,7 @@ pub extern "C" fn azos_bti_enable() {
     use crate::sysregs::{read_sctlr_el1, write_sctlr_el1, SCTLR_EL1_BT0, SCTLR_EL1_BT1};
     if azos_arch_api::isa::aarch64::BTI.gate(super::features::detect().bti) {
         write_sctlr_el1(read_sctlr_el1() | SCTLR_EL1_BT0 | if azos_limits::A64_BTI_ENFORCE { SCTLR_EL1_BT1 } else { 0 });
-        // SAFETY: a context-synchronization event for the SCTLR write.
-        unsafe { core::arch::asm!("isb", options(nomem, nostack, preserves_flags)) };
+        crate::sysregs::isb();
     }
 }
 

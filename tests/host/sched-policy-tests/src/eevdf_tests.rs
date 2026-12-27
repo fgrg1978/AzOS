@@ -24,6 +24,9 @@
 use super::eevdf_core::*;
 use super::eevdf_tree_tests::choose;
 
+#[path = "cpu_token.rs"]
+mod cpu_token;
+
 const SLICE: u64 = 3000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

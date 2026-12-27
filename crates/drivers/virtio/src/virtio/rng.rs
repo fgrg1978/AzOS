@@ -3,7 +3,7 @@
 /// VirtIO entropy source (device id 4), polled, for seeding the kernel pool.
 /// One device-writable buffer on queue 0. No interrupt. Boards with no VirtIO MMIO window report `NotPresent` and do not touch that range.
 
-use super::{Virtq, VIRTQ_DESC_F_WRITE, virtq_alloc_desc};
+use super::{Virtq, VIRTQ_DESC_F_WRITE};
 
 /// Outcome of [`read_seed`]. "No device" and "present but unusable" stay distinct up to the boot line. Only the second is a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,18 +16,10 @@ pub enum SeedRead {
     Failed(&'static str),
 }
 
-/// One device-writable buffer, no chain. `None` when the queue has no free descriptor.
-///
-/// # Safety
-/// `vq` must be an initialised queue, and `addr` must name `len` bytes that
-/// stay valid for as long as the device owns the descriptor.
-pub unsafe fn arm_read(vq: &mut Virtq, addr: u64, len: u32) -> Option<usize> {
-    let idx = virtq_alloc_desc(vq)?;
-    let d = vq.desc.add(idx);
-    (*d).addr  = addr;
-    (*d).len   = len;
-    (*d).flags = VIRTQ_DESC_F_WRITE;
-    (*d).next  = 0;
+/// One device-writable buffer at bus address `addr`, no chain. `None` when the queue has no free descriptor.
+pub fn arm_read(vq: &mut Virtq, addr: u64, len: u32) -> Option<usize> {
+    let idx = vq.alloc_desc()?;
+    vq.set_desc(idx, addr, len, VIRTQ_DESC_F_WRITE);
     Some(idx)
 }
 
@@ -77,10 +69,8 @@ mod device {
     use super::{arm_read, SeedRead};
     use super::super::{
         Dma, VirtioDev, Virtq, VIRTIO_DEV_RNG,
-        probe, init as virtio_init, reset_confirmed, unmap_all, virtq_init, virtq_remap, virtq_reprogram, virtq_unmap,
-        Release,
-        virtq_submit, virtq_poll_with_len,
-        virtq_free_desc, mmio_read, mmio_write, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_DRIVER_OK,
+        probe, init as virtio_init, reset_confirmed, unmap_all, Release,
+        mmio_read, mmio_write, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_DRIVER_OK,
     };
     use azos_dma::Direction;
     use azos_sync::SpinLock;
@@ -165,10 +155,8 @@ mod device {
         stop(&mut st)?;
         if st.mapped {
             let dma = st.dma;
-            let legacy = st.dev.version == 1;
-            let r = unmap_all([(st.buf_bus, BUF_BYTES)], |bus, len| dma.unmap(bus, len));
-            // SAFETY: the device is reset (`stop`); the queue is the driver's.
-            let r = r.and(unsafe { virtq_unmap(&mut st.vq, &dma, legacy) });
+            // The device is reset (`stop`).
+            let r = unmap_all([(st.buf_bus, BUF_BYTES)], |bus, len| dma.unmap(bus, len)).and(st.vq.unmap(&dma));
             // Unmapped either way: the next bring-up maps everything again.
             st.mapped = false;
             if r == Release::Partial {
@@ -216,11 +204,9 @@ mod device {
                     // An unbind took the queue and the buffer out of the domain.
                     st.dma = Dma::mmio(st.base);
                     let dma = st.dma;
-                    let legacy = dev.version == 1;
                     let mapped = dma.map(st.buf.0.as_ptr(), BUF_BYTES, Direction::FromDevice).map_err(|_| ()).and_then(|bus| {
                         st.buf_bus = bus;
-                        // SAFETY: the device is reset; the queue is the driver's.
-                        unsafe { virtq_remap(&mut st.vq, &dma, legacy) }?;
+                        st.vq.remap(&dma)?;
                         dma.enable()
                     });
                     if mapped.is_err() {
@@ -229,8 +215,7 @@ mod device {
                     }
                     st.mapped = true;
                 }
-                // SAFETY: the device is reset and the queue is its own.
-                if unsafe { virtq_reprogram(&dev, 0, &mut st.vq) }.is_err() {
+                if st.vq.reprogram(&dev, 0).is_err() {
                     st.dead = true;
                     return SeedRead::Failed("request queue 0 would not program again");
                 }
@@ -247,7 +232,7 @@ mod device {
                     }
                 }
                 // A device that probes but offers no request queue is present and failed, not absent.
-                if unsafe { virtq_init(&mut dev, 0, &mut st.vq, &dma) }.is_err() || dma.enable().is_err() {
+                if st.vq.init(&dev, 0, &dma).is_err() || dma.enable().is_err() {
                     st.dead = true;
                     return SeedRead::Failed("request queue 0 could not be set up");
                 }
@@ -270,17 +255,19 @@ mod device {
             let addr = st.buf_bus;
             // Nothing stale of ours in the lines a non-coherent device is about to write.
             unsafe { st.dma.sync_for_device(st.buf.0.as_ptr(), BUF_BYTES, Direction::FromDevice) };
-            let Some(idx) = (unsafe { arm_read(&mut st.vq, addr, want as u32) }) else {
+            let Some(idx) = arm_read(&mut st.vq, addr, want as u32) else {
                 st.dead = true;
                 return SeedRead::Failed("no free descriptor");
             };
-            unsafe { virtq_submit(&st.dev, 0, idx, &mut st.vq) };
+            st.vq.submit(&st.dev, 0, idx);
 
+            let bad = st.vq.bad_completions;
             let got: Result<usize, &'static str> = loop {
-                match unsafe { virtq_poll_with_len(&mut st.vq) } {
+                match st.vq.poll_with_len() {
                     // `len` is device-written: cap it at what was offered.
                     Some((id, len)) if id == idx => break Ok(len.min(want)),
                     Some(_) => break Err("foreign completion id"),
+                    None if st.vq.bad_completions != bad => break Err("foreign completion id"),
                     None => {
                         if azos_time::now() >= deadline {
                             break Err("read timeout");
@@ -290,7 +277,7 @@ mod device {
             };
             match got {
                 Ok(n) => {
-                    unsafe { virtq_free_desc(&mut st.vq, idx) };
+                    st.vq.free_desc(idx);
                     unsafe { st.dma.sync_for_cpu(st.buf.0.as_ptr(), BUF_BYTES, Direction::FromDevice) };
                     out[filled..filled + n].copy_from_slice(&st.buf.0[..n]);
                     filled += n;

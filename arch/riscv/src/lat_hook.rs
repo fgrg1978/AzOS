@@ -7,7 +7,7 @@ use core::panic::Location;
 pub use azos_arch_api::lat;
 use azos_arch_api::lat::Kind;
 
-use crate::cpu::{read_sstatus, write_sstatus, SSTATUS_SIE, SSTATUS_SPIE};
+use crate::cpu::{read_sstatus, sie_off, sie_restore, SSTATUS_SIE, SSTATUS_SPIE};
 
 #[inline(always)]
 pub fn site(loc: &'static Location<'static>) -> usize {
@@ -63,16 +63,14 @@ pub fn irq_exit(loc: &'static Location<'static>) {
 
 #[inline(never)]
 pub fn preempt_off(loc: &'static Location<'static>) {
-    let s = read_sstatus();
-    write_sstatus(s & !SSTATUS_SIE);
+    let s = sie_off();
     lat::open(Kind::Preempt, hart(), now(), site(loc));
-    write_sstatus((read_sstatus() & !SSTATUS_SIE) | (s & SSTATUS_SIE));
+    sie_restore(s);
 }
 
 #[inline(never)]
 pub fn preempt_on(loc: &'static Location<'static>) {
-    let s = read_sstatus();
-    write_sstatus(s & !SSTATUS_SIE);
+    let s = sie_off();
     lat::close(Kind::Preempt, hart(), now(), site(loc));
-    write_sstatus((read_sstatus() & !SSTATUS_SIE) | (s & SSTATUS_SIE));
+    sie_restore(s);
 }

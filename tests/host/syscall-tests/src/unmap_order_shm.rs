@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Included in `swap_rows`: the release of a shared object against a sibling thread that maps, and against a storm that takes its page.
+// Included in `swap_rows`: the release of a shared object against a sibling thread that maps, against a storm that takes its page, and
+// in a loop that must not run out of addresses.
 
 /// **A clone taken while a write mapping is being torn down copies.** The record
 /// goes first and the leaves after; until they are gone another thread of the
@@ -92,4 +93,32 @@ fn release_shoots_taken_page() {
     );
     assert_ne!(shots, 0, "the address went back with a translation of it alive");
     src.keep(v);
+}
+
+/// **A map/release loop of a shared object never runs out of addresses.** The release gives the range to the quarantine
+/// (`MM_VA_QUARANTINE_MIB`), so the next map lands beside it, not on it; once the quarantine is full the oldest range
+/// serves again, and the loop stays inside the quarantine and a few ranges however long it runs.
+/// Mutant `shm-release-keeps-address`: the release gives nothing back and the loop walks down the area until it fails.
+#[test]
+fn shm_loop_never_runs_out() {
+    const PAGES: usize = 64;
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    let _pt = ring3(a, SLOT_A);
+    let (floor, ceiling) = azos_sched::user_mmap_area();
+    azos_sched::update_user_mmap_low(ceiling as u64);
+    let len = PAGES * PAGE_SIZE;
+    let limit = (azos_limits::MM_VA_QUARANTINE_MIB as usize) << 20;
+    let (mut lowest, mut highest) = (usize::MAX, 0);
+    for cycle in 0..2 * (ceiling - floor) / len {
+        let cap = handle(sys_shm_create_typed(PAGES as u64, 1, 0));
+        let va = sys_shm_map_typed(cap, 0);
+        assert!(va > 0, "cycle {cycle}: map answered {va}");
+        let va = va as usize;
+        (lowest, highest) = (lowest.min(va), highest.max(va + len));
+        assert_eq!(sys_shm_release_typed(cap), 0, "cycle {cycle}");
+    }
+    let most = limit + limit / 8 + 3 * len;
+    assert!(highest - lowest <= most, "the loop used {lowest:#x} to {highest:#x}, more than {most:#x}");
 }

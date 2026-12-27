@@ -268,6 +268,18 @@ pub(crate) fn with_frame_read<R>(phys: usize, f: impl FnOnce(&[u8]) -> R) -> Opt
     Some(f(unsafe { core::slice::from_raw_parts(crate::addr::phys_to_virt(phys) as *const u8, PAGE_SIZE) }))
 }
 
+/// The first `bytes` of the run of frames from `first`, as memory another side shares, for as long as `held` is borrowed:
+/// the caller's proof that the run stays allocated. `None` when a frame of the run is not a whole frame in use ([`whole_frame`]).
+pub(crate) fn shared_run<'m, H: ?Sized>(_held: &'m H, first: usize, bytes: usize) -> Option<azos_bytepipe::SharedMap<'m>> {
+    let in_use = |k: usize| first.checked_add(k.checked_mul(PAGE_SIZE)?).map(|p| whole_frame(PhysAddr::new(p)));
+    if !(0..bytes.div_ceil(PAGE_SIZE).max(1)).all(|k| in_use(k) == Some(true)) {
+        return None;
+    }
+    // SAFETY: every frame of the run is RAM in use (above), which the direct map covers for the whole boot, and it stays
+    // allocated while `held` is borrowed; the map's atomics are the only view made through this address.
+    unsafe { azos_bytepipe::SharedMap::from_mapping(crate::addr::phys_to_virt(first), bytes) }
+}
+
 const PAGE_WORDS: usize = PAGE_SIZE / 8;
 
 /// A frame of zeros nobody reaches yet, for a [`PageCell`]. It does not free itself: its holder owes a charge for it too, and gives both back.

@@ -1,29 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `std::alloc::System` runs `azos_ualloc`'s engine over [`mem`](crate::mem) and the process generator, under `azos_ualloc`'s lock (a short spin, then a futex sleep).
+//! `std::alloc::System` runs `azos_ualloc`'s engine over [`mem`](crate::mem) and the process generator, under the runtime's
+//! [`Lock`](crate::native::Lock) (a short spin, then a futex sleep).
 //! The `USER_ALLOC_*` knobs ([`config`](crate::config)) are the same ones `azos_ualloc::UserAlloc` uses.
 
-use core::cell::UnsafeCell;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use azos_ualloc::engine::{Config, Fault, Heap, SeedStatus, Sys};
-use azos_ualloc::lock::{Lock, Park};
 use azos_ualloc::tcache::{Shared, TCache};
 
+use crate::native::Lock;
 use crate::{config, futex, mem, rand, sys, thread};
-
-struct Sleep;
-
-impl Park for Sleep {
-    fn wait(word: &AtomicU32, expected: u32) {
-        futex::wait(word, expected, None);
-    }
-
-    fn wake(word: &AtomicU32) {
-        futex::wake(word, 1);
-    }
-}
 
 struct NativeSys {
     probe: Option<fn() -> bool>,
@@ -92,15 +80,9 @@ const CFG: Config = Config {
 
 type NativeHeap = Heap<NativeSys, { config::USER_ALLOC_MAX_MAPS }, { config::USER_ALLOC_QUARANTINE_SLOTS }>;
 
-struct Global {
-    lock: Lock<Sleep>,
-    heap: UnsafeCell<NativeHeap>,
-}
+struct Global(Lock<NativeHeap>);
 
-// SAFETY: every access to `heap` holds `lock`.
-unsafe impl Sync for Global {}
-
-static HEAP: Global = Global { lock: Lock::new(), heap: UnsafeCell::new(Heap::new(NativeSys { probe: None }, CFG)) };
+static HEAP: Global = Global(Lock::new(Heap::new(NativeSys { probe: None }, CFG)));
 
 impl Shared<NativeSys, { config::USER_ALLOC_MAX_MAPS }, { config::USER_ALLOC_QUARANTINE_SLOTS }> for Global {
     fn locked<R>(&self, f: impl FnOnce(&mut NativeHeap) -> R) -> R {
@@ -108,10 +90,9 @@ impl Shared<NativeSys, { config::USER_ALLOC_MAX_MAPS }, { config::USER_ALLOC_QUA
     }
 }
 
+/// A fault never returns, so the lock is never left held for a thread that survives it.
 fn with<R>(f: impl FnOnce(&mut NativeHeap) -> R) -> R {
-    let _held = HEAP.lock.lock();
-    // SAFETY: the lock is held. A fault never returns, so the lock is never left held for a thread that survives it.
-    f(unsafe { &mut *HEAP.heap.get() })
+    f(&mut HEAP.0.lock())
 }
 
 /// `probe` says whether the program is short of memory. It runs under the heap's lock, where a new block is about to be

@@ -132,6 +132,7 @@ use azos_devif::sound::{
 use azos_abi::cap::HandleWord;
 use azos_devif::{Lent, Out};
 use azos_rings::region::{RingCap, RingStep, SharedMap, SpscSlots};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Table capacity. `AUDIO_MAX_STREAMS` may be lower, not higher.
 pub const STREAMS_MAX: usize = 32;
@@ -141,6 +142,8 @@ pub const DEV_PERIOD_FRAMES: u32 = 1024;
 pub const DEV_PERIODS: u32 = 4;
 /// Periods mixed ahead of the one playing. A late stream hears this much delay.
 pub const DEV_AHEAD: u32 = 2;
+/// Bytes of a client's arena copied out at a time by the mixer.
+const PULL_PIECE: usize = 256;
 /// Close a running stream that fed the mixer nothing for this long (ns).
 pub const STALL_NS: u64 = 3_000_000_000;
 /// Close an idle stream that has gone this long with no call (ns).
@@ -261,7 +264,7 @@ struct Stream {
     maps: [Mapped; 3],
     ready: SpscSlots<'static, SLOT_WORDS>,
     done: SpscSlots<'static, SLOT_WORDS>,
-    arena: usize,
+    arena: SharedMap<'static>,
     state: u32,
     cur: Option<Cur>,
     /// Gain of its last frame. `None` before the first: a stream starts at the gain it is due.
@@ -338,18 +341,23 @@ impl Stream {
             let Some(c) = self.cur else { break };
             let take = (frames - at).min(c.frames - c.pos);
             let off = c.index as usize * self.geo.period_bytes as usize + c.pos as usize * fb;
-            // SAFETY: `c.index` is below `periods` (`Period::check`), `c.pos +
-            // take` is within the period's `frames`, which are within
-            // `period_frames`, and `open` mapped an arena of at least
-            // `arena_bytes`. The memory is the client's, shared with it: a
-            // sample it changes while this reads is a torn sample, and an arena
-            // it takes back reads as zeros (`Env::map`). In the language's terms that is a data race, so nothing
-            // may index, branch or size by a sample's value: `accumulate_ramp` only
-            // adds each sample into the mix once.
-            let src = unsafe { core::slice::from_raw_parts((self.arena + off) as *const u8, take as usize * fb) };
-            let lo = at as usize * channels;
-            let ramp = mixer::Ramp { from, to: gain, at, of: frames };
-            mixer::accumulate_ramp(&mut acc[lo..lo + take as usize * channels], src, channels, ramp);
+            // The client shares the arena and may change a sample while it is read: each piece is copied out
+            // byte by byte first, so a change is a torn sample in the mix and nothing else.
+            let per = (PULL_PIECE / fb.max(1)) as u32;
+            let mut piece = [0u8; PULL_PIECE];
+            let mut done = 0u32;
+            while per > 0 && done < take {
+                let n = (take - done).min(per);
+                let bytes = n as usize * fb;
+                let Some(cells) = self.arena.cells::<AtomicU8>(off + done as usize * fb, bytes) else { break };
+                for (b, cell) in piece.iter_mut().zip(cells) {
+                    *b = cell.load(Ordering::Relaxed);
+                }
+                let lo = (at + done) as usize * channels;
+                let ramp = mixer::Ramp { from, to: gain, at: at + done, of: frames };
+                mixer::accumulate_ramp(&mut acc[lo..lo + n as usize * channels], &piece[..bytes], channels, ramp);
+                done += n;
+            }
             at += take;
             let pos = c.pos + take;
             if pos == c.frames {
@@ -1078,7 +1086,7 @@ impl<E: Env> Server<E> {
             maps,
             ready,
             done,
-            arena: a.map.base(),
+            arena: a.map,
             state: STATE_OPEN,
             cur: None,
             gain: None,

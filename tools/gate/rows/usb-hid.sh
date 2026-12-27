@@ -177,6 +177,38 @@ gate_rows_usb_contained_row() {
     par "usb-hid: contained machine asks a late keyboard (aarch64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (aarch64)" aarch64 PASS
 } # gate rows
 
+# gate-slot: boot_x86_64_desktop_reaches_the_shell 33
+gate_rows_usb_hid_ring3_without_a_controller() {
+    # The HID driver placed in ring 3 on x86_64. On microvm there is no USB controller: the row is told unneeded once and
+    # never started, so no hello waits for an answer. Canary `usb-hid-absent-starts` starts it anyway. On q35 with a
+    # qemu-xhci whose slice of the window is refused (`usb-hid-window-refused`), the driver is told there is nothing to
+    # serve and ends cleanly.
+    usb_hid3_def() { # usb_hid3_def <file>
+        mkdir -p "$CI_LOG_DIR"
+        { python3 tools/build/gen_defconfigs.py --print generic-sbc-x86_64-dev+qemu+linux+gui+pci
+          echo CONFIG_DRV_USB_HID_PLACEMENT_RING3=y; echo CONFIG_USERSPACE_HIDDRV=y; echo CONFIG_CANARY_RUNTIME=y; } >"$1"
+    }
+    usb_hid3_absent_row() { # usb_hid3_absent_row <label> <PASS|FAIL> [qemu extra]
+        local def="$CI_LOG_DIR/ush-x86-hid3-absent.defconfig"
+        local forbid="$RECOVERY_PROMPT_RE|KERNEL PANIC|HIDDRV\\]|CAP-SEED\\] REFUSED kind=MemObj target=usb\\.hid"
+        usb_hid3_def "$def"
+        USH_X86_DEFCONFIG="$def" USH_QEMU_EXTRA="-nic none ${3:-}" USH_FORBID="$forbid" \
+            ushell_row "$1" x86 "" "$2" "echo no-usb-ok" 150 "[USB-HID] HIDDRV.ELF not needed: no USB controller is up" "no-usb-ok"
+    }
+    usb_hid3_unarmed_row() { # usb_hid3_unarmed_row <label>
+        local def="$CI_LOG_DIR/ush-x86-hid3-unarmed.defconfig"
+        local forbid="$RECOVERY_PROMPT_RE|KERNEL PANIC|HIDDRV\\] the kernel did not answer|HIDDRV\\] serving"
+        usb_hid3_def "$def"
+        USH_X86_MACHINE=q35 USH_X86_DEFCONFIG="$def" USH_QEMU_EXTRA="-nic none -device qemu-xhci,id=xhci -append canary=usb-hid-window-refused" \
+            USH_FORBID="$forbid" ushell_row "$1" x86 "" PASS "#wait HIDDRV\\] no USB controller window
+echo unarmed-ok" 180 "[USB-HID] no USB controller has a window for the ring-3 HID driver" \
+            "[HIDDRV] no USB controller window: nothing to serve" "unarmed-ok"
+    }
+    par_row usb_hid3_absent_row "x86_64: no USB controller, the HID driver is not needed" PASS
+    par_row usb_hid3_absent_row "x86_64: no USB controller, HID driver started canary" FAIL "-append canary=usb-hid-absent-starts"
+    par_row usb_hid3_unarmed_row "x86_64: no HID window, nothing to serve"
+} # gate rows
+
 # gate-slot: preset_boot_generic_aarch64_hvf_canary 60
 gate_rows_usb_hid_late_keyboard_code_on_the_screen() {
     # A USB keyboard plugged into the desktop preset as it is. With a screen the kernel shows the code there and not on the

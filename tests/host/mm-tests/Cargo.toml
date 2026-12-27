@@ -37,6 +37,8 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 azos_drv_api = { path = "../../../crates/drivers/api" }
 # Real crate: the io_ring geometry that sizes the zoned runs in zone_tests.
 azos_abi = { path = "../../../crates/core/abi" }
+# Real crate: pmm.rs (pulled with `#[path]`) hands a checked frame run out as its shared-memory map.
+azos_bytepipe = { path = "../../../crates/core/bytepipe" }
 
 # Reproduce the kernel's release profile. A suite that does not is testing a
 # different program: overflow-checks is what turns a wrapping computation into

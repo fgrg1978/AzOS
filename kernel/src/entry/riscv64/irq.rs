@@ -76,13 +76,8 @@ pub(crate) fn irq_stack_probe(hart: usize) {
 /// Initialize trap handling: set stvec, sscratch, scounteren (the clock only).
 #[cfg(target_arch = "riscv64")]
 pub(crate) fn trap_init() {
-    // The boot CPU is logical CPU 0, so its vector is slot 0 of the per-hart
-    // table (`trap_entry.S`): the entry point sits 4 bytes in, after the
-    // slot's id word.
-    unsafe extern "C" { static trap_hart_vectors: u8; }
-    let trap_addr = (&raw const trap_hart_vectors) as usize + 4;
-    assert!(trap_addr & 0x3 == 0, "trap vector not aligned");
-    cpu::write_stvec(trap_addr);
+    // The boot CPU is logical CPU 0, so its vector is slot 0 of the per-hart table.
+    cpu::install_boot_trap_vector();
     cpu::write_sscratch(0);
     // The clock for ring 3; the cycle and instret bits follow the PMU probe
     // (`azos_arch::pmu::start_this_cpu`, Kconfig PMU_USER), not a constant.

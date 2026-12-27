@@ -23,29 +23,6 @@ const PERIODS: u32 = 32;
 const FRAME: u32 = 4; // S16 stereo
 const PERIOD_BYTES: u32 = PERIOD_FRAMES * FRAME;
 
-/// A queue in leaked host memory.
-fn queue(num: u16) -> Virtq {
-    let desc = Box::leak(Box::new(core::array::from_fn::<VirtqDesc, VIRTQ_CAPACITY, _>(|_| VirtqDesc {
-        addr: 0,
-        len: 0,
-        flags: 0,
-        next: 0,
-    })));
-    let avail = Box::leak(Box::new(VirtqAvail { flags: 0, idx: 0, ring: [0; VIRTQ_CAPACITY] }));
-    let used = Box::leak(Box::new(VirtqUsed {
-        flags: 0,
-        idx: 0,
-        ring: core::array::from_fn::<VirtqUsedElem, VIRTQ_CAPACITY, _>(|_| VirtqUsedElem { id: 0, len: 0 }),
-    }));
-    let mut vq = Virtq::zeroed();
-    vq.desc = desc.as_mut_ptr();
-    vq.avail = avail;
-    vq.used = used;
-    vq.num = num;
-    super::super::init_free_list(&mut vq, num);
-    vq
-}
-
 /// The device's view of one queue.
 #[derive(Clone, Copy)]
 struct Q {
@@ -59,7 +36,8 @@ unsafe impl Send for Q {}
 
 impl Q {
     fn of(vq: &Virtq) -> Q {
-        Q { desc: vq.desc, avail: vq.avail, used: vq.used, num: vq.num }
+        let (desc, avail, used) = vq.rings();
+        Q { desc, avail, used, num: vq.num() }
     }
     fn avail_idx(&self) -> u16 {
         // SAFETY: leaked rings.
@@ -257,8 +235,8 @@ fn rig() -> Rig {
     let sim = {
         let mut c = dev.ctl.lock();
         let mut d = dev.data.lock();
-        c.vq = queue(QUEUE_SIZE as u16);
-        d.vq = [queue(QUEUE_SIZE as u16), queue(QUEUE_SIZE as u16)];
+        c.vq = Virtq::leaked(QUEUE_SIZE as u16);
+        d.vq = [Virtq::leaked(QUEUE_SIZE as u16), Virtq::leaked(QUEUE_SIZE as u16)];
         map_buffers(&mut c, &mut d, Dma::fallback()).unwrap();
         c.t = Some(Transport::Null);
         d.t = Some(Transport::Null);
@@ -484,7 +462,7 @@ fn a_completion_returns_the_period_with_its_frames() {
     assert_eq!(r.dev.reap(DIR_PLAYBACK), 1);
     assert_eq!(r.dev.take_done(DIR_PLAYBACK), Some(Period { index: 7, frames: 40, flags: 0, time_ns: 0 }));
     assert_eq!(r.dev.held(DIR_PLAYBACK), 0);
-    assert_eq!(r.dev.data.lock().vq[PLAY].free_count, QUEUE_SIZE as u16, "the chain's descriptors came back");
+    assert_eq!(r.dev.data.lock().vq[PLAY].free_count(), QUEUE_SIZE as u16, "the chain's descriptors came back");
     assert_eq!(r.dev.status(DIR_PLAYBACK).frames, 40);
     // The same index can be posted again.
     assert_eq!(r.dev.submit(DIR_PLAYBACK, 7, 64), Submit::Queued);
@@ -573,7 +551,7 @@ fn a_stop_mid_stream_cancels_every_period_in_flight() {
     assert_eq!(r.dev.status(DIR_PLAYBACK).state, iface::STATE_OPEN);
     assert_eq!(r.dev.status(DIR_PLAYBACK).frames, 0, "cancelled frames are not played frames");
     assert!(!r.dev.faults().1);
-    assert_eq!(r.dev.data.lock().vq[PLAY].free_count, QUEUE_SIZE as u16);
+    assert_eq!(r.dev.data.lock().vq[PLAY].free_count(), QUEUE_SIZE as u16);
     // Open again: periods are accepted and START works.
     assert_eq!(r.dev.submit(DIR_PLAYBACK, 0, 30), Submit::Queued);
     r.dev.start_stream(DIR_PLAYBACK).unwrap();
@@ -714,8 +692,8 @@ fn a_period_the_device_reports_as_an_io_error_is_an_xrun_with_no_frames() {
 
 /// An id nobody posted, or one completed twice, is counted and ignored.
 ///
-/// **Canary.** Never take the `!live` branch in `complete`: the repeated completion frees descriptors twice and returns
-/// period 0 twice.
+/// **Mutation.** The poll's check against the heads in flight dropped and the `!live` branch in `complete` never taken: the
+/// repeated completion frees descriptors twice and returns period 0 twice. Either check alone keeps it green.
 #[test]
 fn a_device_that_completes_what_was_not_posted_is_counted_not_obeyed() {
     let r = rig();
@@ -731,7 +709,7 @@ fn a_device_that_completes_what_was_not_posted_is_counted_not_obeyed() {
     assert_eq!(r.drain_done(DIR_PLAYBACK).len(), 1, "period 0 came back once");
     let (bad, dead) = r.dev.faults();
     assert!(bad >= 3 && !dead, "{bad}");
-    assert_eq!(r.dev.data.lock().vq[PLAY].free_count, QUEUE_SIZE as u16, "no descriptor freed twice");
+    assert_eq!(r.dev.data.lock().vq[PLAY].free_count(), QUEUE_SIZE as u16, "no descriptor freed twice");
     assert_eq!(r.dev.submit(DIR_PLAYBACK, 0, 64), Submit::Queued);
 }
 
@@ -762,8 +740,8 @@ fn reclaim_spares_other_period() {
     unsafe { (*q.desc.add(h0)).next = h1 as u16 };
     assert_eq!(r.dev.reap(DIR_PLAYBACK), 1);
     let vq = &r.dev.data.lock().vq[PLAY];
-    assert!(other.iter().all(|&i| vq.desc_used[i]), "period 1 is still the device's");
-    assert_eq!(vq.free_count as usize, QUEUE_SIZE - 3, "only period 0 came back");
+    assert!(other.iter().all(|&i| vq.in_use(i)), "period 1 is still the device's");
+    assert_eq!(vq.free_count() as usize, QUEUE_SIZE - 3, "only period 0 came back");
 }
 
 #[test]
@@ -773,7 +751,7 @@ fn short_control_reply_fails() {
     let query = p::query_info(p::R_PCM_INFO, 0, 2, p::PCM_INFO_LEN as u32);
     let mut c = r.dev.ctl.lock();
     assert_eq!(c.request(&query, p::RESP_HDR_LEN + 2 * p::PCM_INFO_LEN), Err(Error::Fault));
-    assert_eq!(c.vq.free_count, c.vq.num);
+    assert_eq!(c.vq.free_count(), c.vq.num());
 }
 
 #[test]

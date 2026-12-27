@@ -410,6 +410,7 @@ dependencies = [
 name = "azos_uefi"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_fdt_write",
 ]
 

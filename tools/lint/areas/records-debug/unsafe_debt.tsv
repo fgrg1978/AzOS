@@ -5,5 +5,4 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 kernel/src/console_mode.rs	1
-kernel/src/panic.rs	6
 kernel/src/trap/crash.rs	5

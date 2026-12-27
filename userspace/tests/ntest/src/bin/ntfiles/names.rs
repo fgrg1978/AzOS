@@ -50,6 +50,7 @@ fn ram(t: &mut Tap) {
 fn fat(t: &mut Tap) {
     let (from, to) = (b"NAME1.TST\0", b"NAME2.TST\0");
     let Some(dir) = fat_dir() else {
+        say(b"files: names: no FAT32 directory among the row's trees", &[]);
         t.check(b"names: a FAT32 file to keep open", false, -1);
         return;
     };

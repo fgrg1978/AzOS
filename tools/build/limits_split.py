@@ -157,13 +157,31 @@ def _number(word):
     return None if n is None else -n if neg else n
 
 
+def _bound(word):
+    """A range bound: its integer for a literal, the symbol's name for a symbol, None for anything else."""
+    word = word[1:-1] if len(word) > 1 and word[0] == word[-1] == '"' else word
+    n = _number(word)
+    return n if n is not None else word if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word) else None
+
+
 def _range(rest):
-    """(low, high) of a `range` line, None when a bound is not a literal or the tail is not `if ...`."""
+    """(low, high) of a `range` line, each bound an integer or a symbol name; None when a bound is neither or the
+    tail is not `if ...`."""
     words = rest.split()
     if len(words) < 2 or (len(words) > 2 and words[2] != "if"):
         return None
-    low, high = _number(words[0]), _number(words[1])
+    low, high = _bound(words[0]), _bound(words[1])
     return None if low is None or high is None else (low, high)
+
+
+def _bound_value(bound, lines):
+    """A bound's integer in the configuration of `lines`. A symbol with no number there counts 0, as kconfiglib
+    reads an empty value."""
+    if isinstance(bound, int):
+        return bound
+    line = lines.get(bound, "")
+    v = _number(line.split("=", 1)[1].strip().strip('"')) if line.startswith("CONFIG_") and "=" in line else None
+    return 0 if v is None else v
 
 
 def _literal(s, rest):
@@ -279,8 +297,8 @@ def hidden_bools(syms):
 
 def value_ranges(syms):
     """{name: [(low, high)]} of each int or hex symbol whose every `range`, over all its definitions, has
-    literal bounds. kconfiglib applies the first range whose condition holds; a value outside all of them
-    is outside that one too, so the union refuses no value kconfiglib accepts."""
+    literal or symbol bounds. kconfiglib applies the first range whose condition holds; a value outside all of
+    them is outside that one too, so the union refuses no value kconfiglib accepts."""
     out, unknown = {}, set()
     for s in syms:
         if not s.is_value or s.is_string or not s.ranges:
@@ -304,8 +322,12 @@ def out_of_range(lines, ranges):
         v = _number(word)
         if v is None:
             bad.append(f"{name}={word} is not a number")
-        elif not any(lo <= v <= hi for lo, hi in ranges[name]):
-            bad.append(f"{name}={word} outside " + " or ".join(f"{lo}..={hi}" for lo, hi in ranges[name]))
+            continue
+        got = [(_bound_value(lo, lines), _bound_value(hi, lines)) for lo, hi in ranges[name]]
+        if not any(lo <= v <= hi for lo, hi in got):
+            said = lambda b, n: str(n) if isinstance(b, int) else f"{b}({n})"  # noqa: E731
+            bad.append(f"{name}={word} outside " + " or ".join(
+                f"{said(lo, a)}..={said(hi, b)}" for (lo, hi), (a, b) in zip(ranges[name], got)))
     return bad
 
 
@@ -592,23 +614,36 @@ def self_test():
             'config H\n    hex "h"\n    range 0x1000 0xFFFF\n'
             'config S\n    int "s"\n    range 1 N\n'
             'config TWICE\n    int "t"\n    range 1 8\nconfig TWICE\n    int\n    range 1 MAX\n'
-            'config NEG\n    int "g"\n    range -5 5\n'),
+            'config NEG\n    int "g"\n    range -5 5\n'
+            'config Q\n    int "q"\n    range "2" N if TOP\n'
+            'config BAD\n    int "b"\n    range 1\n'),
     })
     syms, _ = read_tree(d)
     r = value_ranges(syms)
-    check(r == {"N": [(1, 64)], "C": [(1, 4), (10, 20)], "H": [(0x1000, 0xFFFF)], "NEG": [(-5, 5)]},
-          f"literal ranges are read, a symbol bound anywhere drops the symbol: {r}")
-    ok = {"N": "CONFIG_N=64", "C": "CONFIG_C=15", "H": "CONFIG_H=0x2000", "S": "CONFIG_S=999", "NEG": "CONFIG_NEG=-5",
-          "TOP": "# CONFIG_TOP is not set"}
+    check(r == {"N": [(1, 64)], "C": [(1, 4), (10, 20)], "H": [(0x1000, 0xFFFF)], "NEG": [(-5, 5)], "S": [(1, "N")],
+                "TWICE": [(1, 8), (1, "MAX")], "Q": [(2, "N")]},
+          f"literal and symbol ranges are read, a malformed bound anywhere drops the symbol: {r}")
+    ok = {"N": "CONFIG_N=64", "C": "CONFIG_C=15", "H": "CONFIG_H=0x2000", "S": "CONFIG_S=64", "NEG": "CONFIG_NEG=-5",
+          "TWICE": "CONFIG_TWICE=8", "Q": "CONFIG_Q=2", "BAD": "CONFIG_BAD=999", "TOP": "# CONFIG_TOP is not set"}
     check(out_of_range(ok, r) == [], f"values inside a range pass: {out_of_range(ok, r)}")
     for key, line in (("N", "CONFIG_N=65"), ("N", "CONFIG_N=0"), ("C", "CONFIG_C=7"), ("H", "CONFIG_H=0x10000"),
-                      ("NEG", "CONFIG_NEG=-6"), ("N", "CONFIG_N=ten")):
-        check(len(out_of_range(dict(ok, **{key: line}), r)) == 1, f"canary: {line} passes its range")
+                      ("NEG", "CONFIG_NEG=-6"), ("N", "CONFIG_N=ten"), ("S", "CONFIG_S=65"), ("TWICE", "CONFIG_TWICE=9"),
+                      ("Q", "CONFIG_Q=1")):
+        own = [b for b in out_of_range(dict(ok, **{key: line}), r) if b.startswith(key + "=")]
+        check(len(own) == 1, f"canary: {line} passes its range")
+    lower = dict(ok, N="CONFIG_N=16")
+    check(out_of_range(lower, r) == ["S=64 outside 1..=N(16)"],
+          f"canary: a symbol bound is read from the same configuration: {out_of_range(lower, r)}")
+    unset = {k: v for k, v in ok.items() if k != "N"}
+    check(sorted(out_of_range(unset, r)) == ["Q=2 outside 2..=N(0)", "S=64 outside 1..=N(0)"],
+          f"canary: a bound symbol with no value counts 0, as in kconfiglib: {out_of_range(unset, r)}")
 
     syms, _ = read_tree(ROOT)
     real = value_ranges(syms)
     check(real.get("EXEC_BOUNCE_KB") == [(8, 1024)], f"the tree's ranges are read: {real.get('EXEC_BOUNCE_KB')}")
-    check(out_of_range({n: f"CONFIG_{n}={v}" for n, v in hidden_value_defaults(syms)}, real) == [],
+    check(real.get("QEMU_SMP") == [(1, "NR_CPUS")], f"the tree's symbol bounds are read: {real.get('QEMU_SMP')}")
+    literal = {n: rs for n, rs in real.items() if all(isinstance(b, int) for lo_hi in rs for b in lo_hi)}
+    check(out_of_range({n: f"CONFIG_{n}={v}" for n, v in hidden_value_defaults(syms)}, literal) == [],
           "a hidden literal default lies outside its own range")
     hb = hidden_bools(syms)
     check("ROBOT_DRONE" in hb, "the Robot menu is `visible if USE_ROBOT`")

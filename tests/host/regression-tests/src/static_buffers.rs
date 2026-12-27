@@ -21,6 +21,27 @@ fn boot_and_recovery_keep_no_static_mut() {
     }
 }
 
+/// Saved-context slots, smoke queues and the like in the kernel and the arch crates: owned, shared through `&self`, or given
+/// once for good, never a `static mut`. Mutants in tools/test/mutants.tsv name this test.
+#[test]
+fn arch_and_kernel_keep_no_static_mut() {
+    for (name, src) in [
+        ("resume riscv64", include_str!("../../../../kernel/src/entry/riscv64/resume.rs")),
+        ("resume aarch64", include_str!("../../../../kernel/src/entry/aarch64/resume.rs")),
+        ("resume x86_64", include_str!("../../../../kernel/src/entry/x86_64/resume.rs")),
+        ("sched_hooks_smoke", include_str!("../../../../kernel/src/smokes/sched_hooks_smoke.rs")),
+        ("panic", include_str!("../../../../kernel/src/panic.rs")),
+        ("inspect_metrics", include_str!("../../../../kernel/src/boot/inspect_metrics.rs")),
+        ("riscv cache", include_str!("../../../../arch/riscv/src/cache.rs")),
+        ("percpu", include_str!("../../../../kernel/src/boot/percpu.rs")),
+        ("efi riscv64", include_str!("../../../../arch/uefi/boot/riscv64.rs")),
+        ("efi aarch64", include_str!("../../../../arch/uefi/boot/aarch64.rs")),
+        ("efi x86_64", include_str!("../../../../arch/x86_64/boot/efi_main.rs")),
+    ] {
+        assert!(!src.contains("static mut "), "{name} shares state that nothing guards");
+    }
+}
+
 /// The buffers of the boot's files come from `vfs_read_owned`, for which an exhausted heap is a failed read, and what it said
 /// is what the policy of each file judges.
 /// Mutants `boot-text-heap-panics`, `boot-config-heap-as-absent`.

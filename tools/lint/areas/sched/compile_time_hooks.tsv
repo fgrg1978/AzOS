@@ -65,6 +65,7 @@ eevdf-place-reread-canary	hot	crates/core/sched/src/fairq.rs: the bucket an enqu
 eevdf-weight-canary	hot	crates/core/sched/src/eevdf_core.rs: the weight a virtual-time charge divides by
 eevdf-take-unchecked-canary	hot	crates/core/sched/src/fairq.rs: the fair pick's checks against the lists
 eevdf-charge-queued-canary	hot	crates/core/sched/src/fairq.rs: where a requeued task stops being timed
+cpu-token-unheld-canary	hot	crates/core/sched/src/fairq.rs: the lock a fair task's sleep takes in every switch that blocks it
 reap-window-canary	pending	
 robust-list-canary	pending	
 rodata-exec-canary	pending	

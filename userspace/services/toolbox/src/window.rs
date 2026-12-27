@@ -130,7 +130,10 @@ fn show(c: &mut Client) -> i32 {
         fail(b"window", b"no memory object for the window, or it cannot be mapped");
         return 1;
     };
-    let (cap, map) = object.leak();
+    let Ok((kept, map)) = object.leak() else {
+        fail(b"window", b"this program keeps as many memory objects as it may");
+        return 1;
+    };
     let count = shape.width as usize * shape.height as usize;
     let Some((ring, pixels)) = WindowRing::new(map).zip(map.cells::<AtomicU32>(CONTROL_BYTES, count)) else {
         fail(b"window", b"the window's memory cannot hold its ring");
@@ -140,7 +143,7 @@ fn show(c: &mut Client) -> i32 {
     draw(pixels, &shape, 0);
     // Lent, so this task keeps the capability and the mapping stays.
     let rights = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP).bits() as u16;
-    let attached = match c.attach(Lent::<WindowBuffer>::dup(cap.raw(), rights), shape) {
+    let attached = match c.attach(Lent::<WindowBuffer>::dup(kept.region().raw(), rights), shape) {
         Err(_) => {
             fail(b"window", b"the compositor did not answer");
             return 1;

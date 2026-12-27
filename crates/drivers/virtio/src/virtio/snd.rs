@@ -67,8 +67,7 @@ use azos_sync::SpinLock;
 
 use super::snd_proto as p;
 use super::{
-    DmaPages, init_with, mmio_ack_irq, mmio_read, mmio_write, probe, virtq_alloc_desc, virtq_device_wants_kick, virtq_free_desc,
-    virtq_has_used, virtq_init_sized, virtq_link, virtq_notify_mmio, virtq_reclaim_chain, virtq_poll_with_len, virtq_publish, Dma, VirtioDev, Virtq,
+    DmaPages, init_with, mmio_ack_irq, mmio_read, mmio_write, probe, Dma, VirtioDev, Virtq,
     VIRTIO_DEV_SND, VIRTIO_MMIO_STATUS,
     VIRTIO_STATUS_DRIVER_OK, VIRTQ_CAPACITY, VIRTQ_DESC_F_WRITE,
 };
@@ -237,10 +236,7 @@ impl Transport {
             Transport::Null => {
                 let _ = queue;
             }
-            Transport::Mmio(d) => {
-                // SAFETY: `d` is the initialised device's mapped window.
-                unsafe { virtq_notify_mmio(&d, queue) }
-            }
+            Transport::Mmio(d) => super::Transport::notify(&d, queue),
             #[cfg(all(feature = "pci", target_os = "none"))]
             Transport::Pci { notify, .. } => {
                 // SAFETY: the notify register of a mapped BAR.
@@ -485,7 +481,7 @@ impl Data {
             && matches!(s.phase, Phase::Open | Phase::Running)
             && s.flush == Flush::None
             && s.busy.count_ones() < SLOTS as u32
-            && self.vq[d].free_count >= 3
+            && self.vq[d].free_count() >= 3
     }
 
     /// Queue period `index` of direction `d` as a chain: the transfer header, the period's bytes at `frames` frames (playback:
@@ -505,7 +501,7 @@ impl Data {
             return Submit::Dup;
         }
         let slot = (!self.s[d].busy).trailing_zeros() as usize;
-        if slot >= SLOTS || self.vq[d].free_count < 3 {
+        if slot >= SLOTS || self.vq[d].free_count() < 3 {
             self.s[d].posted.give_back(index);
             return Submit::Full;
         }
@@ -524,49 +520,34 @@ impl Data {
             self.dma.sync_for_device(ap, len as usize, if d == REC { Direction::FromDevice } else { Direction::ToDevice });
         }
         let vq = &mut self.vq[d];
-        // SAFETY: the queue was initialised by the bring-up and is used only under the lock; the three descriptors are ours until
-        // the device returns the chain.
-        let head = unsafe {
-            let Some(d0) = virtq_alloc_desc(vq) else {
-                self.s[d].posted.give_back(index);
-                return Submit::Full;
-            };
-            let Some(d1) = virtq_alloc_desc(vq) else {
-                virtq_free_desc(vq, d0);
-                self.s[d].posted.give_back(index);
-                return Submit::Full;
-            };
-            let Some(d2) = virtq_alloc_desc(vq) else {
-                virtq_free_desc(vq, d0);
-                virtq_free_desc(vq, d1);
-                self.s[d].posted.give_back(index);
-                return Submit::Full;
-            };
-            let a = vq.desc.add(d0);
-            (*a).addr = xfer_bus;
-            (*a).len = p::LEN_XFER as u32;
-            (*a).flags = 0;
-            let b = vq.desc.add(d1);
-            (*b).addr = data_bus;
-            (*b).len = len;
-            (*b).flags = flags_data;
-            let c = vq.desc.add(d2);
-            (*c).addr = status_bus;
-            (*c).len = p::LEN_PCM_STATUS as u32;
-            (*c).flags = VIRTQ_DESC_F_WRITE;
-            (*c).next = 0;
-            virtq_link(vq, d0, d1);
-            virtq_link(vq, d1, d2);
-            virtq_publish(vq, d0);
-            d0
+        let Some(d0) = vq.alloc_desc() else {
+            self.s[d].posted.give_back(index);
+            return Submit::Full;
         };
+        let Some(d1) = vq.alloc_desc() else {
+            vq.free_desc(d0);
+            self.s[d].posted.give_back(index);
+            return Submit::Full;
+        };
+        let Some(d2) = vq.alloc_desc() else {
+            vq.free_desc(d0);
+            vq.free_desc(d1);
+            self.s[d].posted.give_back(index);
+            return Submit::Full;
+        };
+        vq.set_desc(d0, xfer_bus, p::LEN_XFER as u32, 0);
+        vq.set_desc(d1, data_bus, len, flags_data);
+        vq.set_desc(d2, status_bus, p::LEN_PCM_STATUS as u32, VIRTQ_DESC_F_WRITE);
+        vq.link(d0, d1);
+        vq.link(d1, d2);
+        vq.publish(d0);
+        let head = d0;
         let s = &mut self.s[d];
         s.slots[slot] = Slot { period: index, frames, head: head as u16, xrun: s.dry };
         s.dry = false;
         s.head_slot[head] = slot as u8;
         s.busy |= 1 << slot;
-        // SAFETY: as above.
-        if unsafe { virtq_device_wants_kick(&self.vq[d]) } {
+        if self.vq[d].device_wants_kick() {
             self.kick(d);
         }
         Submit::Queued
@@ -576,12 +557,11 @@ impl Data {
     /// for the host. The number reaped.
     fn reap(&mut self, d: usize) -> usize {
         let mut n = 0;
-        // SAFETY: as in `submit`.
-        while unsafe { virtq_has_used(&self.vq[d]) } {
+        while self.vq[d].has_used() {
             n += 1;
-            // `None` for an entry whose id is outside the table: consumed and counted by the poll (`bad_completions`), and the
-            // ones behind it still to be read.
-            if let Some((head, used)) = unsafe { virtq_poll_with_len(&mut self.vq[d]) } {
+            // `None` for an entry whose id is no head the device holds: consumed and counted by the poll (`bad_completions`), and
+            // the ones behind it still to be read.
+            if let Some((head, used)) = self.vq[d].poll_with_len() {
                 self.complete(d, head, used);
             }
         }
@@ -601,13 +581,13 @@ impl Data {
         let live = slot < SLOTS
             && self.s[d].busy >> slot & 1 != 0
             && self.s[d].slots[slot].head as usize == head
-            && self.vq[d].desc_used[head];
+            && self.vq[d].in_use(head);
         if !live {
             self.s[d].bad = self.s[d].bad.wrapping_add(1);
             return;
         }
-        // SAFETY: as in `submit`. A live slot is a published chain, so the record always has it.
-        let freed = unsafe { virtq_reclaim_chain(&mut self.vq[d], head) };
+        // A live slot is a published chain, so the record always has it.
+        let freed = self.vq[d].reclaim_chain(head);
         debug_assert!(freed);
         // SAFETY: the status buffer is this driver's mapped storage.
         let st = unsafe {
@@ -739,8 +719,7 @@ impl Ctl {
         azos_sync::lockdep::might_wait_device("virtio-snd control");
         let deadline = azos_time::now().saturating_add(ticks(WAIT_MS));
         loop {
-            // SAFETY: the queue is initialised and ours under the lock.
-            let entry = unsafe { virtq_poll_with_len(&mut self.vq) };
+            let entry = self.vq.poll_with_len();
             if entry.is_some() || self.vq.bad_completions != 0 {
                 return entry;
             }
@@ -757,9 +736,8 @@ impl Ctl {
             let slice = if IRQ_ARMED.load(Ordering::Acquire) { ticks(50) } else { ticks(1) };
             let until = deadline.min(now.saturating_add(slice));
             let vq = &self.vq;
-            // Re-check after listing: a completion before the listing raised its interrupt when nobody could be woken. SAFETY: as
-            // above, read only.
-            WAITER.park(tid, || unsafe { virtq_has_used(vq) }, || azos_sync::wait_seam::block_until(until));
+            // Re-check after listing: a completion before the listing raised its interrupt when nobody could be woken.
+            WAITER.park(tid, || vq.has_used(), || azos_sync::wait_seam::block_until(until));
         }
     }
 
@@ -777,25 +755,15 @@ impl Ctl {
             self.dma.sync_for_device(self.req.0.as_ptr(), req.len(), Direction::ToDevice);
             self.dma.sync_for_device(self.resp.0.as_ptr(), resp_len, Direction::FromDevice);
         }
-        // SAFETY: the queue is initialised and ours under the lock.
-        unsafe {
-            let d0 = virtq_alloc_desc(&mut self.vq).ok_or(Error::Fault)?;
-            let Some(d1) = virtq_alloc_desc(&mut self.vq) else {
-                virtq_free_desc(&mut self.vq, d0);
-                return Err(Error::Fault);
-            };
-            let a = self.vq.desc.add(d0);
-            (*a).addr = self.req_bus;
-            (*a).len = req.len() as u32;
-            (*a).flags = 0;
-            let b = self.vq.desc.add(d1);
-            (*b).addr = self.resp_bus;
-            (*b).len = resp_len as u32;
-            (*b).flags = VIRTQ_DESC_F_WRITE;
-            (*b).next = 0;
-            virtq_link(&mut self.vq, d0, d1);
-            virtq_publish(&mut self.vq, d0);
-        }
+        let d0 = self.vq.alloc_desc().ok_or(Error::Fault)?;
+        let Some(d1) = self.vq.alloc_desc() else {
+            self.vq.free_desc(d0);
+            return Err(Error::Fault);
+        };
+        self.vq.set_desc(d0, self.req_bus, req.len() as u32, 0);
+        self.vq.set_desc(d1, self.resp_bus, resp_len as u32, VIRTQ_DESC_F_WRITE);
+        self.vq.link(d0, d1);
+        self.vq.publish(d0);
         if let Some(t) = &self.t {
             t.kick(p::VQ_CONTROL);
         }
@@ -804,18 +772,16 @@ impl Ctl {
             kprintln!("[VIRTIO-SND] no valid control completion: device stopped");
             return Err(Error::Fault);
         };
-        // SAFETY: the queue is initialised and ours under the lock; the answer buffer is this driver's mapped storage.
-        unsafe {
-            if !virtq_reclaim_chain(&mut self.vq, head) {
-                self.dead = true;
-                kprintln!("[VIRTIO-SND] control completion {} names no request in flight: device stopped", head);
-                return Err(Error::Fault);
-            }
-            if used < resp_len {
-                return Err(Error::Fault);
-            }
-            self.dma.sync_for_cpu(self.resp.0.as_ptr(), resp_len, Direction::FromDevice);
+        if !self.vq.reclaim_chain(head) {
+            self.dead = true;
+            kprintln!("[VIRTIO-SND] control completion {} names no request in flight: device stopped", head);
+            return Err(Error::Fault);
         }
+        if used < resp_len {
+            return Err(Error::Fault);
+        }
+        // SAFETY: the answer buffer is this driver's mapped storage.
+        unsafe { self.dma.sync_for_cpu(self.resp.0.as_ptr(), resp_len, Direction::FromDevice) };
         p::resp_status(&self.resp.0).ok_or(Error::Fault)
     }
 
@@ -1472,14 +1438,11 @@ fn init_mmio(dev: &Device, base: usize) -> Result<(), InitError> {
         let mut d = dev.data.lock();
         let dma = Dma::mmio(base);
         map_buffers(&mut c, &mut d, dma)?;
-        // SAFETY: queues 0, 2 and 3 of that device; `dma` maps their rings.
-        unsafe {
-            if virtq_init_sized(&mut vdev, p::VQ_CONTROL, &mut c.vq, QUEUE_SIZE, &dma).is_err()
-                || virtq_init_sized(&mut vdev, p::VQ_TX, &mut d.vq[PLAY], QUEUE_SIZE, &dma).is_err()
-                || virtq_init_sized(&mut vdev, p::VQ_RX, &mut d.vq[REC], QUEUE_SIZE, &dma).is_err()
-            {
-                return Err(InitError::Queue);
-            }
+        if c.vq.init_sized(&vdev, p::VQ_CONTROL, QUEUE_SIZE, &dma).is_err()
+            || d.vq[PLAY].init_sized(&vdev, p::VQ_TX, QUEUE_SIZE, &dma).is_err()
+            || d.vq[REC].init_sized(&vdev, p::VQ_RX, QUEUE_SIZE, &dma).is_err()
+        {
+            return Err(InitError::Queue);
         }
         dma.enable().map_err(|_| InitError::Dma)?;
         c.t = Some(Transport::Mmio(vdev));
@@ -1588,16 +1551,15 @@ where
         let [play, rec] = &mut d.vq;
         const _: () = assert!(PLAY == 0 && REC == 1);
         for (q, vq) in [(p::VQ_CONTROL, &mut c.vq), (p::VQ_TX, play), (p::VQ_RX, rec)] {
-            // SAFETY: a fresh queue structure; the rings are mapped through `dma`.
-            let (dd, aa, uu) = unsafe { super::virtq_alloc_rings(vq, QUEUE_SIZE as u16, &dma) }.map_err(|_| InitError::NoMemory)?;
+            let (dd, aa, uu) = vq.alloc_rings(QUEUE_SIZE as u16, &dma).map_err(|_| InitError::NoMemory)?;
             let agreed = pdev.setup_queue(q as u16, QUEUE_SIZE as u16, dd, aa, uu, vector);
             if agreed < 2 {
                 pdev.give_up(cfg, info, &azos_time::Timebase);
                 return Err(InitError::Queue);
             }
-            if agreed < QUEUE_SIZE as u16 {
-                // SAFETY: the rings above, re-threaded for the smaller size.
-                unsafe { super::virtq_resize(vq, agreed) };
+            if agreed < QUEUE_SIZE as u16 && !vq.resize(agreed) {
+                pdev.give_up(cfg, info, &azos_time::Timebase);
+                return Err(InitError::Queue);
             }
             if irq && pdev.queue_msix_vector(q as u16) != 0 {
                 pdev.give_up(cfg, info, &azos_time::Timebase);

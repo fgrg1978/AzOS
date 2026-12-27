@@ -980,7 +980,7 @@ mod nodump_tests;
 mod auditor_tests;
 
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
-const _: () = assert!(azos_arch_api::API_LEVEL == 21);
+const _: () = assert!(azos_arch_api::API_LEVEL == 22);
 const _: () = assert!(azos_drv_api::API_LEVEL == 13);
 const _: () = assert!(azos_devif::API_LEVEL == 35);
 const _: () = assert!(azos_hwbus::API_LEVEL == 19);

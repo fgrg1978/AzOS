@@ -103,8 +103,7 @@ pub fn entropy_read(ep: azos_abi::cap::HandleWord, buf: &mut [u8]) -> Result<(),
             *b = out.value[i / 8].to_le_bytes()[i % 8];
         }
         // The words were key material on this stack: not left behind.
-        // SAFETY: a valid, aligned `&mut [u64; N]`; volatile so it is not elided.
-        unsafe { core::ptr::write_volatile(&mut out.value, [0; entropy::DRAW_WORDS]) };
+        crate::rand::wipe(&mut out.value);
         done += want;
     }
     Ok(())
@@ -120,8 +119,7 @@ pub fn entropy_feed(ep: azos_abi::cap::HandleWord, bytes: &[u8]) -> Result<(), u
         }
         let r = c.feed(words, chunk.len().div_ceil(8) as u32);
         // The words were entropy on this stack: not left behind.
-        // SAFETY: a valid, aligned `&mut [u64; N]`; volatile so it is not elided.
-        unsafe { core::ptr::write_volatile(&mut words, [0; entropy::FEED_WORDS]) };
+        crate::rand::wipe(&mut words);
         match r {
             Ok(o) if o.is_ok() => {}
             Ok(o) => return Err(o.code),
@@ -149,8 +147,7 @@ pub fn link_dh(ep: azos_abi::cap::HandleWord, peer: &[u8; linkkey::KEY_WORDS * 8
         *b = out.value[i / 8].to_le_bytes()[i % 8];
     }
     // The words were the secret on this stack: not left behind.
-    // SAFETY: a valid, aligned `&mut [u64; N]`; volatile so it is not elided.
-    unsafe { core::ptr::write_volatile(&mut out.value, [0; linkkey::KEY_WORDS]) };
+    crate::rand::wipe(&mut out.value);
     Ok(())
 }
 

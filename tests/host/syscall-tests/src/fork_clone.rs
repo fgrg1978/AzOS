@@ -315,6 +315,22 @@ fn a_large_heap_fork_copies_no_frame() {
     done(pt);
 }
 
+/// An entry a walk names moves only inside its table, whose address is page-aligned. Mutants `pt-slot-add-unbounded`,
+/// `pt-slot-unaligned-table`.
+#[test]
+fn a_table_entry_never_leaves_its_table() {
+    let words = PAGE_SIZE / 8;
+    let t = 4 * PAGE_SIZE;
+    let moved = |i, add, sub| std::panic::catch_unwind(|| azos_mm::vmm::host_slot_moved(t, i, add, sub)).ok();
+    assert_eq!(moved(0, words - 1, 0), Some((t, words - 1)));
+    assert_eq!(moved(words - 1, 0, words - 1), Some((t, 0)));
+    assert_eq!(moved(3, 2, 5), Some((t, 0)));
+    assert_eq!(moved(0, words, 0), None, "past the table's end");
+    assert_eq!(moved(1, 0, 2), None, "before its start");
+    assert_eq!(moved(words, 0, 0), None, "an index past the table");
+    assert!(std::panic::catch_unwind(|| azos_mm::vmm::host_slot_moved(t + 8, 0, 0, 0)).is_err(), "an unaligned table");
+}
+
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_sparse_mapping_is_cloned_page_by_page_across_its_leaf_tables() {

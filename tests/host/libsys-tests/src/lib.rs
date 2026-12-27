@@ -80,6 +80,31 @@
 //! }
 //! let _ = keep;
 //! ```
+//!
+//! A region kept for good comes back as a [`Kept`], which no word makes and [`release`] does not take. `release` also
+//! refuses a `Cap` made from its word (`typed` `a_kept_region_is_never_released`).
+//!
+//! ```compile_fail,E0451
+//! use azos_abi::cap::{targets::Shm, CapRef};
+//! let _ = azos_libsys_tests::Kept { cap: CapRef::<Shm>::from_raw(1).unwrap() };
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn give_back(m: azos_libsys_tests::Mapped) {
+//!     if let Ok((kept, _)) = m.leak() {
+//!         let _ = azos_libsys_tests::release(kept);
+//!     }
+//! }
+//! ```
+//!
+//! ```
+//! #![forbid(unsafe_code)]
+//! use azos_abi::cap::{targets::Shm, CapRef};
+//! fn lend(m: azos_libsys_tests::Mapped) -> Option<CapRef<'static, Shm>> {
+//!     m.leak().ok().map(|(kept, _)| kept.region())
+//! }
+//! let _ = lend;
+//! ```
 
 // The real file, pulled in. The full `lib.rs` cannot be `#[path]`-pulled --
 // it is `#![no_std]` and its wrappers contain `ecall`, which does not
@@ -151,6 +176,8 @@ mod pi;
 
 mod pi_kernel;
 use std::sync::atomic::AtomicU32;
+// `PiCell` keeps its value in the programs' lock.
+use user_lock::lock::Lock;
 fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
     if r >= 0 { Ok(()) } else { Err(azos_abi::error::Status::from_syscall_ret(r as i64).unwrap_or(azos_abi::error::Status::Invalid)) }
 }
@@ -233,6 +260,51 @@ mod pi_lock_tests {
         assert_eq!(l.unlock(me), Ok(()));
         assert_eq!((l.lock(me), l.try_lock(me)), (Err(Status::NotRecoverable), Err(Status::NotRecoverable)));
         assert_eq!(l.unlock(me), Err(Status::NotOwner));
+    }
+}
+
+/// A `PiCell` runs its closure on the value with the lock held and lets go; a nested use is refused, never a second
+/// reference; a value a thread ended holding is handed to nobody, not to the next caller and not to a later one.
+///
+/// **Canary.** `pi-cell-dead-holder-canary`: the next caller runs on the half-changed value.
+#[cfg(test)]
+mod pi_cell_tests {
+    use super::pi::{PiCell, PiLost, PiSelf};
+    use super::pi_kernel::{self, TRAPS};
+    use azos_abi::error::Status;
+    use std::cell::Cell;
+
+    fn traps() -> u32 {
+        TRAPS.with(|t| t.replace(0))
+    }
+
+    #[test]
+    fn a_cell_runs_on_its_value_and_refuses_a_nested_use() {
+        let me = PiSelf::learn().expect("the kernel names the thread");
+        let cell = PiCell::new(5u32);
+        traps();
+        let bumped = cell.with(me, |v| {
+            *v += 1;
+            *v
+        });
+        assert_eq!((bumped, cell.with(me, |v| *v), traps()), (Ok(6), Ok(6), 0), "kept, and no trap uncontended");
+        let nested = cell.with(me, |_| cell.with(me, |v| *v));
+        assert_eq!(nested, Ok(Err(PiLost::Lock(Status::Again))), "a nested use got a second reference");
+        assert_eq!(cell.with(me, |v| *v), Ok(6), "the refused use left the cell usable");
+    }
+
+    #[test]
+    fn a_cell_a_dead_thread_held_is_closed_for_good() {
+        pi_kernel::blocking(0x61);
+        let me = PiSelf::learn().expect("the model kernel names the thread");
+        let cell = PiCell::new(0u32);
+        // The word a thread leaves when it ends holding the cell: no owner, marked.
+        pi_kernel::owner_ended(std::ptr::from_ref(&cell) as usize);
+        let ran = Cell::new(false);
+        assert_eq!(cell.with(me, |_| ran.set(true)), Err(PiLost::HolderDied));
+        assert!(!ran.get(), "it ran on the value a dead holder left");
+        assert_eq!(cell.with(me, |_| ran.set(true)), Err(PiLost::HolderDied), "a later use");
+        assert!(!ran.get(), "a later use ran on it");
     }
 }
 
@@ -482,7 +554,7 @@ mod task_page_tests;
 mod typed;
 /// Named by the examples above.
 #[doc(hidden)]
-pub use typed::{mem::map_whole, module::map_x};
+pub use typed::{mem::{map_whole, release, Kept, Mapped}, module::map_x};
 
 #[cfg(test)]
 mod clock {

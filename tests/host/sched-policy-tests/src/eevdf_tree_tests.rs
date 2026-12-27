@@ -389,38 +389,64 @@ fn a_pick_the_lists_refuse_is_dropped_and_never_repeated() {
         e.deadline = i as i64;
         assert!(t.borrow_mut().insert(&st, i, &e, 0));
     }
-    let picks = RefCell::new(Vec::new());
-    let run = |tries: usize, exhausted: Choice, backed: &dyn Fn(usize) -> bool| {
+    let mut picks = Vec::new();
+    let run = |picks: &mut Vec<usize>, tries: usize, exhausted: Choice, backed: &dyn Fn(usize) -> bool| {
         take(
             tries,
             exhausted,
-            || t.borrow().pick(&st, None),
-            |i| {
-                picks.borrow_mut().push(i);
+            picks,
+            |_| t.borrow().pick(&st, None),
+            |picks, i| {
+                picks.push(i);
                 backed(i)
             },
-            |i| {
+            |_, i| {
                 assert_eq!(t.borrow_mut().remove(&st, i), Unlink::Done);
             },
         )
     };
     // The first two are stale: the third is taken in the same pass.
-    assert_eq!(run(TAKE_TRIES, Choice::Cur, &|i| i >= 2), Choice::Task(2));
-    assert_eq!(*picks.borrow(), vec![0, 1, 2]);
+    assert_eq!(run(&mut picks, TAKE_TRIES, Choice::Cur, &|i| i >= 2), Choice::Task(2));
+    assert_eq!(picks, vec![0, 1, 2]);
     assert_eq!(t.borrow().len(), 18);
     // All stale, a running task to fall back on: the bound, then the next pass.
-    picks.borrow_mut().clear();
-    assert_eq!(run(TAKE_TRIES, Choice::Cur, &|_| false), Choice::Cur);
-    assert_eq!(picks.borrow().len(), TAKE_TRIES);
-    let seen = picks.borrow().clone();
-    picks.borrow_mut().clear();
-    assert_eq!(run(TAKE_TRIES, Choice::Cur, &|_| false), Choice::Cur);
-    assert!(picks.borrow().iter().all(|i| !seen.contains(i)), "a dropped node came back");
+    picks.clear();
+    assert_eq!(run(&mut picks, TAKE_TRIES, Choice::Cur, &|_| false), Choice::Cur);
+    assert_eq!(picks.len(), TAKE_TRIES);
+    let seen = picks.clone();
+    picks.clear();
+    assert_eq!(run(&mut picks, TAKE_TRIES, Choice::Cur, &|_| false), Choice::Cur);
+    assert!(picks.iter().all(|i| !seen.contains(i)), "a dropped node came back");
     t.borrow().check(&st).unwrap();
     // All stale, nothing running: every node is looked at and the answer is true.
     let len = t.borrow().len();
-    assert_eq!(run(len + 1, Choice::Empty, &|_| false), Choice::Empty);
+    assert_eq!(run(&mut picks, len + 1, Choice::Empty, &|_| false), Choice::Empty);
     assert!(t.borrow().is_empty());
+}
+
+/// One state is lent to each step in turn, pick then claim then unlink, so the three share what only one may hold at a time.
+#[test]
+fn take_lends_one_state_to_each_step_in_turn() {
+    let mut seen = Vec::new();
+    let mut left = 2;
+    let got = take(
+        TAKE_TRIES,
+        Choice::Cur,
+        &mut seen,
+        |s| {
+            s.push('p');
+            Choice::Task(7)
+        },
+        |s, i| {
+            s.push('c');
+            assert_eq!(i, 7);
+            left -= 1;
+            left == 0
+        },
+        |s, _| s.push('u'),
+    );
+    assert_eq!(got, Choice::Task(7));
+    assert_eq!(seen, ['p', 'c', 'u', 'p', 'c']);
 }
 
 /// The most nodes an AVL tree of height `h` can need at least: the height bound

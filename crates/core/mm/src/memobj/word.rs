@@ -324,9 +324,8 @@ pub(super) fn direct_map(region: &MemObj, bytes: usize) -> Option<SharedMap<'_>>
     if (1..bytes.div_ceil(page)).any(|k| region.frame(k) != Some(first + k * page)) {
         return None;
     }
-    // SAFETY: frames of a live object, one run in the direct map, that go back only under the table lock, which whoever
-    // reaches the object by reference holds.
-    unsafe { SharedMap::from_mapping(crate::addr::phys_to_virt(first), bytes) }
+    // The object's frames go back only under the table lock, which whoever reaches `region` by reference holds.
+    crate::pmm::shared_run(region, first, bytes)
 }
 
 /// Run `f` on the kernel's view of the first `bytes`, table locked across `f`.

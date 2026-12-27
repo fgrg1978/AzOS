@@ -94,6 +94,50 @@ impl PiLock {
     }
 }
 
+/// A value the threads of this process share under a [`PiLock`]: whoever holds it runs at least at the attribute of
+/// every thread waiting for it. A thread that ends while it holds the cell leaves the value half-changed, and nobody
+/// gets it again: every later use is [`PiLost::HolderDied`], the waiters' included.
+#[repr(C)]
+pub struct PiCell<T> {
+    pi: PiLock,
+    /// Never contended: only the holder of `pi` takes it, so it costs one uncontended exchange each way.
+    data: crate::Lock<T>,
+}
+
+/// Why [`PiCell::with`] did not run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PiLost {
+    /// A thread ended in the middle of a change. The cell is closed for good.
+    HolderDied,
+    /// The lock refused: `Deadlock` when the caller holds the cell already.
+    Lock(Status),
+    /// The change ran, and the lock did not let go of `me`.
+    Unlock(Status),
+}
+
+impl<T> PiCell<T> {
+    pub const fn new(v: T) -> Self {
+        PiCell { pi: PiLock::new(), data: crate::Lock::new(v) }
+    }
+
+    /// Run `f` on the value as thread `me`.
+    pub fn with<R>(&self, me: PiSelf, f: impl FnOnce(&mut T) -> R) -> Result<R, PiLost> {
+        match self.pi.lock(me) {
+            Ok(()) => {}
+            Err(Status::NotRecoverable) => return Err(PiLost::HolderDied),
+            Err(e) => return Err(PiLost::Lock(e)),
+        }
+        if self.pi.owner_died() && !cfg!(feature = "pi-cell-dead-holder-canary") {
+            // Let go unrepaired: the kernel answers `NotRecoverable` to every waiter and every later lock.
+            let _ = self.pi.unlock(me);
+            return Err(PiLost::HolderDied);
+        }
+        let r = f(&mut self.data.lock());
+        self.pi.unlock(me).map_err(PiLost::Unlock)?;
+        Ok(r)
+    }
+}
+
 /// A condition variable for a [`PiLock`] (`FUTEX_OP_PI_WAIT_REQUEUE` and `FUTEX_OP_PI_REQUEUE`).
 /// A signal moves its waiters onto the lock instead of waking them to fight for it: the one that wakes owns the lock already, the rest wait on it at their own attribute, so the holder runs at the highest of them.
 /// Every call is made with the lock held, and the `waiters` count is only changed by them or by a waiter's return, so the lock's own release and acquire order it.

@@ -30,17 +30,15 @@
 
 use super::blk_proto as proto;
 use super::{
-    begin, mmio_ack_irq, probe, stopped, unmap_all, virtq_alloc_desc, virtq_free_desc, virtq_init_sized, virtq_poll_with_len,
-    virtq_remap, virtq_reprogram, virtq_submit, virtq_unmap, Dma, Link, Release, Transport, VirtioDev, Virtq, RESET_WAIT_US,
-    VIRTIO_DEV_BLOCK, VIRTIO_STATUS_FAILED,
-    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+    begin, mmio_ack_irq, probe, stopped, unmap_all, Dma, Link, Release, Transport, VirtioDev, Virtq, RESET_WAIT_US,
+    VIRTIO_DEV_BLOCK, VIRTIO_STATUS_FAILED, VIRTQ_DESC_F_WRITE,
 };
 use azos_dma::Direction;
 use azos_drv_api::block::{Claim, DeviceWait, DiskId, DiskName, DiskPath, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, IrqWatch, StallClock, HW_TAGS_MAX, SECTOR_SHIFT, SILENT_DISK, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Latch, Recovery, Verdict};
 use azos_drv_base::kit_irq::OneVector;
 use azos_records::kprintln;
-use azos_sync::kmutex::Mutex;
+use azos_sync::kmutex::{Mutex, MutexGuard};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 pub use azos_virtio_proto::blk::SECTOR_SIZE;
@@ -70,7 +68,8 @@ struct BlkReqHdr {
     sector:   u64,
 }
 
-/// Initialized under [`BLK_LOCK`] before `READY`. A rebind refreshes the DMA addresses.
+/// Written under [`BLK_LOCK`] before `READY`. A rebind refreshes the DMA addresses.
+#[derive(Clone, Copy)]
 struct BlkDev {
     link:       Link,
     /// The device's DMA domain, plus the bus address of slot 0 (`base + i * stride`).
@@ -94,21 +93,61 @@ struct BlkDev {
     accepted:  u64,
 }
 
-static mut BLK_DEV: BlkDev = BlkDev {
-    link:       Link::Mmio(VirtioDev::zeroed()),
-    dma:        Dma::fallback(),
-    hdr_bus:    0,
-    status_bus: 0,
-    buf_bus:    0,
-    capacity:   0,
-    block_shift: SECTOR_SHIFT,
-    readonly:   false,
-    flush:      false,
-    discard_max: 0,
-    queues:     1,
-    slots:      1,
-    accepted:   0,
-};
+impl BlkDev {
+    const fn new() -> BlkDev {
+        BlkDev {
+            link:       Link::Mmio(VirtioDev::zeroed()),
+            dma:        Dma::fallback(),
+            hdr_bus:    0,
+            status_bus: 0,
+            buf_bus:    0,
+            capacity:   0,
+            block_shift: SECTOR_SHIFT,
+            readonly:   false,
+            flush:      false,
+            discard_max: 0,
+            queues:     1,
+            slots:      1,
+            accepted:   0,
+        }
+    }
+}
+
+/// What `claim`, `start` and `reap` check a request against, read with no lock: one word, [`SHAPE`].
+#[derive(Clone, Copy)]
+struct Shape {
+    queues: usize,
+    slots: usize,
+    readonly: bool,
+    flush: bool,
+    block_shift: u8,
+    discard_max: u32,
+}
+
+impl Shape {
+    const fn word(d: &BlkDev) -> u64 {
+        d.queues as u64 | (d.slots as u64) << 8 | (d.readonly as u64) << 16 | (d.flush as u64) << 17
+            | (d.block_shift as u64) << 24 | (d.discard_max as u64) << 32
+    }
+
+    /// The shape bring-up published. Read after `READY`, whose release it follows.
+    fn now() -> Shape {
+        let w = SHAPE.load(Ordering::Relaxed);
+        Shape {
+            queues: (w & 0xFF) as usize,
+            slots: (w >> 8 & 0xFF) as usize,
+            readonly: w >> 16 & 1 != 0,
+            flush: w >> 17 & 1 != 0,
+            block_shift: (w >> 24) as u8,
+            discard_max: (w >> 32) as u32,
+        }
+    }
+}
+const _: () = assert!(MAXQ < 256 && SLOTS < 256);
+
+static SHAPE: AtomicU64 = AtomicU64::new(Shape::word(&BlkDev::new()));
+/// The medium's sectors, published with [`SHAPE`].
+static CAPACITY: AtomicU64 = AtomicU64::new(0);
 
 /// When a block device that times out is given up (Kconfig `BLK_LATCH_RESETS_SPENT`). Every block driver's rule.
 pub const BLOCK_LATCH: Latch = if azos_limits::BLK_LATCH_RESETS_SPENT {
@@ -122,15 +161,38 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// The device is live, resetting after a timeout, or latched dead.
 static RECOVERY: Recovery = Recovery::with_latch(Class::Block, "virtio-blk", BLOCK_LATCH);
 
-/// Serialises bring-up and the reads of the device's identity.
-static BLK_LOCK: Mutex<()> = Mutex::new(());
+/// The device, and the lock that serialises bring-up, park, release and reset. Taken before a queue lock, never under one.
+static BLK_LOCK: Mutex<BlkDev> = Mutex::new(BlkDev::new());
+
+/// One queue: its ring, the chains of the slots it carries and the device as [`publish`] gave it.
+struct BlkQueue {
+    vq: Virtq,
+    chains: [Chain; SLOTS],
+    dev: BlkDev,
+}
+
+impl BlkQueue {
+    const fn new() -> BlkQueue {
+        BlkQueue {
+            vq: Virtq::zeroed(),
+            chains: [const { Chain { head: usize::MAX, descs: [0; proto::DESCS_PER_REQUEST], n: 0, read_len: 0 } }; SLOTS],
+            dev: BlkDev::new(),
+        }
+    }
+}
 
 /// One lock per queue covers the chain, the used ring and the free-descriptor list.
 /// Two harts on one queue would corrupt that accounting. Never held across the device wait.
-static QLOCK: [Mutex<()>; MAXQ] = [const { Mutex::new(()) }; MAXQ];
+static QLOCK: [Mutex<BlkQueue>; MAXQ] = [const { Mutex::new(BlkQueue::new()) }; MAXQ];
 
-/// Queue `q` is touched only under `QLOCK[q]`.
-static mut VQS: [Virtq; MAXQ] = [const { Virtq::zeroed() }; MAXQ];
+/// Give every queue the device as it is now and publish its shape. The caller holds `BLK_LOCK` and `READY` is clear.
+fn publish(dev: &BlkDev) {
+    for q in &QLOCK {
+        q.lock().dev = *dev;
+    }
+    SHAPE.store(Shape::word(dev), Ordering::Relaxed);
+    CAPACITY.store(dev.capacity, Ordering::Relaxed);
+}
 
 // The device is never given a pointer into caller memory. These arrays are
 // the only bytes a command's descriptors name.
@@ -180,9 +242,6 @@ struct Chain {
     read_len: usize,
 }
 
-static mut CHAINS: [Chain; SLOTS] =
-    [const { Chain { head: usize::MAX, descs: [0; proto::DESCS_PER_REQUEST], n: 0, read_len: 0 } }; SLOTS];
-
 /// Bit `i` is set while a command owns slot `i`, from `claim` until `release`.
 static SLOT_BUSY: AtomicU32 = AtomicU32::new(0);
 /// A command is in the device or finished and not yet released.
@@ -224,7 +283,7 @@ pub fn set_reap_unlocked(on: bool) {
 /// A second report would end the slot's next command while the device still
 /// holds it, so the check and the set run under `lock`. `checked` runs
 /// between them, where the ktest puts the second reaper.
-pub fn report_once(lock: &Mutex<()>, f: ReportFlags<'_>, dead: bool, checked: impl FnOnce()) -> Option<bool> {
+pub fn report_once<T>(lock: &Mutex<T>, f: ReportFlags<'_>, dead: bool, checked: impl FnOnce()) -> Option<bool> {
     let unlocked = azos_limits::CANARY_RUNTIME && REAP_UNLOCKED.load(Ordering::Relaxed);
     let _g = (!unlocked).then(|| lock.lock());
     if !f.inflight.load(Ordering::Acquire) || f.reported.load(Ordering::Acquire) {
@@ -317,10 +376,9 @@ static PARKED: AtomicUsize = AtomicUsize::new(0);
 static RELEASED: AtomicUsize = AtomicUsize::new(0);
 
 fn mmio_base() -> Option<usize> {
-    let _guard = BLK_LOCK.lock();
+    let dev = BLK_LOCK.lock();
     if !READY.load(Ordering::Acquire) { return None; }
-    // SAFETY: `READY` is set after bring-up wrote the device; it is only read.
-    match unsafe { (*(&raw const BLK_DEV)).link } {
+    match dev.link {
         Link::Mmio(d) => Some(d.base as usize),
         #[cfg(feature = "pci")]
         Link::Pci(_) => None,
@@ -494,16 +552,15 @@ pub fn init_at(base: usize) -> Result<(), ()> {
 
 /// Put a device [`suspend`] took out of service back in it.
 pub fn resume() -> Result<(), ()> {
-    let _guard = BLK_LOCK.lock();
-    if RECOVERY.dead() || PARKED.load(Ordering::Acquire) == 0 { Err(()) } else { unpark() }
+    let dev = BLK_LOCK.lock();
+    if RECOVERY.dead() || PARKED.load(Ordering::Acquire) == 0 { Err(()) } else { unpark(&dev) }
 }
 
 /// [`park`] the device whichever transport carries it. `Ok` when there is none.
 pub fn suspend() -> Result<(), ()> {
     let Some(at) = ({
-        let _guard = BLK_LOCK.lock();
-        // SAFETY: as in `mmio_base`.
-        READY.load(Ordering::Acquire).then(|| unsafe { (*(&raw const BLK_DEV)).link.window() })
+        let dev = BLK_LOCK.lock();
+        READY.load(Ordering::Acquire).then(|| dev.link.window())
     }) else { return Ok(()) };
     park(at)
 }
@@ -559,7 +616,7 @@ where
 
 /// Bring up the device `find` returns, or put the one kept at window `at` back in service.
 fn init_on(at: Option<usize>, find: impl FnOnce() -> Result<(Link, Dma), ()>) -> Result<(), ()> {
-    let _guard = BLK_LOCK.lock();
+    let mut dev = BLK_LOCK.lock();
 
     // A latched-dead driver keeps its descriptors. Bring-up would set
     // DRIVER_OK while the latch still blocks I/O, so refuse.
@@ -573,20 +630,17 @@ fn init_on(at: Option<usize>, find: impl FnOnce() -> Result<(Link, Dma), ()>) ->
     }
     match (PARKED.load(Ordering::Acquire), RELEASED.load(Ordering::Acquire)) {
         (0, 0) => {}
-        (parked, _) if at == Some(parked) => return unpark(),
-        (0, released) if at == Some(released) => return remap_and_unpark(),
+        (parked, _) if at == Some(parked) => return unpark(&dev),
+        (0, released) if at == Some(released) => return remap_and_unpark(&mut dev),
         // The kept rings are the other device's.
         _ => return Err(()),
     }
-
-    // SAFETY: `READY` is clear and `BLK_LOCK` held: nobody else reads the
-    // device state, and the queues are not in use.
-    let dev = unsafe { &mut *(&raw mut BLK_DEV) };
 
     let (link, dma) = find()?;
     dev.link = link;
     dev.dma = dma;
 
+    // SAFETY: of the staging statics only the addresses are taken, for the device's DMA domain.
     unsafe {
         let f = begin(&link, WANTED, dma.translated()).map_err(|e| {
             azos_records::kerr!("[VIRTIO-BLK] Failed to initialize VirtIO device: {:?}", e);
@@ -643,13 +697,14 @@ fn init_on(at: Option<usize>, find: impl FnOnce() -> Result<(Link, Dma), ()>) ->
             .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] staging buffers not mappable"))?;
 
         let mut entries = QUEUE_ENTRIES;
-        for q in 0..dev.queues {
-            let vq = &mut (*(&raw mut VQS))[q];
-            virtq_init_sized(&link, q as u32, vq, QUEUE_ENTRIES, &dma).map_err(|_| {
+        for (q, lock) in QLOCK.iter().enumerate().take(dev.queues) {
+            let mut queue = lock.lock();
+            let vq = &mut queue.vq;
+            vq.init_sized(&link, q as u32, QUEUE_ENTRIES, &dma).map_err(|_| {
                 azos_records::kerr!("[VIRTIO-BLK] Failed to initialize queue {}", q);
             })?;
             // What the device granted, which may be less.
-            entries = entries.min(vq.num as usize);
+            entries = entries.min(vq.num() as usize);
         }
         dev.slots = proto::slots_usable(SLOTS, dev.queues, entries).ok_or_else(|| {
             azos_records::kerr!("[VIRTIO-BLK] a queue of {} entries holds no request: not driven", entries);
@@ -663,6 +718,7 @@ fn init_on(at: Option<usize>, find: impl FnOnce() -> Result<(Link, Dma), ()>) ->
             dev.queues, offered_queues, dev.slots,
             if dev.discard_max != 0 { "yes" } else { "no" }, 1u32 << dev.block_shift, entries);
         dma.enable()?;
+        publish(&dev);
 
         link.driver_ok();
     }
@@ -697,15 +753,14 @@ fn pause(until: u64) {
 /// `Err` when this device is not up, or the reset is never confirmed: the
 /// driver latches dead and its memory is not reused.
 pub fn park(base: usize) -> Result<(), ()> {
-    // SAFETY: bring-up wrote the state before `READY`; it is only read here.
-    let dev = unsafe { &*(&raw const BLK_DEV) };
-    {
-        let _guard = BLK_LOCK.lock();
+    let dev = {
+        let dev = BLK_LOCK.lock();
         if !READY.load(Ordering::Acquire) || dev.link.window() != base || PARKED.load(Ordering::Acquire) != 0 {
             return Err(());
         }
         PARKED.store(base, Ordering::Release);
-    }
+        *dev
+    };
     let claimed_unstarted = || {
         let busy = SLOT_BUSY.load(Ordering::Acquire);
         (0..dev.slots).any(|t| busy & (1 << t) != 0 && !SLOT_INFLIGHT[t].load(Ordering::Acquire))
@@ -726,9 +781,7 @@ pub fn park(base: usize) -> Result<(), ()> {
     if let Some(until) = until {
         loop {
             for q in 0..dev.queues {
-                let _g = QLOCK[q].lock();
-                // SAFETY: `QLOCK[q]` is held.
-                unsafe { drain(q) };
+                drain(q, &mut QLOCK[q].lock());
             }
             if !(0..dev.slots).any(in_device) || azos_time::now() >= until {
                 break;
@@ -749,7 +802,7 @@ pub fn park(base: usize) -> Result<(), ()> {
     }
     if !stopped(&dev.link) {
         PARKED.store(0, Ordering::Release);
-        latch_dead("the device did not confirm its reset when taken out of service", false);
+        latch_dead(&dev.link, "the device did not confirm its reset when taken out of service", false);
         return Err(());
     }
     let mut ended = 0;
@@ -777,12 +830,11 @@ pub fn park(base: usize) -> Result<(), ()> {
 /// `Err` because the device may still reach that memory. After the unmap
 /// attempts, `claim` answers `Dead` and [`init_at`] remaps everything.
 pub fn release(base: usize) -> Result<(), ()> {
-    let _guard = BLK_LOCK.lock();
+    let dev = BLK_LOCK.lock();
     if PARKED.load(Ordering::Acquire) != base || base == 0 {
         return Err(());
     }
-    // SAFETY: the device is parked: reset, nothing submits, `BLK_LOCK` held.
-    let dev = unsafe { &mut *(&raw mut BLK_DEV) };
+    // The device is parked: reset, and nothing submits.
     let dma = dev.dma;
     let mut r = unmap_all(
         [
@@ -792,9 +844,8 @@ pub fn release(base: usize) -> Result<(), ()> {
         ],
         |bus, len| dma.unmap(bus, len),
     );
-    for q in 0..dev.queues {
-        // SAFETY: the device is reset; the queue is the driver's.
-        r = r.and(unsafe { virtq_unmap(&mut (*(&raw mut VQS))[q], &dma, dev.link.legacy()) });
+    for q in QLOCK.iter().take(dev.queues) {
+        r = r.and(q.lock().vq.unmap(&dma));
     }
     // Released either way. A refused unmap may drop cached bus addresses, so
     // the next bring-up maps everything again and never programs over them.
@@ -808,35 +859,32 @@ pub fn release(base: usize) -> Result<(), ()> {
     Ok(())
 }
 
-/// Map the released device's memory again and put it back in service. Caller holds `BLK_LOCK`.
-fn remap_and_unpark() -> Result<(), ()> {
-    // SAFETY: the device is released: reset, nothing submits, `BLK_LOCK` held.
-    let dev = unsafe { &mut *(&raw mut BLK_DEV) };
+/// Map the released device's memory again and put it back in service. `dev` is behind `BLK_LOCK`, and released: reset, and
+/// nothing submits.
+fn remap_and_unpark(dev: &mut BlkDev) -> Result<(), ()> {
     let dma = dev.dma;
-    // SAFETY: as above; only the addresses are taken.
+    // SAFETY: only the addresses are taken.
     let (hdr, status, buf) = unsafe { (&raw const BLK_DMA.hdr, &raw const BLK_DMA.status, &raw const BLK_DMA.buf) };
     dev.hdr_bus = dma.map(hdr as *const u8, SLOTS * HDR_STRIDE as usize, Direction::ToDevice).map_err(|_| ())?;
     dev.status_bus = dma.map(status as *const u8, SLOTS * STATUS_STRIDE as usize, Direction::FromDevice).map_err(|_| ())?;
     dev.buf_bus = dma.map(buf as *const u8, SLOTS * BUF_STRIDE as usize, Direction::Bidirectional).map_err(|_| ())?;
-    for q in 0..dev.queues {
-        // SAFETY: as above.
-        unsafe { virtq_remap(&mut (*(&raw mut VQS))[q], &dma, dev.link.legacy())? };
+    for q in QLOCK.iter().take(dev.queues) {
+        q.lock().vq.remap(&dma)?;
     }
     dma.enable()?;
+    publish(dev);
     PARKED.store(dev.link.window(), Ordering::Release);
     RELEASED.store(0, Ordering::Release);
-    unpark()
+    unpark(dev)
 }
 
 /// Give the parked device its rings again. It was reset and must still be the
-/// same device: features and size are checked. Caller holds `BLK_LOCK`.
-fn unpark() -> Result<(), ()> {
-    // SAFETY: the device is parked: nothing submits, and it is reset.
-    let dev = unsafe { &*(&raw const BLK_DEV) };
+/// same device: features and size are checked. `dev` is behind `BLK_LOCK`.
+fn unpark(dev: &BlkDev) -> Result<(), ()> {
     if !reprogram(dev, 0) {
         // Not left parked, or `claim` would answer `Busy` for ever. The driver goes dead instead.
         PARKED.store(0, Ordering::Release);
-        latch_dead("the parked device would not program again", false);
+        latch_dead(&dev.link, "the parked device would not program again", false);
         return Err(());
     }
     PARKED.store(0, Ordering::Release);
@@ -866,12 +914,11 @@ fn usable() -> bool {
 /// and a dead device's slots stay taken, so a stale completion cannot land
 /// on a live chain. Once latched, the driver requests a reset without waiting
 /// for confirmation. Block I/O stays off until reboot.
-fn latch_dead(reason: &str, latched: bool) {
+fn latch_dead(link: &Link, reason: &str, latched: bool) {
     if !latched && !RECOVERY.latch() {
         return;
     }
-    // SAFETY: the transport was set in bring-up, before `READY`.
-    unsafe { (*(&raw const BLK_DEV)).link.write_status(0) };
+    link.write_status(0);
     READY.store(false, Ordering::Release);
     azos_records::kerr!("[VIRTIO-BLK] Error: {} - device reset, block I/O disabled", reason);
 }
@@ -888,8 +935,8 @@ fn timed_out(late: u32, now: u64) {
     if !READY.load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: written once in bring-up.
-    let dev = unsafe { &*(&raw const BLK_DEV) };
+    let dev = *guard;
+    let dev = &dev;
     let first = late.trailing_zeros() as usize;
     // SAFETY: the slot's command is in the device; its header was written at
     // start and is not written again until the slot is released.
@@ -920,7 +967,7 @@ fn timed_out(late: u32, now: u64) {
             }
         }
         Verdict::Latch => {
-            latch_dead("request timeout, resets spent", true);
+            latch_dead(&dev.link, "request timeout, resets spent", true);
             mark_late(dev, late);
         }
         Verdict::Handled => {}
@@ -945,67 +992,72 @@ fn mark_late(dev: &BlkDev, late: u32) {
 /// the device is not the one brought up, or a queue did not program.
 fn reprogram(dev: &BlkDev, late: u32) -> bool {
     let link = &dev.link;
-    // SAFETY: the device is reset and nothing submits to it (the policy says
-    // it is being reset; `start` checks that under the queue lock).
-    unsafe {
-        let Ok(f) = begin(link, WANTED, dev.dma.translated()) else { return false };
-        if f.accepted != dev.accepted || link.config64(0) != Some(dev.capacity)
-            || block_shift_of(link, f.accepted as u32) != Some(dev.block_shift)
-        {
-            azos_records::kerr!("[VIRTIO-BLK] the reset device offers other features or another size");
+    // The device is reset and nothing submits to it (the policy says it is being reset; `start` checks that under the queue
+    // lock).
+    let Ok(f) = begin(link, WANTED, dev.dma.translated()) else { return false };
+    if f.accepted != dev.accepted || link.config64(0) != Some(dev.capacity)
+        || block_shift_of(link, f.accepted as u32) != Some(dev.block_shift)
+    {
+        azos_records::kerr!("[VIRTIO-BLK] the reset device offers other features or another size");
+        return false;
+    }
+    for q in 0..dev.queues {
+        let mut queue = QLOCK[q].lock();
+        if queue.vq.reprogram(link, q as u32).is_err() {
             return false;
         }
-        for q in 0..dev.queues {
-            let _g = QLOCK[q].lock();
-            if virtq_reprogram(link, q as u32, &mut (*(&raw mut VQS))[q]).is_err() {
-                return false;
-            }
-            for t in (0..dev.slots).filter(|&t| proto::queue_of(t, dev.queues) == q) {
-                if SLOT_INFLIGHT[t].load(Ordering::Acquire) && !SLOT_DONE[t].load(Ordering::Acquire) {
-                    let st = if late & (1 << t) != 0 { proto::S_TIMEOUT } else { proto::S_RESET };
-                    SLOT_STATUS[t].store(st, Ordering::Relaxed);
-                    SLOT_DONE[t].store(true, Ordering::Release);
-                }
+        for t in (0..dev.slots).filter(|&t| proto::queue_of(t, dev.queues) == q) {
+            if SLOT_INFLIGHT[t].load(Ordering::Acquire) && !SLOT_DONE[t].load(Ordering::Acquire) {
+                let st = if late & (1 << t) != 0 { proto::S_TIMEOUT } else { proto::S_RESET };
+                SLOT_STATUS[t].store(st, Ordering::Relaxed);
+                SLOT_DONE[t].store(true, Ordering::Release);
             }
         }
-        link.driver_ok();
     }
+    link.driver_ok();
     true
 }
 
 /// Take the completions queue `q` has posted, free each chain and mark the
 /// slot done. A completion that names no in-flight command on this queue
 /// would complete some later command before its DMA, so the driver latches
-/// dead. Caller holds `QLOCK[q]`.
-unsafe fn drain(q: usize) {
-    let dev = &*(&raw const BLK_DEV);
-    let vq = &mut (*(&raw mut VQS))[q];
-    while let Some((id, written)) = virtq_poll_with_len(vq) {
+/// dead. `bq` is queue `q`, behind `QLOCK[q]`.
+fn drain(q: usize, bq: &mut BlkQueue) {
+    let BlkQueue { vq, chains, dev } = bq;
+    let bad = vq.bad_completions;
+    while let Some((id, written)) = vq.poll_with_len() {
         let found = (0..dev.slots).find(|&t| {
             proto::queue_of(t, dev.queues) == q
                 && SLOT_INFLIGHT[t].load(Ordering::Relaxed)
                 && !SLOT_DONE[t].load(Ordering::Relaxed)
-                && (*(&raw const CHAINS))[t].head == id
+                && chains[t].head == id
         });
         let Some(t) = found else {
-            latch_dead("foreign completion id", false);
+            latch_dead(&dev.link, "foreign completion id", false);
             return;
         };
-        let ch = (*(&raw const CHAINS))[t];
+        let ch = chains[t];
         for &d in &ch.descs[..ch.n] {
-            virtq_free_desc(vq, d);
-        }
-        // Behind a non-coherent device, drop lines over the status byte and any read data it wrote.
-        dev.dma.sync_for_cpu((&raw const BLK_DMA.status[t]) as *const u8, 1, Direction::FromDevice);
-        if ch.read_len != 0 {
-            dev.dma.sync_for_cpu((&raw const BLK_DMA.buf[t]) as *const u8, ch.read_len, Direction::FromDevice);
+            vq.free_desc(d);
         }
         // The device wrote the status by DMA. Read it volatile so the sentinel
         // stored at submit is not constant-folded into the compare.
-        // `virtq_poll`'s acquire fence sits between the used index and this read.
-        let st = proto::status_for_written(core::ptr::read_volatile(&raw const BLK_DMA.status[t].0), ch.read_len, written);
+        // `Virtq::poll_with_len`'s acquire fence sits between the used index and this read.
+        // SAFETY: the device returned slot `t`'s chain, so it writes neither its status byte nor its buffer any more.
+        let status = unsafe {
+            // Behind a non-coherent device, drop lines over the status byte and any read data it wrote.
+            dev.dma.sync_for_cpu((&raw const BLK_DMA.status[t]) as *const u8, 1, Direction::FromDevice);
+            if ch.read_len != 0 {
+                dev.dma.sync_for_cpu((&raw const BLK_DMA.buf[t]) as *const u8, ch.read_len, Direction::FromDevice);
+            }
+            core::ptr::read_volatile(&raw const BLK_DMA.status[t].0)
+        };
+        let st = proto::status_for_written(status, ch.read_len, written);
         SLOT_STATUS[t].store(st, Ordering::Relaxed);
         SLOT_DONE[t].store(true, Ordering::Release);
+    }
+    if vq.bad_completions != bad {
+        latch_dead(&dev.link, "completion id out of range or repeated", false);
     }
 }
 
@@ -1038,113 +1090,100 @@ pub struct VirtioBlk;
 pub static VIRTIO_BLK: VirtioBlk = VirtioBlk;
 
 /// Put the chain of slot `t` on its queue: `data` is the bytes of its staging buffer and whether the device writes them. The slot is the caller's (`claim`).
-fn send(dev: &BlkDev, t: usize, rtype: u32, op: u8, sector: u64, data: Option<(usize, bool)>, budget: u64) -> Result<(), ()> {
-    let q = proto::queue_of(t, dev.queues);
-    let _g = QLOCK[q].lock();
-    // SAFETY: `QLOCK[q]` is held; the slot is this caller's.
-    unsafe {
-        let vq = &mut (*(&raw mut VQS))[q];
-        // A queue never set up is a null `desc`, and `virtq_submit` divides by `vq.num`.
-        if !READY.load(Ordering::Acquire) || RECOVERY.dead() || vq.desc.is_null() || vq.num == 0 {
-            return Err(());
-        }
-        // Take posted completions first. One that names nothing in flight
-        // latches the driver dead before this command could look complete.
-        drain(q);
-        if RECOVERY.dead() {
-            return Err(());
-        }
-        if RECOVERY.resetting() {
-            // Claimed before the reset: the device is being programmed
-            // again, so the command ends now as one the reset abandoned.
-            SLOT_OP[t].store(op, Ordering::Relaxed);
-            SLOT_STATUS[t].store(proto::S_RESET, Ordering::Relaxed);
-            SLOT_DONE[t].store(true, Ordering::Relaxed);
-            SLOT_REPORTED[t].store(false, Ordering::Release);
-            SLOT_INFLIGHT[t].store(true, Ordering::Release);
-            return Ok(());
-        }
+fn send(t: usize, rtype: u32, op: u8, sector: u64, data: Option<(usize, bool)>, budget: u64) -> Result<(), ()> {
+    let q = proto::queue_of(t, Shape::now().queues);
+    let mut queue = QLOCK[q].lock();
+    if !READY.load(Ordering::Acquire) || RECOVERY.dead() || queue.vq.num() == 0 {
+        return Err(());
+    }
+    // Take posted completions first. One that names nothing in flight
+    // latches the driver dead before this command could look complete.
+    drain(q, &mut queue);
+    if RECOVERY.dead() {
+        return Err(());
+    }
+    if RECOVERY.resetting() {
+        // Claimed before the reset: the device is being programmed
+        // again, so the command ends now as one the reset abandoned.
+        SLOT_OP[t].store(op, Ordering::Relaxed);
+        SLOT_STATUS[t].store(proto::S_RESET, Ordering::Relaxed);
+        SLOT_DONE[t].store(true, Ordering::Relaxed);
+        SLOT_REPORTED[t].store(false, Ordering::Release);
+        SLOT_INFLIGHT[t].store(true, Ordering::Release);
+        return Ok(());
+    }
+    let BlkQueue { vq, chains, dev } = &mut *queue;
 
+    // Chain: header, optional data, status. `slots_usable` holds
+    // `DESCS_PER_REQUEST` per slot, so this does not fail while the driver is alive.
+    let mut descs = [0usize; proto::DESCS_PER_REQUEST];
+    let n = if data.is_some() { 3 } else { 2 };
+    for i in 0..n {
+        match vq.alloc_desc() {
+            Some(d) => descs[i] = d,
+            None => {
+                for &d in &descs[..i] {
+                    vq.free_desc(d);
+                }
+                return Err(());
+            }
+        }
+    }
+    let (d_hdr, d_status) = (descs[0], descs[n - 1]);
+
+    let dma = dev.dma;
+    // SAFETY: `QLOCK[q]` is held and the slot is this caller's: the device has none of its staging memory.
+    unsafe {
         BLK_DMA.hdr[t].0.req_type = rtype;
         BLK_DMA.hdr[t].0.reserved = 0;
         BLK_DMA.hdr[t].0.sector   = sector;
         BLK_DMA.status[t].0           = proto::S_PENDING;
-
-        // Chain: header, optional data, status. `slots_usable` holds
-        // `DESCS_PER_REQUEST` per slot, so this does not fail while the driver is alive.
-        let mut descs = [0usize; proto::DESCS_PER_REQUEST];
-        let n = if data.is_some() { 3 } else { 2 };
-        for i in 0..n {
-            match virtq_alloc_desc(vq) {
-                Some(d) => descs[i] = d,
-                None => {
-                    for &d in &descs[..i] {
-                        virtq_free_desc(vq, d);
-                    }
-                    return Err(());
-                }
-            }
-        }
-        let (d_hdr, d_status) = (descs[0], descs[n - 1]);
-
-        let dma = dev.dma;
         // Behind a non-coherent device, push the header and the sentinel
         // status to RAM. Clean the buffer when the device reads it, and
         // flush it for a read so a stale line is not written back over the device.
         dma.sync_for_device((&raw const BLK_DMA.hdr[t]) as *const u8,
             core::mem::size_of::<BlkReqHdr>(), Direction::ToDevice);
         dma.sync_for_device((&raw const BLK_DMA.status[t]) as *const u8, 1, Direction::FromDevice);
-
-        let p = vq.desc.add(d_hdr);
-        (*p).addr  = dev.hdr_bus + t as u64 * HDR_STRIDE;
-        (*p).len   = core::mem::size_of::<BlkReqHdr>() as u32;
-        (*p).flags = VIRTQ_DESC_F_NEXT;
-        (*p).next  = descs[1] as u16;
-
-        let mut read_len = 0;
         if let Some((len, dev_writes)) = data {
             dma.sync_for_device((&raw const BLK_DMA.buf[t]) as *const u8, len,
                 if dev_writes { Direction::FromDevice } else { Direction::ToDevice });
-            let p = vq.desc.add(descs[1]);
-            (*p).addr  = dev.buf_bus + t as u64 * BUF_STRIDE;
-            (*p).len   = len as u32;
-            (*p).flags = VIRTQ_DESC_F_NEXT | if dev_writes { VIRTQ_DESC_F_WRITE } else { 0 };
-            (*p).next  = d_status as u16;
-            if dev_writes {
-                read_len = len;
-            }
         }
-
-        let p = vq.desc.add(d_status);
-        (*p).addr  = dev.status_bus + t as u64 * STATUS_STRIDE;
-        (*p).len   = 1;
-        (*p).flags = VIRTQ_DESC_F_WRITE;
-        (*p).next  = 0;
-
-        (*(&raw mut CHAINS))[t] = Chain { head: d_hdr, descs, n, read_len };
-        SLOT_OP[t].store(op, Ordering::Relaxed);
-        SLOT_STATUS[t].store(proto::S_PENDING, Ordering::Relaxed);
-        // Look before reading the credit, so the baseline includes a stall that ended just now.
-        watch();
-        SLOT_CREDIT[t].store(STALL.credit(), Ordering::Relaxed);
-        SLOT_DEADLINE[t].store(deadline_after_us(budget), Ordering::Relaxed);
-        SLOT_DONE[t].store(false, Ordering::Relaxed);
-        // After the other stores: a reaper that sees this clear must not see the previous `SLOT_DONE`.
-        SLOT_REPORTED[t].store(false, Ordering::Release);
-        SLOT_INFLIGHT[t].store(true, Ordering::Release);
-
-        virtq_submit(&dev.link, q as u32, d_hdr, vq);
     }
+
+    vq.set_desc(d_hdr, dev.hdr_bus + t as u64 * HDR_STRIDE, core::mem::size_of::<BlkReqHdr>() as u32, 0);
+    vq.link(d_hdr, descs[1]);
+    let mut read_len = 0;
+    if let Some((len, dev_writes)) = data {
+        vq.set_desc(descs[1], dev.buf_bus + t as u64 * BUF_STRIDE, len as u32, if dev_writes { VIRTQ_DESC_F_WRITE } else { 0 });
+        vq.link(descs[1], d_status);
+        if dev_writes {
+            read_len = len;
+        }
+    }
+    vq.set_desc(d_status, dev.status_bus + t as u64 * STATUS_STRIDE, 1, VIRTQ_DESC_F_WRITE);
+
+    chains[t] = Chain { head: d_hdr, descs, n, read_len };
+    SLOT_OP[t].store(op, Ordering::Relaxed);
+    SLOT_STATUS[t].store(proto::S_PENDING, Ordering::Relaxed);
+    // Look before reading the credit, so the baseline includes a stall that ended just now.
+    watch();
+    SLOT_CREDIT[t].store(STALL.credit(), Ordering::Relaxed);
+    SLOT_DEADLINE[t].store(deadline_after_us(budget), Ordering::Relaxed);
+    SLOT_DONE[t].store(false, Ordering::Relaxed);
+    // After the other stores: a reaper that sees this clear must not see the previous `SLOT_DONE`.
+    SLOT_REPORTED[t].store(false, Ordering::Release);
+    SLOT_INFLIGHT[t].store(true, Ordering::Release);
+
+    vq.submit(&dev.link, q as u32, d_hdr);
     Ok(())
 }
 
 /// The serial number, by `T_GET_ID`. Nothing else is on the queues: the layer would be handed the end of a command it did not start.
 fn serial_number() -> Option<[u8; proto::ID_BYTES]> {
     let Claim::Tag(tag) = VIRTIO_BLK.claim() else { return None };
-    // SAFETY: written once in bring-up, which `claim` saw done.
-    let (t, dev) = (tag as usize, unsafe { &*(&raw const BLK_DEV) });
+    let (t, queues) = (tag as usize, Shape::now().queues);
     let budget = proto::budget_us(OP_DATA);
-    if send(dev, t, proto::T_GET_ID, OP_DATA, 0, Some((proto::ID_BYTES, true)), budget).is_err() {
+    if send(t, proto::T_GET_ID, OP_DATA, 0, Some((proto::ID_BYTES, true)), budget).is_err() {
         VIRTIO_BLK.release(tag);
         return None;
     }
@@ -1156,11 +1195,8 @@ fn serial_number() -> Option<[u8; proto::ID_BYTES]> {
             // The device may still write the buffer: the slot stays taken.
             return None;
         }
-        {
-            let _g = QLOCK[proto::queue_of(t, dev.queues)].lock();
-            // SAFETY: the queue's lock is held.
-            unsafe { drain(proto::queue_of(t, dev.queues)) };
-        }
+        let q = proto::queue_of(t, queues);
+        drain(q, &mut QLOCK[q].lock());
         pause(until);
     }
     let mut serial = [0; proto::ID_BYTES];
@@ -1172,22 +1208,20 @@ fn serial_number() -> Option<[u8; proto::ID_BYTES]> {
 
 impl HwQueue for VirtioBlk {
     fn caps(&self) -> HwCaps {
-        // SAFETY: written once in bring-up, before `READY`; the layer asks
-        // after `blkdev::init` found the device ready.
-        let dev = unsafe { &*(&raw const BLK_DEV) };
+        // The layer asks after `blkdev::init` found the device ready.
+        let shape = Shape::now();
         HwCaps {
-            sectors: dev.capacity,
-            block_shift: dev.block_shift,
+            sectors: CAPACITY.load(Ordering::Relaxed),
+            block_shift: shape.block_shift,
             max_sectors: BLK_DMA_SECTORS as u32,
-            max_discard_sectors: dev.discard_max,
+            max_discard_sectors: shape.discard_max,
             fua: false,
         }
     }
 
     /// `None` too for a read-only disk: it is asked for to be written.
     fn name(&self) -> Option<DiskName> {
-        // SAFETY: as in `caps`.
-        if unsafe { (*(&raw const BLK_DEV)).readonly } {
+        if Shape::now().readonly {
             return None;
         }
         let path = match function() {
@@ -1208,8 +1242,7 @@ impl HwQueue for VirtioBlk {
 
     /// A slot is claimed with one atomic, filled by its owner alone and published under its queue's lock.
     fn queues(&self) -> usize {
-        // SAFETY: as in `caps`.
-        unsafe { (*(&raw const BLK_DEV)).queues }
+        Shape::now().queues
     }
 
     fn claim(&self) -> Claim {
@@ -1220,9 +1253,8 @@ impl HwQueue for VirtioBlk {
         if !usable() {
             return Claim::Dead;
         }
-        // SAFETY: written once in bring-up.
-        let dev = unsafe { &*(&raw const BLK_DEV) };
-        match slot_take(proto::queue_of(self.cpu(), dev.queues), dev.queues, dev.slots) {
+        let shape = Shape::now();
+        match slot_take(proto::queue_of(self.cpu(), shape.queues), shape.queues, shape.slots) {
             Some(t) => Claim::Tag(t as u8),
             None => Claim::Busy,
         }
@@ -1230,8 +1262,7 @@ impl HwQueue for VirtioBlk {
 
     fn start(&self, tag: u8, cmd: &HwCmd<'_>) -> Result<(), ()> {
         let t = tag as usize;
-        // SAFETY: written once in bring-up.
-        let dev = unsafe { &*(&raw const BLK_DEV) };
+        let (dev, capacity) = (Shape::now(), CAPACITY.load(Ordering::Relaxed));
         // No FUA on this device: the layer does not send it (`HwCaps::fua`).
         if t >= dev.slots || !READY.load(Ordering::Acquire) || RECOVERY.dead() || cmd.fua {
             return Err(());
@@ -1241,7 +1272,7 @@ impl HwQueue for VirtioBlk {
                 let write = cmd.op == HwOp::Write;
                 let bytes = cmd.sectors as usize * SECTOR_SIZE;
                 let end = cmd.lba.checked_add(cmd.sectors as u64).ok_or(())?;
-                if cmd.sectors == 0 || cmd.sectors as usize > BLK_DMA_SECTORS || end > dev.capacity
+                if cmd.sectors == 0 || cmd.sectors as usize > BLK_DMA_SECTORS || end > capacity
                     || (write && (dev.readonly || cmd.segs.iter().map(|s| s.len()).sum::<usize>() != bytes))
                 {
                     return Err(());
@@ -1278,7 +1309,7 @@ impl HwQueue for VirtioBlk {
             HwOp::Discard => {
                 let end = cmd.lba.checked_add(cmd.sectors as u64).ok_or(())?;
                 if dev.discard_max == 0 || cmd.sectors == 0 || cmd.sectors > dev.discard_max
-                    || end > dev.capacity || dev.readonly
+                    || end > capacity || dev.readonly
                 {
                     return Err(());
                 }
@@ -1298,16 +1329,13 @@ impl HwQueue for VirtioBlk {
             }
         };
 
-        send(dev, t, rtype, op, sector, data, budget)
+        send(t, rtype, op, sector, data, budget)
     }
 
     fn reap(&self, out: &mut [HwDone; HW_TAGS_MAX]) -> usize {
-        // SAFETY: written once in bring-up.
-        let dev = unsafe { &*(&raw const BLK_DEV) };
+        let dev = Shape::now();
         for q in 0..dev.queues {
-            let _g = QLOCK[q].lock();
-            // SAFETY: `QLOCK[q]` is held.
-            unsafe { drain(q) };
+            drain(q, &mut QLOCK[q].lock());
         }
         let now = watch();
         // Out of budget first: the reset ends every command the device held, and the loop below reports them.
@@ -1381,7 +1409,7 @@ impl HwQueue for VirtioBlk {
         let base_held = caller_pi_held();
         // Gate canary: the pre-F1 shape, a driver lock held across the whole
         // wait; `blk-wait-probe` must count it.
-        let canary = if cfg!(feature = "blk-lock-wait-canary") { Some(QLOCK[0].lock()) } else { None };
+        let canary = core::cell::RefCell::new(if cfg!(feature = "blk-lock-wait-canary") { Some(QLOCK[0].lock()) } else { None });
         #[cfg(feature = "blk-wait-probe")]
         if caller_pi_held() > base_held {
             WAITS_LOCKED.fetch_add(1, Ordering::Relaxed);
@@ -1399,12 +1427,12 @@ impl HwQueue for VirtioBlk {
         // raised its interrupt before a wake could land.
         let slept = WAITER.park(
             tid,
-            || !RECOVERY.live() || completions_pending(canary.is_some()),
+            || !RECOVERY.live() || completions_pending(&canary),
             || {
                 let s = f(ns_to_ticks(until_ns));
                 if s {
                     IRQ_SLEPT.fetch_add(1, Ordering::Relaxed);
-                    let done = || RECOVERY.live() && completions_pending(canary.is_some());
+                    let done = || RECOVERY.live() && completions_pending(&canary);
                     if IRQ_WATCH.silent(IRQ_TAKEN.load(Ordering::Relaxed), azos_time::now(), azos_time::TIMER_FREQ, done) {
                         azos_records::kwarn!("[VIRTIO-BLK] {}", SILENT_DISK);
                     }
@@ -1418,22 +1446,17 @@ impl HwQueue for VirtioBlk {
 }
 
 /// True when the device has finished a command the layer has not been told.
-/// The used rings are drained so `reap` finds them marked. `held` means this
-/// task already holds queue 0's lock (the lock-across-wait canary).
-fn completions_pending(held: bool) -> bool {
-    // SAFETY: written once in bring-up.
-    let dev = unsafe { &*(&raw const BLK_DEV) };
-    for q in 0..dev.queues {
-        if held && q == 0 {
-            // SAFETY: the canary holds `QLOCK[0]`.
-            unsafe { drain(q) };
-        } else {
-            let _g = QLOCK[q].lock();
-            // SAFETY: `QLOCK[q]` is held.
-            unsafe { drain(q) };
+/// The used rings are drained so `reap` finds them marked. `held` is queue 0's
+/// guard when this task already holds it (the lock-across-wait canary).
+fn completions_pending(held: &core::cell::RefCell<Option<MutexGuard<'_, BlkQueue>>>) -> bool {
+    let shape = Shape::now();
+    for q in 0..shape.queues {
+        match held.borrow_mut().as_deref_mut().filter(|_| q == 0) {
+            Some(queue) => drain(q, queue),
+            None => drain(q, &mut QLOCK[q].lock()),
         }
     }
-    (0..dev.slots).any(|t| {
+    (0..shape.slots).any(|t| {
         SLOT_INFLIGHT[t].load(Ordering::Acquire)
             && SLOT_DONE[t].load(Ordering::Acquire)
             && !SLOT_REPORTED[t].load(Ordering::Relaxed)

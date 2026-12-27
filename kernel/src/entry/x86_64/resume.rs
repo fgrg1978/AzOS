@@ -8,9 +8,6 @@ use core::mem::offset_of;
 /// A build without `CPU_HOTPLUG` never asks for a slot and links no slot table.
 pub(super) const WANTED: bool = azos_limits::CPU_HOTPLUG;
 
-/// One slot per possible CPU. Referenced only from [`install`], so not linked when [`WANTED`] is false.
-static mut CPU_SAVE: [SaveArea; crate::MAX_HARTS] = [const { SaveArea::EMPTY }; crate::MAX_HARTS];
-
 core::arch::global_asm!(
     r#"
 .pushsection .text.azos_cpu_resume, "ax"
@@ -78,6 +75,6 @@ pub(crate) fn install() {
     if !WANTED {
         return;
     }
-    // SAFETY: the table is ours for the life of the kernel and only the arch crate and the asm above touch it.
-    unsafe { azos_arch::smp::set_resume(resume_hook, &raw mut CPU_SAVE as *mut SaveArea, crate::MAX_HARTS) };
+    let Some(slots) = crate::entry::resume_slots(|| SaveArea::EMPTY) else { return };
+    azos_arch::smp::set_resume(resume_hook, slots);
 }

@@ -11,8 +11,6 @@ use azos_sched::{process, scheduler, spawn};
 
 use super::zero_run::{charged, end, image};
 
-type Verdict = Result<(), &'static str>;
-
 fn launch(locked: bool, sched: Option<(u32, u8)>) -> Result<(spawn::SpawnPrepared, SpaceRef), &'static str> {
     let mem = process::MemSpec { limit: 0, locked, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, ceiling: 0, partition: 0, wide_va: false };
     let child = spawn::spawn_prepare(spawn::ElfImage::Bytes(&image()), azos_sched::filter::SyscallFilter::disabled(), "stack-demand",

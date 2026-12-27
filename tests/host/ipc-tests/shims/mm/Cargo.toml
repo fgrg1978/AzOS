@@ -7,6 +7,7 @@ publish = false
 description = "Host stand-in for azos_mm (page allocator only), used only by tests/host/ipc-tests. NOT part of the kernel."
 
 [dependencies]
+azos_bytepipe = { path = "../../../../../crates/core/bytepipe" }
 
 [features]
 # A 16 KiB pool page (see `PAGE_SIZE`).

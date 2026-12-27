@@ -25,6 +25,9 @@ pub(crate) struct IoBounce {
 /// Canary `io-bounce-unbilled-canary`: the page is on no ledger.
 const BILLED: usize = if cfg!(feature = "io-bounce-unbilled-canary") { 0 } else { LEN };
 
+/// Canary `io-bounce-ownerless-canary`: a ring whose owner has no Domain still gets a page.
+const OWNERLESS_SERVED: bool = cfg!(feature = "io-bounce-ownerless-canary");
+
 impl IoBounce {
     /// For the running task's Domain.
     pub(crate) fn for_caller() -> Result<Self, Status> {
@@ -32,9 +35,14 @@ impl IoBounce {
         Self::with(BounceCharge::new(owner, BILLED))
     }
 
-    /// For the Domain of the ring's owner; a ring pass may run with a spinlock held.
+    /// For the Domain of the ring's owner; a ring pass may run with a spinlock held. An owner that is gone or has no Domain is
+    /// `Denied`: the page would be on no ledger.
     pub(crate) fn for_ring(owner_tid: u32) -> Result<Self, Status> {
-        Self::with(BounceCharge::atomic(azos_sched::domain_of_tid(owner_tid), BILLED))
+        let owner = azos_sched::domain_of_tid(owner_tid);
+        if owner == domain::NONE && !OWNERLESS_SERVED {
+            return Err(Status::Denied);
+        }
+        Self::with(BounceCharge::atomic(owner, BILLED))
     }
 
     fn with(charge: Option<BounceCharge>) -> Result<Self, Status> {

@@ -46,6 +46,8 @@ native-profile-foreign-canary = []
 # (`every_shape_of_a_held_cap_and_a_typed_call_is_seen` goes red).
 scan-shapes-narrow-canary = []
 scanner-unknown-module-skip-canary = []
+# The std port's calls into the libsys modules it compiles are not followed (`std_port_calls_are_followed_into_libsys`).
+stdrt-calls-unfollowed-canary = []
 # `filter.rs` (pulled in) carries the task's personality state word only with
 # a stateful personality built (azos_sched's `personality-state`); never on here.
 personality-state = []

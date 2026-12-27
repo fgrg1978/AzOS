@@ -8,7 +8,7 @@ crates/core/percpu/src/lib.rs	6
 crates/core/sched/src/asid.rs	2
 crates/core/sched/src/classes.rs	12
 crates/core/sched/src/energy.rs	5
-crates/core/sched/src/fairq.rs	56
+crates/core/sched/src/fairq.rs	40
 crates/core/sched/src/fp.rs	7
 crates/core/sched/src/group.rs	1
 crates/core/sched/src/process.rs	14
@@ -17,7 +17,7 @@ crates/core/sched/src/rt.rs	40
 crates/core/sched/src/scheduler/donation.rs	2
 crates/core/sched/src/scheduler/ipc_fast.rs	11
 crates/core/sched/src/scheduler/lifecycle.rs	34
-crates/core/sched/src/scheduler/mod.rs	59
+crates/core/sched/src/scheduler/mod.rs	58
 crates/core/sched/src/scheduler/wake.rs	18
 crates/core/sched/src/smp.rs	19
 crates/core/sched/src/stale_hart_canary.rs	2

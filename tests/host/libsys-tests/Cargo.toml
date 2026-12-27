@@ -31,6 +31,8 @@ drvkit = ["dep:azos_drvkit"]
 # Gate canary (libsys-tests `pi_lock_tests`): the PI lock enters the kernel
 # for every lock and unlock.
 pi-lock-no-fast-path-canary = []
+# Gate canary (`pi_cell_tests`): a PiCell runs on the value a dead holder left.
+pi-cell-dead-holder-canary = []
 # Gate canaries: each one breaks the code a row tests (tools/gate/ci_check.sh).
 canary-logd-stall-polls-only = []
 canary-logd-telemetry-one-bucket = []
@@ -55,6 +57,8 @@ call-slot-window-canary = []
 ring-geometry-constant-canary = []
 # A placed anonymous map is asked for without `EXACT` (`crates/core/libsys/src/pure.rs`).
 anon-exact-dropped-canary = []
+# `mem::release` unmaps a region a view keeps for the life of the task (`crates/core/libsys/src/mem.rs`).
+kept-region-releasable-canary = []
 # The place `/` is an empty name beneath the directory (`crates/core/libsys/src/fs.rs`).
 place-root-unnamed-canary = []
 # A directory lent as `Role::Dir` is not the root (`crates/core/libsys/src/fs.rs`).

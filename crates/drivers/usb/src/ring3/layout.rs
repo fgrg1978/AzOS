@@ -13,7 +13,7 @@ use crate::{HC_MAX, MAX_PIPES, PIPE_DEPTH};
 /// "USBR3RNG": the header's first word.
 pub const MAGIC: u64 = 0x5553_4252_3352_4e47;
 /// Bumped when a ring, a slot format or the header changes.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Slots of the request and reply rings: requests outstanding at once.
 pub const CTL_CAP: u32 = 16;
 pub const EVT_CAP: u32 = 16;
@@ -31,6 +31,8 @@ const D_SLEEP: usize = 320;
 /// The driver's announcement of a fresh start and the kernel's acknowledgement.
 const HELLO: usize = 384;
 const ACK: usize = 448;
+/// Nonzero: the kernel has no controller window for this region, and a hello is never acknowledged.
+const NOTHING: usize = 512;
 
 const fn up(x: usize, a: usize) -> usize {
     x.div_ceil(a) * a
@@ -232,6 +234,15 @@ impl View {
 
     pub fn acked(&self) -> u32 {
         self.door::<ACK>().load(Ordering::Acquire)
+    }
+
+    /// Kernel side, once and for good: no controller window will be mapped for this region.
+    pub fn say_nothing_to_serve(&self) {
+        self.door::<NOTHING>().store(1, Ordering::Release);
+    }
+
+    pub fn nothing_to_serve(&self) -> bool {
+        self.door::<NOTHING>().load(Ordering::Acquire) != 0
     }
 
     /// Write a fresh header and empty rings in `mem`, which nobody else is using yet. `None` when they do not fit.

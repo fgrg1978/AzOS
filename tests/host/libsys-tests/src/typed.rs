@@ -726,6 +726,24 @@ mod tests {
         assert_eq!(closed().len(), 2);
     }
 
+    /// A word the kernel answers is taken only with the type tag of the handle asked for: a derive, a region and a revoke refuse
+    /// another type and make no handle of it. Mutant `libsys-minted-word-unchecked`.
+    #[test]
+    fn a_minted_word_of_another_type_is_refused() {
+        let ep = Cap::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(3)).unwrap();
+        let shm = Cap::<targets::Shm>::from_raw(word::<targets::Shm>(4)).unwrap();
+        let alien = word::<targets::Port>(9) as isize;
+        kernel(&[alien, alien]);
+        assert_eq!(caps::derive(&ep, CapPerms::WRITE, 1, 0).err(), Some(TableError::Invalid));
+        assert_eq!(mem::snapshot(&shm, 1).err(), Some(MemError::Invalid));
+        let mut h = Cap::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(5)).unwrap();
+        kernel(&[alien]);
+        assert_eq!(caps::revoke(&mut h), Err(TableError::Invalid));
+        assert_eq!(h.raw(), word::<targets::Endpoint>(5), "the handle stays as it was");
+        assert!(closed().is_empty(), "no handle was made of the other word");
+        core::mem::forget((h, shm, ep));
+    }
+
     #[test]
     fn derive_asks_files_by_word() {
         let ep = Cap::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(3)).unwrap();
@@ -861,8 +879,10 @@ mod tests {
     #[test]
     fn loan_read_stops_at_end() {
         let shm = CapRef::<targets::Shm>::from_raw(word::<targets::Shm>(1)).unwrap();
-        // One page more than the loan: a read past the end finds these bytes, not a fault.
-        let lent: &'static mut [u8] = Vec::leak((0..4 * page_size()).map(|i| (i % 251) as u8 + 1).collect());
+        // One page more than the loan: a read past the end finds these bytes, not a fault. Page-aligned, as a mapping is.
+        let all: &'static mut [u8] = Vec::leak((0..5 * page_size()).map(|i| (i % 251) as u8 + 1).collect());
+        let skip = all.as_ptr().align_offset(page_size());
+        let lent = &mut all[skip..][..4 * page_size()];
         kernel(&[8, lent.as_ptr() as isize, (targets::Shm::TYPE.raw() as isize) | (CapPerms::READ.bits() as isize) << 8, 0]);
         let loan = mem::borrow(shm).ok().expect("mapped");
         let end = loan.bytes();
@@ -1174,22 +1194,47 @@ mod tests {
         drop(mapping);
         assert_eq!(storage.0[4], 0);
         assert_eq!(calls().last().unwrap().0, SYS_MO_UNMAP);
-        // Kept for good: nothing unmaps it.
-        let shm = word::<targets::Shm>(1);
+        // Kept for good: nothing unmaps it. The record of kept regions is the process's, so each test keeps its own word.
+        let shm = word::<targets::Shm>(41);
         kernel(&[shm as isize, storage.0.as_mut_ptr() as isize]);
-        let (cap, map) = mem::mapped(16).unwrap().leak();
-        assert_eq!((cap.raw(), map.base(), map.len()), (shm, storage.0.as_ptr() as usize, 16));
+        let Ok((kept, map)) = mem::mapped(16).unwrap().leak() else { panic!("a free record") };
+        assert_eq!((kept.region().raw(), map.base(), map.len()), (shm, storage.0.as_ptr() as usize, 16));
         assert_eq!(calls().len(), 2);
+    }
+
+    /// `release` refuses a region a view keeps for the life of the task, through any `Cap` made from its word, and leaves
+    /// the handle open: the view never dangles. A whole region mapped for good, the same.
+    /// **Canary.** `kept-region-releasable-canary`: `release` unmaps it.
+    #[test]
+    fn a_kept_region_is_never_released() {
+        #[repr(align(64))]
+        struct Storage([u32; 8]);
+        let storage = Storage([0; 8]);
+        kernel(&[word::<targets::Shm>(43) as isize, storage.0.as_ptr() as isize]);
+        let Ok((kept, map)) = mem::mapped(16).unwrap().leak() else { panic!("a free record") };
+        calls();
+        let forged = Cap::<targets::Shm>::from_raw(kept.region().raw()).expect("a region's word");
+        assert_eq!(mem::release(forged), Err(MemError::Busy));
+        assert!(calls().is_empty(), "the kernel was asked to unmap a kept region");
+        assert!(K.with(|k| k.borrow().closed.is_empty()), "the kept handle was closed");
+        assert_eq!(map.base(), storage.0.as_ptr() as usize);
+        let whole = CapRef::<targets::Shm>::from_raw(word::<targets::Shm>(44)).unwrap();
+        kernel(&[0, 0x5100_0000]);
+        mem::map_whole(whole).expect("mapped");
+        calls();
+        assert_eq!(mem::release(Cap::<targets::Shm>::from_raw(whole.raw()).unwrap()), Err(MemError::Busy));
+        assert!(calls().is_empty(), "the kernel was asked to unmap a whole region kept for good");
     }
 
     /// All of a region the row grants, as large as the kernel says it is.
     #[test]
     fn whole_region_is_mapped() {
-        let shm = CapRef::<targets::Shm>::from_raw(word::<targets::Shm>(1)).unwrap();
-        kernel(&[0, 0x5000_0000, 0, -(Status::Busy as isize)]);
+        let shm = CapRef::<targets::Shm>::from_raw(word::<targets::Shm>(42)).unwrap();
+        kernel(&[0, 0x5000_0000]);
         let (region, map) = mem::map_whole(shm).expect("mapped");
         assert_eq!((region.pages, region.writable, map.base(), map.len()), (3, true, 0x5000_0000, 3 * page_size()));
         assert_eq!(mem::map_whole(shm).err(), Some(MemError::Busy));
+        assert_eq!(calls().len(), 2, "a second map of a kept region reached the kernel");
     }
 
     /// `map_anon_at` passes the address with `EXACT`, given or not. `map_anon_with` passes `POPULATE` and `LOCKED`, and refuses `EXACT` and a file's bits.

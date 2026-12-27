@@ -48,8 +48,7 @@ use azos_sync::SpinLock;
 
 use super::gpu_proto::{self as p, Damage, Rect};
 use super::{
-    begin, mmio_ack_irq, probe, virtq_alloc_desc, virtq_free_desc, virtq_has_used, virtq_init_sized, virtq_link, virtq_poll_with_len,
-    virtq_publish, virtq_reclaim_chain, virtq_reprogram, virtq_set_avail_flags, Dma, Link, Transport, VirtioDev, Virtq,
+    begin, mmio_ack_irq, probe, Dma, Link, Transport, VirtioDev, Virtq,
     VIRTIO_DEV_GPU, VIRTQ_AVAIL_F_NO_INTERRUPT, VIRTQ_DESC_F_WRITE,
 };
 
@@ -290,26 +289,16 @@ impl Gpu {
     /// Queue one request/answer pair for slot `slot` on the control queue; the answer lands in `resp_bus..+resp_len`. The
     /// doorbell is NOT rung. `None` when the queue has no two free descriptors.
     fn queue(&mut self, slot: usize, req_bus: u64, req_len: usize, resp_bus: u64, resp_len: usize) -> Option<()> {
-        // SAFETY: the queue was initialised by the bring-up; this is the only user, under the lock.
-        unsafe {
-            let d0 = virtq_alloc_desc(&mut self.vq)?;
-            let Some(d1) = virtq_alloc_desc(&mut self.vq) else {
-                virtq_free_desc(&mut self.vq, d0);
-                return None;
-            };
-            let a = self.vq.desc.add(d0);
-            (*a).addr = req_bus;
-            (*a).len = req_len as u32;
-            (*a).flags = 0;
-            let b = self.vq.desc.add(d1);
-            (*b).addr = resp_bus;
-            (*b).len = resp_len as u32;
-            (*b).flags = VIRTQ_DESC_F_WRITE;
-            (*b).next = 0;
-            virtq_link(&mut self.vq, d0, d1);
-            self.slot_of[d0] = slot as u8;
-            virtq_publish(&mut self.vq, d0);
-        }
+        let d0 = self.vq.alloc_desc()?;
+        let Some(d1) = self.vq.alloc_desc() else {
+            self.vq.free_desc(d0);
+            return None;
+        };
+        self.vq.set_desc(d0, req_bus, req_len as u32, 0);
+        self.vq.set_desc(d1, resp_bus, resp_len as u32, VIRTQ_DESC_F_WRITE);
+        self.vq.link(d0, d1);
+        self.slot_of[d0] = slot as u8;
+        self.vq.publish(d0);
         if self.busy == 0 {
             self.heard = self.now;
         }
@@ -320,12 +309,10 @@ impl Gpu {
     /// Take the answers in. `false`: one of them names no request, so nothing the device says can be believed.
     fn reap(&mut self) -> bool {
         loop {
-            // SAFETY: as in `queue`.
-            let Some((head, _len)) = (unsafe { virtq_poll_with_len(&mut self.vq) }) else {
+            let Some((head, _len)) = self.vq.poll_with_len() else {
                 return self.vq.bad_completions == 0;
             };
-            // SAFETY: as in `queue`.
-            if !unsafe { virtq_reclaim_chain(&mut self.vq, head) } {
+            if !self.vq.reclaim_chain(head) {
                 return false;
             }
             let slot = self.slot_of[head] as usize;
@@ -435,7 +422,7 @@ impl Gpu {
     }
 
     fn free_commit(&self) -> Option<usize> {
-        if self.vq.free_count < 4 {
+        if self.vq.free_count() < 4 {
             return None;
         }
         (0..COMMITS_IN_FLIGHT).find(|&k| self.busy & commit_slots(k) == 0)
@@ -493,8 +480,8 @@ impl Gpu {
     /// Everything after the queue exists and the buffers are mapped: start the device, learn the mode, create the resource and
     /// show it.
     fn start(&mut self) -> Result<(), GpuError> {
-        // SAFETY: the queue is set up. Nobody takes an interrupt yet.
-        unsafe { virtq_set_avail_flags(&mut self.vq, VIRTQ_AVAIL_F_NO_INTERRUPT) };
+        // Nobody takes an interrupt yet.
+        self.vq.set_avail_flags(VIRTQ_AVAIL_F_NO_INTERRUPT);
 
         let info = if self.query(&p::get_display_info(), p::RESP_LEN_DISPLAY_INFO).is_some() {
             p::parse_display_info(&self.big.0)
@@ -585,8 +572,7 @@ impl Gpu {
         self.busy = 0;
         self.vq.bad_completions = 0;
         let same = begin_reset(&link, self.dma.translated()).is_some_and(|f| f == self.accepted);
-        // SAFETY: the device is reset, so nothing but this reads the rings.
-        if !same || unsafe { virtq_reprogram(&link, CONTROLQ, &mut self.vq) }.is_err() {
+        if !same || self.vq.reprogram(&link, CONTROLQ).is_err() {
             return false;
         }
         self.set_irq(self.irq_on);
@@ -602,8 +588,7 @@ impl Gpu {
 
     fn set_irq(&mut self, on: bool) {
         self.irq_on = on;
-        // SAFETY: the queue is set up.
-        unsafe { virtq_set_avail_flags(&mut self.vq, if on { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT }) };
+        self.vq.set_avail_flags(if on { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT });
     }
 }
 
@@ -714,8 +699,8 @@ impl Display {
         if want != g.irq_on {
             g.set_irq(want);
             fence(SeqCst);
-            // SAFETY: the queue is set up. An answer from before the interrupt was asked for raises none.
-            if want && unsafe { virtq_has_used(&g.vq) } {
+            // An answer from before the interrupt was asked for raises none.
+            if want && g.vq.has_used() {
                 self.s.poke.store(true, SeqCst);
             }
         }
@@ -864,8 +849,7 @@ fn map_buffers(g: &mut Gpu, dma: Dma) -> Result<(), GpuError> {
 fn bring_up(g: &mut Gpu, link: Link, dma: Dma) -> Result<(), GpuError> {
     g.accepted = begin(&link, WANTED, dma.translated()).map_err(|_| GpuError::Features)?.accepted;
     map_buffers(g, dma)?;
-    // SAFETY: queue 0 of that device; `dma` maps its rings.
-    unsafe { virtq_init_sized(&link, CONTROLQ, &mut g.vq, CONTROL_ENTRIES, &dma) }.map_err(|()| GpuError::Queue)?;
+    g.vq.init_sized(&link, CONTROLQ, CONTROL_ENTRIES, &dma).map_err(|()| GpuError::Queue)?;
     dma.enable().map_err(|_| GpuError::Dma)?;
     g.link = Some(link);
     link.driver_ok();
@@ -972,20 +956,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{DmaPages, VirtqAvail, VirtqDesc, VirtqUsed, VirtqUsedElem, VIRTQ_DESC_F_NEXT};
+    use super::super::{VirtqAvail, VirtqDesc, VirtqUsed, VirtqUsedElem, VIRTQ_DESC_F_NEXT};
     use azos_virtio_proto::{VIRTIO_MMIO_DEVICE_FEATURES, VIRTIO_MMIO_QUEUE_NUM_MAX, VIRTIO_MMIO_STATUS};
-
-    /// Three pages of the queue, as the driver allocates them: a reset clears them whole.
-    fn queue(num: u16) -> Virtq {
-        let page = || Box::leak(Box::new(DmaPages::new([0u8; azos_arch_api::PAGE_SIZE]))).as_mut_ptr();
-        let mut vq = Virtq::zeroed();
-        vq.desc = page().cast();
-        vq.avail = page().cast();
-        vq.used = page().cast();
-        vq.num = num;
-        super::super::init_free_list(&mut vq, num);
-        vq
-    }
 
     /// Registers that keep what is written. Both feature words read the same: EDID in the first, version 1 in the second.
     fn registers() -> *mut u32 {
@@ -999,7 +971,7 @@ mod tests {
         let d = Box::new(Display::new());
         {
             let mut g = d.gpu.lock();
-            g.vq = queue(16);
+            g.vq = Virtq::leaked(16);
             let px = Box::leak(vec![0u8; 64 * 32 * 4].into_boxed_slice());
             let pa = px.as_ptr() as u64;
             g.fb = Some(Fb { phys: pa, bus: pa, bytes: 64 * 32 * 4, va: pa as usize, width: 64, height: 32, stride: 256, hz: 60 });
@@ -1043,7 +1015,8 @@ mod tests {
 
     impl Dev {
         fn of(vq: &Virtq) -> Dev {
-            Dev { desc: vq.desc, avail: vq.avail, used: vq.used, num: vq.num, seen: 0 }
+            let (desc, avail, used) = vq.rings();
+            Dev { desc, avail, used, num: vq.num(), seen: 0 }
         }
 
         fn published(&self) -> u16 {
@@ -1136,9 +1109,9 @@ mod tests {
         assert_eq!((le32(&reqs[0], 48), le32(&reqs[1], 40)), (RESOURCE, RESOURCE));
         assert_eq!((p::fence_of(&reqs[0]), p::fence_of(&reqs[1])), (None, Some(1)), "the flush answers when it is done");
         assert_eq!(g.busy, 0b110, "both slots of the first commit are out");
-        assert_eq!(g.vq.free_count, 12);
+        assert_eq!(g.vq.free_count(), 12);
         assert!(g.reap());
-        assert_eq!((g.busy, g.vq.free_count, g.warned), (0, 16, false), "answered: slots and descriptors are back");
+        assert_eq!((g.busy, g.vq.free_count(), g.warned), (0, 16, false), "answered: slots and descriptors are back");
     }
 
     #[test]
@@ -1195,7 +1168,7 @@ mod tests {
         for (k, pair) in reqs.chunks(2).enumerate() {
             assert_eq!((le32(&pair[0], 24), le32(&pair[1], 24)), (k as u32, k as u32));
         }
-        assert_eq!((g.busy, g.vq.free_count), (0b1_1111_1110, 0), "the queue is full");
+        assert_eq!((g.busy, g.vq.free_count()), (0b1_1111_1110, 0), "the queue is full");
     }
 
     /// The fifth flip leaves its rectangle and the lock free. The interrupt that makes room shows it, with what came after.
@@ -1287,7 +1260,7 @@ mod tests {
         let d = display();
         d.s.irq.store(true, SeqCst);
         // SAFETY: the leaked avail ring.
-        let flags = || unsafe { (*d.gpu.lock().vq.avail).flags };
+        let flags = || unsafe { (*d.gpu.lock().vq.rings().1).flags };
         d.gpu.lock().set_irq(false);
         d.flip(at(0), false);
         assert_eq!(flags(), VIRTQ_AVAIL_F_NO_INTERRUPT, "nobody asks when a line of text is shown");
@@ -1401,13 +1374,14 @@ mod tests {
         let mut g = d.gpu.lock();
         g.commit(Rect { x: 0, y: 0, w: 2, h: 2 }, 1);
         // SAFETY: the leaked rings.
-        let (h0, h1) = unsafe { ((*g.vq.avail).ring[0] as usize, (*g.vq.avail).ring[1] as usize) };
-        let tail1 = unsafe { (*g.vq.desc.add(h1)).next } as usize;
-        unsafe { (*g.vq.desc.add(h0)).next = h1 as u16 };
+        let (desc, avail, _) = g.vq.rings();
+        let (h0, h1) = unsafe { ((*avail).ring[0] as usize, (*avail).ring[1] as usize) };
+        let tail1 = unsafe { (*desc.add(h1)).next } as usize;
+        unsafe { (*desc.add(h0)).next = h1 as u16 };
         dev.used(h0);
         g.reap();
-        assert!(g.vq.desc_used[h1] && g.vq.desc_used[tail1], "the second request is still the device's");
-        assert_eq!(g.vq.free_count, 14, "only the first request came back");
+        assert!(g.vq.in_use(h1) && g.vq.in_use(tail1), "the second request is still the device's");
+        assert_eq!(g.vq.free_count(), 14, "only the first request came back");
         assert_eq!(g.busy.count_ones(), 1, "and only its slot");
     }
 
@@ -1422,15 +1396,15 @@ mod tests {
             let id = if mid_chain { unsafe { (*dev.desc.add(h0)).next } } else { dev.num };
             let before = {
                 let g = d.gpu.lock();
-                (g.busy, g.vq.free_count)
+                (g.busy, g.vq.free_count())
             };
             dev.used(id as usize);
             dev.used(h0);
             d.flip(at(2), false);
             assert!(d.progress().lost);
             let g = d.gpu.lock();
-            assert_eq!((g.busy, g.vq.free_count), before);
-            assert_eq!(g.vq.last_used_idx, 1, "stopped at the foreign completion");
+            assert_eq!((g.busy, g.vq.free_count()), before);
+            assert_eq!(g.vq.last_used(), 1, "stopped at the foreign completion");
         }
     }
 

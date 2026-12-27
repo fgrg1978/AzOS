@@ -692,6 +692,7 @@ host_job mutant_row "vmm: refused module free names nobody canary" abort-names-n
 host_job host_feature_row "mm: refused free names owner" mm-tests page-owner refused_free_names_its_owner
 host_job host_value_row "mmap: freed addresses wait out a full space (MM_VA_EARLY_REUSE=n)" syscall-tests MM_VA_EARLY_REUSE=n
 host_job mutant_row "mmap: early reuse against the level canary" va-early-ignores-level
+host_job mutant_row "shm: release keeps its address canary" shm-release-keeps-address
 host_job host_feature_row "mm: free keeps last owner" mm-tests page-owner free_keeps_last_owner
 host_job host_feature_row "mm: sites resolve" mm-tests page-owner sites_resolve_and_differ
 host_job host_canary_row "mm: owner unrecorded canary" mm-tests page-owner-unrecorded-canary refused_free_names_its_owner

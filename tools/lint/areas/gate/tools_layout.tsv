@@ -13,6 +13,8 @@ gate	ci_split.py	placed	-
 gate	core_features.tsv	placed	-
 gate	core_rows.py	placed	-
 gate	core_rows.tsv	placed	-
+gate	close_rows.py	placed	-
+gate	close_rows.tsv	placed	-
 gate	package_row_disk.sh	placed	-
 gate	console_allow.tsv	placed	-
 gate	console_judge.py	placed	-

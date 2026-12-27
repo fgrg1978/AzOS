@@ -21,7 +21,7 @@ pub static FIRST_USE_TRAPS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_resting_state() -> u64 {
     write_cpacr(CPACR_EL0_TRAPS);
-    unsafe { core::arch::asm!("isb", options(nomem, nostack, preserves_flags)) };
+    azos_arch::sysregs::isb();
     read_cpacr()
 }
 

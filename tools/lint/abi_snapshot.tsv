@@ -2537,7 +2537,7 @@ libsys	const HANDLE_LOG_MASK	u64=(HANDLE_LOG_SLOTS as u64)-1
 libsys	const HANDLE_LOG_SLOTS	usize=64
 libsys	const NO_DEADLINE	u64=u64::MAX
 libsys	const RING_WAIT_NS	u64=azos_rt_core::futex::BACKSTOP_NS
-libsys	const SEEDED_TREES	u32=16
+libsys	const SEEDED_TREES	u32=32
 libsys	const SENSOR_INSTANCE_BATTERY	u64=azos_devif::sensor::instance::BATTERY as u64
 libsys	const SENSOR_INSTANCE_CAMERA	u64=azos_devif::sensor::instance::CAMERA as u64
 libsys	const SENSOR_INSTANCE_ENCODER	u64=azos_devif::sensor::instance::ENCODER as u64
@@ -2560,6 +2560,7 @@ libsys	enum Buf	repr(Rust)
 libsys	enum Class	repr(Rust)
 libsys	enum DmaDir	repr(u64)
 libsys	enum Kind	repr(u64)
+libsys	enum PiLost	repr(Rust)
 libsys	enum Qos	repr(u32)
 libsys	enum Revoked	repr(Rust)
 libsys	enum Sleep	repr(Rust)
@@ -2595,6 +2596,7 @@ libsys	field Here.dir	#0 CapRef<'static,Dir>
 libsys	field IoPorts.cap	#0 Cap<targets::IoPorts>
 libsys	field IoPorts.first	#1 u16
 libsys	field IoPorts.last	#2 u16
+libsys	field Kept.cap	#0 CapRef<'static,Shm>
 libsys	field KitDma.dev	#0 &'d Device
 libsys	field KitIrq.key	#2 u64
 libsys	field KitIrq.line	#0 CapRef<'p,Irq>
@@ -2630,6 +2632,8 @@ libsys	field Offer.region	#0 Region
 libsys	field Own.members	#0 u32
 libsys	field Own.page_limit	#2 Option<u32>
 libsys	field Own.pages_used	#1 u32
+libsys	field PiCell.data	#1 crate::Lock<T>
+libsys	field PiCell.pi	#0 PiLock
 libsys	field PiCondvar.seq	#0 AtomicU32
 libsys	field PiCondvar.waiters	#1 AtomicU32
 libsys	field PiLock.word	#0 AtomicU32
@@ -2652,7 +2656,8 @@ libsys	field Ring.cq_mask	#9 u32
 libsys	field Ring.cq_tail	#7 usize
 libsys	field Ring.data	#11 usize
 libsys	field Ring.data_len	#12 u32
-libsys	field Ring.list	#13 &'l[HandleWord]
+libsys	field Ring.list	#14 &'l[HandleWord]
+libsys	field Ring.map_len	#13 u32
 libsys	field Ring.sq	#4 usize
 libsys	field Ring.sq_head	#2 usize
 libsys	field Ring.sq_mask	#5 u32
@@ -2712,6 +2717,7 @@ libsys	fn IoPorts::inb	pub fn inb(&self,port:u16)->u8
 libsys	fn IoPorts::outb	pub fn outb(&self,port:u16,v:u8)
 libsys	fn IoPorts::read	pub fn read(&self,port:u16,bytes:u8)->Option<u32>
 libsys	fn IoPorts::write	pub fn write(&self,port:u16,bytes:u8,v:u32)->bool
+libsys	fn Kept::region	pub fn region(self)->CapRef<'static,Shm>
 libsys	fn Listing::next	pub fn next(&mut self)->Result<Option<DirItem<'_>>,FsError>
 libsys	fn Loan::base	pub fn base(&self)->usize
 libsys	fn Loan::bytes	pub fn bytes(&self)->usize
@@ -2724,7 +2730,7 @@ libsys	fn Lock::lock	pub fn lock(&self)->LockGuard<'_,T>
 libsys	fn Lock::new	pub const fn new(v:T)->Self
 libsys	fn LockGuard::leak	pub fn leak(self)->&'a mut T
 libsys	fn Mapped::cap	pub fn cap(&self)->CapRef<'_,Shm>
-libsys	fn Mapped::leak	pub fn leak(self)->(CapRef<'static,Shm>,SharedMap<'static>)
+libsys	fn Mapped::leak	pub fn leak(self)->Result<(Kept,SharedMap<'static>),Mapped>
 libsys	fn Mapped::read	pub fn read(&self,off:usize,out:&mut[u8])->bool
 libsys	fn Mapped::read_words	pub fn read_words(&self,out:&mut[u32])->bool
 libsys	fn Mapped::shared	pub fn shared(&self)->SharedMap<'_>
@@ -2736,6 +2742,8 @@ libsys	fn NicRings::queue	pub fn queue(&self)->CapRef<'static,NicQueue>
 libsys	fn NicRings::rx	pub fn rx(&self)->SpscBytes<'_>
 libsys	fn NicRings::stamp	pub fn stamp(&self)->u8
 libsys	fn NicRings::tx	pub fn tx(&self)->&BytesProducer<'_>
+libsys	fn PiCell::new	pub const fn new(v:T)->Self
+libsys	fn PiCell::with	pub fn with<R>(&self,me:PiSelf,f:impl FnOnce(&mut T)->R)->Result<R,PiLost>
 libsys	fn PiCondvar::broadcast	pub fn broadcast(&self,lock:&PiLock)->Result<(),Status>
 libsys	fn PiCondvar::new	pub const fn new()->Self
 libsys	fn PiCondvar::signal	pub fn signal(&self,lock:&PiLock)->Result<(),Status>
@@ -3078,6 +3086,7 @@ libsys	struct FastRequest	repr(Rust) fields=2
 libsys	struct FrameBuffer	repr(Rust) tuple(crate::mem::Mapped)
 libsys	struct Here	repr(Rust) fields=2
 libsys	struct IoPorts	repr(Rust) fields=3
+libsys	struct Kept	repr(Rust) fields=1
 libsys	struct KitDma	repr(Rust) fields=1
 libsys	struct KitIrq	repr(Rust) fields=3
 libsys	struct Listing	repr(Rust) fields=6
@@ -3089,6 +3098,7 @@ libsys	struct NicRings	repr(Rust) fields=10
 libsys	struct Offer	repr(Rust) fields=2
 libsys	struct Own	repr(Rust) fields=3
 libsys	struct Parked	repr(Rust) tuple()
+libsys	struct PiCell	repr(C) fields=2
 libsys	struct PiCondvar	repr(Rust) fields=2
 libsys	struct PiLock	repr(Rust) fields=1
 libsys	struct PiSelf	repr(Rust) tuple(u32)
@@ -3096,7 +3106,7 @@ libsys	struct Ready	repr(Rust) fields=3
 libsys	struct Region	repr(Rust) fields=2
 libsys	struct Regs	repr(Rust) tuple(azos_abi::cap::HandleWord)
 libsys	struct Request	repr(Rust) fields=6
-libsys	struct Ring	repr(Rust) fields=14
+libsys	struct Ring	repr(Rust) fields=15
 libsys	struct RingStats	repr(Rust) fields=3
 libsys	struct Scratch	repr(Rust) tuple(Mapped)
 libsys	struct Spawned	repr(Rust) fields=2
@@ -3378,6 +3388,9 @@ libsys	variant DmaDir::FromDevice	=azos_abi::invoke::DMA_FROM_DEVICE
 libsys	variant DmaDir::ToDevice	=azos_abi::invoke::DMA_TO_DEVICE
 libsys	variant Kind::Ring	=PORT_SRC_RING
 libsys	variant Kind::Timer	=PORT_SRC_TIMER
+libsys	variant PiLost::HolderDied	#0
+libsys	variant PiLost::Lock	#1 (Status)
+libsys	variant PiLost::Unlock	#2 (Status)
 libsys	variant Qos::Background	=QOS_BACKGROUND
 libsys	variant Qos::Default	=QOS_DEFAULT
 libsys	variant Qos::Latency	=QOS_LATENCY

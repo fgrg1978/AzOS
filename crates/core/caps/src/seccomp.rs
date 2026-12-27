@@ -1614,7 +1614,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // threads (the loopback reader and the connection), so futexes and
     // `SYS_THREAD_*`. Like every std program its row also carries what the port layer
     // (`crates/core/stdrt`) can reach whatever the program does (the allocator's
-    // mappings and its draw on the entropy pool, the clock, the console), and the
+    // mappings and its draw on the entropy pool, the clock, the console, a pipe
+    // handed over as its input or output: `MEMOBJ_ACQUIRE`), and the
     // socket layer's other ops, which a `std::net` program can reach (TCP, multicast).
     // `tests/host/seccomp-tests` derives this from the sources (`STDRT`,
     // `STDRT_NET`). No spawn, file, device, lend or endpoint call but the draw on
@@ -1628,7 +1629,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ],
         audit: false,
         ops: inv_ops![
-            LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME,
+            LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_UPTIME,
             NET_CONNECT, NET_LISTEN, NET_DGRAM, NET_GETIP, NET_ACCEPT,
         ],
         ifaces: &[azos_devif::key::ENTROPY],

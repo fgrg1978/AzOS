@@ -1101,6 +1101,7 @@ host_job host_canary_row "trace: newer header minor refused canary" libsys-tests
 gate_rows_libsys_a_placed_anonymous_map_is_exact_canary() {
 host_job host_canary_row "libsys: a placed anonymous map is exact canary" libsys-tests anon-exact-dropped-canary a_placed_anonymous_map_is_exact
 host_job host_canary_row "libsys: a place names / as its directory canary" libsys-tests place-root-unnamed-canary a_place_names_paths_beneath_its_directory
+host_job host_canary_row "libsys: a kept region is never released canary" libsys-tests kept-region-releasable-canary a_kept_region_is_never_released
 } # gate rows
 
 # gate-slot: host_cfg_row 640
@@ -1169,6 +1170,14 @@ gate_rows_pi_lock_fast_path_canary() {
 # (libsys-tests pi_lock_tests). pi-lock-no-fast-path-canary: every lock traps.
 host_job host_canary_row "pi lock: fast path canary" libsys-tests pi-lock-no-fast-path-canary \
     the_pi_lock_writes_its_own_name_and_traps_only_on_contention
+} # gate rows
+
+# gate-slot: thp_host_row 75
+gate_rows_pi_cell_dead_holder_canary() {
+# A PiCell a thread ended holding is never used again (libsys-tests pi_cell_tests).
+# pi-cell-dead-holder-canary: the next caller runs on the half-changed value.
+host_job host_canary_row "pi cell: dead holder canary" libsys-tests pi-cell-dead-holder-canary \
+    a_cell_a_dead_thread_held_is_closed_for_good
 } # gate rows
 
 # gate-slot: domain_host_row 510
@@ -1312,11 +1321,13 @@ gate_rows_ring_3_stacks_canary() {
 gate_rows_ring_3_stacks_presets() {
     # The same reading over what each preset builds: a preset's options size frames and tables the gate's own
     # configuration never builds (a server's MLSRV died at every start). Each preset in an output root of its own.
-    user_stacks_preset_row() { # user_stacks_preset_row <label> <preset> <riscv64|aarch64|x86_64> [KB: canary, every image over it]
+    # [KB: canary, every image over it | journal: canary, MLSRV built with its journal back on the stack of init]
+    user_stacks_preset_row() { # user_stacks_preset_row <label> <preset> <riscv64|aarch64|x86_64> [KB | journal]
         printf "  %-26s" "${1}..."
-        local root="$AZOS_OUT/stacks-$2-$3" cfg var imgs kcfg out e
+        local root="$AZOS_OUT/stacks-$2-$3" cfg var imgs kcfg out e feats=""
         cfg="$root/build/preset.config"
-        AZOS_OUT="$root" preset_cell_build "$2" "$3" "$cfg" "$root/make.log" || { bad; echo "      $PRESET_WHY"; return; }
+        [ "${4:-}" != journal ] || feats=journal-on-stack-canary
+        MLSRV_FEATURES="$feats" AZOS_OUT="$root" preset_cell_build "$2" "$3" "$cfg" "$root/make.log" || { bad; echo "      $PRESET_WHY"; return; }
         case "$3" in
             riscv64) var=IMAGE_ELF_PATHS_ON ;;
             aarch64) var=IMAGE_ELF_PATHS_AARCH64_ON ;;
@@ -1332,6 +1343,11 @@ gate_rows_ring_3_stacks_presets() {
         if [ -z "${4:-}" ]; then
             if out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$kcfg" $imgs 2>&1)"; then ok
             else bad; echo "$out" | grep -a "^OVER\|^UNMEASURED\|UNBOUNDED\|rror\|rac" | sed 's/^/      /'; fi
+        elif [ "$4" = journal ]; then
+            out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$kcfg" $imgs 2>&1)"
+            if [ $? -eq 1 ] && grep -aq '^OVER mlsrv\.elf: ' <<<"$out" && ! grep -a '^OVER ' <<<"$out" | grep -avq '^OVER mlsrv\.elf: '; then ok
+            else bad; echo "      expected MLSRV of the $2 preset, and it alone, over its own stack with the journal on it:"
+                echo "$out" | grep -a 'mlsrv\.elf\|^OVER' | sed -n '1,6p' | sed 's/^/        /'; fi
         else
             out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$kcfg" --stack-kb "$4" $imgs 2>&1)"
             if [ $? -ne 0 ] && grep -aq '^OVER mlsrv\.elf: main thread:' <<<"$out"; then ok
@@ -1344,6 +1360,7 @@ gate_rows_ring_3_stacks_presets() {
     ci_row "ring-3 stacks: desktop aarch64" user_stacks_preset_row "ring-3 stacks: desktop aarch64" desktop aarch64
     ci_row "ring-3 stacks: desktop x86_64" user_stacks_preset_row "ring-3 stacks: desktop x86_64" desktop x86_64
     ci_row "ring-3 stacks: server canary" user_stacks_preset_row "ring-3 stacks: server canary" server riscv64 1
+    ci_row "ring-3 stacks: server journal canary" user_stacks_preset_row "ring-3 stacks: server journal canary" server riscv64 journal
     ci_row "ring-3 stacks: server riscv64" user_stacks_preset_row "ring-3 stacks: server riscv64" server riscv64
     ci_row "ring-3 stacks: server aarch64" user_stacks_preset_row "ring-3 stacks: server aarch64" server aarch64
     ci_row "ring-3 stacks: server x86_64" user_stacks_preset_row "ring-3 stacks: server x86_64" server x86_64

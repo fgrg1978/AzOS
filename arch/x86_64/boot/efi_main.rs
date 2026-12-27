@@ -40,7 +40,7 @@ mod app {
 
     #[repr(align(8))]
     struct MapBuffer([u8; efi::MAP_BYTES]);
-    static mut MAP: MapBuffer = MapBuffer([0; efi::MAP_BYTES]);
+    static MAP: azos_common::cell::TryCell<MapBuffer> = azos_common::cell::TryCell::new(MapBuffer([0; efi::MAP_BYTES]));
 
     fn refuse(reason: &str) -> ! {
         refuse_with_count(reason, None)
@@ -202,7 +202,8 @@ mod app {
 
             // No protocol call, allocation or log occurs between GetMemoryMap
             // and ExitBootServices. A stale key gets only a fresh map and retry.
-            let map = &mut *ptr::addr_of_mut!(MAP.0);
+            let mut held = MAP.try_lock().unwrap_or_else(|| refuse("entered twice"));
+            let map = &mut held.0;
             let exited = efi::exit_with_retry(|| {
                 let (mut length, mut key, mut stride, mut version) = (map.len(), 0, 0, 0);
                 if (boot.get_memory_map)(

@@ -429,6 +429,66 @@ pub(super) fn libsys_fns() -> Fns {
     fns
 }
 
+/// The libsys modules the std port compiles by path (`crates/core/stdrt/src/native.rs`).
+pub(super) fn native_modules() -> BTreeSet<&'static str> {
+    let src = include_str!("../../../../../crates/core/stdrt/src/native.rs");
+    let mods: BTreeSet<&str> =
+        src.lines().filter_map(|l| l.trim().strip_prefix("#[path = \"../../libsys/src/")?.strip_suffix(".rs\"]")).collect();
+    assert!(mods.contains("caps") && mods.contains("pipe"), "read no libsys module out of stdrt/src/native.rs");
+    mods
+}
+
+/// What a std port file reaches through the libsys modules it compiles ([`native_modules`]): the closure of every
+/// `module::name(..)` call or `module::name` handed over, `PIPE_REACH` for the pipe, and a contended lock's sleep and
+/// wake. A function imported by name, or a call the libsys scan does not define, panics: a trap moved into a helper
+/// never drops out of a row in silence. Canary `stdrt-calls-unfollowed-canary`: nothing is followed.
+pub(super) fn stdrt_calls(fns: &Fns, src: &str) -> BTreeSet<String> {
+    let mut reach = BTreeSet::new();
+    if cfg!(feature = "stdrt-calls-unfollowed-canary") {
+        return reach;
+    }
+    let native = native_modules();
+    let code = lex(src, false);
+    let mut imported = BTreeSet::new();
+    let prefix = "use crate::native::";
+    for (at, _) in code.match_indices(prefix) {
+        let tail = &code[at + prefix.len()..];
+        let list = &tail[..tail.find(';').expect("`use` without `;`")];
+        for (i, id) in idents(list) {
+            let to_member = list[i + id.len()..].trim_start().starts_with("::");
+            if native.contains(id) && !to_member {
+                imported.insert(id.to_string());
+            } else if matches!(id, "Lock" | "Parked") {
+                reach.extend(["futex::wait", "futex::wake", "sleep"].iter().flat_map(|f| closure(fns, f)));
+            }
+            assert!(
+                to_member || native.contains(id) || id == "self" || !id.starts_with(|c: char| c.is_ascii_lowercase()),
+                "stdrt imports `{id}` from crate::native by name; the scanner follows `module::name(..)` only",
+            );
+        }
+    }
+    for (at, id) in idents(&code) {
+        let Some((rest, m)) = path_parent(&code[..at]) else { continue };
+        let under_native = path_parent(rest).is_some_and(|(_, parent)| parent == "native");
+        let bare = path_parent(rest).is_none() && imported.contains(m);
+        if !native.contains(m) || !(under_native || bare) || !id.starts_with(|c: char| c.is_ascii_lowercase()) {
+            continue;
+        }
+        if next_non_ws(&code, at + id.len()) == Some(b':') {
+            continue;
+        }
+        if m == "pipe" {
+            let r = PIPE_REACH.iter().find(|r| r.0 == id).unwrap_or_else(|| panic!("stdrt names `pipe::{id}`, which PIPE_REACH does not describe"));
+            reach.extend(r.1.iter().map(|s| s.to_string()));
+            continue;
+        }
+        let key = format!("{m}::{id}");
+        assert!(fns.contains_key(&key), "stdrt names `{key}`, which the libsys scan does not define");
+        reach.extend(closure(fns, &key));
+    }
+    reach
+}
+
 pub(super) fn closure(fns: &Fns, root: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -627,6 +687,16 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                     ops_out.insert(o);
                 } else if id.starts_with("SYS_") {
                     out.insert(*nrs.get(id).unwrap_or_else(|| panic!("stdrt names {id}, which syscall_nr.rs does not define")));
+                }
+            }
+            for s in stdrt_calls(&fns, src) {
+                match opn.get(s.as_str()) {
+                    Some(&o) => {
+                        ops_out.insert(o);
+                    }
+                    None => {
+                        out.insert(*nrs.get(&s).unwrap_or_else(|| panic!("stdrt reaches {s}, which neither syscall_nr.rs nor invoke.rs defines")));
+                    }
                 }
             }
         }

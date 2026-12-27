@@ -740,6 +740,8 @@ lint "serial rows lint" && { printf "  %-26s" "serial rows lint..."; if out="$(p
 lint "std programs lint" && { printf "  %-26s" "std programs lint..."; if out="$(python3 -B tests/host/gate-tools-tests/test_std_programs.py 2>&1 && python3 tools/build/std_programs.py --list 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The core tier: each topic has its row on each ISA or a reason, and so has each feature a preset turns on by default.
 lint "core tier rows" && { printf "  %-26s" "core tier rows..."; if out="$(python3 tools/gate/core_rows.py --self-test 2>&1 && python3 tools/gate/core_rows.py check 2>&1 && python3 -B tests/host/gate-tools-tests/test_core_tier.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# A rows run without the robot boot rows: every row that boots a robot kernel under a robot name or area is decided.
+lint "robot rows decided" && { printf "  %-26s" "robot rows decided..."; if out="$(python3 -B tools/gate/close_rows.py --self-test 2>&1 && python3 -B tools/gate/close_rows.py --check 2>&1 && python3 -B tests/host/gate-tools-tests/test_close_rows.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # CI_FAST: a fast repeat boots what a full run boots, and nothing takes its green for evidence.
 lint "fast repeat" && { printf "  %-26s" "fast repeat..."; if out="$(python3 -B tests/host/gate-tools-tests/test_fast_repeat.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # A row reaches a volume or a kernel another row also builds only through the helper that owns it, and the three ISAs' cells

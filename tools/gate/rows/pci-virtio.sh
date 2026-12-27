@@ -112,6 +112,18 @@ host_job mutant_row "pci: left out, console silent canary" left-out-console-sile
 host_job mutant_row "pci: left out, screen silent canary" left-out-screen-silent
 host_job host_canary_row "virtio-pci: given-up device loses its bus master canary" pci-tests master-left-on-canary \
     give_up_turns_the_master_off_and_waits_for_the_reset
+# A virtqueue takes its rings only checked, and a used id the device returns twice, from the middle of a chain or past
+# the ring is consumed and refused; a receive buffer the device returns twice is lent once.
+host_job mutant_row "virtio: queue of any size canary" virtq-rings-any-size
+host_job mutant_row "virtio: ring past its memory canary" virtq-rings-short-kept
+host_job mutant_row "virtio: overlapping rings canary" virtq-rings-overlap-kept
+host_job mutant_row "virtio: misaligned ring canary" virtq-rings-misaligned-kept
+host_job host_canary_row "virtio: used entry twice refused canary" drivers-tests virtio-chain-table-walk-canary \
+    used_entry_twice_is_refused
+host_job host_canary_row "virtio: mid-chain used id refused canary" drivers-tests virtio-chain-table-walk-canary \
+    foreign_used_ids_are_refused
+host_job host_canary_row "virtio-net: receive buffer lent once canary" drivers-tests virtio-chain-table-walk-canary \
+    rx_from_a_lying_device
 } # gate rows
 
 # gate-slot: noext_host_row 350

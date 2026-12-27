@@ -110,7 +110,9 @@ The validation type-checks (`make check CHECK_PROFILE=validate`, `make check-com
 `$HOME/azos-out/shared-target/check-<isa>-<preset>` (`python3 tools/lib/out_dir.py
 --shared-target` prints its root), so build-std and the crates.io dependencies are built once.
 The units of each checkout's own crates carry `--cfg azos_wt=<id>`, so no two checkouts share
-one (cargo decides freshness by comparing mtimes). `AZOS_SHARED_TARGET=<dir>` moves it;
+one, and freshness there is judged by the checksums of the sources (`-Zchecksum-freshness`), not
+by their mtimes: a run stopped half-way or a tree moved to another commit can leave a unit newer
+than sources it never read. `AZOS_SHARED_TARGET=<dir>` moves it;
 `AZOS_SHARED_TARGET=0` turns it off. The tag changes the code, so only the validate profile
 uses it: release builds, images, ring-3 ELFs and the release-profile `make check` keep their
 target directories under `$AZOS_OUT`. Two cargo runs on the same cell wait for its file lock.
@@ -493,6 +495,7 @@ Source: `mk/lints.mk`, `tools/gate/gate_tier.sh`, `tools/gate/ci_check.sh`, `too
 | Full, with the companion | `make ci-full` | The kernel builds, then the optional companion peer's tests and the protocol sync check (`tools/gate/ci_full.sh`). The companion repo is an optional client: those two steps run when it is found (`AZOS_COMPANION_DIR`, else the sibling of the checkout) and print one skip line otherwise; `COMPANION=1` makes its absence a failure, `COMPANION=0` leaves it out. `make ci` skips the rows that boot against a companion peer the same way |
 | Host baseline | `make host-baseline [REV=<rev>] [OTHER=<rev>] [CELL=tier]` (`tools/test/main_baseline.sh`) | Every host suite, with default features and with each feature set the full gate runs whole, in a scratch worktree of `REV` (default `main`): the status of each test in `results.tsv` and the tests that failed or did not build, by owning area, in `reds.txt`; an existing `results.tsv` is reused. `OTHER` lists those that are new or gone against `REV` and fails on a new one; `CELL=tier` builds with the configuration of `tools/gate/gate_tier.sh` |
 | Presets | `make check-presets` | Every preset expands on every ISA ([config.md](config.md)) |
+| Installed systems | `make product-images [PRODUCT_ISAS=aarch64\|x86_64]` | The desktop and the server (with the installer) as installed, on PCI, built for real on aarch64 and x86_64: kernel, ring-3 images and the image table from them, no stand-ins, so a renamed or missing image fails; a configuration with the boot self-tests or ktest on is refused. Each system builds in `$AZOS_OUT/product/<preset>-<isa>`, kept between runs; `PRODUCT_CONFIG_ONLY=1` stops after the configurations |
 | Topology rules | `make check-neverallow` | No preset's, defconfig's or the MCU kernel's topology breaks a `neverallow` rule |
 | Kconfig cost lines | `make check-kconfig-cost` | A help `Cost` figure is a computed one (`tools/lint/kconfig_cost.tsv`), or its symbol is listed in `tools/lint/kconfig_cost_known.tsv`; every measured symbol has exactly one computed paragraph |
 
@@ -595,6 +598,13 @@ for whatever reason, fails the run, and an opt-in variable does not keep one out
 seconds of each row. The lint `core tier rows` (`tools/gate/core_rows.py check`) refuses a topic that has
 neither a row nor a reason on an ISA, and a feature that a preset turns on by default and
 `tools/gate/core_features.tsv` does not place under a topic, or under `-` with the reason.
+
+A rows run of every row except the robot, flight and stop boot rows: `tools/gate/close_rows.py --kept FILE`
+writes the list for `CI_ROWS_FILE`, and `close_rows.py --log LOG` then fails when the run skipped a row the
+list should have kept or ran one it sets aside. A row that boots a robot kernel under a robot name or area is
+decided in `tools/gate/close_rows.tsv`: `out` with the reason, or `in` when it boots a piece other systems
+share. Host suites, builds, lints and rows of a generic kernel can never be set aside, and the lint
+`robot rows decided` refuses a candidate missing from the table.
 
 Every aarch64 row starts QEMU through `tools/gate/qemu_a64.py`, which chooses the accelerator:
 HVF on an Apple silicon host whose QEMU can use it, TCG otherwise (`ACCEL=tcg` forces TCG, `ACCEL=hvf`

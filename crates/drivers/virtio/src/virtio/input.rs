@@ -54,8 +54,7 @@ use super::input_cfg::{read_info, CFG_MAX};
 use azos_drv_input::keymap::{pack, route, route_pointer, Keymap, Route, BTN_MOUSE, EV_ABS, EV_KEY, EV_REL};
 use azos_dma::Direction;
 use super::{
-    Dma, init as virtio_init, mmio_ack_irq, mmio_read, mmio_write, probe, virtq_alloc_desc,
-    virtq_init_sized, virtq_notify_mmio, virtq_poll_with_len, virtq_publish, VirtioDev, Virtq,
+    Dma, init as virtio_init, mmio_ack_irq, mmio_read, mmio_write, probe, Transport, VirtioDev, Virtq,
     VIRTIO_DEV_INPUT, slots::SLOTS, VIRTIO_MMIO_CONFIG,
     VIRTIO_MMIO_STATUS,
     VIRTIO_QUEUE_SIZE, VIRTIO_STATUS_DRIVER_OK,
@@ -243,28 +242,23 @@ pub fn init_at(base: usize) -> Result<(), ()> {
             return Err(());
         }
     }
-    if unsafe { virtq_init_sized(&mut vdev, 0, &mut d.vq, EVQ, &dma) }.is_err() || dma.enable().is_err() {
+    if d.vq.init_sized(&vdev, 0, EVQ, &dma).is_err() || dma.enable().is_err() {
         kprintln!("[VIRTIO-INPUT] slot {}: event queue 0 could not be set up", slot);
         return Err(());
     }
     // Every buffer, once: descriptor `idx` owns `bufs[idx]`.
-    for _ in 0..(d.vq.num as usize).min(EVQ) {
-        let Some(idx) = (unsafe { virtq_alloc_desc(&mut d.vq) }) else { break };
-        unsafe {
-            let desc = d.vq.desc.add(idx);
-            dma.sync_for_device((&raw const d.bufs[idx]) as *const u8, EV_BYTES as usize, Direction::FromDevice);
-            (*desc).addr = d.bufs_bus + (idx * core::mem::size_of::<EvBuf>()) as u64;
-            (*desc).len = EV_BYTES;
-            (*desc).flags = super::VIRTQ_DESC_F_WRITE;
-            (*desc).next = 0;
-            virtq_publish(&mut d.vq, idx);
-        }
+    for _ in 0..(d.vq.num() as usize).min(EVQ) {
+        let Some(idx) = d.vq.alloc_desc() else { break };
+        // SAFETY: `idx < num <= EVQ`, a buffer of `d.bufs` the device has not got.
+        unsafe { dma.sync_for_device((&raw const d.bufs[idx]) as *const u8, EV_BYTES as usize, Direction::FromDevice) };
+        d.vq.set_desc(idx, d.bufs_bus + (idx * core::mem::size_of::<EvBuf>()) as u64, EV_BYTES, super::VIRTQ_DESC_F_WRITE);
+        d.vq.publish(idx);
     }
     unsafe {
         let s = mmio_read(vdev.base, VIRTIO_MMIO_STATUS);
         mmio_write(vdev.base, VIRTIO_MMIO_STATUS, s | VIRTIO_STATUS_DRIVER_OK);
-        virtq_notify_mmio(&vdev, 0);
     }
+    vdev.notify(0);
     d.vdev = vdev;
     d.slot = slot;
     d.km = Keymap::new();
@@ -348,8 +342,7 @@ pub fn irq(line: u32) -> Option<bool> {
     }
     let mut wake = false;
     let mut recycled = false;
-    // SAFETY: the queue was initialised by `init_all` and is touched only here.
-    while let Some((idx, len)) = unsafe { virtq_poll_with_len(&mut d.vq) } {
+    while let Some((idx, len)) = d.vq.poll_with_len() {
         if len >= EV_BYTES as usize {
             // SAFETY: `idx < num <= EVQ` (checked by the poll); the device wrote it.
             let (w0, w1) = unsafe {
@@ -417,25 +410,26 @@ pub fn irq(line: u32) -> Option<bool> {
             SHORT.fetch_add(1, Ordering::Relaxed);
         }
         // Re-post the same descriptor: its buffer is free again.
-        unsafe {
-            d.dma.sync_for_device((&raw const d.bufs[idx]) as *const u8, EV_BYTES as usize, Direction::FromDevice);
-            virtq_publish(&mut d.vq, idx);
-        }
+        // SAFETY: as above: the device gave `bufs[idx]` back.
+        unsafe { d.dma.sync_for_device((&raw const d.bufs[idx]) as *const u8, EV_BYTES as usize, Direction::FromDevice) };
+        d.vq.publish(idx);
         recycled = true;
     }
     if recycled {
-        unsafe { virtq_notify_mmio(&d.vdev, 0) };
+        d.vdev.notify(0);
     }
     Some(wake)
 }
 
-/// Host test: device `i` with the registers at `base` and the queue the test made, wired to `line`. Returns its first event buffer.
+/// Host test: device `i` with the registers at `base` and the queue the test made, wired to `line`, its first event buffer
+/// posted. Returns that buffer.
 #[cfg(test)]
 pub(crate) fn adopt(i: usize, base: *mut u32, vq: Virtq, kind: Kind, line: u32) -> *mut [u32; 2] {
     let mut st = INPUT.lock();
     let d = &mut st.devs[i];
     d.vdev.base = base;
     d.vq = vq;
+    assert!(d.vq.alloc_desc() == Some(0) && d.vq.publish(0), "buffer 0 goes to the device");
     d.info.kind = kind;
     d.ready = true;
     LINES[i].store(line, Ordering::Release);

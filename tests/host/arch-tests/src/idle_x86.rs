@@ -243,3 +243,14 @@ fn the_models_idle_list_is_hlt_then_the_ladder_exactly() {
     assert_eq!(Ladder::EMPTY.model_state(0), ("hlt", 0, 0));
     assert_eq!(Ladder::EMPTY.model_state(2), ("hlt", 0, 0));
 }
+
+/// Callers that race the first probe share one ladder in one place, and it is what the probe built.
+#[test]
+fn racing_callers_share_one_installed_ladder() {
+    let places: Vec<usize> = std::thread::scope(|s| {
+        let racers: Vec<_> = (0..4).map(|_| s.spawn(|| ladder() as *const Ladder as usize)).collect();
+        racers.into_iter().map(|r| r.join().expect("racer")).collect()
+    });
+    assert!(places.iter().all(|&p| p == places[0]), "two ladders: {places:x?}");
+    assert_eq!(*ladder(), build(&read()));
+}

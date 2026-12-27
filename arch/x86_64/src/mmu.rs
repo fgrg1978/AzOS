@@ -827,7 +827,7 @@ pub mod cpu {
 
     /// Not `nomem`. Every later access walks the new root, so no memory access may move across it.
     #[inline(always)]
-    pub fn write_cr3(v: u64) {
+    pub(crate) fn write_cr3(v: u64) {
         // SAFETY: the caller passes a root whose kernel half maps the code and stack running here. Every root shares it.
         unsafe { asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags)) };
     }

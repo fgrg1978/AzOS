@@ -134,7 +134,7 @@ mod hw {
         if boot_cpu {
             let tcr = crate::sysregs::read_tcr_el1() | TCR_TBI1 | TCR_TCMA1;
             crate::sysregs::write_tcr_el1(tcr);
-            unsafe { asm!("isb", options(nomem, nostack)) };
+            crate::sysregs::isb();
             super::super::setup::TCR_BOOT_VALUE.store(crate::sysregs::read_tcr_el1(), core::sync::atomic::Ordering::Release);
             MODE.store(if tcf == TCF_ASYNC { MODE_ASYNC } else { MODE_SYNC }, core::sync::atomic::Ordering::Release);
         }

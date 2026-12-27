@@ -70,7 +70,7 @@ pub(crate) fn mark_unstartable(row: usize) {
 }
 
 /// The row of `image` has nothing to serve on this boot: left out of the plan and said once, not started to have its grants refused.
-#[cfg(any(feature = "hv", feature = "fs-ext4-ring3", target_arch = "x86_64"))]
+#[cfg(any(feature = "hv", feature = "fs-ext4-ring3", feature = "usb-hid-ring3", target_arch = "x86_64"))]
 pub(crate) fn leave_unneeded(tag: &str, image: &[u8], why: core::fmt::Arguments<'_>) {
     let Some(topo) = azos_topology::get() else { return };
     let Some(row) = topo.tasks().iter().position(|r| r.name.as_bytes() == image) else { return };

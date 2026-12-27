@@ -248,11 +248,6 @@ type KernelSwap = swap::Swap<'static, { zpool::SWAP_SEGMENTS }, { zpool::SEGMENT
 
 struct SwapState(Option<KernelSwap>);
 
-// SAFETY: the one member that is not `Send` is the `&'static dyn SwapDev`,
-// the kernel's block-queue device: a zero-sized value over the block layer's
-// free functions, which any hart may call (they take the queue's own lock).
-unsafe impl Send for SwapState {}
-
 static SWAP: azos_sync::kmutex::Mutex<SwapState> = azos_sync::kmutex::Mutex::new(SwapState(None));
 /// Callers ask this and never take the mutex when swap is not there.
 static SWAP_ON: AtomicBool = AtomicBool::new(false);

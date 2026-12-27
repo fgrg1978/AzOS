@@ -7,6 +7,7 @@ use super::swap::{
 use super::swap_extents::{self, AttachError, Bounds, Extents, Grant, RunIo, RunsDev};
 use super::zpool::{Backing, Codec, Error, Fetched, Lookup, Packed, Pool};
 use azos_arch_api::PAGE_SIZE;
+use super::sync_cell::{Hook, Shared};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -34,28 +35,28 @@ impl Backing for Heap {
 /// A swap file: `limit` sectors of medium, `len` of them the area now; every
 /// request asserts it lies inside the area.
 struct Flex {
-    bytes: RefCell<Vec<u8>>,
-    len: Cell<u64>,
-    limit: Cell<u64>,
+    bytes: Shared<Vec<u8>>,
+    len: Shared<u64>,
+    limit: Shared<u64>,
     elastic: bool,
     /// The length of every resize taken, in sectors; and the refused ones.
-    resizes: RefCell<Vec<u64>>,
-    refused: Cell<u32>,
-    writes: Cell<u32>,
-    on_discard: RefCell<Option<Box<dyn FnOnce()>>>,
+    resizes: Shared<Vec<u64>>,
+    refused: Shared<u32>,
+    writes: Shared<u32>,
+    on_discard: Hook,
 }
 
 impl Flex {
     fn new(elastic: bool, slots: usize, limit_slots: usize) -> &'static Flex {
         Box::leak(Box::new(Flex {
-            bytes: RefCell::new(vec![0; SWF * SEG]),
-            len: Cell::new(slots as u64 * SEG_SECTORS),
-            limit: Cell::new(limit_slots as u64 * SEG_SECTORS),
+            bytes: Shared::new(vec![0; SWF * SEG]),
+            len: Shared::new(slots as u64 * SEG_SECTORS),
+            limit: Shared::new(limit_slots as u64 * SEG_SECTORS),
             elastic,
-            resizes: RefCell::new(Vec::new()),
-            refused: Cell::new(0),
-            writes: Cell::new(0),
-            on_discard: RefCell::new(None),
+            resizes: Shared::new(Vec::new()),
+            refused: Shared::new(0),
+            writes: Shared::new(0),
+            on_discard: Hook::new(),
         }))
     }
 
@@ -81,10 +82,7 @@ impl SwapDev for Flex {
     }
     fn discard(&self, sector: u64, sectors: u32) -> Result<(), ()> {
         self.check(sector, sectors as usize * SECTOR);
-        let hook = self.on_discard.borrow_mut().take();
-        if let Some(h) = hook {
-            h();
-        }
+        self.on_discard.run();
         let at = sector as usize * SECTOR;
         self.bytes.borrow_mut()[at..at + sectors as usize * SECTOR].fill(0);
         Ok(())
@@ -480,7 +478,7 @@ fn a_discard_still_on_a_tail_slot_keeps_the_tail() {
     let (pool, swap) = (rig.pool.clone(), rig.swap.clone());
     let answers = Rc::new(RefCell::new(Vec::new()));
     let a = answers.clone();
-    *rig.dev.on_discard.borrow_mut() = Some(Box::new(move || {
+    rig.dev.on_discard.set(Box::new(move || {
         for _ in 0..SHRINK_POLLS {
             a.borrow_mut().push(swap_trim(&*pool, &*swap));
         }
@@ -722,7 +720,7 @@ fn detach_drains_before_unfreeze() {
     let (pool, swap) = (rig.pool.clone(), rig.swap.clone());
     let (rel, wai) = (released.clone(), waited.clone());
     // The discard that follows a restore runs inside its step: the step is on the medium, and a detach starts there.
-    *m.on_discard.borrow_mut() = Some(Box::new(move || {
+    m.on_discard.set(Box::new(move || {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             swap_detach(&*pool, &*swap, &|| {
                 wai.set(true);
@@ -748,7 +746,7 @@ fn give_up_keeps_the_area() {
     let looks = Rc::new(Cell::new(0u32));
     let answers = Rc::new(RefCell::new(Vec::new()));
     let (pool, swap, rel, lk, ans) = (rig.pool.clone(), rig.swap.clone(), released.clone(), looks.clone(), answers.clone());
-    *m.on_discard.borrow_mut() = Some(Box::new(move || {
+    m.on_discard.set(Box::new(move || {
         let idle = || {
             lk.set(lk.get() + 1);
             assert!(lk.get() < 50, "the wait went on after idle said stop");
@@ -812,7 +810,7 @@ fn hold_waits_for_the_medium() {
     let waited = Rc::new(Cell::new(0u32));
     let held = Rc::new(RefCell::new(None));
     let (swap, w, h) = (rig.swap.clone(), waited.clone(), held.clone());
-    *m.on_discard.borrow_mut() = Some(Box::new(move || {
+    m.on_discard.set(Box::new(move || {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             swap_hold(&*swap, &|| {
                 w.set(w.get() + 1);
@@ -844,7 +842,7 @@ fn detach_looks_before_it_stops() {
     let waited = Rc::new(Cell::new(false));
     let answer = Rc::new(RefCell::new(None));
     let (pool, swap, w, a) = (rig.pool.clone(), rig.swap.clone(), waited.clone(), answer.clone());
-    *dev.on_discard.borrow_mut() = Some(Box::new(move || {
+    dev.on_discard.set(Box::new(move || {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             swap_detach(&*pool, &*swap, &|| {
                 w.set(true);
@@ -862,7 +860,7 @@ fn detach_looks_before_it_stops() {
 /// A medium whose side grows in two runs and refuses past a size; it notes the length it was told was current.
 struct Growing {
     room: u64,
-    told: &'static Cell<u64>,
+    told: &'static Shared<u64>,
 }
 
 impl RunIo for Growing {
@@ -892,7 +890,7 @@ impl RunIo for Growing {
 
 #[test]
 fn resize_follows_the_medium() {
-    let told: &'static Cell<u64> = Box::leak(Box::new(Cell::new(0)));
+    let told: &'static Shared<u64> = Box::leak(Box::new(Shared::new(0)));
     let a: RunsDev<2, Growing> = RunsDev::new(Growing { room: 64, told });
     assert!(a.resizable());
     assert_eq!(a.resize(8), Ok(()));
@@ -906,7 +904,7 @@ fn resize_follows_the_medium() {
 
 #[test]
 fn resize_refused_by_the_map() {
-    let a: RunsDev<1, Growing> = RunsDev::new(Growing { room: 64, told: Box::leak(Box::new(Cell::new(0))) });
+    let a: RunsDev<1, Growing> = RunsDev::new(Growing { room: 64, told: Box::leak(Box::new(Shared::new(0))) });
     assert_eq!(a.resize(8), Err(()), "two runs do not fit a map of one");
     assert_eq!(a.sectors(), 0);
     let fixed: Area = RunsDev::new(Raw(medium()));

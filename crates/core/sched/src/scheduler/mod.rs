@@ -475,8 +475,7 @@ unsafe fn set_current_task(cpu: usize, next_idx: usize, prev_gone: bool) {
         crate::fp::switch(cpu, !prev_gone, next_idx, TASKS[next_idx].tid());
     }
     classes::on_switch(cpu, prev, next_idx);
-    // SAFETY: dispatch owns this hart with interrupts masked.
-    unsafe { fairq::on_switch(cpu, prev, next_idx) };
+    fairq::on_switch(cpu, prev, next_idx);
     psi_switched(cpu, next_idx);
     PER_CPU[cpu].current_idx.store(next_idx, Ordering::Relaxed);
     PER_CPU[cpu].current_filter.store(filter, Ordering::Relaxed);

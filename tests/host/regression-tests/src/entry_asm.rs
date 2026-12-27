@@ -331,7 +331,7 @@ fn x86_switch_scrubs_fp() {
     let release = between("kernel/src/entry/x86_64/fp.rs", "//", "fn x86_64_fp_release(", "no_mangle").join(" ");
     assert!(release.contains("USER_FP.release(&ARCH, cpu(), !old.is_null())"), "{release}");
     let scrub = between("arch/x86_64/src/user_fp.rs", "//", "fn fp_scrub(", "fn fp_dirty(").join(" ");
-    assert!(scrub.contains("restore_eager((*INITIAL"), "the leaver's registers stay: {scrub}");
+    assert!(scrub.contains("restore_eager(initial_image())"), "the leaver's registers stay: {scrub}");
     let guest = between("arch/x86_64/src/ext/hv/hw.rs", "//", "pub unsafe fn with_guest_fp(", "impl Hw");
     assert!(at(&guest, "save_eager(fp)") < at(&guest, "fp_scrub()"), "the guest's registers stay: {guest:?}");
 }

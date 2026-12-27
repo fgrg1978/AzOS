@@ -223,18 +223,15 @@ fn percpu_self_check() {
         let n = azos_percpu::nr_cpu_ids();
         #[cfg(feature = "percpu-oor-canary")]
         if n < azos_percpu::NR_CPUS {
-            // Page-aligned: `attach_area` asserts `AREA_ALIGN`, and a bare
-            // `[u8; _]` static is byte-aligned, so the canary panicked in that
-            // assert instead of reaching the self-check (the rv canary row
-            // timed out, the boot silent after
-            // the `[PERCPU] ... area(s)` line).
+            // Page-aligned: `attach_area` asserts `AREA_ALIGN`, and a bare `[u8; _]` static is byte-aligned.
             #[repr(C, align(4096))]
             struct CanaryArea([u8; 4096 * 64]);
-            static mut CANARY_AREA: CanaryArea = CanaryArea([0; 4096 * 64]);
+            static CANARY_AREA: azos_common::cell::TryCell<CanaryArea> =
+                azos_common::cell::TryCell::new(CanaryArea([0; 4096 * 64]));
             let b = azos_percpu::area_bytes(vars);
-            if b <= 4096 * 64 {
-                // SAFETY: a canary build only; the static is used by nothing else.
-                unsafe { azos_percpu::attach_area(vars, n, (&raw mut CANARY_AREA) as *mut u8) };
+            if let Some(area) = CANARY_AREA.try_lock().filter(|_| b <= 4096 * 64) {
+                // SAFETY: a canary build only; the area is held for good and given to nobody else.
+                unsafe { azos_percpu::attach_area(vars, n, area.keep().as_ptr().cast()) };
             }
         }
         let missing = (0..n).filter(|&c| vars.iter().any(|v| !v.attached(c))).count()

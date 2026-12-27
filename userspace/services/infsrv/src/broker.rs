@@ -46,13 +46,22 @@ pub type Records = [ProvenanceRecord; JOURNAL_ENTRIES];
 pub const NO_RECORDS: Records = [ProvenanceRecord::new(0, 0, 0, [0; 3]); JOURNAL_ENTRIES];
 
 pub struct Journal {
+    #[cfg(not(feature = "journal-on-stack-canary"))]
     recs: &'static mut Records,
+    #[cfg(feature = "journal-on-stack-canary")]
+    recs: Records,
     total: u64,
 }
 
 impl Journal {
+    #[cfg(not(feature = "journal-on-stack-canary"))]
     pub const fn new(recs: &'static mut Records) -> Journal {
         Journal { recs, total: 0 }
+    }
+
+    #[cfg(feature = "journal-on-stack-canary")]
+    pub const fn new(_: &'static mut Records) -> Journal {
+        Journal { recs: NO_RECORDS, total: 0 }
     }
 
     fn push(&mut self, mut r: ProvenanceRecord) -> u64 {

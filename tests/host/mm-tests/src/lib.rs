@@ -1426,6 +1426,8 @@ mod swap_hold_tests;
 #[path = "swap.rs"]
 mod swap_rows;
 #[cfg(test)]
+mod sync_cell;
+#[cfg(test)]
 mod compress_reclaim;
 #[cfg(test)]
 mod pressure;

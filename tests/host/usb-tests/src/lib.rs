@@ -25,6 +25,7 @@
 //! | `canary-unplug-drops-transfers` | a ring-3 driver's transfers on an unplugged device never complete | `ring3::unplug_fails_queued_transfers` |
 //! | `canary-gone-pins-slots` | a ring-3 driver that reads nothing keeps an unplugged device's pipe and claim slot | `ring3::stuck_driver_frees_gone_pipe` |
 //! | `canary-stale-sub-runs` | a transfer queued for an earlier device runs on the pipe that took its id | `ring3::stale_transfer_skips_reused_pipe` |
+//! | `canary-unarmed-silent` | a ring-3 driver no controller window serves waits for an ack that never comes | `ring3::unarmed_hello_is_told_nothing_to_serve` |
 //! | `canary-msc-no-recovery` | a mass-storage transport error fails the disk (no Reset Recovery) | `msc::a_phase_error_is_recovered_and_the_command_runs_again` |
 //! | `canary-msc-medium-retried` | a medium change under an I/O is retried like a reset | `msc::a_medium_change_under_an_io_re_identifies_the_unit` |
 //! | `canary-msc-look-ignores-failure` | a ready disk that fails or re-identifies retires nothing | `msc::a_disk_that_stops_being_ready_retires_its_volume` |

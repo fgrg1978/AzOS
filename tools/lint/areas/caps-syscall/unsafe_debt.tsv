@@ -14,7 +14,6 @@ userspace/tests/abichild/src/shared.rs	4
 userspace/tests/abitest/src/fpu.rs	2
 userspace/tests/abitest/src/main.rs	3
 userspace/tests/abitest/src/memory.rs	3
-userspace/tests/abitest/src/net.rs	1
 userspace/tests/abitest/src/process.rs	1
 userspace/tests/abitest/src/syscall_entry.rs	5
 userspace/tests/abitest/src/threads.rs	10

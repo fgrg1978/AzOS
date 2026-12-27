@@ -209,8 +209,9 @@ pub(crate) const RING_CANARY_DIVISOR: u64 = 8;
 pub(crate) fn ring_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     use crate::ipc_proto::ring::*;
     use azos_libsys as sys;
-    let (shm, page) = match sys::mem::mapped(sys::page_size()) {
-        Ok(m) => m.leak(),
+    let (shm, page) = match sys::mem::mapped(sys::page_size()).map(sys::mem::Mapped::leak) {
+        Ok(Ok((kept, page))) => (kept.region(), page),
+        Ok(Err(_)) => { fail_line(abi, b"ring shm kept", -1); return; }
         Err(e) => { fail_line(abi, b"ring shm_create or shm_map", e.word() as i64); return; }
     };
     let Some((req, resp)) = ring_pair(page) else { fail_line(abi, b"ring page", page.base() as i64); return; };
@@ -405,8 +406,9 @@ pub(crate) fn frame_report(abi: &impl Abi, t: u64, run: &FrameRun, floor_ns: u64
 pub(crate) fn frame_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     use crate::ipc_proto::frame::*;
     use azos_libsys as sys;
-    let (shm, map) = match sys::mem::mapped(FRAME_RING_BYTES) {
-        Ok(m) => m.leak(),
+    let (shm, map) = match sys::mem::mapped(FRAME_RING_BYTES).map(sys::mem::Mapped::leak) {
+        Ok(Ok((kept, map))) => (kept.region(), map),
+        Ok(Err(_)) => { fail_line(abi, b"frame shm kept", -1); return; }
         Err(e) => { fail_line(abi, b"frame shm_create or shm_map", e.word() as i64); return; }
     };
     let Some(r) = frame_ring(map) else { fail_line(abi, b"frame ring", map.base() as i64); return; };

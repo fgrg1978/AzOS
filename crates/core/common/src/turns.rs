@@ -17,6 +17,7 @@ pub(crate) struct Turns<C> {
 }
 
 // SAFETY: `state` admits one `Turn` at a time and none after OPEN, when `Turns::get` only reads. What is in `cell` moves between threads, hence `Send`.
+// A `&V` that `get` lends crosses threads only through `SetOnce`'s `V: Sync` methods or a copy.
 unsafe impl<C: Send> Sync for Turns<C> {}
 
 impl<C> Turns<C> {
@@ -31,13 +32,13 @@ impl<C> Turns<C> {
     }
 }
 
-impl<V: Copy> Turns<OnceCell<V>> {
+impl<V> Turns<OnceCell<V>> {
     #[inline]
-    pub(crate) fn get(&self) -> Option<V> {
+    pub(crate) fn get(&self) -> Option<&V> {
         if self.state.load(Ordering::Acquire) != OPEN {
             return None;
         }
-        self.cell.get().copied()
+        self.cell.get()
     }
 }
 

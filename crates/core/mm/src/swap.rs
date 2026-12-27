@@ -22,7 +22,8 @@ pub const SECTOR: usize = 512;
 pub const TAG: usize = 16;
 
 /// The swap area: whole sectors from its first. The kernel's is the block queue; a host row's is a sector map.
-pub trait SwapDev {
+/// `Sync`: the area is shared by every hart that swaps, behind the swap state's mutex.
+pub trait SwapDev: Sync {
     fn write(&self, sector: u64, buf: &[u8]) -> Result<(), ()>;
     fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), ()>;
     fn discard(&self, _sector: u64, _sectors: u32) -> Result<(), ()> {

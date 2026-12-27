@@ -302,7 +302,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
             }
 
             // The child's leaf table is made at the first page and then written by index.
-            let mut child_l0: *mut u64 = core::ptr::null_mut();
+            let mut child_l0: Option<vmm::PtSlot> = None;
             let mut vpn0_next = 0usize;
             // A leaf table one anonymous or shared mapping holds whole is the
             // clone's or nobody's: not walked at all.
@@ -336,7 +336,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 let vpn0 = crate::vmm::next_valid(l0_pt, vpn0_next, entries);
                 if vpn0 >= entries { break; }
                 vpn0_next = vpn0 + 1;
-                let l0_pte_ptr = (crate::addr::phys_to_virt(l0_pt + vpn0 * 8)) as *mut u64;
+                let l0_pte_ptr = vmm::word_at(l0_pt, vpn0);
                 let l0_pte = vmm::pt_peek(l0_pte_ptr);
                 if !ARCH.pte_is_valid(l0_pte) {
                     continue;
@@ -358,10 +358,10 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 }
 
                 // The child's leaf table, before any reference: a failure here leaves nothing to give back.
-                if child_l0.is_null() {
-                    let p = vmm::walk(child_pt, vaddr, true)?;
-                    child_l0 = p.wrapping_sub(vpn0);
+                if child_l0.is_none() {
+                    child_l0 = Some(vmm::walk(child_pt, vaddr, true)?.sub(vpn0));
                 }
+                let Some(child_l0) = child_l0 else { unreachable!() };
 
                 let mut l0_pte = l0_pte;
                 let cow_pte = loop {
@@ -369,7 +369,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
 
                 // The sigreturn trampoline is the kernel's RX page. Never COW, or a store fault would make a private writable copy of an executable page.
                 if tramp != 0 && phys == tramp {
-                    vmm::pt_put(child_l0.wrapping_add(vpn0), l0_pte);
+                    vmm::pt_put(child_l0.add(vpn0), l0_pte);
                     break None;
                 }
 
@@ -379,7 +379,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 // Only a writable page becomes COW. Text and rodata stay as they are: a COW break would hand back a private writable copy that kept execute. Canary `cow-ro-canary` brings that back.
                 let writable = perms.write;
                 if !writable && !cfg!(feature = "cow-ro-canary") {
-                    vmm::pt_put(child_l0.wrapping_add(vpn0), l0_pte);
+                    vmm::pt_put(child_l0.add(vpn0), l0_pte);
                     break None;
                 }
                 // Clear WRITE, set COW. The CPU and the reclaimer still write the accessed and dirty bits of the entry: then the reference goes back and the entry is retaken.
@@ -404,7 +404,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 };
                 let Some(cow_pte) = cow_pte else { continue };
 
-                vmm::pt_put(child_l0.wrapping_add(vpn0), cow_pte);
+                vmm::pt_put(child_l0.add(vpn0), cow_pte);
             }
         }
     }
@@ -439,9 +439,9 @@ pub fn handle_cow_fault(pt: usize, fault_addr: usize) -> KResult<()> {
 enum InPlace {
     Answer(KResult<bool>),
     /// Only this space mapped the frame: `new` is the entry that writes it. `slot` as below.
-    Reuse { slot: *const u64, pte: u64, new: u64 },
+    Reuse { slot: vmm::PtSlot, pte: u64, new: u64 },
     /// Another space maps the frame. `slot` may be freed once the read section ends: [`crate::pager::cow_swap`] checks it.
-    Copy { slot: *const u64, pte: u64, held: HeldFrame },
+    Copy { slot: vmm::PtSlot, pte: u64, held: HeldFrame },
 }
 
 /// What a break has to do, nothing written yet, in one read section (`uaccess::walking`): a sibling's fault or the gathering pass may promote the block and free the table this walks.

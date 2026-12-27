@@ -71,6 +71,7 @@ impl<'q, S: Sys> Port<'q, S> {
 
     /// Announce a fresh instance and wait for the kernel to reset the region and offer claims again.
     /// Nothing else may touch the port before this returns `true`: the kernel clears every ring while it answers.
+    /// `false` at once when the kernel said it has nothing to serve ([`View::nothing_to_serve`]).
     pub fn hello(&mut self) -> bool {
         let n = self.view.say_hello();
         if let Some(addr) = self.view.ring_kernel() {
@@ -78,7 +79,7 @@ impl<'q, S: Sys> Port<'q, S> {
         }
         let parks = Cell::new(0);
         while self.view.acked() != n {
-            if !self.sleep(&parks, None) {
+            if self.view.nothing_to_serve() || !self.sleep(&parks, None) {
                 return false;
             }
         }

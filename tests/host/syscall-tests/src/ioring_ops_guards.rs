@@ -84,8 +84,12 @@ fn ring3() -> (Scene, usize) {
     ring3_as(NEXT_TID.fetch_add(1, Ordering::SeqCst))
 }
 
+/// The Domain every scene's ring owner is in, as every task of the kernel is: an owner in none gets no bounce page.
+const RING_OWNER_DOMAIN: u32 = 0x7c22_0003;
+
 fn ring3_as(tid: u32) -> (Scene, usize) {
     ipc_task_pool::shim_bind(tid, SLOT);
+    azos_sched::shim_bind_domain(tid, RING_OWNER_DOMAIN);
     azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt);

@@ -91,6 +91,8 @@ ipc-late-retire-canary = ["sync_test_ipc/ipc-late-retire-canary"]
 ipc-reply-late-wake-canary = ["sync_test_ipc/ipc-reply-late-wake-canary"]
 # An exec leaves the calls the old image had accepted without an answer (tests/fastcall_exec.rs).
 exec-accepted-kept-canary = ["sync_test_ipc/exec-accepted-kept-canary"]
+# Every reason a register call was not made prints the same trace word (tests/no_call_told.rs).
+ipc-trace-one-word-canary = ["sync_test_ipc/ipc-trace-one-word-canary"]
 # The lazy owner scan joins every waiter in one hold (shared wait graph source).
 owner-scan-one-hold-canary = []
 # `pi_owner::PiOwner` canaries (tests/pi_owner.rs): a waiter lends the owner no

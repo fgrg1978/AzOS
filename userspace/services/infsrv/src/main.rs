@@ -28,7 +28,7 @@ use sysplat::SysPlatform;
 type Svc = Service<'static, SysPlatform>;
 
 /// Static, so the broker tables stay off the stack.
-static mut SERVICE: Option<Svc> = None;
+static SERVICE: sys::Claim<Option<Svc>> = sys::Claim::new(None);
 static RECORDS: sys::Claim<Records> = sys::Claim::new(NO_RECORDS);
 
 fn serve_endpoint(svc: &mut Svc) -> ! {
@@ -47,7 +47,7 @@ fn serve_endpoint(svc: &mut Svc) -> ! {
 /// Separate function so this frame is gone before the serve loop, the deepest
 /// chain in the program.
 #[inline(never)]
-fn init() {
+fn init() -> &'static mut Svc {
     sys::println(b"[infsrv] starting");
     selftest::prepare();
 
@@ -75,22 +75,18 @@ fn init() {
     bundles::load_all(&mut broker, &mut arena);
     Line::new(b"[infsrv] blob arena: ").num((BLOB_BYTES - arena.free()) as u64).push(b" of ").num(BLOB_BYTES as u64)
         .push(b" bytes used").print();
-    // SAFETY: this program has one thread; `SERVICE` is touched here and by
-    // `serve_endpoint`, which `_start` calls after this returns.
-    let svc = unsafe { (*core::ptr::addr_of_mut!(SERVICE)).insert(Service::new(broker, arena, exec, plat, Some(Publisher::new()))) };
+    let Some(slot) = SERVICE.take() else { sys::exit(2) };
+    let svc = slot.insert(Service::new(broker, arena, exec, plat, Some(Publisher::new())));
     // Reclaim can take the arena back until the first call.
     svc.plat.blobs_park(false);
+    svc
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    init();
+    let svc = init();
     sys::println(b"[infsrv] serving the Infer interface on endpoint.infer");
-    // SAFETY: as in `init`: one thread, and `SERVICE` is set.
-    match unsafe { (*core::ptr::addr_of_mut!(SERVICE)).as_mut() } {
-        Some(svc) => serve_endpoint(svc),
-        None => sys::exit(2),
-    }
+    serve_endpoint(svc)
 }
 
 #[panic_handler]

@@ -221,11 +221,13 @@ pub unsafe fn ccache_flush_line(pa: u64) {
 
 pub(crate) mod probe {
     use super::PAGE_SIZE;
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-    /// Page-aligned so a miss is absence, not a misaligned `cbo.zero`.
+    /// Page-aligned so a miss is absence, not a misaligned `cbo.zero`. Atomic bytes: harts probe at once, and the
+    /// probes write the page behind the compiler's back.
     #[repr(align(4096))]
-    struct Scratch([u8; PAGE_SIZE]);
-    static mut SCRATCH: Scratch = Scratch([0u8; PAGE_SIZE]);
+    struct Scratch([AtomicU8; PAGE_SIZE]);
+    static SCRATCH: Scratch = Scratch([const { AtomicU8::new(0) }; PAGE_SIZE]);
 
     // Private `stvec`: an S-mode illegal instruction would stop the board. SIE stays off.
     core::arch::global_asm!(
@@ -296,8 +298,7 @@ pub(crate) mod probe {
     /// A clean or flush has nothing to read back, so a trap is the only check.
     pub(crate) fn cbo_manage_runs() -> bool {
         // SAFETY: `SCRATCH` is this page, aligned at 0. A clean or flush changes no data, so harts may share it.
-        let ptr = unsafe { core::ptr::addr_of_mut!(SCRATCH.0) } as *mut u8;
-        unsafe { azos_cbo_manage_probe(ptr as usize) != 0 }
+        unsafe { azos_cbo_manage_probe(SCRATCH.0.as_ptr() as usize) != 0 }
     }
 
     /// Ran, and zeroed `block_size` bytes. A trap-only check would accept a
@@ -306,21 +307,16 @@ pub(crate) mod probe {
     pub(crate) fn cbo_zero_verified(block_size: u32) -> bool {
         let block = block_size as usize;
         let (cpu, blocks) = (crate::cpu::hart_id(), PAGE_SIZE / block);
-        // SAFETY: inside the page; nothing else names `SCRATCH`.
-        let ptr = unsafe { (core::ptr::addr_of_mut!(SCRATCH.0) as *mut u8).add(cpu % blocks * block) };
+        let buf = &SCRATCH.0[cpu % blocks * block..][..block];
+        let addr = buf.as_ptr() as usize;
         if cpu >= blocks {
             // SAFETY: an aligned block of `SCRATCH`; zeroing another hart's block cannot fail its check.
-            return unsafe { azos_cbo_zero_probe(ptr as usize) != 0 };
+            return unsafe { azos_cbo_zero_probe(addr) != 0 };
         }
-        // SAFETY: this hart's own block, `block` bytes inside the page.
-        let buf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr, block) };
         // `.bss` starts zero: without poison a no-op would pass.
-        buf.fill(0xAA);
-        let addr = ptr as usize;
+        buf.iter().for_each(|b| b.store(0xAA, Relaxed));
+        // SAFETY: this hart's own aligned block of `SCRATCH`.
         let ran = unsafe { azos_cbo_zero_probe(addr) != 0 };
-        if !ran {
-            return false;
-        }
-        buf.iter().all(|&b| b == 0)
+        ran && buf.iter().all(|b| b.load(Relaxed) == 0)
     }
 }

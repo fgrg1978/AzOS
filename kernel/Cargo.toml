@@ -1296,6 +1296,7 @@ eevdf-late-unlink-canary = ["azos_sched/eevdf-late-unlink-canary"]
 eevdf-place-reread-canary = ["azos_sched/eevdf-place-reread-canary"]
 eevdf-take-unchecked-canary = ["azos_sched/eevdf-take-unchecked-canary"]
 eevdf-charge-queued-canary = ["azos_sched/eevdf-charge-queued-canary"]
+cpu-token-unheld-canary = ["azos_sched/cpu-token-unheld-canary"]
 eevdf-tree-canary = ["azos_sched/eevdf-tree-canary"]
 # Cross-class wake-up preemption: a preempting wake does not ask the waking CPU
 # to reschedule (host row: tests/host/sched-wake-tests; ktest
@@ -1330,6 +1331,8 @@ exec-no-dethread-canary = ["azos_sched/exec-no-dethread-canary"]
 # operation (open, streaming read/write, close flush, fsync) runs with
 # `KERNEL_FD_TABLE` (a Mutex) held again; the `lat-fat` smoke must count it.
 fd-table-pi-canary = []
+# Host canary (syscall-tests `a_claim_names_whose_limit`): the per-task descriptor ceiling answers TableFull.
+fd-quota-as-full-canary = []
 # `deadline-hart-canary`: a task pinned to CPU 3, refused by `kernel_main`'s
 # second admission (with the real hart count) when booted `-smp 1`.
 deadline-hart-canary = ["azos_topology/deadline-hart-canary"]

@@ -40,8 +40,7 @@ pub unsafe fn create_with_tls(
     // SAFETY: the caller's contract; the kernel checks the rest.
     let r = unsafe { syscall5(SYS_THREAD_CREATE, entry as usize as u64, stack_top as u64, arg, ctid as u64, tls) };
     if r > 0 {
-        // SAFETY: a positive answer is the handle the call minted.
-        Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
+        Cap::from_raw(r as azos_abi::cap::HandleWord).ok_or(ThreadError::Invalid)
     } else {
         Err(thread_error(r))
     }

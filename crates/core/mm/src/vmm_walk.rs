@@ -3,17 +3,17 @@
 use super::*;
 use crate::uaccess::UserError;
 
-pub(crate) fn walk(pt_phys: usize, vaddr: usize, alloc: bool) -> KResult<*mut u64> {
+pub(crate) fn walk(pt_phys: usize, vaddr: usize, alloc: bool) -> KResult<PtSlot> {
     walk_charged(pt_phys, vaddr, alloc, false)
 }
 
-fn walk_charged(pt_phys: usize, vaddr: usize, alloc: bool, promised: bool) -> KResult<*mut u64> {
+fn walk_charged(pt_phys: usize, vaddr: usize, alloc: bool, promised: bool) -> KResult<PtSlot> {
     walk_level(pt_phys, vaddr, alloc, promised).map(|(p, _)| p)
 }
 
 /// 0 for a 4 KiB leaf. Above that, a block leaf the walk does not descend.
 /// `promised` with `alloc`: a table for a reserved page comes from the Domain whatever its limit says ([`TableCharge::Promised`]).
-pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bool) -> KResult<(*mut u64, usize)> {
+pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bool) -> KResult<(PtSlot, usize)> {
     let mut pt = pt_phys;
     // An allocating walk on a user root shadows the kernel root and refuses a shared table: a leaf under a pushed link would map in every address space.
     let mut kt = if alloc { writer_shadow_root(pt_phys) } else { 0 };
@@ -21,7 +21,7 @@ pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bo
     for level in (1..=root_level()).rev() {
         let vpn = ARCH.vpn(vaddr, level);
 
-        let pte_ptr = (crate::addr::phys_to_virt(pt + vpn * 8)) as *mut u64;
+        let pte_ptr = word_at(pt, vpn);
         // Atomic load: the acquire fence below pairs with the push's release CAS.
         let pte = if level == 1 { l1_load(pt_word(pt, vpn)) } else { pt_word(pt, vpn).load(Ordering::Relaxed) };
 
@@ -70,7 +70,7 @@ pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bo
     }
 
     let vpn0 = ARCH.vpn(vaddr, 0);
-    Ok(((crate::addr::phys_to_virt(pt + vpn0 * 8)) as *mut u64, 0))
+    Ok((word_at(pt, vpn0), 0))
 }
 
 /// The word `i` of the page-table page at physical `table`: the one place an index becomes an address. The page is live, as for every function here that takes a
@@ -86,31 +86,71 @@ pub(crate) fn pt_read(table: usize, i: usize) -> u64 {
     pt_peek(word_at(table, i))
 }
 
+/// Entries of one table page. A [`PtSlot`] never leaves its page.
+const PAGE_WORDS: usize = PAGE_SIZE / 8;
+
+/// Entry `i` of the page-table page at physical `table`. Only [`word_at`] makes one, so `i` is inside a page-aligned table;
+/// the page is live, as for every function here that takes a table by its number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PtSlot {
+    table: usize,
+    i: usize,
+}
+
+impl PtSlot {
+    /// `k` entries on, in the same table. Past its end stops the kernel.
+    #[inline(always)]
+    pub(crate) fn add(self, k: usize) -> PtSlot {
+        assert!(k < PAGE_WORDS - self.i, "vmm: entry {} + {k} leaves its table", self.i);
+        PtSlot { i: self.i + k, ..self }
+    }
+
+    /// `k` entries back, in the same table. Before its start stops the kernel.
+    #[inline(always)]
+    pub(crate) fn sub(self, k: usize) -> PtSlot {
+        assert!(k <= self.i, "vmm: entry {} - {k} leaves its table", self.i);
+        PtSlot { i: self.i - k, ..self }
+    }
+
+    /// The physical address of the table page.
+    #[cfg(feature = "pt-protection-soft")]
+    #[inline(always)]
+    pub(crate) fn table(self) -> usize {
+        self.table
+    }
+
+    /// The word's kernel address, for the stores of [`crate::pt`] and for a caller that only compares it.
+    #[inline(always)]
+    pub(crate) fn as_ptr(self) -> *mut u64 {
+        crate::addr::phys_to_virt(self.table + self.i * 8) as *mut u64
+    }
+}
+
 #[inline(always)]
-pub(crate) fn word_at(table: usize, i: usize) -> *mut u64 {
-    debug_assert!(table % PAGE_SIZE == 0 && i < PAGE_SIZE / 8, "vmm: word {i} of a table at {table:#x}");
-    crate::addr::phys_to_virt(table + i * 8) as *mut u64
+pub(crate) fn word_at(table: usize, i: usize) -> PtSlot {
+    assert!(table % PAGE_SIZE == 0 && i < PAGE_WORDS, "vmm: word {i} of a table at {table:#x}");
+    PtSlot { table, i }
 }
 
 /// An entry a walk answered ([`walk`]), as it is now.
 #[inline(always)]
-pub(crate) fn pt_peek(slot: *const u64) -> u64 {
-    // SAFETY: `slot` is an aligned entry of a live table page.
-    unsafe { core::ptr::read_volatile(slot) }
+pub(crate) fn pt_peek(slot: PtSlot) -> u64 {
+    // SAFETY: an aligned entry of a live table page ([`PtSlot`]).
+    unsafe { core::ptr::read_volatile(slot.as_ptr()) }
 }
 
 /// [`pt_peek`]'s entry as an atomic word.
 #[inline(always)]
-pub(crate) fn pt_slot<'a>(slot: *const u64) -> &'a core::sync::atomic::AtomicU64 {
-    // SAFETY: `slot` is an aligned entry of a live table page. `AtomicU64` has the layout of the `u64` word.
-    unsafe { &*(slot as *const core::sync::atomic::AtomicU64) }
+pub(crate) fn pt_slot<'a>(slot: PtSlot) -> &'a core::sync::atomic::AtomicU64 {
+    // SAFETY: an aligned entry of a live table page ([`PtSlot`]). `AtomicU64` has the layout of the `u64` word.
+    unsafe { &*(slot.as_ptr() as *const core::sync::atomic::AtomicU64) }
 }
 
 /// Write an entry a walk answered, in a table nobody else writes meanwhile.
 #[inline(always)]
-pub(crate) fn pt_put(slot: *mut u64, word: u64) {
-    // SAFETY: `slot` is an aligned entry of a live table page.
-    unsafe { crate::pt::pt_set(slot, word) }
+pub(crate) fn pt_put(slot: PtSlot, word: u64) {
+    // SAFETY: an aligned entry of a live table page ([`PtSlot`]).
+    unsafe { crate::pt::pt_set(slot.as_ptr(), word) }
 }
 
 /// The whole page-table page at physical `table`, as atomic words.
@@ -119,9 +159,9 @@ pub(crate) fn table_words<'a>(table: usize) -> &'a [core::sync::atomic::AtomicU6
 }
 
 /// The level-0 entry of `vaddr`, if it is still the one an earlier walk ended at (`slot`): a promotion may have freed that table since. The caller holds the space's lock, which every promotion takes, and uses the entry under it.
-pub(crate) fn leaf0_again<'a>(pt_phys: usize, vaddr: usize, slot: *const u64) -> Option<&'a core::sync::atomic::AtomicU64> {
+pub(crate) fn leaf0_again<'a>(pt_phys: usize, vaddr: usize, slot: PtSlot) -> Option<&'a core::sync::atomic::AtomicU64> {
     match walk_level(pt_phys, vaddr, false, false) {
-        Ok((p, 0)) if core::ptr::eq(p, slot) => Some(pt_slot(p)),
+        Ok((p, 0)) if p == slot => Some(pt_slot(p)),
         _ => None,
     }
 }
@@ -194,7 +234,7 @@ pub fn for_each_leaf_in(root: usize, s: usize, e: usize, mut f: impl FnMut(usize
         if let Ok(p) = walk(root, va, false) {
             for k in 0..(table_end - va).div_ceil(PAGE_SIZE) {
                 // Entries `vpn0(va) + k` of one leaf table, all below `table_end`, the table's own end.
-                let w = pt_peek(p.wrapping_add(k));
+                let w = pt_peek(p.add(k));
                 if ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) {
                     f(va + k * PAGE_SIZE, ARCH.pte_phys(w));
                 }
@@ -298,7 +338,7 @@ pub fn add_user_leaf_perms(pt_phys: usize, vaddr: usize, add: PagePerms) -> KRes
     let mut pt = pt_phys;
     for level in (0..root_level() + 1).rev() {
         let vpn = ARCH.vpn(vaddr, level);
-        let pte_ptr = (crate::addr::phys_to_virt(pt + vpn * 8)) as *mut u64;
+        let pte_ptr = word_at(pt, vpn);
         let pte: u64 = pt_peek(pte_ptr);
         if !ARCH.pte_is_valid(pte) { return Err(KernelError::InvalidArg); }
         if ARCH.pte_is_leaf(pte, level) {
@@ -375,7 +415,7 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, left: usize, how: Flush) -> usize {
     }
     let l1_pt = ARCH.pte_phys(l2_pte);
     let vpn1 = ARCH.vpn(vaddr, 1);
-    let l1_pte_ptr = (crate::addr::phys_to_virt(l1_pt + vpn1 * 8)) as *mut u64;
+    let l1_pte_ptr = word_at(l1_pt, vpn1);
     let l1_pte = l1_read(l1_pte_ptr);
 
     if !ARCH.pte_is_valid(l1_pte) {
@@ -449,7 +489,7 @@ pub fn leaf_level(pt_phys: usize, vaddr: usize) -> Option<usize> {
 pub fn leaf(pt_phys: usize, vaddr: usize) -> Option<(usize, u64)> {
     let mut pt = pt_phys;
     for level in (0..root_level() + 1).rev() {
-        let slot = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, level) * 8) as *const u64;
+        let slot = word_at(pt, ARCH.vpn(vaddr, level));
         let pte: u64 = if level == 1 { l1_read(slot) } else { pt_peek(slot) };
         if !ARCH.pte_is_valid(pte) { return None; }
         if ARCH.pte_is_leaf(pte, level) { return Some((level, pte)); }
@@ -499,7 +539,7 @@ pub fn l1_slot_is_empty(pt_phys: usize, vaddr: usize) -> bool {
     let l2: u64 = pt_read(l2t, ARCH.vpn(vaddr, 2));
     if !ARCH.pte_is_valid(l2) { return true; }
     if ARCH.pte_is_leaf(l2, 2) { return false; }
-    let l1 = l1_read(crate::addr::phys_to_virt(ARCH.pte_phys(l2) + ARCH.vpn(vaddr, 1) * 8) as *const u64);
+    let l1 = l1_read(word_at(ARCH.pte_phys(l2), ARCH.vpn(vaddr, 1)));
     !ARCH.pte_is_valid(l1)
 }
 
@@ -561,10 +601,10 @@ fn map_contig_run(pt_phys: usize, va: usize, run_pa: usize, pages: usize, flags:
 
 /// The `n` entries from `first` on, an entry of a live table page as in [`pt_slot`]. A run that would leave its page stops the kernel.
 #[inline(always)]
-fn run_slots<'a>(first: *const u64, n: usize) -> &'a [core::sync::atomic::AtomicU64] {
-    assert!(first.is_aligned() && first as usize % PAGE_SIZE + n * 8 <= PAGE_SIZE, "vmm: {n} entries from {first:p} leave their table");
-    // SAFETY: aligned entries of one table page (above), live for the caller's walk. `AtomicU64` has the layout of the word.
-    unsafe { core::slice::from_raw_parts(first as *const core::sync::atomic::AtomicU64, n) }
+fn run_slots<'a>(first: PtSlot, n: usize) -> &'a [core::sync::atomic::AtomicU64] {
+    assert!(n <= PAGE_WORDS - first.i, "vmm: {n} entries from {first:?} leave their table");
+    // SAFETY: aligned entries of one table page (above, [`PtSlot`]), live for the caller's walk. `AtomicU64` has the layout of the word.
+    unsafe { core::slice::from_raw_parts(first.as_ptr() as *const core::sync::atomic::AtomicU64, n) }
 }
 
 /// The run's words, each compare-and-swapped over the one read. A slot taken meanwhile rolls back the ones written.
@@ -614,14 +654,14 @@ pub(crate) fn split_contig_deferred(pt_phys: usize, va: usize) -> Option<(usize,
 }
 
 /// A leaf of `va`'s run: the hardware may cache the run as one entry, so the run is made 4 KiB leaves first. A word not in a run is left.
-pub(crate) fn split_contig_leaf(pt_phys: usize, va: usize, slot: &core::sync::atomic::AtomicU64) {
-    break_contig_run(pt_phys, va, slot.as_ptr(), false);
+pub(crate) fn split_contig_leaf(pt_phys: usize, va: usize, slot: PtSlot) {
+    break_contig_run(pt_phys, va, slot, false);
 }
 
 /// Without break-before-make each member is compare-and-swapped (again on the word found when the MMU changed it first) and the range shot down after. With it, members are parked, shot down with interrupts off, then stored plain. A walker waits in [`l0_read`].
 /// `defer` (no BBM only) skips the shootdown and returns `(first va, pages)` to flush before reusing a frame.
 /// Canary `contig-split-shoots-at-once-canary`: `defer` is not read.
-pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, defer: bool) -> Option<(usize, usize)> {
+pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: PtSlot, defer: bool) -> Option<(usize, usize)> {
     // A word another CPU has parked is about to be a leaf again: waited out, or the page would read as absent and the change be lost.
     let here = if cfg!(feature = "contig-run-raw-read-canary") { pt_peek(slot) } else { l0_read(slot) };
     if !ARCH.pte_is_contig(here) {
@@ -635,8 +675,8 @@ pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, def
     let idx = (vaddr >> PAGE_SHIFT) & (run - 1);
     let base_va = vaddr & !(run * PAGE_SIZE - 1);
     // The run's slots are consecutive in one table and `idx` is this slot's place in it.
-    let first = slot.wrapping_sub(idx);
-    let member = |k: usize| pt_slot(first.wrapping_add(k));
+    let first = slot.sub(idx);
+    let member = |k: usize| pt_slot(first.add(k));
     if !ARCH.block_change_needs_bbm() {
         for k in 0..run {
             crate::pt::pt_update(member(k), |w| ARCH.pte_is_contig(w), |w| ARCH.pte_contig_member(w, k));
@@ -700,7 +740,7 @@ fn split_hook() {}
 
 /// While the word is [`azos_arch_api::PTE_BBM_PARK`] the page is about to be mapped again, not unmapped.
 #[inline(always)]
-fn l0_read(slot: *const u64) -> u64 {
+fn l0_read(slot: PtSlot) -> u64 {
     let mut w = pt_peek(slot);
     if w == azos_arch_api::PTE_BBM_PARK {
         PARK.wait();
@@ -714,7 +754,7 @@ fn l0_read(slot: *const u64) -> u64 {
 
 /// [`l0_read`] that never waits: a parked word is returned as it is, and is not valid.
 #[inline(always)]
-fn l0_peek(slot: *const u64) -> u64 {
+fn l0_peek(slot: PtSlot) -> u64 {
     pt_peek(slot)
 }
 
@@ -765,7 +805,7 @@ pub fn translate(pt_phys: usize, vaddr: usize) -> Option<usize> {
     pt = ARCH.pte_phys(l2_pte);
 
     let vpn1 = ARCH.vpn(vaddr, 1);
-    let l1_pte = l1_read(crate::addr::phys_to_virt(pt + vpn1 * 8) as *const u64);
+    let l1_pte = l1_read(word_at(pt, vpn1));
     if !ARCH.pte_is_valid(l1_pte) { return None; }
     if ARCH.pte_is_leaf(l1_pte, 1) {
         return Some(ARCH.pte_phys(l1_pte) + (vaddr & (MEGA_SIZE - 1)));
@@ -773,7 +813,7 @@ pub fn translate(pt_phys: usize, vaddr: usize) -> Option<usize> {
     pt = ARCH.pte_phys(l1_pte);
 
     let vpn0 = ARCH.vpn(vaddr, 0);
-    let l0_pte = l0_read(crate::addr::phys_to_virt(pt + vpn0 * 8) as *const u64);
+    let l0_pte = l0_read(word_at(pt, vpn0));
     if !ARCH.pte_is_valid(l0_pte) { return None; }
     Some(ARCH.pte_phys(l0_pte) + (vaddr & (ARCH.pte_leaf0_span(l0_pte) - 1)))
 }
@@ -896,7 +936,7 @@ fn mark_written(leaf: &UserLeaf) {
     if cfg!(feature = "kernel-store-unmarked-canary") || ARCH.pte_hw_dirty(leaf.pte) != Some(false) {
         return;
     }
-    ARCH.mark_user_written(leaf.slot.cast(), leaf.level);
+    ARCH.mark_user_written(pt_slot(leaf.slot), leaf.level);
 }
 
 /// Already readable. Never commits, breaks COW, allocates, takes a lock or waits for another CPU (the sampler reads a user stack from the timer interrupt). A parked word is `None`.
@@ -998,7 +1038,7 @@ fn user_leaf_nowait(pt_phys: usize, vaddr: usize) -> Option<UserLeaf> {
 pub(crate) struct UserLeaf {
     pub pte: u64,
     pub mask: usize,
-    pub slot: *const u64,
+    pub slot: PtSlot,
     pub level: usize,
 }
 
@@ -1015,22 +1055,29 @@ pub(crate) fn look(pt_phys: usize, vaddr: usize) -> Result<UserLeaf, u64> {
     if no_l2(pt) { return Err(ARCH.pte_empty()); }
 
     // Kernel gigapages are copied into user tables, so the USER check applies here too.
-    let slot2 = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 2) * 8) as *const u64;
+    let slot2 = word_at(pt, ARCH.vpn(vaddr, 2));
     let l2_pte = pt_peek(slot2);
     if !ARCH.pte_is_valid(l2_pte) { return Err(l2_pte); }
     if ARCH.pte_is_leaf(l2_pte, 2) { return Ok(UserLeaf { pte: l2_pte, mask: GIGA_SIZE - 1, slot: slot2, level: 2 }); }
     pt = ARCH.pte_phys(l2_pte);
 
     // Kernel megapages (MMIO, the image) reach this leaf.
-    let slot1 = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 1) * 8) as *const u64;
+    let slot1 = word_at(pt, ARCH.vpn(vaddr, 1));
     let l1_pte = l1_peek(pt_slot(slot1));
     if !ARCH.pte_is_valid(l1_pte) { return Err(l1_pte); }
     if ARCH.pte_is_leaf(l1_pte, 1) { return Ok(UserLeaf { pte: l1_pte, mask: MEGA_SIZE - 1, slot: slot1, level: 1 }); }
     pt = ARCH.pte_phys(l1_pte);
 
-    let slot0 = crate::addr::phys_to_virt(pt + ARCH.vpn(vaddr, 0) * 8) as *const u64;
+    let slot0 = word_at(pt, ARCH.vpn(vaddr, 0));
     let l0_pte = l0_peek(slot0);
     if !ARCH.pte_is_valid(l0_pte) { return Err(l0_pte); }
     // A NAPOT word names its whole run (`pte_leaf0_span`).
     Ok(UserLeaf { pte: l0_pte, mask: ARCH.pte_leaf0_span(l0_pte) - 1, slot: slot0, level: 0 })
+}
+
+/// Host only: the table and index of entry `i` of `table` moved `add` on, then `sub` back. Stops the caller as a kernel walk would.
+#[cfg(not(target_os = "none"))]
+pub fn host_slot_moved(table: usize, i: usize, add: usize, sub: usize) -> (usize, usize) {
+    let s = word_at(table, i).add(add).sub(sub);
+    (s.table, s.i)
 }

@@ -119,8 +119,9 @@ def self_test_make(root, home):
         out = subprocess.run(["make", "-n", "-C", root, "check", "ARCH=riscv64"] + flags, env=env,
                              capture_output=True, text=True).stdout
         shared = home in out
-        if shared != tagged or ("azos_wt=" in out) != tagged:
-            bad.append("make -n check %s: shared dir %s, wt tag %s, want %s" % (" ".join(flags), shared, "azos_wt=" in out, tagged))
+        if shared != tagged or ("azos_wt=" in out) != tagged or ("-Zchecksum-freshness" in out) != tagged:
+            bad.append("make -n check %s: shared dir %s, wt tag %s, checksum freshness %s, want %s"
+                       % (" ".join(flags), shared, "azos_wt=" in out, "-Zchecksum-freshness" in out, tagged))
     return bad
 
 

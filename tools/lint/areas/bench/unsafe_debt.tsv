@@ -5,7 +5,7 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 tools/bench/linux_seccomp_launch/src/main.rs	15
-userspace/bench/latbench/src/main.rs	4
+userspace/bench/latbench/src/main.rs	3
 userspace/bench/vsbench/src/abi_azos.rs	15
 userspace/bench/vsbench/src/abi_linux.rs	169
 userspace/bench/vsbench/src/bench_core.rs	11

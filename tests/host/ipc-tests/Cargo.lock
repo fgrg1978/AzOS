@@ -235,6 +235,9 @@ dependencies = [
 [[package]]
 name = "ipc_test_mm"
 version = "0.1.0"
+dependencies = [
+ "azos_bytepipe",
+]
 
 [[package]]
 name = "ipc_test_sched"

@@ -27,7 +27,7 @@ desktop	aarch64	open the desktop session	other	compositor: session after the log
 desktop	aarch64	open the desktop session	other	compositor: virtio-gpu, trusted path (arm)	no login
 desktop	aarch64	play a sound	preset	release: sound played to the host (desktop aarch64)	the tone is read from QEMU's wav backend on the host
 desktop	aarch64	play a sound	other	sh: two beeps mixed by audiod (arm)	-
-desktop	aarch64	use a USB stick	other	usb: stick volume mounted beside /fat (arm)	a file is read; the stick is there at boot
+desktop	aarch64	use a USB stick	preset	release: a USB stick read (desktop aarch64)	no [usb.*] row names it, so the person allows it at the prompt with the passphrase; its neighbours refuse it and leave it for later; the volume on NVMe behind SMMUv3
 desktop	aarch64	use a USB stick	other	usb: pulled stick retires its volume (arm)	-
 desktop	aarch64	get the network by itself	other	net: first lease at boot (aarch64)	DHCP
 desktop	aarch64	look a name up	preset	release: a name looked up (desktop aarch64)	tools/gate/dns_peer.py is the network

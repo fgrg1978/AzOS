@@ -31,6 +31,14 @@ pub(crate) const NAMES: &[&str] = &[
     "ext4-absent-starts",
     // ACPID.ELF starts on a machine with no DSDT, and its grant of the tables is refused (gate row `x86_64: no DSDT, the ACPI service is not needed`).
     "acpi-absent-starts",
+    // HIDDRV.ELF starts on a machine with no USB controller, and its hello is never answered (gate row `x86_64: no USB controller, the HID driver is not needed`).
+    "usb-hid-absent-starts",
+    // Every USB controller's slice of the HID driver's window is refused, as a controller that cannot reach it would (gate row `x86_64: no HID window, nothing to serve`).
+    "usb-hid-window-refused",
+    // Not breakage: the check of an unclean stick waits at its first pause for another disk to be plugged and served (gate rows `usb: second disk plugged while a stick is checked`).
+    "usb-check-holds",
+    // Other disks' notes wait for the end of a stick's check instead of being served between its requests (those rows' canary).
+    "usb-check-deaf",
     "dma-ring3-refusal",
     // A writable window on a device that masters the bus is granted to ring 3 whatever the policy (the `ring-3 virtio-rng, refused` rows' canary).
     "dma-ring3-window-anyway",

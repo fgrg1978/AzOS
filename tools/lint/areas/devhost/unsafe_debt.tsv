@@ -14,7 +14,7 @@ crates/drivers/kit/src/module.rs	8
 crates/drivers/kit/src/ring3.rs	2
 crates/drivers/kit/src/window.rs	3
 kernel/src/az_ring0.rs	8
-kernel/src/boot/dma.rs	8
+kernel/src/boot/dma.rs	7
 kernel/src/boot/hwbus.rs	5
 userspace/drivers/buzz_drv/src/main.rs	1
 userspace/drivers/gpio_drv/src/main.rs	1

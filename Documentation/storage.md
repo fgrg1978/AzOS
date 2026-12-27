@@ -1627,8 +1627,9 @@ into a descriptor refuses a tree resource as the wrong kind of object.
   without a leading `/` is an image name to launch, not a tree). Targets are refused if
   relative, if they contain a `.` or `..` component, if longer than
   `TREE_PATH_MAX` bytes, or if `perm` gives nothing to do there. A tree
-  grant carries no `DUP`, and no message carries a directory. At most `MAX_TREES` (16)
-  distinct trees exist across all tasks.
+  grant carries no `DUP`, and no message carries a directory. At most `MAX_TREES` (32)
+  distinct trees exist across all tasks; a grant past them is refused at seed
+  time (`[SPAWN][CAP-SEED] REFUSED`) and the task runs without it.
 * **The root directory.** The tree on `/` is always interned first
   (`ROOT_TREE_RESOURCE`), so ring 3 can find it by a constant. A task holds it
   only if its signed row grants the target `/`; it is the task's root

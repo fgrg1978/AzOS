@@ -100,6 +100,8 @@ canary-unplug-drops-transfers = []
 canary-gone-pins-slots = []
 # A transfer queued for an earlier open of a pipe id runs on the pipe that has the id now.
 canary-stale-sub-runs = []
+# No controller has a window for a ring-3 driver, and its hello is left unanswered.
+canary-unarmed-silent = []
 # The strike, window and ban limits are the constants of the default Kconfig.
 canary-limits-fixed = []
 # Mass storage charges the port for a unit that never becomes ready.

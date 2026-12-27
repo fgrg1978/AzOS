@@ -144,6 +144,8 @@ eevdf-place-reread-canary = []
 eevdf-take-unchecked-canary = []
 # The switch charges a requeued task: ktest `fair_tree_follows_the_lists`.
 eevdf-charge-queued-canary = []
+# A sleep reaches its CPU's fair queue through a token whose lock nobody took: ktest `fair_tree_follows_the_lists`.
+cpu-token-unheld-canary = []
 # The canaries of `irqoff_timer_storm`: a tick pass wakes every due sleeper; a
 # placement reads the whole queue.
 timer-wake-unbounded-canary = []

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! TCP streams of this node to its own address: two senders on one stream, a stream nobody reads, a port nobody listens on.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use azos_abi::call_error::NetError;
 use azos_libsys as sys;
@@ -46,10 +46,20 @@ static STREAM: AtomicUsize = AtomicUsize::new(0);
 static ENDED: AtomicU32 = AtomicU32::new(0);
 /// Senders whose every byte was taken.
 static WHOLE: AtomicU32 = AtomicU32::new(0);
+/// The word each sender stopped on (0: none, it ran to its end or its deadline), and the passing refusals it waited out.
+static STOPPED: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
+static WAITED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 /// Byte `j` of sender `id`: the top bit names the sender, the rest counts.
 fn pair_byte(id: u32, j: u32) -> u8 {
     ((id as u8) << 7) | (j & 0x7F) as u8
+}
+
+/// A refusal that says "not now" on an open stream: no room in the window or the stack (`Again`), or no kernel memory
+/// for the call's buffer while the caller's other calls hold theirs (`NoMemory`). Any other word ends the stream for
+/// this test, and the check fails with it.
+fn passing(e: NetError) -> bool {
+    matches!(e, NetError::WouldBlock | NetError::NoMemory)
 }
 
 extern "C" fn sender(_: u64, _: u64, id: u64) -> ! {
@@ -65,7 +75,17 @@ extern "C" fn sender(_: u64, _: u64, id: u64) -> ! {
         }
         match sys::net::send(stream, &part[..want]) {
             Ok(n) if n <= want => j += n as u32,
-            _ => break,
+            Ok(n) => {
+                STOPPED[id as usize].store(n as i64, Ordering::Release);
+                break;
+            }
+            Err(e) if passing(e) => {
+                WAITED[id as usize].fetch_add(1, Ordering::AcqRel);
+            }
+            Err(e) => {
+                STOPPED[id as usize].store(e.word() as i64, Ordering::Release);
+                break;
+            }
         }
         sys::yield_now();
     }
@@ -96,7 +116,7 @@ fn two_senders(t: &mut Tap) {
     STREAM.store(c.raw(), Ordering::Release);
     let started = u32::from(start(0)) + u32::from(start(1));
     t.check(b"tcp: two sender threads start", started == 2, started as isize);
-    let (mut got, mut wrong) = ([0u32; 2], 0isize);
+    let (mut got, mut wrong, mut recv_stop, mut recv_waited) = ([0u32; 2], 0isize, 0i64, 0u32);
     let mut buf = [0u8; 2048];
     let d = Deadline::in_ms(40_000);
     // One look more after both senders ended: a byte too many is there then.
@@ -112,11 +132,24 @@ fn two_senders(t: &mut Tap) {
                     got[id] += 1;
                 }
             }
-            Err(_) => break,
+            Err(e) if passing(e) && !d.expired() => {
+                recv_waited += 1;
+                sys::yield_now();
+            }
+            Err(e) => {
+                recv_stop = e.word() as i64;
+                break;
+            }
         }
     }
     let whole = WHOLE.load(Ordering::Acquire);
+    let [stop_a, stop_b] = [0, 1].map(|i| STOPPED[i].load(Ordering::Acquire));
+    let [waited_a, waited_b] = [0, 1].map(|i| i64::from(WAITED[i].load(Ordering::Acquire)));
     crate::record::say(b"tcp: two senders: whole, got a, got b, wrong ", &[i64::from(whole), i64::from(got[0]), i64::from(got[1]), wrong as i64]);
+    crate::record::say(
+        b"tcp: two senders: stop a, stop b, stop recv, waited a, b, recv ",
+        &[stop_a, stop_b, recv_stop, waited_a, waited_b, i64::from(recv_waited)],
+    );
     t.check(b"tcp: both senders' bytes were taken", whole == 2, whole as isize);
     t.check(b"tcp: the peer gets both payloads whole and in order", got == [PAIR_BYTES; 2] && wrong == 0, wrong);
 }

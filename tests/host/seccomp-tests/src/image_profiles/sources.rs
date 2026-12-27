@@ -209,11 +209,12 @@ pub(super) const DEV_REACH: &[(&str, &[&str])] = &[
 /// to the source by `the_pipe_table_names_every_public_function`.
 pub(super) const PIPE_SRC: &str = include_str!("../../../../../crates/core/libsys/src/pipe.rs");
 pub(super) const PIPE_REACH: &[(&str, &[&str])] = &[
-    // A region made and mapped; unmapped again when the start fails.
-    ("create", &["SYS_MO_CREATE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
+    // A region made and mapped; unmapped again when the start fails. A full record of kept regions asks which of its
+    // handles are closed (`mem::keep_word`).
+    ("create", &["SYS_MO_CREATE", "SYS_MO_MAP", "SYS_MO_UNMAP", "SYS_CAP_INFO"]),
     // A region received: its size read, mapped; unmapped when it is no pipe.
-    ("adopt", &["MEMOBJ_ACQUIRE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
-    ("adopt_role", &["MEMOBJ_ACQUIRE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
+    ("adopt", &["MEMOBJ_ACQUIRE", "SYS_MO_MAP", "SYS_MO_UNMAP", "SYS_CAP_INFO"]),
+    ("adopt_role", &["MEMOBJ_ACQUIRE", "SYS_MO_MAP", "SYS_MO_UNMAP", "SYS_CAP_INFO"]),
     // Data moves in memory; a side sleeps on the ring's event word and the
     // other wakes it, and a lock word records the caller's Domain by its label.
     ("read", &["SYS_FUTEX_WAIT", "SYS_FUTEX_WAKE", "DOMAIN_LABEL"]),
@@ -816,7 +817,6 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/audiod/src/budget.rs"),
         src!("userspace/services/audiod/src/mixer.rs"),
         src!("userspace/services/audiod/src/server.rs"),
-        src!("userspace/services/audiod/src/state.rs"),
         src!("userspace/lib/srv/src/lib.rs"),
         src!("userspace/lib/srv/src/sys/mod.rs"),
         src!("userspace/lib/srv/src/sys/port.rs"),

@@ -882,6 +882,9 @@ host_job host_canary_row "wait graph: late completion canary" sync-tests ipc-lat
 # An answer ends the boost its caller lent: the replier keeps the CPU until that caller is woken.
 host_job host_canary_row "fast call: late wake canary" sync-tests ipc-reply-late-wake-canary \
     reply_keeps_cpu_until_wake --test=reply_wake
+# A register call that was not made says why in its trace line: no record, deadlock and badged are three words.
+host_job host_canary_row "fast call: one trace word for every refusal canary" sync-tests ipc-trace-one-word-canary \
+    each_reason_has_its_own_word --test=no_call_told
 host_job mutant_row "fast call: reply wake preemptible canary" ipc-reply-wake-preemptible
 host_job mutant_row "fast call: reply-accept wake preemptible canary" ipc-reply-accept-wake-preemptible
 # A declared caller lends the band to the server it waits on and pays for it (sched-policy-tests rt_lend).
@@ -923,6 +926,7 @@ host_job mutant_row "wait graph: refused depth keeps its boost canary" waitgraph
 host_job mutant_row "wait graph: moved waiter lends nothing canary" waitgraph-moved-waiter-unwalked
 # The cells a static shares (sync-tests tests/set_once.rs, tests/shared_cells.rs): one writer, one maker, one holder.
 host_job mutant_row "cells: second writer of a hook canary" set-once-two-writers
+host_job mutant_row "cells: second maker of a lent value canary" set-once-ref-two-makers
 host_job mutant_row "cells: two holders canary" try-cell-two-holders
 host_job mutant_row "cells: kept cell lent again canary" try-cell-keep-gives-back
 host_job mutant_row "cells: two makers of a table canary" once-obj-two-makers

@@ -242,11 +242,13 @@ pub(crate) fn fast_ipc_call_to(
                     ipc_trace!("[IPC] CALL  tid={} handle={:#x} claimed", caller_tid, handle);
                     fast_ipc_call_wait(handle, caller_tid, server_tid, out, false)
                 }
-                Err(azos_ipc::fastcall::NoCall::Deadlock) => azos_abi::error::Status::Deadlock.to_syscall_ret(),
-                Err(azos_ipc::fastcall::NoCall::Badged) => azos_abi::error::Status::MsgForm.to_syscall_ret(),
-                Err(azos_ipc::fastcall::NoCall::Refused) => {
-                    ipc_trace!("[IPC] CALL  tid={} -> srv={} NO SLOT (or bad tid)",
-                        caller_tid, server_tid);
+                Err(no) => {
+                    ipc_trace!("[IPC] CALL  tid={} -> srv={} {}", caller_tid, server_tid, no.told());
+                    match no {
+                        azos_ipc::fastcall::NoCall::Deadlock => return azos_abi::error::Status::Deadlock.to_syscall_ret(),
+                        azos_ipc::fastcall::NoCall::Badged => return azos_abi::error::Status::MsgForm.to_syscall_ret(),
+                        azos_ipc::fastcall::NoCall::Refused => {}
+                    }
                     fc_stat!(NO_SLOT);
                     #[cfg(feature = "ipc-census")]
                     {

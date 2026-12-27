@@ -6,6 +6,7 @@
   tool_tests.py [FILE...]      every test file, or the named ones (`test_ci_split`)
   tool_tests.py --case NAME    one test method, reported as `test FILE::Class::NAME ... ok` (tools/test/mutate.py)
   tool_tests.py --builds       also the files that build images with cargo (BUILDS), which nothing else runs in parallel with
+  tool_tests.py --changed PATH...   the test files a change of these paths can turn red (reaching); --list prints them only
   --root TREE                  the tree under test (default: this one)
 
 Each file is a process of its own with a clean environment, so no test sees the caller's build settings or another
@@ -45,6 +46,62 @@ def cases(path):
 
 def present(root):
     return sorted(f[:-3] for f in os.listdir(os.path.join(root, DIR)) if re.fullmatch(r"test_\w+\.py", f))
+
+
+def tool_files(root):
+    out = []
+    for d, _, names in os.walk(os.path.join(root, "tools")):
+        out += [os.path.relpath(os.path.join(d, n), root) for n in names if n.endswith((".py", ".sh"))]
+    return sorted(out)
+
+
+def read(root, rel):
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def imports(text, rel):
+    base = os.path.basename(rel)
+    return base.endswith(".py") and re.search(rf"^\s*(?:import|from)\s+(?:[\w.]+\.)?{re.escape(base[:-3])}\b", text, re.M) is not None
+
+
+def names(text, rel):
+    """Whether text names the file rel: by its path, its file name, or (a .py) as an imported module."""
+    return rel in text or re.search(rf"(?<![\w.-]){re.escape(os.path.basename(rel))}(?![\w-])", text) is not None or imports(text, rel)
+
+
+def reaching(root, paths):
+    """(test files of DIR a change of paths can turn red, changed tool files no test reaches). A changed tools/ or helper .py
+    reaches every tools/ module that imports it, again and again; a test file reaches when it names any of them (path, file
+    name or import), and a changed test file reaches itself. When in doubt a test is taken: one too many costs time, one too
+    few hides a red."""
+    there = present(root)
+    tests = {os.path.basename(p)[:-3] for p in paths if os.path.dirname(p) == DIR} & set(there)
+    code = [p for p in paths if (p.startswith("tools/") or os.path.dirname(p) == DIR) and p.endswith((".py", ".sh"))
+            and not os.path.basename(p).startswith("test_")]
+    texts = {t: read(root, t) for t in tool_files(root) if t.endswith(".py")}
+    seen, todo, by = set(code), list(code), collections.defaultdict(set)
+    while todo:
+        rel = todo.pop()
+        for t, text in texts.items():
+            if t not in seen and imports(text, rel):
+                seen.add(t)
+                by[rel].add(t)
+                todo.append(t)
+    tests_text = {f: read(root, f"{DIR}/{f}.py") for f in there}
+    hit = collections.defaultdict(set)
+    for rel in seen:
+        for f, text in tests_text.items():
+            if names(text, rel):
+                hit[rel].add(f)
+                tests.add(f)
+
+    def covered(rel):
+        return bool(hit[rel]) or any(covered(t) for t in by[rel])
+    return sorted(tests), sorted(p for p in code if os.path.exists(os.path.join(root, p)) and not covered(p))
 
 
 def run(root, name, method, limit):
@@ -94,11 +151,26 @@ def main(argv):
     ap.add_argument("files", nargs="*")
     ap.add_argument("--case")
     ap.add_argument("--builds", action="store_true")
+    ap.add_argument("--changed", nargs="+", metavar="PATH")
+    ap.add_argument("--list", action="store_true")
     ap.add_argument("--root", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
     a = ap.parse_args(argv)
     root, limit = os.path.abspath(a.root), int(os.environ.get("TOOL_TESTS_TIMEOUT_S") or 300)
     if a.case:
         return one_case(root, a.case, limit)
+    if a.files and a.changed:
+        ap.error("test files or --changed, not both")
+    if a.changed:
+        tests, alone = reaching(root, a.changed)
+        for rel in alone:
+            print(f"no tool test reaches {rel}", file=sys.stderr if a.list else sys.stdout)
+        if a.list:
+            print("".join(t + "\n" for t in tests), end="")
+            return 0
+        if not tests:
+            print(f"tool_tests: no test file reaches the {len(a.changed)} changed paths")
+            return 0
+        a.files, a.builds = tests, True
     there = present(root)
     asked = [os.path.basename(f).removesuffix(".py") for f in a.files] or [f for f in there if a.builds or f not in BUILDS]
     unknown = sorted(set(asked) - set(there))

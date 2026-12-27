@@ -78,6 +78,7 @@ Test & gate
   check0                 Type-check ISA cells and every kernel of the gate rows, run lints and the host tests the diff reaches.
   check-compile          Fastest front check: cargo check (validate profile) of the kernel cells and host suites the diff reaches.
                          make check0 COMPILE_ONLY=1 is check0 with validate-profile builds. These type-checks share build-std and the dependencies between checkouts in $HOME/azos-out/shared-target (AZOS_SHARED_TARGET=<dir> moves it, =0 turns it off); AZOS_SCCACHE=1 opts in to sccache.
+  product-images         Build the installed desktop and server systems (kernel, images, real image table) on aarch64 and x86_64, self-tests refused [PRODUCT_ISAS=aarch64|x86_64] [PRODUCT_CONFIG_ONLY=1].
   check-variants         Type-check every kernel the gate rows build, without booting (also in check0) [VARIANTS_ISA=riscv64|aarch64|x86_64] [VARIANTS_LANES=<n>].
   check-crate            Cheapest iteration check, never queued: cargo check of what owns CHECK_FOR (paths or crate names) [CHECK_ISA=riscv64|aarch64|x86_64].
   lint                   Every lint of the tree (tools/ layout, Kconfig, docs, unsafe budget, ...); builds nothing.

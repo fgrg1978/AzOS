@@ -9,10 +9,7 @@ use azos_iommu::virtio::{config, Limits, Queues, Request, FAULT_BYTES, F_BYPASS_
 
 use super::pci::msix_selftest::{open, KernelBar};
 use super::pci::VirtioPciDevice;
-use super::{
-    begin, dma_page_ptr, virtq_alloc_desc, virtq_init_sized, virtq_link, virtq_poll, virtq_poll_with_len, virtq_publish, virtq_reclaim_chain, Dma,
-    Transport, Virtq, VIRTQ_DESC_F_WRITE,
-};
+use super::{begin, dma_page_ptr, Dma, Transport, Virtq, VIRTQ_DESC_F_WRITE};
 
 const PAGE: usize = azos_arch::PAGE_SIZE;
 const REQUEST_QUEUE: u32 = 0;
@@ -89,11 +86,8 @@ impl UnitQueues {
             dma,
             posted: 0,
         };
-        // SAFETY: a device that was just reset, and the queues are this value's.
-        unsafe {
-            virtq_init_sized(&q.dev, REQUEST_QUEUE, &mut q.requests, super::VIRTIO_QUEUE_SIZE, &dma).map_err(|()| "no request queue")?;
-            virtq_init_sized(&q.dev, EVENT_QUEUE, &mut q.events, FAULTS, &dma).map_err(|()| "no event queue")?;
-        }
+        q.requests.init_sized(&q.dev, REQUEST_QUEUE, super::VIRTIO_QUEUE_SIZE, &dma).map_err(|()| "no request queue")?;
+        q.events.init_sized(&q.dev, EVENT_QUEUE, FAULTS, &dma).map_err(|()| "no event queue")?;
         if agreed.accepted & F_BYPASS_CONFIG != 0 && !q.dev.config_write8(config::BYPASS, 0) {
             return Err("its configuration is too short");
         }
@@ -105,20 +99,15 @@ impl UnitQueues {
 
     /// Give the device one more buffer for a fault. Descriptor `i` owns buffer `i`.
     fn offer_fault_buffer(&mut self) -> bool {
-        // SAFETY: the descriptor was just allocated and its buffer is `FAULT_BYTES` of `self.faults`, which the device has not got.
-        unsafe {
-            let Some(i) = virtq_alloc_desc(&mut self.events) else { return false };
-            self.dma.sync_for_device(self.faults.at(i), FAULT_BYTES, Direction::FromDevice);
-            let d = self.events.desc.add(i);
-            (*d).addr = self.faults.bus_at(i);
-            (*d).len = FAULT_BYTES as u32;
-            (*d).flags = VIRTQ_DESC_F_WRITE;
-            virtq_publish(&mut self.events, i)
-        }
+        let Some(i) = self.events.alloc_desc() else { return false };
+        // SAFETY: buffer `i` is `FAULT_BYTES` of `self.faults`, which the device has not got.
+        unsafe { self.dma.sync_for_device(self.faults.at(i), FAULT_BYTES, Direction::FromDevice) };
+        self.events.set_desc(i, self.faults.bus_at(i), FAULT_BYTES as u32, VIRTQ_DESC_F_WRITE);
+        self.events.publish(i)
     }
 
     fn room(&self) -> usize {
-        (self.requests.num as usize / 2).min(BATCH)
+        (self.requests.num() as usize / 2).min(BATCH)
     }
 }
 
@@ -128,31 +117,24 @@ impl Queues for UnitQueues {
         if i >= self.room() {
             return false;
         }
+        let Some(ask) = self.requests.alloc_desc() else { return false };
+        let Some(answer) = self.requests.alloc_desc() else {
+            self.requests.free_desc(ask);
+            return false;
+        };
         // SAFETY: buffers `i` are free until `posted` counts them, and two descriptors are for each: `room` is half the queue.
         unsafe {
-            let Some(ask) = virtq_alloc_desc(&mut self.requests) else { return false };
-            let Some(answer) = virtq_alloc_desc(&mut self.requests) else {
-                super::virtq_free_desc(&mut self.requests, ask);
-                return false;
-            };
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.asked.at(i), bytes.len());
             self.dma.sync_for_device(self.asked.at(i), bytes.len(), Direction::ToDevice);
             // An answer the device does not write is no OK.
             self.answers.at(i).write_volatile(0xFF);
             self.dma.sync_for_device(self.answers.at(i), TAIL, Direction::FromDevice);
-            for (d, bus, len, flags) in [
-                (ask, self.asked.bus_at(i), bytes.len(), 0),
-                (answer, self.answers.bus_at(i), TAIL, VIRTQ_DESC_F_WRITE),
-            ] {
-                let d = self.requests.desc.add(d);
-                (*d).addr = bus;
-                (*d).len = len as u32;
-                (*d).flags = flags;
-            }
-            virtq_link(&mut self.requests, ask, answer);
-            if !virtq_publish(&mut self.requests, ask) {
-                return false;
-            }
+        }
+        self.requests.set_desc(ask, self.asked.bus_at(i), bytes.len() as u32, 0);
+        self.requests.set_desc(answer, self.answers.bus_at(i), TAIL as u32, VIRTQ_DESC_F_WRITE);
+        self.requests.link(ask, answer);
+        if !self.requests.publish(ask) {
+            return false;
         }
         self.posted += 1;
         true
@@ -165,9 +147,9 @@ impl Queues for UnitQueues {
         self.dev.notify(REQUEST_QUEUE);
         let (mut left, vq) = (self.posted, &mut self.requests);
         let done = azos_time::Timebase.wait_us(ANSWER_US, || {
-            // SAFETY: the queue is this value's; a head that was not published is not reclaimed and not counted.
-            while let Some(head) = unsafe { virtq_poll(vq) } {
-                left -= usize::from(unsafe { virtq_reclaim_chain(vq, head) });
+            // A head that was not published is not reclaimed and not counted.
+            while let Some(head) = vq.poll() {
+                left -= usize::from(vq.reclaim_chain(head));
             }
             left == 0
         });
@@ -186,20 +168,20 @@ impl Queues for UnitQueues {
     }
 
     fn fault(&mut self) -> Option<[u8; FAULT_BYTES]> {
-        // SAFETY: the queue is this value's, and a reclaimed buffer is the driver's again until it is offered.
+        let (i, len) = self.events.poll_with_len()?;
+        if i >= FAULTS || !self.events.reclaim_chain(i) {
+            return None;
+        }
+        let mut out = [0; FAULT_BYTES];
+        // SAFETY: a reclaimed buffer is the driver's again until it is offered, and `i < FAULTS` is inside `self.faults`.
         unsafe {
-            let (i, len) = virtq_poll_with_len(&mut self.events)?;
-            if !virtq_reclaim_chain(&mut self.events, i) {
-                return None;
-            }
-            let mut out = [0; FAULT_BYTES];
             self.dma.sync_for_cpu(self.faults.at(i), FAULT_BYTES, Direction::FromDevice);
             for (at, b) in out.iter_mut().enumerate().take(len) {
                 *b = self.faults.at(i).add(at).read_volatile();
             }
-            self.offer_fault_buffer();
-            self.dev.notify(EVENT_QUEUE);
-            Some(out)
         }
+        self.offer_fault_buffer();
+        self.dev.notify(EVENT_QUEUE);
+        Some(out)
     }
 }

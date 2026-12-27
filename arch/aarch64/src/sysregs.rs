@@ -10,6 +10,30 @@ pub const DAIF_F: u64 = 1 << 6;
 
 pub const DAIF_MASK_ALL: u64 = DAIF_D | DAIF_A | DAIF_I | DAIF_F;
 
+/// Context synchronization: what follows sees every earlier system register write. Not `nomem`: no access moves across it.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn isb() {
+    // SAFETY: a barrier; it writes no register or memory.
+    unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
+}
+
+/// Every earlier store reaches the Inner Shareable domain (table walkers, other PEs, the GIC) before a later access.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn dsb_ishst() {
+    // SAFETY: a barrier; it writes no register or memory.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)) };
+}
+
+/// [`dsb_ishst`] for loads too, and for earlier TLB and cache maintenance.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn dsb_ish() {
+    // SAFETY: a barrier; it writes no register or memory.
+    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_daif() -> u64 {
@@ -196,7 +220,7 @@ pub fn enable_virt_timer() {
 /// ASID in [63:48] when `TCR_EL1.AS = 1`.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub fn write_ttbr0_el1(root_phys: usize, asid: u16) {
+pub(crate) fn write_ttbr0_el1(root_phys: usize, asid: u16) {
     let val = ((asid as u64) << 48) | (root_phys as u64);
     unsafe {
         core::arch::asm!(
@@ -337,7 +361,7 @@ pub fn read_tcr_el1() -> u64 {
 /// Every high-VA access uses whatever this PE has latched.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub fn write_ttbr1_el1(root_phys: usize, asid: u16) {
+pub(crate) fn write_ttbr1_el1(root_phys: usize, asid: u16) {
     let val = ((asid as u64) << 48) | (root_phys as u64);
     unsafe {
         core::arch::asm!(

@@ -84,7 +84,7 @@ fn ps2_shows_its_keys_first() {
 fn virtio_input_shows_its_keys_first() {
     let regs = Box::leak(Box::new([0u32; 256])).as_mut_ptr();
     let vq = queue(EVENTS as u16);
-    let (used, avail) = (vq.used, vq.avail);
+    let (_, avail, used) = vq.rings();
     let buf = input::adopt(0, regs, vq, Kind::Keyboard, LINE);
     let mut sent = 0u16;
     types_a_code(|code, down| {
@@ -97,7 +97,7 @@ fn virtio_input_shows_its_keys_first() {
         }
         assert!(input::irq(LINE).is_some(), "the line is the device's");
         // SAFETY: as above.
-        assert_eq!(unsafe { (*avail).idx }, sent, "the buffer goes back, whoever got the key");
+        assert_eq!(unsafe { (*avail).idx }, sent + 1, "the buffer goes back, whoever got the key");
     });
     input::irq_line_off(0);
 }

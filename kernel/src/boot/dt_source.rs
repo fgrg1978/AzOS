@@ -24,16 +24,15 @@ pub(crate) fn in_use() -> Option<DtbSource> {
 #[cfg(feature = "dtb-from-image")]
 mod image {
     use super::BootPartition;
+    use azos_common::cell::TryCell;
     use azos_dtb::dt_image::{boot_disk, merge, MergeFault, Merged, MERGE_ROOM};
-    use core::cell::UnsafeCell;
 
     static TREE: &[u8] = include_bytes!(env!("AZOS_IMAGE_DTB"));
 
     #[repr(C, align(8))]
-    struct Joined(UnsafeCell<[u8; include_bytes!(env!("AZOS_IMAGE_DTB")).len() + MERGE_ROOM]>);
-    // SAFETY: written once by `join`, on the boot CPU before any other runs, and only read after it.
-    unsafe impl Sync for Joined {}
-    static JOINED: Joined = Joined(UnsafeCell::new([0; include_bytes!(env!("AZOS_IMAGE_DTB")).len() + MERGE_ROOM]));
+    struct Joined([u8; include_bytes!(env!("AZOS_IMAGE_DTB")).len() + MERGE_ROOM]);
+    /// Held for good once a merge fills it: the boot reads the joined tree by its address from then on.
+    static JOINED: TryCell<Joined> = TryCell::new(Joined([0; include_bytes!(env!("AZOS_IMAGE_DTB")).len() + MERGE_ROOM]));
 
     /// Where the image's own tree is.
     pub(super) fn alone() -> usize {
@@ -45,10 +44,10 @@ mod image {
         // SAFETY: the firmware's pointer, which nothing else reads or writes this early; the header bounds the rest.
         let firmware = unsafe { azos_dtb::dtb_blob_mut(fw_table as *mut u8) }.ok_or(MergeFault::Firmware)?;
         let disk = boot_disk(firmware).and_then(BootPartition::handed);
-        // SAFETY: called once, by the boot CPU.
-        let out = unsafe { &mut *JOINED.0.get() };
-        let done = merge(TREE, firmware, azos_arch::PAGE_SIZE as u64, out)?;
-        Ok((azos_mm::addr::virt_to_phys(JOINED.0.get() as usize), done, disk))
+        // A second join finds the buffer taken: the image's tree alone.
+        let mut out = JOINED.try_lock().ok_or(MergeFault::Room)?;
+        let done = merge(TREE, firmware, azos_arch::PAGE_SIZE as u64, &mut out.0)?;
+        Ok((azos_mm::addr::virt_to_phys(out.keep().as_ptr() as usize), done, disk))
     }
 }
 

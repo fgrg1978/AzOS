@@ -28,6 +28,7 @@ seed = ["dep:azos_crypto"]
 riscv64-app = ["seed"]
 
 [dependencies]
+azos_common = { path = "../../crates/core/common" }
 azos_crypto = { path = "../../crates/core/crypto", optional = true }
 azos_fdt_write = { path = "../../crates/lib/fdt-write" }
 

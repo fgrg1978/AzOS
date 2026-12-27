@@ -64,3 +64,22 @@ fn restart_revokes_old_capabilities() {
         ipc_task_pool::shim_kill(tid);
     }
 }
+
+/// A claim refused at the caller's own ceiling answers `Quota`, which closing one of its own descriptors cures; `TableFull` is kept
+/// for the table every task shares.
+///
+/// Mutant: the ceiling answers `TableFull`. Canary `fd-quota-as-full-canary`.
+#[test]
+fn a_claim_names_whose_limit() {
+    use azos_abi::error::Status;
+    let _g = serial();
+    let table = Mutex::new(FdTable::new());
+    let (t, got) = fd_claim_in(&|| table.lock().unwrap(), &|_| false, &mut |_| panic!("a caller at its ceiling is not given a slot"));
+    assert_eq!(got, None);
+    assert_eq!(crate::fd_claim::refused(&t, &|_| false), Status::Quota.to_syscall_ret(), "the caller's ceiling read as a full table");
+    drop(t);
+    let (t, got) = fd_claim_in(&|| table.lock().unwrap(), &|_| true, &mut |_| -1);
+    assert_eq!(got, None);
+    assert_eq!(crate::fd_claim::refused(&t, &|_| true), Status::TableFull.to_syscall_ret());
+    assert_eq!(crate::fd_claim::OWN_CEILING, Status::Quota.to_syscall_ret());
+}

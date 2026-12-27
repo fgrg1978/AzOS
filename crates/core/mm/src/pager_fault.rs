@@ -326,7 +326,7 @@ fn peek(root: usize, page: usize) -> (u64, usize) {
 }
 
 #[derive(Clone, Copy)]
-struct Leaf0(*mut u64);
+struct Leaf0(vmm::PtSlot);
 
 /// Canary `fault-block-leaf-canary`: a block leaf's word is taken for the page's own 4 KiB leaf.
 const BLOCK_LEAF_CHECKED: bool = !cfg!(feature = "fault-block-leaf-canary");
@@ -586,14 +586,13 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
             held = true;
             return false;
         }
-        // Canary `mm-install-after-release-canary`: the mapping of the lookup
-        // is believed, so a page `munmap` released is installed after it.
-        let found = match t.anon_at(page) {
-            // SAFETY: a name the lookup read from this space. The canary believes that its record is still there.
-            None if cfg!(feature = "mm-install-after-release-canary") => Some((&m, unsafe { anon_obj::get(&*t, h) })),
-            f => f,
+        let Some((n, o)) = t.anon_at(page) else {
+            // Canary `mm-install-after-release-canary`: the mapping of the lookup is believed, so a page `munmap` released gets
+            // a leaf after it. The object is left alone: the release may have freed it.
+            return cfg!(feature = "mm-install-after-release-canary")
+                && vmm::leaf0_again(root, page, pte_ptr.0).is_some()
+                && crate::pt::pt_cas(vmm::pt_slot(pte_ptr.0), seen, new).is_ok();
         };
-        let Some((n, o)) = found else { return false };
         if n.write != m.write || n.backing != m.backing || n.page_index(page) != idx {
             return false;
         }

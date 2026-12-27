@@ -20,6 +20,8 @@ mod pci_rings;
 pub mod rng;
 pub mod snd;
 pub mod snd_proto;
+#[cfg(test)]
+mod virtq_lies;
 
 use core::sync::atomic::{fence, Ordering};
 
@@ -143,72 +145,138 @@ pub(crate) fn share_a_page(a: usize, alen: usize, b: usize, blen: usize) -> bool
 
 const NO_LINK: u16 = u16::MAX;
 
+/// Ring memory a queue owns from its construction for as long as the kernel runs.
+pub struct RingSpan {
+    at: core::ptr::NonNull<u8>,
+    len: usize,
+}
+
+impl RingSpan {
+    /// `None` for a null `at`.
+    ///
+    /// # Safety
+    /// `[at, at + len)` is mapped kernel memory that no other code reads or writes, and it is never given back.
+    pub unsafe fn new(at: *mut u8, len: usize) -> Option<RingSpan> {
+        core::ptr::NonNull::new(at).map(|at| RingSpan { at, len })
+    }
+
+    /// Zeroed whole pages of the DMA page allocator, at least `len` bytes, and their physical address.
+    fn pages(len: usize) -> Option<(RingSpan, u64)> {
+        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let pa = azos_dma::PageSource::alloc(&azos_mm::dma_pages::DmaPages, len)? as usize;
+        let va = dma_page_ptr(pa) as *mut u8;
+        // SAFETY: the allocator just gave these pages out; they are mapped in the kernel's window and never freed.
+        let span = unsafe {
+            core::ptr::write_bytes(va, 0, len);
+            RingSpan::new(va, len)?
+        };
+        Some((span, pa as u64))
+    }
+
+    fn addr(&self) -> usize {
+        self.at.as_ptr() as usize
+    }
+
+    /// `pages` zeroed pages of leaked host memory, in one block.
+    #[cfg(test)]
+    pub fn leaked(pages: usize) -> RingSpan {
+        const PAGE: usize = azos_arch_api::PAGE_SIZE;
+        let block: &'static mut [DmaPages<[u8; PAGE]>] = Box::leak((0..pages).map(|_| DmaPages::new([0; PAGE])).collect::<Vec<_>>().into_boxed_slice());
+        RingSpan { at: core::ptr::NonNull::from(&mut *block).cast(), len: pages * PAGE }
+    }
+
+    /// The bytes `[off, off + len)` of this span: a ring placed wrong on purpose.
+    #[cfg(test)]
+    pub fn part(&self, off: usize, len: usize) -> RingSpan {
+        assert!(off + len <= self.len);
+        RingSpan { at: core::ptr::NonNull::new(self.at.as_ptr().wrapping_add(off)).unwrap(), len }
+    }
+}
+
+/// Where a queue's three rings are.
+pub enum Rings {
+    /// Descriptor table, driver area and device area, each in a span of its own.
+    Split([RingSpan; 3]),
+    /// One page-aligned block in the legacy layout: the device area on the first page boundary after the other two (virtio 1.3 2.7.2 legacy interface).
+    Legacy(RingSpan),
+}
+
+/// Why [`Virtq::over`] refused its rings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingFault {
+    /// The size is no power of two in `1..=VIRTQ_CAPACITY` (virtio 1.3 2.7: Queue Size).
+    Size,
+    /// A ring off its alignment (16, 2 and 4 bytes, virtio 1.3 2.7 table "Virtqueue Part Alignment"), or a legacy block off a page.
+    Align,
+    /// A ring longer than the memory given for it.
+    Short,
+    /// Two rings share bytes.
+    Overlap,
+}
+
+/// A descriptor as the table holds it. The device may have written it: data, never a link to follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Desc {
+    pub addr: u64,
+    pub len: u32,
+    pub flags: u16,
+    pub next: u16,
+}
+
+/// Where a chain head stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Head {
+    /// Not a published head.
+    No,
+    /// In the driver area: the device owns the chain.
+    Posted,
+    /// The device returned it once. The chain is still allocated.
+    Returned,
+}
+
+/// A split virtqueue over rings it owns. [`Virtq::over`] checks them once; every method is then safe, and what the device
+/// writes back (used ids, `used.flags`, `avail_event`) is checked or only steers a hint.
 pub struct Virtq {
-    pub desc:          *mut VirtqDesc,
-    pub avail:         *mut VirtqAvail,
-    pub used:          *mut VirtqUsed,
-    pub num:           u16,
-    pub free_head:     u16,
-    pub free_count:    u16,
-    pub last_used_idx: u16,
-    pub desc_used:     [bool; VIRTQ_CAPACITY],
+    desc:          *mut VirtqDesc,
+    avail:         *mut VirtqAvail,
+    used:          *mut VirtqUsed,
+    num:           u16,
+    free_head:     u16,
+    free_count:    u16,
+    last_used_idx: u16,
+    desc_used:     [bool; VIRTQ_CAPACITY],
     /// Driver-private threading, never the device-writable table's `next`: a free descriptor's successor in the free list, an
     /// in-flight one's successor in its chain ([`NO_LINK`] at the end).
-    link:              [u16; VIRTQ_CAPACITY],
-    /// Chain heads published and not yet reclaimed or freed.
-    posted:            [bool; VIRTQ_CAPACITY],
-    /// Used entries whose `id` was out of range. The entry is still consumed, or the queue would stick on it.
+    link:          [u16; VIRTQ_CAPACITY],
+    head:          [Head; VIRTQ_CAPACITY],
+    /// Used entries refused: an `id` out of range, or no head in the device's hands (a mid-chain id, a repeat). Each is still consumed.
     pub bad_completions: u16,
     /// VIRTIO_F_EVENT_IDX: kicks follow `avail_event`, interrupts follow `used_event`, and both flag fields are ignored (virtio 1.x 2.7.7, 2.7.10).
     pub event_idx: bool,
     /// `avail.idx` as published. The word in the driver area is never read back: a device could have written it.
-    avail_idx: u16,
-    /// `avail.idx` at the last [`virtq_kick_decision`], the `old` of the EVENT_IDX test.
-    pub kick_idx: u16,
+    avail_idx:     u16,
+    /// `avail.idx` at the last [`Virtq::kick_decision`], the `old` of the EVENT_IDX test.
+    kick_idx:      u16,
     /// DMA domain when the device is not cache-coherent. Ring access then cleans what the device reads and flushes what it writes.
-    nc: Option<&'static dyn DmaDomain>,
+    nc:            Option<&'static dyn DmaDomain>,
     /// Bus addresses of the descriptor table, driver area and device area (legacy: the first only). A reset device is programmed again over this memory.
-    pub bus: [u64; 3],
+    pub bus:       [u64; 3],
+    /// Bytes owned at `desc`, `avail` and `used` (legacy: the whole block at `desc`, then 0, 0).
+    own:           [usize; 3],
+    legacy:        bool,
 }
 
-impl Virtq {
-    pub const fn zeroed() -> Self {
-        Virtq {
-            desc:          core::ptr::null_mut(),
-            avail:         core::ptr::null_mut(),
-            used:          core::ptr::null_mut(),
-            num:           0,
-            free_head:     0,
-            free_count:    0,
-            last_used_idx: 0,
-            desc_used:     [false; VIRTQ_CAPACITY],
-            link:          [0; VIRTQ_CAPACITY],
-            posted:        [false; VIRTQ_CAPACITY],
-            bad_completions: 0,
-            event_idx:     false,
-            avail_idx:     0,
-            kick_idx:      0,
-            nc:            None,
-            bus:           [0; 3],
-        }
-    }
+// SAFETY: the rings are this queue's alone (`RingSpan::new`) and reached only through it; nothing ties them to a CPU.
+unsafe impl Send for Virtq {}
 
-    /// Make `[p, p + len)` of the driver area visible to a non-coherent device.
-    #[inline(always)]
-    unsafe fn clean<T>(&self, p: *const T, len: usize) {
-        if let Some(d) = self.nc {
-            unsafe { azos_dma::cache::sync_for_device(d, p as usize, len, Direction::ToDevice) };
-        }
-    }
-
-    /// Drop the CPU's cached copy of the device area so the next read sees the device's write.
-    #[inline(always)]
-    unsafe fn refresh<T>(&self, p: *const T, len: usize) {
-        if let Some(d) = self.nc {
-            unsafe { azos_dma::cache::sync_for_cpu(d, p as usize, len, Direction::FromDevice) };
-        }
-    }
-}
+const AVAIL_FLAGS: usize = 0;
+const AVAIL_IDX: usize = azos_virtio_proto::VIRTQ_AVAIL_IDX_OFF as usize;
+const AVAIL_RING: usize = azos_virtio_proto::VIRTQ_AVAIL_RING_OFF as usize;
+const USED_FLAGS: usize = 0;
+const USED_IDX: usize = azos_virtio_proto::VIRTQ_USED_IDX_OFF as usize;
+const USED_RING: usize = azos_virtio_proto::VIRTQ_USED_RING_OFF as usize;
+/// Host canaries that drop the check of a used id against the heads in flight.
+const POSTED_UNCHECKED: bool = cfg!(all(test, any(feature = "virtio-chain-table-walk-canary", feature = "virtio-net-desc-walk-canary")));
 
 #[derive(Clone, Copy)]
 pub struct VirtioDev {
@@ -216,6 +284,9 @@ pub struct VirtioDev {
     pub device_id: u32,
     pub version:   u32,
 }
+
+// SAFETY: `base` names a mapped register window, not memory any CPU owns; the driver that holds the handle orders its accesses.
+unsafe impl Send for VirtioDev {}
 
 impl VirtioDev {
     pub const fn zeroed() -> Self {
@@ -292,7 +363,7 @@ impl Transport for VirtioDev {
         true
     }
 
-    /// `io_wmb` orders the ring writes before the register write. [`virtq_publish`]'s fence does not.
+    /// `io_wmb` orders the ring writes before the register write. [`Virtq::publish`]'s fence does not.
     fn notify(&self, queue: u32) {
         azos_dma::order::io_wmb();
         self.set(VIRTIO_MMIO_QUEUE_NOTIFY, queue);
@@ -532,44 +603,6 @@ pub unsafe fn init_with(dev: &mut VirtioDev, want_low: u32) -> Result<u32, ()> {
     begin(dev, u64::from(want_low), false).map(|f| f.accepted as u32).map_err(|_| ())
 }
 
-/// Queue of [`VIRTIO_QUEUE_SIZE`] entries, or fewer if the device offers fewer. Legacy and modern.
-pub unsafe fn virtq_init(dev: &impl Transport, queue_idx: u32, vq: &mut Virtq, dma: &Dma) -> Result<(), ()> {
-    virtq_init_sized(dev, queue_idx, vq, VIRTIO_QUEUE_SIZE, dma)
-}
-
-/// [`virtq_init`] for `want` entries (a power of two, at most [`VIRTQ_CAPACITY`]). The device may grant fewer.
-pub unsafe fn virtq_init_sized(
-    dev: &impl Transport,
-    queue_idx: u32,
-    vq: &mut Virtq,
-    want: usize,
-    dma: &Dma,
-) -> Result<(), ()> {
-
-    let queue_size = azos_virtio_proto::queue_entries(want, VIRTQ_CAPACITY, dev.queue_max(queue_idx)).ok_or(())?;
-    vq.num = queue_size;
-    vq.nc = dma.non_coherent();
-
-    if dev.legacy() {
-        let (desc_size, used_offset, total_size) = legacy_layout(queue_size);
-        let page_sz = PAGE_SIZE;
-        let pages_needed = (total_size + page_sz - 1) / page_sz;
-
-        // The device gets one PFN and finds the used ring at `used_offset`. Separate pages are not contiguous.
-        let first_page = azos_dma::PageSource::alloc(&azos_mm::dma_pages::DmaPages, pages_needed * page_sz).ok_or(())? as usize;
-        let queue_mem = dma_page_ptr(first_page) as *mut u8;
-        let bus = dma.map_phys(first_page as u64, pages_needed * page_sz, Direction::Bidirectional).map_err(|_| ())?;
-
-        vq.desc  = queue_mem as *mut VirtqDesc;
-        vq.avail = queue_mem.add(desc_size) as *mut VirtqAvail;
-        vq.used  = queue_mem.add(used_offset) as *mut VirtqUsed;
-        vq.bus   = [bus, 0, 0];
-    } else {
-        virtq_alloc_rings(vq, queue_size, dma)?;
-    }
-    virtq_reprogram(dev, queue_idx, vq)
-}
-
 /// Descriptor-table bytes, used-ring offset and total bytes of a legacy queue. The used ring is page-aligned.
 fn legacy_layout(num: u16) -> (usize, usize, usize) {
     let desc_size  = 16 * num as usize;
@@ -580,57 +613,9 @@ fn legacy_layout(num: u16) -> (usize, usize, usize) {
     (desc_size, used_offset, used_offset + used_size)
 }
 
-/// Empty the rings in place: zeroed, every descriptor free, cursors at 0. Call after status reads back 0, before the queue is offered again.
-pub unsafe fn virtq_reset_rings(vq: &mut Virtq, legacy: bool) {
-    let page = PAGE_SIZE;
-    let (_, used_offset, total) = legacy_layout(vq.num);
-    if legacy {
-        core::ptr::write_bytes(vq.desc as *mut u8, 0, total);
-    } else {
-        core::ptr::write_bytes(vq.desc  as *mut u8, 0, page);
-        core::ptr::write_bytes(vq.avail as *mut u8, 0, page);
-        core::ptr::write_bytes(vq.used  as *mut u8, 0, page);
-    }
-    init_free_list(vq, vq.num);
-    // A non-coherent device reads the zeroed rings from RAM. Write them back, then drop the used ring's lines.
-    if legacy {
-        vq.clean(vq.desc, total);
-        vq.refresh(vq.used, total - used_offset);
-    } else {
-        vq.clean(vq.desc, page);
-        vq.clean(vq.avail, page);
-        vq.refresh(vq.used, page);
-    }
-    vq.avail_idx = 0;
-    vq.kick_idx = 0;
-}
-
-/// Program queue `queue_idx` over `vq`'s existing memory, rings emptied first. Does not allocate or map again.
-pub unsafe fn virtq_reprogram(dev: &impl Transport, queue_idx: u32, vq: &mut Virtq) -> Result<(), ()> {
-    if vq.desc.is_null() || vq.num == 0 {
-        return Err(());
-    }
-    if dev.queue_max(queue_idx) < vq.num as u32 {
-        return Err(());
-    }
-    virtq_reset_rings(vq, dev.legacy());
-    if dev.start_queue(queue_idx, vq.num, vq.bus) { Ok(()) } else { Err(()) }
-}
-
 /// What the device may do with the descriptor table, the driver area and the device area: it writes the last one only
 /// (virtio 1.3 2.7.5, 2.7.6). A legacy queue is one block, which it writes.
 pub(crate) const RING_DIRS: [Direction; 3] = [Direction::ToDevice, Direction::ToDevice, Direction::Bidirectional];
-
-/// Bytes of `vq`'s rings as mapped: one block when legacy, one page each otherwise.
-fn ring_spans(vq: &Virtq, legacy: bool) -> [(*const u8, usize); 3] {
-    let page = PAGE_SIZE;
-    if legacy {
-        let (_, _, total) = legacy_layout(vq.num);
-        [(vq.desc as *const u8, total.div_ceil(page) * page), (core::ptr::null(), 0), (core::ptr::null(), 0)]
-    } else {
-        [(vq.desc as *const u8, page), (vq.avail as *const u8, page), (vq.used as *const u8, page)]
-    }
-}
 
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -658,33 +643,6 @@ pub fn unmap_all<I: IntoIterator<Item = (u64, usize)>>(spans: I, mut unmap: impl
     r
 }
 
-/// Take `vq`'s rings out of `dma`. The device must already be reset. Memory stays. [`virtq_remap`] may map a `Partial` range again.
-///
-/// # Safety
-/// The device is reset and `vq` was set up by [`virtq_init_sized`].
-pub unsafe fn virtq_unmap(vq: &mut Virtq, dma: &Dma, legacy: bool) -> Release {
-    let spans = ring_spans(vq, legacy);
-    let r = unmap_all((0..3).map(|i| (vq.bus[i], spans[i].1)), |bus, len| dma.unmap(bus, len));
-    vq.bus = [0; 3];
-    r
-}
-
-/// Map `vq`'s rings into `dma` again after [`virtq_unmap`].
-///
-/// # Safety
-/// As [`virtq_unmap`].
-pub unsafe fn virtq_remap(vq: &mut Virtq, dma: &Dma, legacy: bool) -> Result<(), ()> {
-    let mut bus = [0u64; 3];
-    for (i, (ptr, len)) in ring_spans(vq, legacy).into_iter().enumerate() {
-        if len != 0 {
-            bus[i] = dma.map(ptr, len, if legacy { Direction::Bidirectional } else { RING_DIRS[i] }).map_err(|_| ())?;
-        }
-    }
-    vq.bus = bus;
-    vq.nc = dma.non_coherent();
-    Ok(())
-}
-
 pub use azos_virtio_proto::RESET_WAIT_US;
 
 /// Write status 0 and wait at most [`RESET_WAIT_US`] for it to read back 0. `false` means it never confirmed.
@@ -695,296 +653,554 @@ pub unsafe fn reset_confirmed(base: *mut u32) -> bool {
     stopped(&VirtioDev { base, device_id: 0, version: 2 })
 }
 
-pub(crate) fn init_free_list(vq: &mut Virtq, queue_size: u16) {
-    vq.free_head     = 0;
-    vq.free_count    = queue_size;
-    vq.last_used_idx = 0;
-
-    for i in 0..queue_size as usize {
-        vq.link[i] = if i + 1 < queue_size as usize { (i + 1) as u16 } else { NO_LINK };
-        vq.desc_used[i] = false;
-        vq.posted[i] = false;
+/// Where `rings` puts the three rings of a `num`-entry queue, the bytes each owns, and whether it is the legacy block.
+fn ring_layout(rings: &Rings, num: u16) -> Result<([usize; 3], [usize; 3], bool), RingFault> {
+    use azos_virtio_proto as p;
+    let n = num as usize;
+    if n == 0 || n > VIRTQ_CAPACITY || !n.is_power_of_two() {
+        return Err(RingFault::Size);
     }
-}
-
-pub unsafe fn virtq_alloc_desc(vq: &mut Virtq) -> Option<usize> {
-    if vq.free_count == 0 {
-        return None;
-    }
-    let idx = vq.free_head as usize;
-    // A corrupt free list can leave `free_head` at `NO_LINK` while `free_count` is nonzero. Indexing that panics the board. Fail the allocation.
-    if idx >= vq.num as usize || vq.desc_used[idx] {
-        return None;
-    }
-    vq.free_head    = vq.link[idx];
-    vq.link[idx]    = NO_LINK;
-    vq.free_count  -= 1;
-    vq.desc_used[idx] = true;
-    Some(idx)
-}
-
-pub unsafe fn virtq_free_desc(vq: &mut Virtq, idx: usize) {
-    if idx >= vq.num as usize || !vq.desc_used[idx] {
-        return;
-    }
-    let d = vq.desc.add(idx);
-    // Clear `flags` so a device that follows a freed descriptor stops there.
-    // Zero `addr` and `len` so a device that re-reads a stale descriptor sees an empty buffer.
-    (*d).addr  = 0;
-    (*d).len   = 0;
-    (*d).flags = 0;
-    (*d).next  = 0;
-    vq.link[idx]             = vq.free_head;
-    vq.free_head             = idx as u16;
-    vq.free_count           += 1;
-    vq.desc_used[idx]        = false;
-    vq.posted[idx]           = false;
-}
-
-/// Chain `to` after `from`, both allocated: the table says so for the device and the driver's own record for itself.
-/// Set `from`'s other flags first.
-pub unsafe fn virtq_link(vq: &mut Virtq, from: usize, to: usize) {
-    let d = vq.desc.add(from);
-    (*d).flags |= VIRTQ_DESC_F_NEXT;
-    (*d).next   = to as u16;
-    vq.link[from] = to as u16;
-}
-
-/// Free the chain `head` heads, by the driver's record of it: whatever the device wrote into the table is not followed.
-/// `false`, nothing freed: `head` is no published chain in flight (a mid-chain id, a repeat or a stale one).
-pub unsafe fn virtq_reclaim_chain(vq: &mut Virtq, head: usize) -> bool {
-    const TABLE_WALK: bool = cfg!(all(test, feature = "virtio-chain-table-walk-canary"));
-    if head >= vq.num as usize || (!TABLE_WALK && !vq.posted[head]) {
-        return false;
-    }
-    let mut idx = head;
-    for _ in 0..vq.num {
-        let next = if TABLE_WALK {
-            let d = vq.desc.add(idx);
-            if (*d).flags & VIRTQ_DESC_F_NEXT != 0 { (*d).next } else { NO_LINK }
-        } else {
-            vq.link[idx]
-        } as usize;
-        virtq_free_desc(vq, idx);
-        if next >= vq.num as usize || !vq.desc_used[next] {
-            break;
+    let need = [n * core::mem::size_of::<VirtqDesc>(), p::virtq_avail_bytes(n as u64) as usize, p::virtq_used_bytes(n as u64) as usize];
+    let (at, own, legacy) = match rings {
+        Rings::Split(s) => {
+            let at = [s[0].addr(), s[1].addr(), s[2].addr()];
+            let own = [s[0].len, s[1].len, s[2].len];
+            if (0..3).any(|i| own[i] < need[i]) {
+                return Err(RingFault::Short);
+            }
+            let apart = |i: usize, j: usize| at[i].saturating_add(own[i]) <= at[j] || at[j].saturating_add(own[j]) <= at[i];
+            if !(apart(0, 1) && apart(0, 2) && apart(1, 2)) {
+                return Err(RingFault::Overlap);
+            }
+            (at, own, false)
         }
-        idx = next;
+        Rings::Legacy(b) => {
+            let (desc_bytes, used_at, total) = legacy_layout(num);
+            if b.len < total {
+                return Err(RingFault::Short);
+            }
+            if b.addr() % PAGE_SIZE != 0 {
+                return Err(RingFault::Align);
+            }
+            ([b.addr(), b.addr() + desc_bytes, b.addr() + used_at], [b.len, 0, 0], true)
+        }
+    };
+    let align = [p::VIRTQ_DESC_ALIGN, p::VIRTQ_AVAIL_ALIGN, p::VIRTQ_USED_ALIGN];
+    if (0..3).any(|i| at[i] % align[i] as usize != 0) {
+        return Err(RingFault::Align);
     }
-    true
+    Ok((at, own, legacy))
 }
 
-pub unsafe fn virtq_submit(dev: &impl Transport, queue_idx: u32, desc_head: usize, vq: &mut Virtq) {
-    if virtq_publish(vq, desc_head) {
-        dev.notify(queue_idx);
+impl Virtq {
+    /// A queue with no rings: every method is a no-op on it, [`Virtq::poll`] finds nothing.
+    pub const fn zeroed() -> Self {
+        Virtq {
+            desc:          core::ptr::null_mut(),
+            avail:         core::ptr::null_mut(),
+            used:          core::ptr::null_mut(),
+            num:           0,
+            free_head:     0,
+            free_count:    0,
+            last_used_idx: 0,
+            desc_used:     [false; VIRTQ_CAPACITY],
+            link:          [0; VIRTQ_CAPACITY],
+            head:          [Head::No; VIRTQ_CAPACITY],
+            bad_completions: 0,
+            event_idx:     false,
+            avail_idx:     0,
+            kick_idx:      0,
+            nc:            None,
+            bus:           [0; 3],
+            own:           [0; 3],
+            legacy:        false,
+        }
+    }
+
+    /// A queue of `num` entries over `rings`: every ring inside its memory and aligned, the rings apart, all zeroed and every
+    /// descriptor free. `nc` is the DMA domain of a device that is not cache-coherent. [`Virtq::bus`] is the caller's to fill.
+    pub fn over(rings: Rings, num: u16, nc: Option<&'static dyn DmaDomain>) -> Result<Virtq, RingFault> {
+        let (at, own, legacy) = ring_layout(&rings, num)?;
+        let mut vq = Virtq {
+            desc: at[0] as *mut VirtqDesc,
+            avail: at[1] as *mut VirtqAvail,
+            used: at[2] as *mut VirtqUsed,
+            num,
+            nc,
+            own,
+            legacy,
+            ..Virtq::zeroed()
+        };
+        vq.reset_rings();
+        Ok(vq)
+    }
+
+    /// Queue `queue_idx` of `dev` with [`VIRTIO_QUEUE_SIZE`] entries, or fewer if the device offers fewer. Legacy and modern.
+    pub fn init(&mut self, dev: &impl Transport, queue_idx: u32, dma: &Dma) -> Result<(), ()> {
+        self.init_sized(dev, queue_idx, VIRTIO_QUEUE_SIZE, dma)
+    }
+
+    /// [`Virtq::init`] for `want` entries (a power of two, at most [`VIRTQ_CAPACITY`]): fresh rings mapped into `dma`, then
+    /// programmed. The device may grant fewer. On `Err` the queue is left as it was.
+    pub fn init_sized(&mut self, dev: &impl Transport, queue_idx: u32, want: usize, dma: &Dma) -> Result<(), ()> {
+        let num = azos_virtio_proto::queue_entries(want, VIRTQ_CAPACITY, dev.queue_max(queue_idx)).ok_or(())?;
+        if dev.legacy() {
+            // The device gets one PFN and finds the used ring at its page offset. Separate pages are not contiguous.
+            let (_, _, total) = legacy_layout(num);
+            let (block, pa) = RingSpan::pages(total).ok_or(())?;
+            let len = block.len;
+            let mut vq = Virtq::over(Rings::Legacy(block), num, dma.non_coherent()).map_err(|_| ())?;
+            vq.bus = [dma.map_phys(pa, len, Direction::Bidirectional).map_err(|_| ())?, 0, 0];
+            *self = vq;
+        } else {
+            self.alloc_rings(num, dma)?;
+        }
+        self.reprogram(dev, queue_idx)
+    }
+
+    /// Three zeroed ring pages for a transport that takes their addresses (virtio-pci common cfg), mapped into `dma`.
+    /// Returns their bus addresses `(desc, avail, used)`, also in [`Virtq::bus`]. On `Err` the queue is left as it was.
+    pub fn alloc_rings(&mut self, num: u16, dma: &Dma) -> Result<(u64, u64, u64), ()> {
+        let (d, dp) = RingSpan::pages(PAGE_SIZE).ok_or(())?;
+        let (a, ap) = RingSpan::pages(PAGE_SIZE).ok_or(())?;
+        let (u, up) = RingSpan::pages(PAGE_SIZE).ok_or(())?;
+        let mut vq = Virtq::over(Rings::Split([d, a, u]), num, dma.non_coherent()).map_err(|_| ())?;
+        vq.bus = [
+            dma.map_phys(dp, PAGE_SIZE, RING_DIRS[0]).map_err(|_| ())?,
+            dma.map_phys(ap, PAGE_SIZE, RING_DIRS[1]).map_err(|_| ())?,
+            dma.map_phys(up, PAGE_SIZE, RING_DIRS[2]).map_err(|_| ())?,
+        ];
+        *self = vq;
+        Ok((self.bus[0], self.bus[1], self.bus[2]))
+    }
+
+    pub fn num(&self) -> u16 {
+        self.num
+    }
+
+    pub fn free_count(&self) -> u16 {
+        self.free_count
+    }
+
+    /// Descriptor `i` is allocated: the driver's or the device's, not on the free list.
+    pub fn in_use(&self, i: usize) -> bool {
+        i < self.num as usize && self.desc_used[i]
+    }
+
+    /// Used entries consumed, as a free-running index.
+    pub fn last_used(&self) -> u16 {
+        self.last_used_idx
+    }
+
+    /// Make `[p, p + len)` of this queue's rings visible to a non-coherent device.
+    #[inline(always)]
+    fn clean<T>(&self, p: *const T, len: usize) {
+        if let Some(d) = self.nc {
+            // SAFETY: every caller names bytes of this queue's own rings.
+            unsafe { azos_dma::cache::sync_for_device(d, p as usize, len, Direction::ToDevice) };
+        }
+    }
+
+    /// Drop the CPU's cached copy of `[p, p + len)` of the device area so the next read sees the device's write.
+    #[inline(always)]
+    fn refresh<T>(&self, p: *const T, len: usize) {
+        if let Some(d) = self.nc {
+            // SAFETY: as in `clean`.
+            unsafe { azos_dma::cache::sync_for_cpu(d, p as usize, len, Direction::FromDevice) };
+        }
+    }
+
+    /// The device-area word at byte `off`, `off + 2 <= virtq_used_bytes(num)`, as the device last wrote it.
+    #[inline(always)]
+    fn used_word(&self, off: usize) -> u16 {
+        let p = (self.used as *const u8).wrapping_add(off) as *const u16;
+        self.refresh(p, 2);
+        // SAFETY: inside the device area `over` checked, at an even offset of a 4-aligned ring.
+        unsafe { core::ptr::read_volatile(p) }
+    }
+
+    /// Write the driver-area word at byte `off`, `off + 2 <= virtq_avail_bytes(num)`, and hand it to the device.
+    #[inline(always)]
+    fn set_avail_word(&mut self, off: usize, v: u16) {
+        let p = (self.avail as *mut u8).wrapping_add(off) as *mut u16;
+        // SAFETY: inside the driver area `over` checked, at an even offset of a 2-aligned ring.
+        unsafe { core::ptr::write_volatile(p, v) };
+        self.clean(p, 2);
+    }
+
+    /// `(id, len)` of used entry `slot < num`.
+    #[inline(always)]
+    fn used_elem(&self, slot: usize) -> (u32, u32) {
+        let p = (self.used as *const u8).wrapping_add(USED_RING + slot * core::mem::size_of::<VirtqUsedElem>()) as *const VirtqUsedElem;
+        self.refresh(p, core::mem::size_of::<VirtqUsedElem>());
+        // SAFETY: `slot < num`, inside the device area `over` checked.
+        let e = unsafe { core::ptr::read_volatile(p) };
+        (e.id, e.len)
+    }
+
+    /// `used_event`, the driver-area word after `ring[num]`.
+    fn used_event_off(&self) -> usize {
+        AVAIL_RING + 2 * self.num as usize
+    }
+
+    /// `avail_event`, the device-area word after `ring[num]`.
+    fn avail_event_off(&self) -> usize {
+        USED_RING + core::mem::size_of::<VirtqUsedElem>() * self.num as usize
+    }
+
+    fn thread(&mut self) {
+        let n = self.num as usize;
+        self.free_head = 0;
+        self.free_count = self.num;
+        self.last_used_idx = 0;
+        for i in 0..VIRTQ_CAPACITY {
+            self.link[i] = if i + 1 < n { (i + 1) as u16 } else { NO_LINK };
+            self.desc_used[i] = false;
+            self.head[i] = Head::No;
+        }
+    }
+
+    /// Empty the rings in place: zeroed, every descriptor free, cursors at 0. Call after status reads back 0, before the queue is offered again.
+    pub fn reset_rings(&mut self) {
+        if self.num == 0 {
+            return;
+        }
+        for (at, len) in [(self.desc as *mut u8, self.own[0]), (self.avail as *mut u8, self.own[1]), (self.used as *mut u8, self.own[2])] {
+            // SAFETY: `len` bytes at `at` are a span `over` took (0 for the legacy driver and device areas, inside the block at `desc`).
+            unsafe { core::ptr::write_bytes(at, 0, len) };
+        }
+        self.thread();
+        // A non-coherent device reads the zeroed rings from RAM. Write them back, then drop the used ring's lines.
+        if self.legacy {
+            let used_at = self.used as usize - self.desc as usize;
+            self.clean(self.desc, self.own[0]);
+            self.refresh(self.used, self.own[0] - used_at);
+        } else {
+            self.clean(self.desc, self.own[0]);
+            self.clean(self.avail, self.own[1]);
+            self.refresh(self.used, self.own[2]);
+        }
+        self.avail_idx = 0;
+        self.kick_idx = 0;
+    }
+
+    /// Program queue `queue_idx` over this queue's memory, rings emptied first. Does not allocate or map again.
+    pub fn reprogram(&mut self, dev: &impl Transport, queue_idx: u32) -> Result<(), ()> {
+        if self.num == 0 || dev.legacy() != self.legacy || dev.queue_max(queue_idx) < u32::from(self.num) {
+            return Err(());
+        }
+        self.reset_rings();
+        if dev.start_queue(queue_idx, self.num, self.bus) { Ok(()) } else { Err(()) }
+    }
+
+    /// The rings as mapped: one block when legacy, one span each otherwise.
+    fn spans(&self) -> [(*const u8, usize, Direction); 3] {
+        if self.legacy {
+            let none = (core::ptr::null(), 0, Direction::Bidirectional);
+            [(self.desc as *const u8, self.own[0], Direction::Bidirectional), none, none]
+        } else {
+            [
+                (self.desc as *const u8, self.own[0], RING_DIRS[0]),
+                (self.avail as *const u8, self.own[1], RING_DIRS[1]),
+                (self.used as *const u8, self.own[2], RING_DIRS[2]),
+            ]
+        }
+    }
+
+    /// Take the rings out of `dma`. The device must already be reset. Memory stays. [`Virtq::remap`] may map a `Partial` range again.
+    pub fn unmap(&mut self, dma: &Dma) -> Release {
+        let spans = self.spans();
+        let r = unmap_all((0..3).map(|i| (self.bus[i], spans[i].1)), |bus, len| dma.unmap(bus, len));
+        self.bus = [0; 3];
+        r
+    }
+
+    /// Map the rings into `dma` again after [`Virtq::unmap`].
+    pub fn remap(&mut self, dma: &Dma) -> Result<(), ()> {
+        if self.num == 0 {
+            return Err(());
+        }
+        let mut bus = [0u64; 3];
+        for (i, (ptr, len, dir)) in self.spans().into_iter().enumerate() {
+            if len != 0 {
+                bus[i] = dma.map(ptr, len, dir).map_err(|_| ())?;
+            }
+        }
+        self.bus = bus;
+        self.nc = dma.non_coherent();
+        Ok(())
+    }
+
+    /// Use the first `num` entries only, the free list threaded again, for a device that took fewer than were set up.
+    /// `false`, nothing changed: `num` is no power of two below the size the rings were checked for.
+    pub fn resize(&mut self, num: u16) -> bool {
+        if self.num == 0 || num == 0 || num > self.num || !num.is_power_of_two() {
+            return false;
+        }
+        self.num = num;
+        self.thread();
+        self.clean(self.desc, self.own[0]);
+        true
+    }
+
+    pub fn alloc_desc(&mut self) -> Option<usize> {
+        if self.free_count == 0 {
+            return None;
+        }
+        let idx = self.free_head as usize;
+        // A corrupt free list can leave `free_head` at `NO_LINK` while `free_count` is nonzero. Fail the allocation.
+        if idx >= self.num as usize || self.desc_used[idx] {
+            return None;
+        }
+        self.free_head = self.link[idx];
+        self.link[idx] = NO_LINK;
+        self.free_count -= 1;
+        self.desc_used[idx] = true;
+        Some(idx)
+    }
+
+    /// Give descriptor `idx` back, scrubbed: a device that re-reads a freed descriptor sees an empty buffer with no successor.
+    pub fn free_desc(&mut self, idx: usize) {
+        if idx >= self.num as usize || !self.desc_used[idx] {
+            return;
+        }
+        // SAFETY: `idx < num`, inside the table `over` checked.
+        unsafe { self.desc.wrapping_add(idx).write(VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }) };
+        self.link[idx] = self.free_head;
+        self.free_head = idx as u16;
+        self.free_count += 1;
+        self.desc_used[idx] = false;
+        self.head[idx] = Head::No;
+    }
+
+    /// Fill allocated descriptor `i` with no successor: `flags` without NEXT, which [`Virtq::link`] sets. Any other `i` is left alone.
+    pub fn set_desc(&mut self, i: usize, addr: u64, len: u32, flags: u16) {
+        if !self.in_use(i) {
+            return;
+        }
+        // SAFETY: `i < num`, inside the table `over` checked.
+        unsafe { self.desc.wrapping_add(i).write(VirtqDesc { addr, len, flags: flags & !VIRTQ_DESC_F_NEXT, next: 0 }) };
+    }
+
+    /// Descriptor `i` as the table holds it now.
+    pub fn desc(&self, i: usize) -> Option<Desc> {
+        if i >= self.num as usize {
+            return None;
+        }
+        // SAFETY: `i < num`, inside the table `over` checked.
+        let d = unsafe { self.desc.wrapping_add(i).read() };
+        Some(Desc { addr: d.addr, len: d.len, flags: d.flags, next: d.next })
+    }
+
+    /// Chain `to` after `from`, both allocated: the table says so for the device and the driver's own record for itself.
+    /// Fill `from` first ([`Virtq::set_desc`]).
+    pub fn link(&mut self, from: usize, to: usize) {
+        if from == to || !self.in_use(from) || !self.in_use(to) {
+            return;
+        }
+        let d = self.desc.wrapping_add(from);
+        // SAFETY: `from < num`, inside the table `over` checked.
+        unsafe {
+            (*d).flags |= VIRTQ_DESC_F_NEXT;
+            (*d).next = to as u16;
+        }
+        self.link[from] = to as u16;
+    }
+
+    /// Free the chain `head` heads, by the driver's record of it: whatever the device wrote into the table is not followed.
+    /// `false`, nothing freed: `head` is no published chain in flight (a mid-chain id, a repeat or a stale one).
+    pub fn reclaim_chain(&mut self, head: usize) -> bool {
+        const TABLE_WALK: bool = cfg!(all(test, feature = "virtio-chain-table-walk-canary"));
+        if head >= self.num as usize || (!TABLE_WALK && self.head[head] == Head::No) {
+            return false;
+        }
+        let mut idx = head;
+        for _ in 0..self.num {
+            let next = usize::from(if TABLE_WALK {
+                self.desc(idx).map_or(NO_LINK, |d| if d.flags & VIRTQ_DESC_F_NEXT != 0 { d.next } else { NO_LINK })
+            } else {
+                self.link[idx]
+            });
+            self.free_desc(idx);
+            if !self.in_use(next) {
+                break;
+            }
+            idx = next;
+        }
+        true
+    }
+
+    /// [`Virtq::publish`], then the doorbell.
+    pub fn submit(&mut self, dev: &impl Transport, queue_idx: u32, desc_head: usize) {
+        if self.publish(desc_head) {
+            dev.notify(queue_idx);
+        }
+    }
+
+    /// Publish `desc_head` on the avail ring so the device sees the entry before the index. A queue without rings or an
+    /// out-of-range head returns false.
+    #[inline(always)]
+    pub fn publish(&mut self, desc_head: usize) -> bool {
+        if desc_head >= self.num as usize {
+            return false;
+        }
+        let slot = self.avail_idx as usize % self.num as usize;
+        self.set_avail_word(AVAIL_RING + 2 * slot, desc_head as u16);
+        self.head[desc_head] = Head::Posted;
+        // Descriptors and the ring entry are written back before the index. One clean of the whole ring could write the index line first.
+        self.clean(self.desc, self.num as usize * core::mem::size_of::<VirtqDesc>());
+
+        // The device reads the ring as another hart would (virtio weak barrier, Linux `virtio_wmb`).
+        fence(Ordering::Release);
+
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.set_avail_word(AVAIL_IDX, self.avail_idx);
+        true
+    }
+
+    /// Write `avail.flags`. Only [`VIRTQ_AVAIL_F_NO_INTERRUPT`] is defined.
+    #[inline(always)]
+    pub fn set_avail_flags(&mut self, flags: u16) {
+        if self.num != 0 {
+            self.set_avail_word(AVAIL_FLAGS, flags);
+        }
+    }
+
+    /// After new avail entries, does the device want a doorbell? False while [`VIRTQ_USED_F_NO_NOTIFY`] is set.
+    /// A stale read can only add a doorbell, never lose one, if it follows the `avail.idx` store. The device clears the flag and then re-reads the index, so this is a full fence (virtio 1.x 2.7.13.3).
+    #[inline(always)]
+    pub fn device_wants_kick(&self) -> bool {
+        if self.num == 0 {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        self.used_word(USED_FLAGS) & VIRTQ_USED_F_NO_NOTIFY == 0
+    }
+
+    /// Ring the doorbell? Without EVENT_IDX, [`Virtq::device_wants_kick`]. With it, only once `avail.idx` passes the device's `avail_event`. Same full fence.
+    #[inline(always)]
+    pub fn kick_decision(&mut self) -> bool {
+        if !self.event_idx || self.num == 0 {
+            return self.device_wants_kick();
+        }
+        fence(Ordering::SeqCst);
+        let new = self.avail_idx;
+        let old = self.kick_idx;
+        self.kick_idx = new;
+        vring_need_event(self.used_word(self.avail_event_off()), new, old)
+    }
+
+    /// Arm (`on`) or disarm interrupts. With EVENT_IDX, `used_event` is the next entry, or half the index space ahead (32,768) to disarm. Otherwise `avail.flags`.
+    /// A hint either way. The caller re-checks the ring after arming.
+    #[inline(always)]
+    pub fn set_interrupts(&mut self, on: bool) {
+        if self.num == 0 {
+            return;
+        }
+        if self.event_idx {
+            let ev = if on { self.last_used_idx } else { self.last_used_idx.wrapping_add(0x8000) };
+            self.set_avail_word(self.used_event_off(), ev);
+        } else {
+            self.set_avail_flags(if on { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT });
+        }
+    }
+
+    /// Arm the next interrupt `events` completions from here, at most half the ring. `false`, the next one armed, where the device counts no
+    /// events (EVENT_IDX was not negotiated). The caller re-checks the ring after arming, and polls: fewer completions raise nothing.
+    #[inline]
+    pub fn interrupt_after(&mut self, events: u16) -> bool {
+        if !self.event_idx || self.num == 0 {
+            self.set_interrupts(true);
+            return false;
+        }
+        let ahead = events.clamp(1, (self.num / 2).max(1)) - 1;
+        self.set_avail_word(self.used_event_off(), self.last_used_idx.wrapping_add(ahead));
+        true
+    }
+
+    /// Whether `used.idx` has moved. Does not consume the entry.
+    #[inline(always)]
+    pub fn has_used(&self) -> bool {
+        self.num != 0 && self.used_word(USED_IDX) != self.last_used_idx
+    }
+
+    /// Completed descriptor head, or none if the queue is empty. Drops the used-ring `len`. RX wants [`Virtq::poll_with_len`].
+    pub fn poll(&mut self) -> Option<usize> {
+        self.poll_with_len().map(|(id, _)| id)
+    }
+
+    /// [`Virtq::poll`] plus the device-reported byte count, which the caller caps against its own buffer. An entry whose `id`
+    /// is out of range or no head the device holds (a mid-chain id, a repeat) is consumed, counted in
+    /// [`Virtq::bad_completions`] and answered `None`, as an empty ring is.
+    pub fn poll_with_len(&mut self) -> Option<(usize, usize)> {
+        // The device writes `used.idx`. A plain load can be hoisted out of a busy-wait.
+        if self.num == 0 || self.used_word(USED_IDX) == self.last_used_idx {
+            return None;
+        }
+
+        // Acquire after the new index, before the ring entry and the caller's DMA read. RISC-V
+        // can take the later loads early, so the entry is stale without this fence.
+        fence(Ordering::Acquire);
+
+        let (id, len) = self.used_elem(self.last_used_idx as usize % self.num as usize);
+        self.last_used_idx = self.last_used_idx.wrapping_add(1);
+
+        let id = id as usize;
+        let held = POSTED_UNCHECKED || self.head.get(id) == Some(&Head::Posted);
+        if id >= self.num as usize || !held {
+            self.bad_completions = self.bad_completions.saturating_add(1);
+            return None;
+        }
+        self.head[id] = Head::Returned;
+        Some((id, len as usize))
     }
 }
 
-/// Publish `desc_head` on the avail ring so the device sees the entry before the index. An uninitialised queue or out-of-range head returns false.
-#[inline(always)]
-pub unsafe fn virtq_publish(vq: &mut Virtq, desc_head: usize) -> bool {
-    if desc_head >= vq.num as usize || vq.avail.is_null() {
-        return false;
+/// The device's side of a queue, for host tests that play the device.
+#[cfg(test)]
+impl Virtq {
+    /// A queue of `num` entries over leaked host pages, one page a ring.
+    pub fn leaked(num: u16) -> Virtq {
+        Virtq::over(Rings::Split([RingSpan::leaked(1), RingSpan::leaked(1), RingSpan::leaked(1)]), num, None).unwrap()
     }
-    let avail_idx = vq.avail_idx as usize % vq.num as usize;
-    (*vq.avail).ring[avail_idx] = desc_head as u16;
-    vq.posted[desc_head] = true;
 
-    // Descriptors and the ring entry are written back before the index. One clean of the whole ring could write the index line first.
-    vq.clean(vq.desc, vq.num as usize * core::mem::size_of::<VirtqDesc>());
-    vq.clean(core::ptr::addr_of!((*vq.avail).ring[avail_idx]), 2);
-
-    // The device reads the ring as another hart would (virtio weak barrier, Linux `virtio_wmb`).
-    fence(Ordering::Release);
-
-    vq.avail_idx = vq.avail_idx.wrapping_add(1);
-    (*vq.avail).idx = vq.avail_idx;
-    vq.clean(core::ptr::addr_of!((*vq.avail).idx), 2);
-    true
-}
-
-/// Three zeroed ring pages for a transport that takes their addresses (virtio-pci common cfg). Free list threaded for `queue_size` (`1..=VIRTQ_CAPACITY`).
-/// Returns bus addresses `(desc, avail, used)`, also stored in [`Virtq::bus`].
-pub unsafe fn virtq_alloc_rings(vq: &mut Virtq, queue_size: u16, dma: &Dma) -> Result<(u64, u64, u64), ()> {
-    if queue_size == 0 || queue_size as usize > VIRTQ_CAPACITY {
-        return Err(());
+    /// The rings, for a test that writes them as a device would.
+    pub fn rings(&self) -> (*mut VirtqDesc, *mut VirtqAvail, *mut VirtqUsed) {
+        (self.desc, self.avail, self.used)
     }
-    let desc_page  = azos_dma::PageSource::alloc(&azos_mm::dma_pages::DmaPages, PAGE_SIZE).ok_or(())? as usize;
-    let avail_page = azos_dma::PageSource::alloc(&azos_mm::dma_pages::DmaPages, PAGE_SIZE).ok_or(())? as usize;
-    let used_page  = azos_dma::PageSource::alloc(&azos_mm::dma_pages::DmaPages, PAGE_SIZE).ok_or(())? as usize;
-    let desc_va  = dma_page_ptr(desc_page);
-    let avail_va = dma_page_ptr(avail_page);
-    let used_va  = dma_page_ptr(used_page);
-    core::ptr::write_bytes(desc_va  as *mut u8, 0, PAGE_SIZE);
-    core::ptr::write_bytes(avail_va as *mut u8, 0, PAGE_SIZE);
-    core::ptr::write_bytes(used_va  as *mut u8, 0, PAGE_SIZE);
-    vq.desc  = desc_va  as *mut VirtqDesc;
-    vq.avail = avail_va as *mut VirtqAvail;
-    vq.used  = used_va  as *mut VirtqUsed;
-    vq.num   = queue_size;
-    vq.nc    = dma.non_coherent();
-    init_free_list(vq, queue_size);
-    let page = PAGE_SIZE;
-    vq.clean(vq.desc, page);
-    vq.clean(vq.avail, page);
-    vq.refresh(vq.used, page);
-    vq.bus = [
-        dma.map_phys(desc_page as u64, page, RING_DIRS[0]).map_err(|_| ())?,
-        dma.map_phys(avail_page as u64, page, RING_DIRS[1]).map_err(|_| ())?,
-        dma.map_phys(used_page as u64, page, RING_DIRS[2]).map_err(|_| ())?,
-    ];
-    Ok((vq.bus[0], vq.bus[1], vq.bus[2]))
-}
 
-/// Re-thread the free list for fewer entries than [`virtq_alloc_rings`] allocated.
-pub unsafe fn virtq_resize(vq: &mut Virtq, queue_size: u16) {
-    if queue_size == 0 || queue_size as usize > VIRTQ_CAPACITY || vq.desc.is_null() {
-        return;
+    /// Put `(id, len)` on the used ring and move `used.idx`, as the device does.
+    pub fn device_completes(&mut self, id: u32, len: u32) {
+        let at = self.used_word(USED_IDX);
+        let p = (self.used as *mut u8).wrapping_add(USED_RING + 8 * (at % self.num) as usize) as *mut VirtqUsedElem;
+        // SAFETY: inside the device area `over` checked.
+        unsafe {
+            p.write(VirtqUsedElem { id, len });
+            ((self.used as *mut u8).wrapping_add(USED_IDX) as *mut u16).write(at.wrapping_add(1));
+        }
     }
-    vq.num = queue_size;
-    init_free_list(vq, queue_size);
-    vq.clean(vq.desc, PAGE_SIZE);
-}
 
-/// Write `avail.flags`. Only [`VIRTQ_AVAIL_F_NO_INTERRUPT`] is defined.
-#[inline(always)]
-pub unsafe fn virtq_set_avail_flags(vq: &mut Virtq, flags: u16) {
-    if vq.avail.is_null() {
-        return;
+    pub fn set_last_used(&mut self, v: u16) {
+        self.last_used_idx = v;
     }
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*vq.avail).flags), flags);
-    vq.clean(core::ptr::addr_of!((*vq.avail).flags), 2);
-}
 
-/// After new avail entries, does the device want a doorbell? False while [`VIRTQ_USED_F_NO_NOTIFY`] is set.
-/// A stale read can only add a doorbell, never lose one, if it follows the `avail.idx` store. The device clears the flag and then re-reads the index, so this is a full fence (virtio 1.x 2.7.13.3).
-#[inline(always)]
-pub unsafe fn virtq_device_wants_kick(vq: &Virtq) -> bool {
-    if vq.used.is_null() {
-        return false;
+    pub fn set_free_head(&mut self, v: u16) {
+        self.free_head = v;
     }
-    fence(Ordering::SeqCst);
-    vq.refresh(core::ptr::addr_of!((*vq.used).flags), 2);
-    core::ptr::read_volatile(core::ptr::addr_of!((*vq.used).flags)) & VIRTQ_USED_F_NO_NOTIFY == 0
-}
 
-/// `used_event`, the word after `ring[num]` in the driver area.
-#[inline(always)]
-unsafe fn used_event_ptr(vq: &Virtq) -> *mut u16 {
-    (vq.avail as *mut u8).add(4 + 2 * vq.num as usize) as *mut u16
-}
-
-/// `avail_event`, the word after `ring[num]` in the device area.
-#[inline(always)]
-unsafe fn avail_event_ptr(vq: &Virtq) -> *const u16 {
-    (vq.used as *const u8).add(4 + 8 * vq.num as usize) as *const u16
-}
-
-/// Ring the doorbell? Without EVENT_IDX, [`virtq_device_wants_kick`]. With it, only once `avail.idx` passes the device's `avail_event`. Same full fence.
-#[inline(always)]
-pub unsafe fn virtq_kick_decision(vq: &mut Virtq) -> bool {
-    if !vq.event_idx || vq.used.is_null() || vq.num == 0 {
-        return virtq_device_wants_kick(vq);
-    }
-    fence(Ordering::SeqCst);
-    let new = vq.avail_idx;
-    let old = vq.kick_idx;
-    vq.kick_idx = new;
-    vq.refresh(avail_event_ptr(vq), 2);
-    vring_need_event(core::ptr::read_volatile(avail_event_ptr(vq)), new, old)
-}
-
-/// Arm (`on`) or disarm interrupts. With EVENT_IDX, `used_event` is the next entry, or half the index space ahead (32,768) to disarm. Otherwise `avail.flags`.
-/// A hint either way. The caller re-checks the ring after arming.
-#[inline(always)]
-pub unsafe fn virtq_set_interrupts(vq: &mut Virtq, on: bool) {
-    if vq.avail.is_null() {
-        return;
-    }
-    if vq.event_idx && vq.num != 0 {
-        let ev = if on { vq.last_used_idx } else { vq.last_used_idx.wrapping_add(0x8000) };
-        core::ptr::write_volatile(used_event_ptr(vq), ev);
-        vq.clean(used_event_ptr(vq), 2);
-    } else {
-        virtq_set_avail_flags(vq, if on { 0 } else { VIRTQ_AVAIL_F_NO_INTERRUPT });
+    pub fn kick_idx(&self) -> u16 {
+        self.kick_idx
     }
 }
 
-/// Arm the next interrupt `events` completions from here, at most half the ring. `false`, the next one armed, where the device counts no
-/// events (EVENT_IDX was not negotiated). The caller re-checks the ring after arming, and polls: fewer completions raise nothing.
-#[inline]
-pub unsafe fn virtq_interrupt_after(vq: &mut Virtq, events: u16) -> bool {
-    if vq.avail.is_null() || !vq.event_idx || vq.num == 0 {
-        virtq_set_interrupts(vq, true);
-        return false;
-    }
-    let ahead = events.clamp(1, (vq.num / 2).max(1)) - 1;
-    core::ptr::write_volatile(used_event_ptr(vq), vq.last_used_idx.wrapping_add(ahead));
-    vq.clean(used_event_ptr(vq), 2);
-    true
-}
-
-/// Virtio-mmio doorbell for `queue_idx`.
-#[inline(always)]
-pub unsafe fn virtq_notify_mmio(dev: &VirtioDev, queue_idx: u32) {
-    dev.notify(queue_idx);
-}
-
-/// Virtio-pci doorbell: queue index, 16 bits, at `notify` (virtio 1.x 4.1.5.2), ordered like [`virtq_notify_mmio`].
+/// Virtio-pci doorbell: queue index, 16 bits, at `notify` (virtio 1.x 4.1.5.2), ordered like [`Transport::notify`].
+///
+/// # Safety
+/// `notify` is the mapped doorbell of the queue's function.
 #[inline(always)]
 pub unsafe fn virtq_notify_pci(notify: usize, queue: u16) {
     azos_dma::order::io_wmb();
     azos_drvkit::Window::new(notify).write16(0, queue);
-}
-
-/// Whether `used.idx` has moved. Does not consume the entry.
-#[inline(always)]
-pub unsafe fn virtq_has_used(vq: &Virtq) -> bool {
-    if vq.num == 0 || vq.used.is_null() {
-        return false;
-    }
-    vq.refresh(core::ptr::addr_of!((*vq.used).idx), 2);
-    core::ptr::read_volatile(core::ptr::addr_of!((*vq.used).idx)) != vq.last_used_idx
-}
-
-/// Completed descriptor head, or none if the queue is empty. Drops the used-ring `len`. RX wants [`virtq_poll_with_len`].
-pub unsafe fn virtq_poll(vq: &mut Virtq) -> Option<usize> {
-    virtq_poll_with_len(vq).map(|(id, _)| id)
-}
-
-/// [`virtq_poll`] plus the device-reported byte count. RX needs it, because the payload is shorter than the buffer.
-/// The caller caps `len` against its own buffer. `id` is checked against the queue.
-pub unsafe fn virtq_poll_with_len(vq: &mut Virtq) -> Option<(usize, usize)> {
-    if vq.num == 0 || vq.used.is_null() {
-        return None;
-    }
-
-    // The device writes `used.idx`. A plain load can be hoisted out of a busy-wait.
-    vq.refresh(core::ptr::addr_of!((*vq.used).idx), 2);
-    let used_idx_now = core::ptr::read_volatile(core::ptr::addr_of!((*vq.used).idx));
-    if vq.last_used_idx == used_idx_now {
-        return None;
-    }
-
-    // Acquire after the new index, before the ring entry and the caller's DMA read. RISC-V
-    // can take the later loads early, so the entry is stale without this fence.
-    fence(Ordering::Acquire);
-
-    let used_idx = (vq.last_used_idx as usize) % vq.num as usize;
-    let elem = core::ptr::addr_of!((*vq.used).ring[used_idx]);
-    vq.refresh(elem, core::mem::size_of::<VirtqUsedElem>());
-    let id  = core::ptr::read_volatile(core::ptr::addr_of!((*elem).id))  as usize;
-    let len = core::ptr::read_volatile(core::ptr::addr_of!((*elem).len)) as usize;
-    vq.last_used_idx = vq.last_used_idx.wrapping_add(1);
-
-    // Consume an invalid ID so the next poll can advance. The caller sees the same `None` as for an empty ring.
-    let qsize = vq.num as usize;
-    if id >= qsize {
-        vq.bad_completions = vq.bad_completions.saturating_add(1);
-        return None;
-    }
-
-    Some((id, len))
 }
 
 pub unsafe fn read_config32(dev: &VirtioDev, offset: u32) -> u32 {

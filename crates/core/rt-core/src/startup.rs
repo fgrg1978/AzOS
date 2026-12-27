@@ -24,6 +24,17 @@ struct State {
     places: [AtomicU64; ROLE_WORDS],
 }
 
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    let block = offset_of!(State, block);
+    let roles = (block + STARTUP_BLOCK_SIZE).next_multiple_of(align_of::<RoleEntry>());
+    let pipes = (roles + STARTUP_ROLES * size_of::<RoleEntry>()).next_multiple_of(align_of::<HandleWord>());
+    let places = (pipes + STARTUP_ROLES * size_of::<HandleWord>()).next_multiple_of(align_of::<AtomicU64>());
+    assert!(offset_of!(State, present) == 0 && block == align_of::<StartupBlock>());
+    assert!(offset_of!(State, roles) == roles && offset_of!(State, pipes) == pipes && offset_of!(State, places) == places);
+    assert!(size_of::<State>() == (places + ROLE_WORDS * size_of::<AtomicU64>()).next_multiple_of(align_of::<State>()));
+};
+
 #[repr(transparent)]
 struct Cell(UnsafeCell<State>);
 // SAFETY: init writes before any thread exists; then only the atomic cursor words may change.

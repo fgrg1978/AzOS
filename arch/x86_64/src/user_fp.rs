@@ -2,13 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Ring-3 XSAVE, never a `#NM`. `PerCpu::fp_live` is one `%gs:` word the switch asm reads.
 
-use core::cell::UnsafeCell;
-
 use crate::cpu::cfi;
 use crate::fp;
 use crate::X86_64;
 use azos_arch_api::lazy_fp::Area;
 use azos_arch_api::{FpFirstUse, UserFp};
+use azos_common::cell::{SetOnce, TryCell};
 
 pub const AREA_BYTES: usize = azos_limits::X86_XSAVE_AREA_BYTES;
 const _: () = assert!(AREA_BYTES % fp::AREA_ALIGN == 0, "X86_XSAVE_AREA_BYTES must be a multiple of 64");
@@ -35,15 +34,20 @@ pub fn cfi_word_of(image: &[u8; AREA_BYTES]) -> u64 {
     u64::from_le_bytes(core::array::from_fn(|i| image[CFI_WORDS + i]))
 }
 
-/// What the registers hold while no task's state is live.
-struct Initial(UnsafeCell<XsaveImage>);
-// SAFETY: written once by the boot CPU before any other CPU or ring-3 task; only read after.
-unsafe impl Sync for Initial {}
-static INITIAL: Initial = Initial(UnsafeCell::new(XsaveImage([0; AREA_BYTES])));
+/// What the registers hold while no task's state is live. Held for good once built: only `xrstor` reads it, by [`INITIAL`].
+static IMAGE: TryCell<XsaveImage> = TryCell::new(XsaveImage([0; AREA_BYTES]));
+static INITIAL: SetOnce<usize> = SetOnce::new();
 
+/// Once, on the boot CPU, before a ring-3 task.
 pub fn build_initial_image() {
-    // SAFETY: see `Initial`.
-    fp::init_area(unsafe { &mut (*INITIAL.0.get()).0 });
+    let mut image = IMAGE.try_lock().expect("x86_64: the initial XSAVE image is built once");
+    fp::init_area(&mut image.0);
+    INITIAL.put(image.keep().as_ptr().expose_provenance());
+}
+
+/// A scrub before the image exists would leave the last task's registers, so it stops the CPU instead.
+fn initial_image() -> *const u8 {
+    core::ptr::with_exposed_provenance(INITIAL.get().expect("x86_64: FP scrub before the initial XSAVE image"))
 }
 
 impl UserFp for X86_64 {
@@ -96,8 +100,8 @@ impl UserFp for X86_64 {
     /// The kernel runs soft-float over whatever the registers hold, and a speculative read needs no permission.
     #[inline]
     fn fp_scrub(&self) {
-        // SAFETY: `INITIAL` is built, 64-byte aligned and AREA_BYTES long; interrupts are masked.
-        unsafe { fp::restore_eager((*INITIAL.0.get()).0.as_ptr()) }
+        // SAFETY: the kept image is 64-byte aligned, AREA_BYTES long and never written again; interrupts are masked.
+        unsafe { fp::restore_eager(initial_image()) }
     }
     /// `xsaveopt` skips unmodified state, so the save is always asked.
     #[inline]

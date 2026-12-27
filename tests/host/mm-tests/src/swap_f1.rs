@@ -4,8 +4,10 @@ use super::budget::used_at_least;
 use super::swap::{slots_for, swap_in, swap_out_storm, swap_read, Locked, Policy, Stop, Swap, SwapDev, SwapError, SwapRecord, SECTOR};
 use super::zpool::{Backing, Codec, Lookup, Packed, Pool};
 use azos_arch_api::PAGE_SIZE;
+use super::sync_cell::{Hook, Shared};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 
 /// The system watermark: `pct` percent or more of the frames in use.
@@ -40,13 +42,13 @@ impl Backing for Heap {
 /// now, and how many swap steps ended.
 struct Gate<T> {
     v: RefCell<T>,
-    depth: Rc<Cell<u32>>,
+    depth: Arc<Shared<u32>>,
     steps: Cell<u32>,
 }
 
 impl<T> Gate<T> {
     fn new(v: T) -> Self {
-        Gate { v: RefCell::new(v), depth: Rc::new(Cell::new(0)), steps: Cell::new(0) }
+        Gate { v: RefCell::new(v), depth: Arc::new(Shared::new(0)), steps: Cell::new(0) }
     }
 }
 
@@ -66,35 +68,32 @@ impl<T> Locked<T> for Gate<T> {
 /// held (the pool's, the swap state's), then runs the hook a row set: what
 /// happens elsewhere during the device wait.
 struct Disk {
-    bytes: RefCell<Vec<u8>>,
-    locks: RefCell<Vec<Rc<Cell<u32>>>>,
-    waits: Cell<u32>,
-    on_write: RefCell<Option<Box<dyn FnOnce()>>>,
-    on_read: RefCell<Option<Box<dyn FnOnce()>>>,
-    on_discard: RefCell<Option<Box<dyn FnOnce()>>>,
+    bytes: Shared<Vec<u8>>,
+    locks: Shared<Vec<Arc<Shared<u32>>>>,
+    waits: Shared<u32>,
+    on_write: Hook,
+    on_read: Hook,
+    on_discard: Hook,
 }
 
 impl Disk {
     fn new() -> Self {
         Disk {
-            bytes: RefCell::new(vec![0; SW * SEG]),
-            locks: RefCell::new(Vec::new()),
-            waits: Cell::new(0),
-            on_write: RefCell::new(None),
-            on_read: RefCell::new(None),
-            on_discard: RefCell::new(None),
+            bytes: Shared::new(vec![0; SW * SEG]),
+            locks: Shared::new(Vec::new()),
+            waits: Shared::new(0),
+            on_write: Hook::new(),
+            on_read: Hook::new(),
+            on_discard: Hook::new(),
         }
     }
 
-    fn wait(&self, hook: &RefCell<Option<Box<dyn FnOnce()>>>) {
+    fn wait(&self, hook: &Hook) {
         for d in self.locks.borrow().iter() {
             assert_eq!(d.get(), 0, "a lock is held across the device wait (owner rule F1)");
         }
         self.waits.set(self.waits.get() + 1);
-        let h = hook.borrow_mut().take();
-        if let Some(h) = h {
-            h();
-        }
+        hook.run();
     }
 }
 
@@ -257,7 +256,7 @@ fn a_second_storm_during_a_write_is_told_busy() {
     let seen = Rc::new(RefCell::new(None));
     let s2 = seen.clone();
     let records = RECORDS.with(|v| v.borrow().len());
-    *disk.on_write.borrow_mut() = Some(Box::new(move || {
+    disk.on_write.set(Box::new(move || {
         *s2.borrow_mut() = Some(inner.storm(4));
     }));
     let rec = rig.storm(1).unwrap();
@@ -282,7 +281,7 @@ fn a_restore_during_a_read_is_told_busy() {
     let b0 = b[0];
     let seen = Rc::new(RefCell::new(None));
     let s2 = seen.clone();
-    *disk.on_read.borrow_mut() = Some(Box::new(move || {
+    disk.on_read.set(Box::new(move || {
         let rung = inner.swap.steps.get();
         *s2.borrow_mut() = Some(inner.bring_in(8, b0));
         // A fault waits on this count: moved by its own refusal, it would ask
@@ -309,7 +308,7 @@ fn a_slot_sealed_again_during_a_read_is_not_tamper() {
     let n = a.len();
     let fresh = Rc::new(RefCell::new(Vec::new()));
     let f2 = fresh.clone();
-    *disk.on_read.borrow_mut() = Some(Box::new(move || {
+    disk.on_read.set(Box::new(move || {
         // Every page of the segment leaves, its slot is free, and a new segment
         // is sealed into it (the lowest free slot) before the read lands.
         assert_eq!(inner.pool.v.borrow_mut().remove_obj(7), n);
@@ -344,14 +343,14 @@ fn page_alone_keeps_the_rules() {
     let (inner, b0) = (rig.clone(), b[0]);
     let second = Rc::new(Cell::new(None));
     let s2 = second.clone();
-    *disk.on_read.borrow_mut() = Some(Box::new(move || s2.set(Some(inner.read_alone(8, b0)))));
+    disk.on_read.set(Box::new(move || s2.set(Some(inner.read_alone(8, b0)))));
     let rung = rig.swap.steps.get();
     assert_eq!(rig.read_alone(7, a[0]), Ok(true));
     assert_eq!((second.get(), rig.swap.steps.get()), (Some(Err(SwapError::Busy)), rung + 1), "the second waits for the first's end");
     assert_eq!(rig.read_alone(8, b0), Ok(true), "and then it has the buffer");
     // The slot of the first is freed and sealed again while it is read.
     let (inner, n) = (rig.clone(), a.len());
-    *disk.on_read.borrow_mut() = Some(Box::new(move || {
+    disk.on_read.set(Box::new(move || {
         assert_eq!(inner.pool.v.borrow_mut().remove_obj(7), n);
         inner.fill_one_segment(1, 9, 0);
         assert_eq!(inner.storm(1).unwrap().segments, 1);

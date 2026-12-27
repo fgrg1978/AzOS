@@ -553,8 +553,8 @@ pub fn pt_soft_leak_canary() {
 
 /// Is the leaf at `leaf` in a page of the pool?
 #[cfg(feature = "pt-protection-soft")]
-fn leaf_in_pool(leaf: *const u64) -> bool {
-    crate::ptpool::contains(crate::addr::PhysAddr::new(crate::addr::virt_to_phys(leaf as usize) & !(PAGE_SIZE - 1)))
+fn leaf_in_pool(leaf: PtSlot) -> bool {
+    crate::ptpool::contains(crate::addr::PhysAddr::new(leaf.table()))
 }
 
 /// Writable or read-only, and this CPU's translation of it dropped.
@@ -843,7 +843,7 @@ fn for_each_leaf_outside_image(
     pt_phys: usize,
     mem_start: usize, mem_end: usize,
     image_start: usize, image_end: usize,
-    mut f: impl FnMut(usize, *mut u64, usize),
+    mut f: impl FnMut(usize, PtSlot, usize),
 ) {
     let mut addr = mem_start & !(PAGE_SIZE - 1);
     while addr < mem_end {

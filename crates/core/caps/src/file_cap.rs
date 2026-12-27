@@ -20,8 +20,9 @@ pub const TREE_RESOURCE_BASE: u32 = 0x4000_0000;
 pub const ROOT_TREE_RESOURCE: u32 = azos_abi::invoke::ROOT_DIR_RESOURCE;
 const _: () = assert!(ROOT_TREE_RESOURCE == TREE_RESOURCE_BASE);
 
-/// Distinct trees the topology can name, across all tasks.
-pub const MAX_TREES: usize = 16;
+/// Distinct trees the topology can name, across all tasks. A build with every row (the hypervisor's, the installer's, the
+/// records', the USB volume's, the Linux and file test rows') names 17; a tree past the table is refused at seed time.
+pub const MAX_TREES: usize = 32;
 
 /// Minted trees under the ones a task holds. None without `FS_SUBDIR_CAPS`.
 pub const MINT_SLOTS: usize = if azos_limits::FS_SUBDIR_CAPS { azos_limits::FS_SUBDIR_CAP_SLOTS as usize } else { 0 };

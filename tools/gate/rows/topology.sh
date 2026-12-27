@@ -6,6 +6,7 @@
 gate_rows_user_va_ceiling_canaries_topology() {
     host_job mutant_row "user ceiling: row key of any minor canary" va-row-minor-unasked
     host_job mutant_row "user ceiling: row key unread canary" va-row-unread
+    host_job mutant_row "topology: trees of every row fit canary" trees-sixteen
 } # gate rows
 
 # gate-slot: dry_boot_row 10

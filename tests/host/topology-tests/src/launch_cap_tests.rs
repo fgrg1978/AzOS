@@ -1084,3 +1084,18 @@ fn scratch_is_private_per_row() {
     }
     assert!(distinct.len() <= crate::file_cap::MAX_TREES, "{} distinct trees: {distinct:?}", distinct.len());
 }
+
+/// **Every tree of a build with every row has a place.** The hypervisor's, the installer's, the records', the USB volume's,
+/// the Linux test rows' and the file test rows' trees are 17; with a table of 16 the last one a row names, `NTFILES.ELF`'s
+/// `/fat/NTEST.D`, was refused at its spawn and the row ran with its RAM tree alone.
+/// Mutant `trees-sixteen`: the table holds 16.
+#[test]
+fn every_row_tree_fits() {
+    const TREES: [&[u8]; 17] = [
+        b"/", b"/tmp", b"/fat", b"/tmp/captest.d", b"/fat/VM", b"/fat/AUDIT", b"/pkg", b"/fat/PKG", b"/fat/LOG", b"/usb",
+        b"/tmp/SH", b"/tmp/COREUTIL", b"/tmp/KIBI", b"/tmp/LXHELLO", b"/tmp/LXTHR", b"/tmp/ntest.d", b"/fat/NTEST.D",
+    ];
+    for t in TREES {
+        assert!(crate::file_cap::tree_resource(t).is_some(), "{} has no place", String::from_utf8_lossy(t));
+    }
+}

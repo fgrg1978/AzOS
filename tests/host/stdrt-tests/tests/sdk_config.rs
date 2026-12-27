@@ -20,10 +20,13 @@ fn age(path: &Path, seconds: u64) {
     File::options().append(true).open(path).unwrap().set_modified(then).unwrap();
 }
 
-/// Whether make plans the x86_64 SDK for `config`. The stub in the place of `sdk_cargo.py --inputs` prints the lines of the
-/// configuration that start with `+`.
+/// Whether make plans the x86_64 SDK for `config`, put in the place of one configuration file with its own mtime (another
+/// file is an SDK of its own). The stub in the place of `sdk_cargo.py --inputs` prints the lines that start with `+`.
 fn rebuilt(dir: &Path, config: &str) -> bool {
-    let sdk = dir.join("sdk/x86_64");
+    let sdk = dir.join("sdk/x86_64-cfg");
+    let cfg = dir.join("cfg");
+    fs::copy(dir.join(config), &cfg).unwrap();
+    File::options().append(true).open(&cfg).unwrap().set_modified(fs::metadata(dir.join(config)).unwrap().modified().unwrap()).unwrap();
     let out = Command::new("make")
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
         .env_remove("MAKEFLAGS")
@@ -31,7 +34,7 @@ fn rebuilt(dir: &Path, config: &str) -> bool {
         .arg(format!("AZOS_OUT={}", dir.display()))
         .arg(format!("PYTHON=sh {}/inputs.sh", dir.display()))
         .arg(format!("KCONFIG_CONFIG={}/primary.config", dir.display()))
-        .arg(format!("X86_64_KCONFIG={}/{config}", dir.display()))
+        .arg(format!("X86_64_KCONFIG={}", cfg.display()))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

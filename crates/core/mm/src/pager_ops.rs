@@ -224,7 +224,7 @@ pub(crate) enum Swap {
 /// Canary `cow-break-during-fork-canary`: it goes through.
 /// Canary `cow-slot-canary`: the slot stays on the old frame.
 /// `leaf` is where the break found `old`: under the lock it must still be the page's entry, or its table was promoted away and freed.
-pub(crate) fn cow_swap(root: usize, va: usize, leaf: *const u64, old: u64, new: u64) -> Swap {
+pub(crate) fn cow_swap(root: usize, va: usize, leaf: vmm::PtSlot, old: u64, new: u64) -> Swap {
     let seq = MARKER_SEQ.load(Ordering::Acquire);
     before_install();
     let guard = crate::aspace::with_root(root).and_then(|r| r.lock());
@@ -596,7 +596,7 @@ fn clone_slots(
             }
         }
         // The two leaf tables of this span, looked up at its first frame.
-        let mut tables: Option<(Option<*mut u64>, *mut u64)> = None;
+        let mut tables: Option<(Option<vmm::PtSlot>, vmm::PtSlot)> = None;
         let mut at = va;
         while at < end {
             let n = ((end - at) / PAGE_SIZE).min(CLONE_BATCH);
@@ -725,7 +725,7 @@ fn clone_batch(
     at: usize,
     first: usize,
     words: &[u64],
-    tables: &mut Option<(Option<*mut u64>, *mut u64)>,
+    tables: &mut Option<(Option<vmm::PtSlot>, vmm::PtSlot)>,
     c: &mut Cloned,
 ) -> Result<(), (usize, MapError)> {
     let n = words.len();
@@ -767,13 +767,14 @@ fn clone_batch(
         };
         let idx = base.wrapping_add(k);
         // Entry `idx` of each leaf table for this span.
-        let parent_leaf = pl.map(|p| vmm::pt_slot(p.wrapping_add(idx)));
+        let parent_entry = pl.map(|p| p.add(idx));
         // A shared leaf is written one page at a time: the run it may belong to is split first.
-        if let Some(a) = parent_leaf.filter(|_| !cfg!(feature = "fork-run-kept-canary")) {
+        if let Some(a) = parent_entry.filter(|_| !cfg!(feature = "fork-run-kept-canary")) {
             vmm::split_contig_leaf(proot, at + k * PAGE_SIZE, a);
         }
+        let parent_leaf = parent_entry.map(vmm::pt_slot);
         let leaf = share_leaf(parent_leaf, f, m.write, c).map_err(|e| (k, e))?;
-        let cw = vmm::pt_slot(cl.wrapping_add(idx));
+        let cw = vmm::pt_slot(cl.add(idx));
         // From the empty word only: the child's root is in the merged roster, and a word there is nobody's to replace.
         if crate::pte_install::install(cw, ARCH.pte_empty(), leaf).is_err() {
             return Err((k, MapError::Invalid));
@@ -803,16 +804,16 @@ fn leaf_index(va: usize) -> usize {
 }
 
 /// Parent leaf table (none if absent) and the child's, built now. A block leaf in the parent is refused: [`clone_slots`] passed it whole or split it.
-fn leaf_tables(proot: usize, croot: usize, va: usize) -> Result<(Option<*mut u64>, *mut u64), MapError> {
+fn leaf_tables(proot: usize, croot: usize, va: usize) -> Result<(Option<vmm::PtSlot>, vmm::PtSlot), MapError> {
     let k = leaf_index(va);
     let pl = match vmm::walk_level(proot, va, false, false) {
         // Entry `k` of a leaf table: back to its first one.
-        Ok((p, 0)) => Some(p.wrapping_sub(k)),
+        Ok((p, 0)) => Some(p.sub(k)),
         Ok(_) => return Err(MapError::Invalid),
         Err(_) => None,
     };
     match vmm::walk_level(croot, va, true, false) {
-        Ok((p, 0)) => Ok((pl, p.wrapping_sub(k))),
+        Ok((p, 0)) => Ok((pl, p.sub(k))),
         _ => Err(MapError::Full),
     }
 }

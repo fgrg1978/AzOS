@@ -10,10 +10,6 @@ use core::mem::offset_of;
 /// links no slot table.
 const WANTED: bool = azos_limits::CPU_HOTPLUG || azos_limits::CPU_IDLE_POWERDOWN;
 
-/// One slot per possible hart. Referenced only from [`install`], so not linked
-/// when [`WANTED`] is false.
-static mut CPU_SAVE: [SaveArea; crate::MAX_HARTS] = [const { SaveArea::EMPTY }; crate::MAX_HARTS];
-
 core::arch::global_asm!(
     r#"
 .pushsection .text.azos_cpu_resume, "ax"
@@ -210,8 +206,8 @@ fn vector_comes_back() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Give the arch crate the resume entry (the secondary entry), the hook and the
-/// slots. Boot CPU, before the idle states are used and before a hart can be
+/// Give the arch crate the resume entry (the secondary entry), the hook and one
+/// slot per possible hart. Boot CPU, before the idle states are used and before a hart can be
 /// taken offline.
 pub(crate) fn install() {
     if !WANTED {
@@ -220,10 +216,6 @@ pub(crate) fn install() {
     unsafe extern "C" {
         fn _secondary_start();
     }
-    let entry = _secondary_start as *const () as usize;
-    // SAFETY: the table is ours for the life of the kernel and only the arch
-    // crate and the asm above touch it.
-    unsafe {
-        azos_arch::firmware::set_resume(entry, resume_hook, &raw mut CPU_SAVE as *mut SaveArea, crate::MAX_HARTS)
-    };
+    let Some(slots) = crate::entry::resume_slots(|| SaveArea::EMPTY) else { return };
+    azos_arch::firmware::set_resume(_secondary_start as *const () as usize, resume_hook, slots);
 }

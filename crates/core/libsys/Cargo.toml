@@ -37,6 +37,8 @@ drvkit = ["dep:azos_drvkit"]
 # Gate canary (libsys-tests `pi_lock_tests`): the PI lock enters the kernel
 # for every lock and unlock.
 pi-lock-no-fast-path-canary = []
+# Gate canary (libsys-tests `pi_cell_tests`): a PiCell runs on the value a dead holder left.
+pi-cell-dead-holder-canary = []
 # Canary of the root (`libsys-tests` enables it): a directory lent as `Role::Dir` is not the root.
 startup-dir-ignored-canary = []
 # Canary of the own directory (`libsys-tests` enables it): the first of two directories is taken.
@@ -64,6 +66,9 @@ ring-geometry-constant-canary = []
 # Canary of the anonymous map, never in a build (`libsys-tests` enables it): a
 # placed mapping is asked for without `EXACT`, so the kernel places it anywhere.
 anon-exact-dropped-canary = []
+# Canary of the kept regions, never in a build (`libsys-tests` enables it): `mem::release` unmaps a region a view keeps
+# for the life of the task.
+kept-region-releasable-canary = []
 # Canary of a program's place, never in a build (`libsys-tests` enables it): the
 # directory itself is named by an empty name, which the kernel refuses.
 place-root-unnamed-canary = []

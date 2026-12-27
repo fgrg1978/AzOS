@@ -19,7 +19,7 @@ api surface lint	arch/api/** crates/** tools/lint/api/** tools/lint/abi_snapshot
 host paths lint	*
 wcet point index	crates/** tests/host/** tests/qemu/**
 hwbus id file list	crates/drivers/**
-output dir lint	Makefile tools/** @src .cargo/** *config.toml *.sh *.py
+output dir lint	Makefile mk/lints.mk tools/** @src .cargo/** *config.toml *.sh *.py
 limits presence lint	@src @kconfig @k2c
 build script paths lint	*build.rs
 native not unix	@src Documentation/** sdk/** userspace/**

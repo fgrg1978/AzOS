@@ -105,6 +105,29 @@ fn a_short_console_write_needs_no_kernel_memory() {
     assert_eq!(billed, 0);
 }
 
+/// A ring whose owner is gone or in no Domain gets no bounce page: a page on no ledger would be kernel memory nobody pays for. The
+/// same owner in a Domain gets one, on that Domain's ledger.
+///
+/// Mutant: `for_ring` charges `domain::NONE`, which every ledger lets through. Canary `io-bounce-ownerless-canary`.
+#[test]
+fn a_ring_owner_in_no_domain_gets_no_bounce_page() {
+    use azos_sched::domain::{self, KmemClass};
+    const OWNER: u32 = 0x7c23_0001;
+    let _g = serial();
+    azos_sched::shim_unbind_domain(OWNER);
+    let ownerless = crate::io_bounce::IoBounce::for_ring(OWNER).err();
+    let owner = domain::create().expect("a Domain");
+    azos_sched::shim_bind_domain(OWNER, owner);
+    let page = crate::io_bounce::IoBounce::for_ring(OWNER);
+    let (served, billed) = (page.is_ok(), domain::kmem_used_limit(owner, KmemClass::Bounce).2);
+    drop(page);
+    azos_sched::shim_unbind_domain(OWNER);
+    assert!(domain::leave(owner));
+    assert_eq!(ownerless, Some(Status::Denied), "an owner in no Domain got a page");
+    assert!(served, "an owner in a Domain got no page");
+    assert_eq!(billed, PAGE_SIZE as u64, "the page was not on the owner's ledger");
+}
+
 /// As the second page comes in the first one goes, and it goes again each time it comes back.
 fn lose_the_first() {
     if (1..64).contains(&EVICTIONS.fetch_add(1, SeqCst)) {

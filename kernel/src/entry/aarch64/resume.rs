@@ -31,10 +31,6 @@ use core::mem::{offset_of, size_of};
 /// links no slot table.
 const WANTED: bool = azos_limits::CPU_HOTPLUG || azos_limits::CPU_IDLE_POWERDOWN;
 
-/// One slot per possible PE. Referenced only from [`install`], so not linked
-/// when [`WANTED`] is false.
-static mut CPU_SAVE: [SaveArea; crate::MAX_HARTS] = [const { SaveArea::EMPTY }; crate::MAX_HARTS];
-
 core::arch::global_asm!(
     r#"
 .pushsection .text.azos_cpu_resume, "ax"
@@ -162,7 +158,7 @@ fn prepare(cpu: usize) {
 }
 
 /// Give the arch crate the resume entry (the secondary entry's physical
-/// address), the hooks and the slots. Boot CPU, before the idle states are used
+/// address), the hooks and one slot per possible PE. Boot CPU, before the idle states are used
 /// and before a PE can be taken offline.
 pub(crate) fn install() {
     if !WANTED {
@@ -172,9 +168,6 @@ pub(crate) fn install() {
         fn _aarch64_secondary_entry();
     }
     let entry = azos_mm::addr::virt_to_phys(_aarch64_secondary_entry as *const () as usize);
-    // SAFETY: the table is ours for the life of the kernel and only the arch
-    // crate and the asm above touch it.
-    unsafe {
-        azos_arch::firmware::set_resume(entry as u64, resume_hook, prepare, &raw mut CPU_SAVE as *mut SaveArea, crate::MAX_HARTS)
-    };
+    let Some(slots) = crate::entry::resume_slots(|| SaveArea::EMPTY) else { return };
+    azos_arch::firmware::set_resume(entry as u64, resume_hook, prepare, slots);
 }

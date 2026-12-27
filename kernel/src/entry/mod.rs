@@ -8,6 +8,15 @@ pub mod kstack_overflow;
 pub mod riscv64;
 pub mod x86_64;
 
+/// One saved-context slot per possible CPU, kept for good. `None` when the heap cannot hold them: then no resume entry
+/// is set and no state that loses the context is entered.
+pub(crate) fn resume_slots<T>(empty: impl Fn() -> T) -> Option<&'static mut [T]> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(crate::MAX_HARTS).ok()?;
+    v.extend((0..crate::MAX_HARTS).map(|_| empty()));
+    Some(alloc::boxed::Box::leak(v.into_boxed_slice()))
+}
+
 pub(crate) fn ipc_resume_stub() -> usize {
     #[cfg(target_arch = "riscv64")]
     let pc = riscv64::ipc_resume_stub();

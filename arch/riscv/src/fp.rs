@@ -4,6 +4,7 @@
 //! user's VS, so at a switch VS says whose registers the hart holds: the task's ring-3 state or its open region.
 //! Each task that uses V has one area (header, then `32 * vlenb` bytes) that the kernel allocates on first use.
 
+#[cfg(feature = "rvv")]
 use core::arch::asm;
 
 pub mod vinsn;
@@ -17,12 +18,10 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 #[cfg(feature = "rvv")]
 const UNIT_FIELDS: usize = SSTATUS_VS_MASK | crate::user_fp::SSTATUS_FS_MASK as usize;
 
+/// 0 where the `cycle` CSR traps (the PMU's probe).
 #[inline(always)]
 pub fn rdcycle() -> u64 {
-    let c: u64;
-    // SAFETY: reads a counter CSR; touches no memory.
-    unsafe { asm!("rdcycle {0}", out(reg) c, options(nomem, nostack)) }
-    c
+    azos_arch_api::Pmu::cycles(&crate::api_impl::Riscv64)
 }
 
 pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
@@ -182,10 +181,7 @@ fn set_cur(a: *mut Area) {
 #[cfg(feature = "rvv")]
 #[inline(always)]
 fn sstatus_now() -> usize {
-    let s: usize;
-    // SAFETY: reads sstatus.
-    unsafe { asm!("csrr {0}, sstatus", out(reg) s, options(nomem, nostack)) };
-    s
+    crate::cpu::read_sstatus()
 }
 
 #[cfg(feature = "rvv")]
@@ -197,12 +193,10 @@ fn vs_now() -> usize {
 /// Interrupts masked for `f`: VS on without an area must not meet a switch, which would turn it Off under `f`.
 #[cfg(feature = "rvv")]
 fn masked<R>(f: impl FnOnce() -> R) -> R {
-    let sie: usize;
-    // SAFETY: clears sstatus.SIE; the old bit is put back below.
-    unsafe { asm!("csrrci {0}, sstatus, 2", out(reg) sie, options(nostack)) };
+    use azos_arch_api::ArchPlatform;
+    let token = crate::api_impl::Riscv64.irq_mask();
     let r = f();
-    // SAFETY: sets SIE only if it was set.
-    unsafe { asm!("csrs sstatus, {0}", in(reg) sie & 2, options(nostack)) };
+    crate::api_impl::Riscv64.irq_unmask(token);
     r
 }
 
@@ -285,15 +279,14 @@ impl VectorAccess {
         }
     }
 
-    /// Whole-register moves ignore `vl`/`vtype` and honour `vstart`.
-    ///
-    /// # Safety
-    /// `buf` has `32 * vlen_bytes()` writable bytes.
+    /// Whole-register moves ignore `vl`/`vtype` and honour `vstart`. A buffer shorter than the register file is left
+    /// alone.
     #[inline(always)]
-    unsafe fn store_vregs(&self, buf: *mut u8) {
+    fn store_vregs(&self, buf: &mut [u8]) {
         let stride = vlen_bytes() * 8;
-        if stride == 0 { return; }
-        // SAFETY: VS is on; the four stores cover 4 * stride bytes from `buf`, which the caller provides.
+        if stride == 0 || buf.len() < 4 * stride { return; }
+        let buf = buf.as_mut_ptr();
+        // SAFETY: VS is on; the four stores cover 4 * stride bytes of `buf`.
         unsafe {
             asm!(
                 ".option arch, +v",
@@ -311,12 +304,11 @@ impl VectorAccess {
         }
     }
 
-    /// # Safety
-    /// `buf` has `32 * vlen_bytes()` readable bytes.
     #[inline(always)]
-    unsafe fn load_vregs(&self, buf: *const u8) {
+    fn load_vregs(&self, buf: &[u8]) {
         let stride = vlen_bytes() * 8;
-        if stride == 0 { return; }
+        if stride == 0 || buf.len() < 4 * stride { return; }
+        let buf = buf.as_ptr();
         // SAFETY: as `store_vregs`; the loads only read `buf`.
         unsafe {
             asm!(
@@ -569,7 +561,7 @@ unsafe fn rvv_ctx_save(on: &VectorAccess, a: *mut Area) {
             vcsr   = out(reg) vcsr,
             options(nostack),
         );
-        on.store_vregs(Area::regs(a));
+        on.store_vregs(core::slice::from_raw_parts_mut(Area::regs(a), 32 * vlen_bytes()));
         (*a).vl = vl;
         (*a).vtype = vtype;
         (*a).vstart = vstart;
@@ -587,7 +579,7 @@ unsafe fn rvv_ctx_restore(on: &VectorAccess, a: *mut Area) {
     unsafe {
         asm!(".option arch, +v", "vsetvl zero, {vl}, {vtype}", "csrw vcsr, {vcsr}",
              vl = in(reg) (*a).vl, vtype = in(reg) (*a).vtype, vcsr = in(reg) (*a).vcsr, options(nostack));
-        on.load_vregs(Area::regs(a));
+        on.load_vregs(core::slice::from_raw_parts(Area::regs(a), 32 * vlen_bytes()));
         asm!(".option arch, +v", "csrw vstart, {0}", in(reg) (*a).vstart, options(nostack));
     }
 }
@@ -613,8 +605,7 @@ fn probe_bytes(buf: &mut [u8], pattern: u8) {
 pub fn probe_fill_pattern(on: &VectorAccess, pattern: u8, buf: &mut [u8]) -> bool {
     if buf.len() < probe_len() || probe_len() == 0 { return false; }
     probe_bytes(buf, pattern);
-    // SAFETY: `buf` holds `probe_len` bytes.
-    unsafe { on.load_vregs(buf.as_ptr()) };
+    on.load_vregs(buf);
     true
 }
 
@@ -623,8 +614,7 @@ pub fn probe_check_pattern(on: &VectorAccess, pattern: u8, buf: &mut [u8]) -> bo
     let n = probe_len();
     if buf.len() < 2 * n || n == 0 { return false; }
     let (got, want) = buf.split_at_mut(n);
-    // SAFETY: `got` holds `probe_len` bytes.
-    unsafe { on.store_vregs(got.as_mut_ptr()) };
+    on.store_vregs(got);
     probe_bytes(&mut want[..n], pattern);
     got[..] == want[..n]
 }
@@ -636,8 +626,7 @@ pub fn probe_regs_zero(buf: &mut [u8]) -> bool {
     if buf.len() < n || n == 0 { return false; }
     masked(|| {
         let (on, _) = VectorAccess::with(SSTATUS_VS_MASK);
-        // SAFETY: `buf` holds `probe_len` bytes.
-        unsafe { on.store_vregs(buf.as_mut_ptr()) };
+        on.store_vregs(&mut buf[..n]);
         on.close_unwritten();
     });
     buf[..n].iter().all(|&b| b == 0)

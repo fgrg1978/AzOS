@@ -195,3 +195,4 @@ lint	kconfig_range_lint.py	placed	-
 lint	join_scan.py	manual	whoever joins branches runs it before the compile: it needs the commit they all had
 lint	test_topology_split_deps.py	placed	-
 build	randconfig.py	placed	-
+build	check_cells.py	placed	-

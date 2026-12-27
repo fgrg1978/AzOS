@@ -15,14 +15,47 @@ GOOD = "    def test_good(self):\n        pass\n"
 
 
 class ToolTestsTests(unittest.TestCase):
-    def run_tool(self, files, *args, **env):
+    def run_tool(self, files, *args, tools=None, **env):
         with tempfile.TemporaryDirectory() as work:
             where = Path(work, "tests/host/gate-tools-tests")
             where.mkdir(parents=True)
             for name, body in files.items():
                 (where / f"{name}.py").write_text(HEAD + body + MAIN)
+            for rel, body in (tools or {}).items():
+                Path(work, rel).parent.mkdir(parents=True, exist_ok=True)
+                Path(work, rel).write_text(body)
             return subprocess.run([sys.executable, "-B", str(ROOT / "tools/gate/tool_tests.py"), "--root", work, *args],
                                   env=dict(os.environ, **env), capture_output=True, text=True)
+
+    CHAIN = {"tools/lint/leaf.py": "X = 1\n", "tools/lint/mid.py": "import leaf\n", "tools/gate/run.sh": "python3 x\n",
+             "tools/gate/alone.py": "Y = 2\n"}
+    USERS = {"test_mid": "    if False:\n        import mid\n" + GOOD, "test_run": "    R = 'tools/gate/run.sh'\n" + GOOD, "test_other": GOOD}
+
+    def test_a_changed_tool_reaches_the_tests_that_name_it_or_import_its_users(self):
+        r = self.run_tool(self.USERS, "--changed", "tools/lint/leaf.py", "--list", tools=self.CHAIN)
+        self.assertEqual((r.returncode, r.stdout), (0, "test_mid\n"), r.stderr)
+        r = self.run_tool(self.USERS, "--changed", "tools/gate/run.sh", "--list", tools=self.CHAIN)
+        self.assertEqual(r.stdout, "test_run\n")
+
+    def test_a_changed_test_reaches_itself_and_a_tool_no_test_reaches_is_said(self):
+        r = self.run_tool(self.USERS, "--changed", "tests/host/gate-tools-tests/test_other.py", "tools/gate/alone.py", "--list",
+                          tools=self.CHAIN)
+        self.assertEqual(r.stdout, "test_other\n")
+        self.assertIn("no tool test reaches tools/gate/alone.py", r.stderr)
+
+    def test_changed_runs_only_the_reached_files_and_names_their_reds(self):
+        users = dict(self.USERS, test_mid="    if False:\n        import mid\n    def test_bad(self):\n        self.fail('leaf moved')\n",
+                     test_other="    def test_bad(self):\n        self.fail('not reached')\n")
+        r = self.run_tool(users, "--changed", "tools/lint/leaf.py", tools=self.CHAIN)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("RED test_mid: test_bad", r.stdout)
+        self.assertNotIn("test_other", r.stdout)
+        self.assertIn("1 of 3 files ran, 1 red", r.stdout)
+
+    def test_changed_with_nothing_reached_is_green_and_says_so(self):
+        r = self.run_tool(self.USERS, "--changed", "Makefile", tools=self.CHAIN)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("no test file reaches the 1 changed paths", r.stdout)
 
     def test_a_red_file_is_named_and_counted(self):
         r = self.run_tool({"test_a": GOOD, "test_b": "    def test_bad(self):\n        self.assertEqual(1, 2)\n"})

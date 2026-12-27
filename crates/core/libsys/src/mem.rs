@@ -5,7 +5,7 @@
 use core::ptr::NonNull;
 
 use azos_abi::call_error::{is_error_word, MemError};
-use azos_abi::cap::{rights::Rights, targets::Shm, Cap};
+use azos_abi::cap::{rights::Rights, targets::Shm, Cap, HandleWord};
 use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF, MEMOBJ_ACQUIRE, MEMOBJ_DESCRIBE, MEMOBJ_INFO_BYTES, MEMOBJ_RESTORE};
 use azos_abi::syscall_nr::{SHM_CREATE_CLONE, SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP};
 
@@ -13,10 +13,89 @@ use super::caps::Names;
 use super::{invoke, invoke_args, invoke_values, syscall2, syscall3, syscall5};
 
 word64! {
-use azos_abi::cap::CapRef;
+use azos_abi::call_error::TableError;
 use azos_abi::invoke::MEMOBJ_END_DROP;
 use azos_rings::region::SharedMap;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use azos_abi::cap::{CapError, CapRef};
+use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+}
+
+// A riscv32 task holds no pipe and keeps no region for good.
+word64! {
+/// Regions this runtime reads through a view that lasts after the call that made it: a [`Kept`] region, a pipe. The word
+/// of a handle is no secret and [`Cap::from_raw`] is safe, so [`release`] refuses these and [`let_go`] alone unmaps one.
+static KEPT: [AtomicUsize; KEPT_MAX] = [const { AtomicUsize::new(0) }; KEPT_MAX];
+/// Every pipe a process can hold, and as many regions kept for good besides.
+const KEPT_MAX: usize = 2 * azos_rt_core::pipe_end::MAX_PIPES;
+
+fn is_kept(w: HandleWord) -> bool {
+    !cfg!(feature = "kept-region-releasable-canary") && KEPT.iter().any(|k| k.load(Ordering::Acquire) == w as usize)
+}
+
+/// Record `w` before it is mapped for good. `false` when the record is full.
+pub(crate) fn keep_word(w: HandleWord) -> bool {
+    let take = || KEPT.iter().any(|k| k.compare_exchange(0, w as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok());
+    if take() {
+        return true;
+    }
+    forget_closed();
+    take()
+}
+
+/// Make room from words whose handle is closed (a pipe the other runtime copy let go): a later handle in that slot has
+/// another generation, so another word.
+fn forget_closed() {
+    for k in &KEPT {
+        let old = k.load(Ordering::Acquire);
+        let closed = CapRef::<Shm>::from_raw(old).is_some_and(|c| matches!(super::caps::info(c), Err(TableError::Cap(CapError::Stale))));
+        if closed {
+            let _ = k.compare_exchange(old, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Forget the record of `w`, a region that was never mapped.
+pub(crate) fn unrecord(w: HandleWord) {
+    for k in &KEPT {
+        let _ = k.compare_exchange(w as usize, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+/// Unmap a region this runtime recorded, whoever made the record, and close its handle.
+pub(crate) fn let_go(w: HandleWord) -> Result<(), MemError> {
+    unrecord(w);
+    unmap_region(w)
+}
+
+/// [`map`] of all of `shm` for the life of this task, recorded first so that [`release`] refuses it. `Busy` when this task
+/// maps it already, `Cap(NoSpace)` when it keeps as many regions as it may.
+pub(crate) fn map_kept(shm: CapRef<'static, Shm>) -> Result<(Region, NonNull<u8>), MemError> {
+    if is_kept(shm.raw()) {
+        return Err(MemError::Busy);
+    }
+    if !keep_word(shm.raw()) {
+        return Err(MemError::Cap(CapError::NoSpace));
+    }
+    let mapped = acquire(shm).and_then(|region| Ok((region, map(shm)?)));
+    if mapped.is_err() {
+        unrecord(shm.raw());
+    }
+    mapped
+}
+
+/// The handle of a region mapped for the life of this task. Only this module makes one, and it is no owner: [`release`]
+/// refuses its region, even through a `Cap` made from its word, so the view mapped with it never dangles.
+#[derive(Clone, Copy)]
+pub struct Kept {
+    cap: CapRef<'static, Shm>,
+}
+
+impl Kept {
+    /// The region's handle, a view: lent and named, never released.
+    pub fn region(self) -> CapRef<'static, Shm> {
+        self.cap
+    }
+}
 }
 
 pub use azos_abi::mem::{MapFlags, Prot};
@@ -124,7 +203,7 @@ pub fn snapshot(src: &Cap<Shm>, perms: u64) -> Result<Cap<Shm>, MemError> {
 fn new_region(pages: u64, perms: u64, src: u64) -> Result<Cap<Shm>, MemError> {
     let r = unsafe { syscall3(SYS_MO_CREATE, pages, perms, src) };
     if r != 0 && !is_error_word(r) {
-        Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
+        Cap::from_raw(r as azos_abi::cap::HandleWord).ok_or(MemError::Invalid)
     } else {
         Err(mem_error(r))
     }
@@ -191,10 +270,14 @@ impl Mapped {
         self.map
     }
 
-    /// Keep the region and its mapping for the life of this task: no owner of the handle is left to [`release`] it.
-    pub fn leak(self) -> (CapRef<'static, Shm>, SharedMap<'static>) {
+    /// Keep the region and its mapping for the life of this task: [`release`] refuses it from now on. The value back when
+    /// this task keeps as many regions as it may.
+    pub fn leak(self) -> Result<(Kept, SharedMap<'static>), Mapped> {
+        if !keep_word(self.cap.raw()) {
+            return Err(self);
+        }
         let m = core::mem::ManuallyDrop::new(self);
-        (m.cap, m.map)
+        Ok((Kept { cap: m.cap }, m.map))
     }
 
     pub fn read(&self, off: usize, out: &mut [u8]) -> bool {
@@ -225,9 +308,7 @@ impl Mapped {
 #[cfg(target_pointer_width = "64")]
 impl Drop for Mapped {
     fn drop(&mut self) {
-        if let Some(shm) = Cap::from_raw(self.cap.raw()) {
-            let _ = release(shm);
-        }
+        let _ = unmap_region(self.cap.raw());
     }
 }
 
@@ -277,12 +358,13 @@ pub fn describe(shm: impl Names<Shm>) -> Result<Offer, MemError> {
 }
 
 word64! {
-/// Map all of `shm` for the life of this task: the view of a handle nobody owns any more ([`Cap::leak`]), so nobody has one to
-/// [`release`]. A store through a region that is not writable ends the task.
+/// Map all of `shm` for the life of this task: the view of a handle nobody owns any more ([`Cap::leak`]), and [`release`]
+/// refuses its region from now on. `Busy` when this task maps it already, `Cap(NoSpace)` when it keeps as many regions as it
+/// may. A store through a region that is not writable ends the task.
 pub fn map_whole(shm: CapRef<'static, Shm>) -> Result<(Region, SharedMap<'static>), MemError> {
-    let region = acquire(shm)?;
-    let base = map(shm)?;
-    // SAFETY: all its pages, mapped just now. A region is mapped once in a task, so this is the only view of them.
+    let (region, base) = map_kept(shm)?;
+    // SAFETY: all its pages, mapped just now. A region is mapped once in a task, so this is the only view of them, and its
+    // record keeps any release in this task from unmapping it.
     let whole = unsafe { SharedMap::from_mapping(base.as_ptr() as usize, region.pages * super::page_size()) };
     whole.map(|map| (region, map)).ok_or(MemError::Invalid)
 }
@@ -299,12 +381,23 @@ pub fn acquire(shm: impl Names<Shm>) -> Result<Region, MemError> {
     Ok(Region { pages: u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize, writable: u64::from(info[4]) == SHM_RW })
 }
 
-/// Give the region back (`READ`): unmap it here, drop every reference this process holds on it and close the handle. It takes the
-/// handle's owner, not a name for it: a leaked handle, whose mapping may be borrowed for good, has none.
+/// Give the region back (`READ`): unmap it here, drop every reference this process holds on it and close the handle. `Busy`,
+/// with the handle left open, for a region this task maps for good ([`Kept`], [`map_whole`], a pipe): its view outlives any
+/// owner a caller can make from the word.
 #[inline(always)]
 pub fn release<R: Rights>(shm: Cap<Shm, R>) -> Result<(), MemError> {
-    // SAFETY: what was mapped goes with its owner; the pointers `map` gave are raw.
-    done(unsafe { syscall3(SYS_MO_UNMAP, shm.into_raw() as u64, 0, 0) })
+    let w = shm.into_raw();
+    #[cfg(not(target_arch = "riscv32"))]
+    if is_kept(w) {
+        return Err(MemError::Busy);
+    }
+    unmap_region(w)
+}
+
+#[inline(always)]
+fn unmap_region(w: HandleWord) -> Result<(), MemError> {
+    // SAFETY: what was mapped goes with the handle; the pointers `map` gave are raw, and a lasting view is refused above.
+    done(unsafe { syscall3(SYS_MO_UNMAP, w as u64, 0, 0) })
 }
 
 word64! {
@@ -369,10 +462,10 @@ impl Loan {
     pub fn read(&self, off: usize, dst: &mut [u8]) -> usize {
         let Some(room) = self.bytes.checked_sub(off) else { return 0 };
         let n = dst.len().min(room);
-        // SAFETY: `off + n <= bytes`, all of it mapped readable until drop, and `dst` is a separate buffer of at least `n`.
-        unsafe { core::ptr::copy_nonoverlapping(self.base.as_ptr().add(off), dst.as_mut_ptr(), n) };
-        // A later read of `dst` is served from `dst`, never from the shared pages again.
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let Some(cells) = self.shared().and_then(|map| map.cells::<AtomicU8>(off, n)) else { return 0 };
+        for (d, cell) in dst.iter_mut().zip(cells) {
+            *d = cell.load(Ordering::Relaxed);
+        }
         n
     }
 

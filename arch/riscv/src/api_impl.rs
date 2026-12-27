@@ -157,8 +157,7 @@ impl Interrupts for Riscv64 {
     #[inline]
     #[cfg_attr(feature = "lat-trace", track_caller)]
     fn disable_all(&self) -> InterruptState {
-        let prev = crate::cpu::read_sstatus();
-        crate::cpu::write_sstatus(prev & !crate::cpu::SSTATUS_SIE);
+        let prev = crate::cpu::sie_off();
         #[cfg(feature = "lat-trace")]
         if prev & crate::cpu::SSTATUS_SIE != 0 {
             crate::lat_hook::irq_off(core::panic::Location::caller());
@@ -171,13 +170,16 @@ impl Interrupts for Riscv64 {
     #[inline]
     #[cfg_attr(feature = "lat-trace", track_caller)]
     fn restore(&self, prev: InterruptState) {
-        let current = crate::cpu::read_sstatus();
         let sie = crate::cpu::SSTATUS_SIE;
+        if (prev.0 as usize) & sie == 0 {
+            crate::cpu::sie_off();
+            return;
+        }
         #[cfg(feature = "lat-trace")]
-        if current & sie == 0 && (prev.0 as usize) & sie != 0 {
+        if crate::cpu::read_sstatus() & sie == 0 {
             crate::lat_hook::irq_on(core::panic::Location::caller());
         }
-        crate::cpu::write_sstatus((current & !sie) | ((prev.0 as usize) & sie));
+        crate::cpu::sie_restore(prev.0 as usize);
     }
 
     #[inline]

@@ -44,9 +44,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod budget;
 mod mixer;
 mod server;
-mod state;
 
-use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -55,11 +53,10 @@ use azos_devif::{Lent, MsgDesc, SoundIdl};
 use azos_libsys as sys;
 use azos_rings::region::SpscSlots;
 use server::{DevMem, Env, Limits, Mapped, Server};
-use state::StateLock;
 use azos_srv::sys::Port;
 use azos_srv::{Event, Handler, Server as Loop};
 use sys::dev::{Ep, SoundCall, SoundClient};
-use sys::pi::{PiLock, PiSelf};
+use sys::pi::{PiCell, PiLost, PiSelf};
 
 #[derive(Clone, Copy)]
 struct Region {
@@ -91,8 +88,8 @@ struct Kernel {
 type Queue = (azos_abi::cap::HandleWord, SpscSlots<'static, { snd::SLOT_WORDS }>);
 
 fn keep_queue(page: sys::mem::Mapped) -> Option<Queue> {
-    let (cap, map) = page.leak();
-    Some((cap.raw(), server::queue_in(map)?))
+    let (kept, map) = page.leak().ok()?;
+    Some((kept.region().raw(), server::queue_in(map)?))
 }
 
 impl Kernel {
@@ -226,17 +223,14 @@ impl Env for Kernel {
     }
 }
 
-struct Shared {
-    /// Free, or held by the thread whose name is stored here.
-    lock: PiLock,
-    /// Stays zeroed until `_start` writes it; `up` says when. `Option<Server>` has a nonzero `None` and would put 37 KiB in the image.
-    state: UnsafeCell<MaybeUninit<Server<Kernel>>>,
-    up: UnsafeCell<bool>,
+/// What the two threads share. `state` stays zeroed until `_start` writes it, and `up` says when: `Option<Server>` has a
+/// nonzero `None` and would put 37 KiB in the image.
+struct Slot {
+    up: bool,
+    state: MaybeUninit<Server<Kernel>>,
 }
-// SAFETY: `state` is touched only with `lock` held (`with`), and written once before the second thread exists.
-unsafe impl Sync for Shared {}
 
-static SHARED: Shared = Shared { lock: PiLock::new(), state: UnsafeCell::new(MaybeUninit::zeroed()), up: UnsafeCell::new(false) };
+static SHARED: PiCell<Slot> = PiCell::new(Slot { up: false, state: MaybeUninit::zeroed() });
 
 /// Pump futex. The main thread bumps it when a call may have changed a stream.
 static CHANGED: AtomicU32 = AtomicU32::new(0);
@@ -244,34 +238,15 @@ static CHANGED: AtomicU32 = AtomicU32::new(0);
 /// Run `f` on the server as thread `me`. The lock inherits priority, so a best-effort calls thread that holds it runs at least at the mixer's level. A pump that finds the lock taken is not stuck behind tasks in between.
 /// Uncontended, take and drop stay in user space.
 fn with<R>(me: PiSelf, f: impl FnOnce(&mut Server<Kernel>) -> R) -> R {
-    // SAFETY: the lock is held; `up` is set only after `state` was written.
-    let r = state::with(&Mine(me), || unsafe { (*SHARED.up.get()).then(|| f((*SHARED.state.get()).assume_init_mut())) });
+    // SAFETY: `up` is set only after `state` was written.
+    let r = SHARED.with(me, |s| s.up.then(|| f(unsafe { s.state.assume_init_mut() })));
     match r {
         Ok(r) => r.expect("audiod: state used before it was set up"),
-        Err(state::Lost::HolderDied) => {
+        Err(PiLost::HolderDied) => {
             sys::println(b"[audiod] FAILED: a thread ended while it changed the streams; starting again");
             sys::exit(1)
         }
         Err(e) => panic!("audiod: state lock: {e:?}"),
-    }
-}
-
-/// The state's lock, taken under this thread's name.
-struct Mine(PiSelf);
-
-impl StateLock for Mine {
-    type Error = azos_abi::error::Status;
-
-    fn lock(&self) -> Result<(), Self::Error> {
-        SHARED.lock.lock(self.0)
-    }
-
-    fn owner_died(&self) -> bool {
-        SHARED.lock.owner_died()
-    }
-
-    fn unlock(&self) -> Result<(), Self::Error> {
-        SHARED.lock.unlock(self.0)
     }
 }
 
@@ -409,10 +384,14 @@ pub extern "C" fn _start() -> ! {
         sys::println(b"[audiod] FAILED: the calls on endpoint.audio reach no port");
         sys::exit(1);
     }
-    // SAFETY: no other thread exists yet.
-    unsafe {
-        Server::init_in(&mut *SHARED.state.get(), Kernel { snd: SoundClient::new(Ep(ep)), events, dev: None, queues: None }, limits);
-        *SHARED.up.get() = true;
+    let kernel = Kernel { snd: SoundClient::new(Ep(ep)), events, dev: None, queues: None };
+    let built = SHARED.with(pi_self(), |s| {
+        Server::init_in(&mut s.state, kernel, limits);
+        s.up = true;
+    });
+    if built.is_err() {
+        sys::println(b"[audiod] FAILED: the state lock refused its first holder");
+        sys::exit(1);
     }
     if PUMP_STACK.take().is_none_or(|s| sys::thread::create(pump_thread, s, 0).is_err()) {
         sys::println(b"[audiod] FAILED: no thread for the pump");

@@ -1040,8 +1040,8 @@ pub fn inspect_map(key: u32) -> Result<&'static [core::sync::atomic::AtomicU64],
         return Err(call_error::MemError::Invalid);
     }
     let (base, bytes) = map_region(key)?;
-    // SAFETY: a page-aligned mapping of `bytes` that lasts until the program itself unmaps it or releases the region
-    // ([`mem::release`]), which no caller of this does; the kernel stores to an introspection region only as aligned 64-bit
+    // SAFETY: a page-aligned mapping of `bytes` for the life of the task: [`mem::release`] refuses a region [`map_region`]
+    // recorded; the kernel stores to an introspection region only as aligned 64-bit
     // words, and a 64-bit atomic load is a plain load, so a read-only page serves it.
     Ok(unsafe { core::slice::from_raw_parts(base.cast::<core::sync::atomic::AtomicU64>(), bytes / 8) })
 }
@@ -1057,8 +1057,8 @@ pub fn shared_region(key: u32) -> Result<SharedMap<'static>, call_error::MemErro
 /// [`shared_region`] as its address and size.
 pub fn map_region(key: u32) -> Result<(*const u8, usize), call_error::MemError> {
     let cap = caps::find::<targets::Shm>(key).map_err(|e| call_error::MemError::from_word(e.word()))?;
-    let region = mem::acquire(cap)?;
-    Ok((mem::map(cap)?.as_ptr().cast_const(), region.pages * page_size()))
+    let (region, base) = mem::map_kept(cap)?;
+    Ok((base.as_ptr().cast_const(), region.pages * page_size()))
 }
 
 // The user shell's calls and the process startup.

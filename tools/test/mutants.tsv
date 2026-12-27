@@ -15,8 +15,12 @@ bytepipe-read-ignores-stop	crates/core/bytepipe/src/lib.rs	                retur
 bytepipe-write-ignores-stop	crates/core/bytepipe/src/lib.rs	            if sys.stopping() {\n                return ended(	            if sys.stopping() && false {\n                return ended(	bytepipe-tests	churned_write_yields_to_stop	-
 scatter-small-page	crates/core/rings/src/region/stream.rs	page < RING_SLOTS || 		bytepipe-tests	scattered_view_refuses_like_flat	-
 bytepipe-no-lock-recovery	crates/core/bytepipe/src/lib.rs	        if owner == 0 || owner > MAX_OWNER {	        if owner == 0 || owner > MAX_OWNER || true {	bytepipe-tests	killed_writer_lock_recovered	-
-virtq-reads-shared-index	crates/drivers/virtio/src/virtio/mod.rs	    vq.avail_idx = vq.avail_idx.wrapping_add(1);	    vq.avail_idx = (*vq.avail).idx.wrapping_add(1);	drivers-tests	published_index_is_private	-
+virtq-reads-shared-index	crates/drivers/virtio/src/virtio/mod.rs	        self.avail_idx = self.avail_idx.wrapping_add(1);	        self.avail_idx = unsafe { (*self.avail).idx }.wrapping_add(1);	drivers-tests	published_index_is_private	-
 virtq-rings-writable	crates/drivers/virtio/src/virtio/mod.rs	= [Direction::ToDevice, Direction::ToDevice, Direction::Bidirectional];	= [Direction::Bidirectional; 3];	drivers-tests	device_writes_used_ring_only	-
+virtq-rings-short-kept	crates/drivers/virtio/src/virtio/mod.rs	if (0..3).any(|i| own[i] < need[i]) {	if (0..3).any(|i| own[i] < need[i]) && false {	drivers-tests	rings_are_checked_once	-
+virtq-rings-overlap-kept	crates/drivers/virtio/src/virtio/mod.rs	if !(apart(0, 1) && apart(0, 2) && apart(1, 2)) {	if false && !(apart(0, 1) && apart(0, 2) && apart(1, 2)) {	drivers-tests	rings_are_checked_once	-
+virtq-rings-misaligned-kept	crates/drivers/virtio/src/virtio/mod.rs	if (0..3).any(|i| at[i] % align[i] as usize != 0) {	if (0..3).any(|i| at[i] % align[i] as usize != 0) && false {	drivers-tests	rings_are_checked_once	-
+virtq-rings-any-size	crates/drivers/virtio/src/virtio/mod.rs	if n == 0 || n > VIRTQ_CAPACITY || !n.is_power_of_two() {	if n == 0 {	drivers-tests	rings_are_checked_once	-
 gpu-flush-unfenced	crates/drivers/virtio/src/virtio/gpu.rs	&p::fenced(p::resource_flush(RESOURCE, r), self.fence)	&p::resource_flush(RESOURCE, r)	drivers-tests	commit_ends_in_fenced_flush	-
 gpu-done-by-newest	crates/drivers/virtio/src/virtio/gpu.rs	.map(|k| self.before[k]).min().unwrap_or(self.covered)	.map(|k| self.before[k]).max().unwrap_or(self.covered)	drivers-tests	progress_follows_the_oldest	-
 gpu-room-untold	crates/drivers/virtio/src/virtio/gpu.rs	        let want = irq && (left || 	        let want = irq && (	drivers-tests	full_queue_waits_unlocked	-
@@ -47,6 +51,8 @@ audiod-dead-client-records	userspace/services/audiod/src/server.rs	l.life.id == 
 audiod-records-unwatched	userspace/services/audiod/src/server.rs	let watched = l.life.watch(&mut self.env);	let _ = l;\n            let watched = Ok(());	audiod-tests	dead_client_frees_the_microphone	-
 audiod-end-unheard	userspace/services/audiod/src/main.rs	            with(self.me, |s| s.client_gone(ev.key));\n		audiod-tests	client_end_reaches_the_server	-
 audiod-end-unasked	userspace/services/audiod/src/main.rs	sys::port::Source::Senders(ep)	sys::port::Source::Calls(ep)	audiod-tests	client_end_reaches_the_server	-
+audiod-piece-ramp-restarts	userspace/services/audiod/src/server.rs	at: at + done, of: frames	at, of: frames	audiod-tests	second_stream_is_no_click	-
+audiod-piece-rereads	userspace/services/audiod/src/server.rs	cells::<AtomicU8>(off + done as usize * fb, bytes)	cells::<AtomicU8>(off, bytes)	audiod-tests	client_periods_are_cut_to_the_device_period	-
 sound-life-can-be-copied	crates/core/devif/src/sound.rs	LIFE_RIGHTS: u16 = CapPerms::WRITE.bits()	LIFE_RIGHTS: u16 = CapPerms::RW.bits()	devif-tests	open_lends_three_objects_and_answers_the_geometry	-
 port-senders-as-calls	crates/core/libsys/src/port.rs	Source::Senders(ep) => [PORT_SRC_ENDPOINT,	Source::Senders(ep) => [PORT_SRC_CALLS,	libsys-tests	a_port_binds_its_sources_by_type_handle_and_key	-
 cam-ring-reader-writes	crates/drivers/cam-ring/src/pool.rs	        let base = s.base.load(Ordering::Relaxed);\n        // SAFETY: the buffer is referenced and holds committed frame	        let base = s.base.load(Ordering::Relaxed);\n        if len > 0 {\n            // SAFETY: the canary is the reader writing a frame it holds.\n            unsafe { base.write(0xEE) };\n        }\n        // SAFETY: the buffer is referenced and holds committed frame	cam-ring-tests	reader_cannot_change_shared_frame	-
@@ -632,7 +638,7 @@ ring-pages-charged-once	crates/core/ipc/src/io_ring/state.rs	if !azos_sched::mm_
 ring-odd-size-served	crates/core/abi/src/io_ring.rs	if !sq.is_power_of_two() || sq < SQ_SIZE	if sq < SQ_SIZE	ipc-tests	odd_ring_sizes_are_refused	-
 ring-one-page-mapped	crates/core/syscall/src/ipc_handlers.rs	Grant { pa: phys as usize, pages, write: true	Grant { pa: phys as usize, pages: 1, write: true	syscall-tests	sized_ring_maps_every_page	-
 ring-wide-handle-cut	crates/core/syscall/src/ioring_ops.rs	let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(owner_tid, cap_raw).map_err(|e| e as i32)?);\n    let _call	let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(owner_tid, cap_raw as u32 as u64).map_err(|e| e as i32)?);\n    let _call	syscall-tests	a_file_entry_resolves_the_owners_handle_and_records_a_refusal	-
-ring-pop-handle-lost	crates/core/libsys/src/ring.rs	let handle = if e.flags & CQE_F_HANDLE != 0 {	let handle = if false {	libsys-tests	a_ring_connects_and_accepts_and_the_handle_rides_in_the_completion	-
+ring-pop-handle-lost	crates/core/libsys/src/ring.rs	let handle = if flags & CQE_F_HANDLE != 0 {	let handle = if false {	libsys-tests	a_ring_connects_and_accepts_and_the_handle_rides_in_the_completion	-
 accept-undeclared-caps-taken	crates/core/ipc/src/ep_queue.rs	|| !V1 && carries(i, t) > takes(server_idx) {	|| !V1 && carries(i, t) > takes(server_idx) && false {	ipc-fast-tests	undeclared_caps_are_refused	-
 srv-accept-declares-none	userspace/lib/srv/src/lib.rs	MsgDesc { n_caps: H::TAKES, ..MsgDesc::default() }	MsgDesc::default()	srv-tests	accept_declares_handler_caps	-
 libsys-accept-stale-count	crates/core/libsys/src/ipc.rs	    accept_msg_taking(msg, 0)\n	    accept_msg_taking(msg, msg.n_caps)\n	libsys-tests	accept_declares_its_caps	-
@@ -1371,7 +1377,7 @@ nicq-publish-always-kicks	crates/core/libsys/src/device.rs	    if rings.polled &
 nicq-groups-outlive-holder	crates/net/stack/src/nic_queue.rs	        forget_groups(ifindex);\n        t.store	        t.store	syscall-tests	filter_names_the_groups	-
 nicq-groups-ignored	crates/net/stack/src/rx_filter.rs	        let (macs, n) = nic_queue::groups(ifindex)?;	        let (macs, n) = nic_queue::groups(ifindex).filter(|_| false)?;	net-tests	taken_queue_names_its_groups	-
 datagram-full-is-dead	crates/net/stack/src/ip.rs	        SEND_FULL => SEND_FULL,\n		net-tests	full_ring_says_again	-
-virtio-net-room-at-once	crates/drivers/virtio/src/virtio/net.rs	net.txq.free_count < (net.txq.num / 4).max(2)	net.txq.free_count < 2	drivers-tests	full_ring_waits_for_room	-
+virtio-net-room-at-once	crates/drivers/virtio/src/virtio/net.rs	net.txq.free_count() < (net.txq.num() / 4).max(2)	net.txq.free_count() < 2	drivers-tests	full_ring_waits_for_room	-
 nicq-contained-sends	crates/core/syscall/src/nicq.rs	        if degraded_active() {\n            left	        if false {\n            left	syscall-tests	contained_ring_waits	-
 nicq-expiry-unseen-tx	crates/core/syscall/src/nicq.rs	        if !live(i, gen) || passed(until) {	        if !live(i, gen) {	syscall-tests	expired_holder_moves_nothing	-
 nicq-expiry-unseen-rx	crates/core/syscall/src/nicq.rs	 || stamp.ns >= a.until =>	 =>	syscall-tests	expired_holder_moves_nothing	-
@@ -2568,7 +2574,7 @@ lx-file-copy-says-why	crates/core/syscall/src/linux.rs	n, at, copy_fault)	n, at,
 lx-copy-errno-leaks	crates/core/linux-abi/src/lib.rs	        Some(N::Again) => -errno::EAGAIN,\n        _ => -errno::EFAULT,	        Some(N::Again) => -errno::EAGAIN,\n        _ => errno_from_native(ret, errno::EFAULT),	linux-abi-tests	a_failed_copy_is_efault	-
 loan-read-past-end	crates/core/libsys/src/mem.rs	let n = dst.len().min(room);	let n = dst.len().min(room + 1);	libsys-tests	loan_read_stops_at_end	-
 create-filled-short-pages	crates/core/libsys/src/mem.rs	let pages = bytes.div_ceil(super::page_size()).max(1);	let pages = (bytes / super::page_size()).max(1);	libsys-tests	create_filled_holds_the_bytes	-
-scratch-kept-on-drop	crates/core/libsys/src/mem.rs	if let Some(shm) = Cap::from_raw(self.cap.raw()) {\n            let _ = release(shm);	if let Some(shm) = Cap::<Shm>::from_raw(self.cap.raw()) {\n            let _ = shm.into_raw();	libsys-tests	scratch_ends_on_drop	-
+scratch-kept-on-drop	crates/core/libsys/src/mem.rs	let _ = unmap_region(self.cap.raw());	let _ = self.cap.raw();	libsys-tests	scratch_ends_on_drop	-
 scratch-whole-pages	crates/core/libsys/src/mem.rs	mapped(bytes).map(Scratch)	mapped(bytes.next_multiple_of(super::page_size())).map(Scratch)	libsys-tests	scratch_ends_on_drop	-
 thread-starts-at-base	crates/core/libsys/src/thread.rs	stack.0.as_mut_ptr_range().end	stack.0.as_mut_ptr_range().start	libsys-tests	a_thread_create_holds_the_threads_handle	-
 inspect-key-any-region	crates/core/abi/src/cap.rs	            | SHM_INSPECT_LOGINS | SHM_INSPECT_CLOCK | SHM_INSPECT_DEVICE | SHM_INSPECT_USB\n    )	            | SHM_INSPECT_LOGINS | SHM_INSPECT_CLOCK | SHM_INSPECT_DEVICE | SHM_INSPECT_USB | SHM_FS_SHARE\n    )	libsys-tests	only_introspection_regions_are_words	-
@@ -2848,6 +2854,7 @@ new-frames-copy-any	crates/core/mm/src/pmm.rs	        if !whole_frame(from) {	  
 leaked-bytes-kept	crates/core/mm/src/pmm.rs	bytes.as_ptr() as usize)), bytes.len() / PAGE_SIZE);	bytes.as_ptr() as usize)), 1);	mm-tests	leaked_bytes_go_back	-
 frame-words-any-address	crates/core/mm/src/pmm.rs	R>(phys: usize, f: impl FnOnce(&[core::sync::atomic::AtomicU64; PAGE_SIZE / 8]) -> R) -> Option<R> {\n    if !whole_frame(PhysAddr::new(phys)) {	R>(phys: usize, f: impl FnOnce(&[core::sync::atomic::AtomicU64; PAGE_SIZE / 8]) -> R) -> Option<R> {\n    if phys >= 1 << 40 {	mm-tests	frame_words_stay_in_frames	-
 frame-bytes-any-address	crates/core/mm/src/pmm.rs	f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {\n    if !whole_frame(PhysAddr::new(phys)) {	f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {\n    if phys == 0 {	mm-tests	frame_bytes_stay_in_frames	-
+shared-run-unchecked	crates/core/mm/src/pmm.rs	    if !(0..bytes.div_ceil(PAGE_SIZE).max(1)).all(|k| in_use(k) == Some(true)) {	    if false && !(0..bytes.div_ceil(PAGE_SIZE).max(1)).all(|k| in_use(k) == Some(true)) {	mm-tests	shared_run_frames_in_use	-
 frame-read-any-address	crates/core/mm/src/pmm.rs	f: impl FnOnce(&[u8]) -> R) -> Option<R> {\n    if !whole_frame(PhysAddr::new(phys)) {	f: impl FnOnce(&[u8]) -> R) -> Option<R> {\n    if phys == 0 {	mm-tests	frame_bytes_stay_in_frames	-
 zero-any-frame	crates/core/mm/src/pmm.rs	    let held = frame_state(addr.as_usize()).is_some_and(|f| f & F_ALLOCATED != 0);	    let held = frame_state(addr.as_usize()).is_some();	mm-tests	only_held_frames_are_zeroed	-
 free-frame-in-use	crates/core/mm/src/pmm.rs	f & (F_FREE | F_CACHED) == 0)	f & F_CACHED == 0)	mm-tests	free_frames_are_not_touched	-
@@ -2870,6 +2877,8 @@ munmap-address-before-booking	crates/core/syscall/src/handlers.rs	    crate::fil
 mo-unmap-before-lock	crates/core/syscall/src/ipc_handlers.rs	    let mm = azos_sched::group::mm_lock();\n    let looked = cap_store	    let looked = cap_store	syscall-tests	release_spares_a_siblings_map	-
 mo-unmap-before-lock	crates/core/syscall/src/ipc_handlers.rs	        crate::file_lease::__run(&UNMAP_BEGUN);\n	        crate::file_lease::__run(&UNMAP_BEGUN);\n        let _mm = azos_sched::group::mm_lock();\n	syscall-tests	release_spares_a_siblings_map	-
 mo-unmap-before-lock	crates/core/syscall/src/ipc_handlers.rs	    drop(mm);\n    match looked {	    match looked {	syscall-tests	release_spares_a_siblings_map	-
+trees-sixteen	crates/core/caps/src/file_cap.rs	pub const MAX_TREES: usize = 32;	pub const MAX_TREES: usize = 16;	topology-tests	every_row_tree_fits	-
+shm-release-keeps-address	crates/core/syscall/src/ipc_handlers.rs	        memobj::memobj_unmap_end_ref(tid, r);\n        crate::handlers::mmap_unmapped(va, end);\n	        memobj::memobj_unmap_end_ref(tid, r);\n	syscall-tests	shm_loop_never_runs_out	-
 lease-revoke-by-address	crates/core/mm/src/memobj/transfer.rs	h.map_lease == lease)	(h.map_lease == lease || true))	syscall-tests	swept_lease_spares_new_mapping	-
 exec-lease-listed	crates/core/syscall/src/file_lease.rs	e.proc == proc && e.n != 0)	e.proc == proc && e.n != 0 && false)	syscall-tests	exec_drops_file_mappings	-
 exec-file-reference-kept	crates/core/mm/src/memobj/release.rs	        if !region.holders[hi].pinned {	        if false && !region.holders[hi].pinned {	syscall-tests	exec_drops_file_mappings	-
@@ -2922,7 +2931,7 @@ untold-cap-kept	crates/core/syscall/src/ipc_handlers.rs	            crate::caps:
 spawn-undo-unnamed	crates/core/syscall/src/spawn_handoff.rs	core::slice::from_mut(&mut self.moving[i].back)	&mut [azos_abi::cap::CAP_NULL]	syscall-tests	the_undo_puts_back_what_moved_at_each_failure_point	-
 spawn-untold-kept	crates/core/syscall/src/spawn_handoff.rs	                crate::caps::close_unnamed(word);\n		syscall-tests	the_undo_puts_back_what_moved_at_each_failure_point	-
 libsys-moving-stale	crates/core/libsys/src/ipc.rs	match d.caps[0].handle_word().and_then(Cap::from_raw) {	match None::<Cap<T>> {	libsys-tests	failed_move_hands_the_new_handle_back	-
-libsys-spawn-returned-kept	crates/core/libsys/src/domain.rs	        super::spawn::close_returned(req, &sent);\n	        let _ = &sent;\n	libsys-tests	failed_spawn_closes_what_came_back	-
+libsys-spawn-returned-kept	crates/core/libsys/src/domain.rs	        super::spawn::close_returned(req, &sent);\n	        let _ = (req, &sent);\n	libsys-tests	failed_spawn_closes_what_came_back	-
 localhost-dialled-from-primary	crates/net/stack/src/ip.rs	    if is_loopback(dst) { *dst } else { primary }	    let _ = dst;\n    primary	net-tests	localhost_datagram_is_answered	-
 localhost-answered-from-primary	crates/net/stack/src/tcp.rs	ip::is_loopback(d) || ip::iface_owning(d).is_some()	ip::iface_owning(d).is_some()	net-tests	localhost_reaches_a_listener	-
 ptp-better-master-at-once	userspace/services/ptpd/src/bmc.rs	now.saturating_sub(*f.better_since.get_or_insert(now)) >= hold	now.saturating_sub(*f.better_since.get_or_insert(now)) >= hold.min(0)	ptpd-tests	the_table_follows_the_better_master_and_returns_to_the_other_when_it_goes	-
@@ -3498,7 +3507,7 @@ stop-loses-the-moved	crates/core/sched/src/domain_withdrawal.rs	 || get(key).is_
 stop-misses-the-orphan	crates/core/sched/src/domain_withdrawal.rs	 || super::line::started_beneath(key, top) ||	 ||	sched-wake-tests	subtree_stop_takes_orphans	-
 subtree-stop-needs-live-top	crates/core/syscall/src/domain_cap.rs	let resolved = if withdraw || subtree {	let resolved = if withdraw {	syscall-tests	subtree_stop_outlives_its_top	-
 meeting-orders-forget-one	crates/core/sched/src/domain_withdrawal.rs	        if old != NONE && old != order {	        if false && old != order {	sched-wake-tests	orders_that_meet_are_one	-
-too-deep-says-full	crates/core/syscall/src/ending.rs	        CapError::TooDeep => Status::TooDeep,\n		syscall-tests	too_deep_is_not_full	-
+too-deep-says-full	crates/core/syscall/src/ending.rs	    crate::invoke::errno_cap(e)\n}	    if matches!(e, CapError::TooDeep) {\n        return Status::TableFull.to_syscall_ret();\n    }\n    crate::invoke::errno_cap(e)\n}	syscall-tests	too_deep_is_not_full	-
 stuck-call-holds-all	crates/core/caps/src/below.rs	e.what != What::None && e.past.contains(&name)) ||	e.what != What::None) ||	cap-tests	revoke_waits_for_late_calls	-
 stuck-file-holds-all	crates/core/caps/src/below.rs	e.what != What::None && e.past.contains(&name)) ||	e.what != What::None) ||	cap-tests	stuck_file_holds_one_revoke	-
 late-call-unseen	crates/core/caps/src/below.rs	    calls::each_using(link, |at| b.add(What::Call(at), dom(link), up, swept));\n	    let _ = swept;\n	cap-tests	revoke_waits_for_late_calls	-
@@ -3846,7 +3855,7 @@ nvme-silent-disk-unsaid	crates/drivers/block/src/nvme.rs	azos_records::kwarn!("[
 apic-token-is-message-data	kernel/src/entry/x86_64/ext/apic_route.rs	        u32::from(self.first + vec as u8)	        self.target(vec).1	irq-tests	x86_token_is_the_vector	-
 memobj-bad-frame-first-hold-only	crates/core/mm/src/memobj/lost.rs	if to == o.page_count {	if to <= o.page_count {	ipc-tests	bad_frame_finds_every_holder	--features driver-swap
 memobj-bad-frame-one-hold	crates/core/mm/src/memobj/lost.rs	const PAGES_PER_HOLD: usize = 64;	const PAGES_PER_HOLD: usize = MAX_MEMOBJ_PAGES;	ipc-tests	bad_frame_walk_lets_go	--features driver-swap
-x86-fp-scrub-empty	arch/x86_64/src/user_fp.rs	        unsafe { fp::restore_eager((*INITIAL.0.get()).0.as_ptr()) }\n	        let _ = &INITIAL;\n	regression-tests	x86_switch_scrubs_fp	-
+x86-fp-scrub-empty	arch/x86_64/src/user_fp.rs	        unsafe { fp::restore_eager(initial_image()) }\n	        let _ = initial_image();\n	regression-tests	x86_switch_scrubs_fp	-
 x86-fp-guest-left	arch/x86_64/src/ext/hv/hw.rs	        crate::X86_64.fp_scrub();\n		regression-tests	x86_switch_scrubs_fp	-
 x86-fp-freed-left	kernel/src/entry/x86_64/asm/context_switch.S	    je 1f\n    pushq %rdi\n	    je 1f\n    testq %rdi, %rdi\n    jz 1f\n    pushq %rdi\n	regression-tests	x86_switch_scrubs_fp	-
 rv-guest-reg-left	arch/riscv/src/ext/hv/enter.rs	    "    li     a7, 0",\n		regression-tests	rv_guest_exit_clears_registers	-
@@ -3987,6 +3996,7 @@ rt-late-booking-rings-self	crates/core/sched/src/rt.rs	if !here && super::tickle
 rt-reserve-any-slot	crates/core/sched/src/rt.rs	    if h.res.task(k) == idx {\n	    {\n	sched-policy-tests	charging_checks_the_slot	-
 set-once-two-writers	crates/core/common/src/turns.rs	self.state.compare_exchange(FREE, HELD,	self.state.compare_exchange(FREE, FREE,	sync-tests	one_put_wins_race	--test=set_once
 set-once-never-open	crates/core/common/src/turns.rs	        self.leaves = OPEN;\n		sync-tests	reads_none_until_put	--test=set_once
+set-once-ref-two-makers	crates/core/common/src/turns.rs	self.state.compare_exchange(FREE, HELD,	self.state.compare_exchange(FREE, FREE,	sync-tests	a_second_caller_waits_for_the_maker	--test=set_once
 try-cell-two-holders	crates/core/common/src/turns.rs	self.state.compare_exchange(FREE, HELD,	self.state.compare_exchange(FREE, FREE,	sync-tests	holders_lose_no_update	--test=shared_cells
 try-cell-kept	crates/core/common/src/turns.rs	Some(Turn { of: self, leaves: FREE })	Some(Turn { of: self, leaves: HELD })	sync-tests	held_cell_turns_away	--test=shared_cells
 barrier-any-text	crates/core/common/src/order.rs	    ("dsb sy") => { "dsb sy" };\n	    ("dsb sy") => { "dsb sy" };\n    ($any:literal) => { $any };\n	sync-tests	barriers_are_listed	--test=barrier_texts
@@ -4121,8 +4131,8 @@ compmgr-unneeded-is-a-fault	userspace/services/compmgr/src/plan.rs	start == RowS
 compmgr-unneeded-uncounted	userspace/services/compmgr/src/tree.rs	 - self.pending - self.unneeded,	 - self.pending,	compmgr-tests	unneeded_row_is_no_fault	-
 compmgr-unneeded-waits	userspace/services/compmgr/src/tree.rs	r.deferred && !r.unneeded && 	r.deferred && 	compmgr-tests	unneeded_row_is_no_fault	-
 inspect-unknown-start-starts	crates/core/inspect/src/components.rs	            _ => RowStart::No,	            _ => RowStart::Yes,	compmgr-tests	unneeded_row_is_no_fault	-
-vmmd-second-caller	userspace/services/vmmd/src/ctl.rs	(!self.called.swap(true, Ordering::Relaxed)).then_some(	(self.called.swap(true, Ordering::Relaxed) || true).then_some(	vmmd-tests	the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back	-
-vmmd-second-answerer	userspace/services/vmmd/src/ctl.rs	(!self.answered.swap(true, Ordering::Relaxed)).then_some(	(self.answered.swap(true, Ordering::Relaxed) || true).then_some(	vmmd-tests	the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back	-
+vmmd-answer-unread	userspace/services/vmmd/src/ctl.rs	            if let Some(rep) = self.rep.pop() {\n                return rep;	            if let Some(_) = self.rep.pop() {\n                return *req;	vmmd-tests	the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back	-
+vmmd-answer-unrung	userspace/services/vmmd/src/ctl.rs	        self.answers.fetch_add(1, Ordering::Release);\n		vmmd-tests	the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back	-
 hand-off-busy-hart-blamed	kernel/src/smokes/hand_offs.rs	self.switched.saturating_add(self.queued) < least	self.switched < least	sched-wake-tests	busy_hart_is_no_refusal	-
 hand-off-busy-hart-passes	kernel/src/smokes/hand_offs.rs	(self.switched != 0).then_some(Ok(()))	Some(Ok(()))	sched-wake-tests	busy_hart_is_no_refusal	-
 hand-off-refusal-untold	kernel/src/smokes/hand_offs.rs	if self.reserved != 0 {	if self.reserved > self.switched {	sched-wake-tests	reservation_refusal_is_told	-
@@ -5145,8 +5155,8 @@ stop-loop-queued-unseen	crates/core/sched/src/rt.rs	                EXEMPT.join(
 stop-loop-join-unwired	crates/core/sched/src/scheduler/mod.rs	            rt::stop_joined(cpu, idx, prio);\n		sched-wake-tests	queues_keep_stop_count	-
 stop-loop-pop-unwired	crates/core/sched/src/scheduler/mod.rs	        psi_unready(cpu, idx);\n        rt::stop_left(cpu, idx, prio);\n        task_ref(idx)	        psi_unready(cpu, idx);\n        task_ref(idx)	sched-wake-tests	queues_keep_stop_count	-
 stop-loop-remove-unwired	crates/core/sched/src/scheduler/mod.rs	        rt::stop_left(cpu, idx, prio);\n        // the task	        // the task	sched-wake-tests	queues_keep_stop_count	-
-audiod-uses-dead-state	userspace/services/audiod/src/state.rs	    if lock.owner_died() {	    if lock.owner_died() && false {	audiod-tests	dead_holder_state_is_refused	-
-audiod-dead-state-unwired	userspace/services/audiod/src/main.rs	        SHARED.lock.owner_died()\n	        false\n	audiod-tests	dead_holder_state_is_refused	-
+audiod-uses-dead-state	crates/core/libsys/src/pi.rs	        if self.pi.owner_died() && !cfg!(	        if false && !cfg!(	libsys-tests	a_cell_a_dead_thread_held_is_closed_for_good	-
+audiod-dead-state-unwired	userspace/services/audiod/src/main.rs	        Err(PiLost::HolderDied) => {	        Err(PiLost::Lock(azos_abi::error::Status::Invalid)) => {	audiod-tests	dead_holder_state_is_refused	-
 lease-table-half-config	crates/core/syscall/src/file_lease.rs	usize = azos_limits::FILE_LEASE_GROUPS;	usize = azos_limits::FILE_LEASE_GROUPS / 2;	syscall-tests	lease_sizes_follow_config	-
 lease-share-half-config	crates/core/syscall/src/file_lease.rs	usize = azos_limits::FILE_LEASE_DOMAIN_GROUPS;	usize = azos_limits::FILE_LEASE_DOMAIN_GROUPS / 2;	syscall-tests	lease_sizes_follow_config	-
 lease-reserve-unset	crates/core/syscall/src/file_lease.rs	MAX_GROUPS * azos_limits::FILE_LEASE_RESERVE_PCT / 100;	MAX_GROUPS / 8;	syscall-tests	lease_sizes_follow_config	-
@@ -5205,6 +5215,7 @@ spawn-limit-shared-domain	crates/core/syscall/src/domain_cap.rs	if azos_sched::t
 libsys-spawn-limit-dropped	crates/core/libsys/src/spawn.rs	prefix.page_limit = u64::from(pages);	prefix.page_limit = 0;	libsys-tests	a_page_limit_travels_in_the_request	-
 seclog-receipt-exact-version	crates/core/seclog/src/receipt.rs	p[3] >> 4 & MAJOR != VERSION & MAJOR	p[3] >> 4 != VERSION	decisions-tests	compat_the_seal_reader_skips_a_later_minor	-
 libsys-port-library-key-taken	crates/core/libsys/src/port.rs	if key & PORT_KEY_LIBRARY != 0 {	if false {	libsys-tests	the_library_keys_are_not_the_programs	-
+libsys-minted-word-unchecked	crates/core/libsys/src/caps.rs	    Cap::from_raw(r as HandleWord).ok_or(TableError::Invalid)\n}	    Ok(unsafe { Cap::from_raw_unchecked(r as HandleWord) })\n}	libsys-tests	a_minted_word_of_another_type_is_refused	-
 srv-unknown-event-stops	userspace/lib/srv/src/lib.rs	            _ => h.other(k, ev),	            _ => unreachable!(),	srv-tests	an_unknown_event_type_is_skipped	-
 seclog-receipt-critical-skipped	crates/core/seclog/src/receipt.rs	EXT_CODE => (PART_N1..PART_CRITICAL).contains(&part),	EXT_CODE => (PART_N1..16).contains(&part),	decisions-tests	compat_the_seal_reader_skips_a_later_minor	-
 write-notice-every-holder	crates/core/mm/src/memobj/write_notice.rs	        if below(key) && tell(key) {	        if tell(key) {	ipc-tests	a_write_revoke_tells_the_writers_it_reaches_and_settles_when_they_unmap	-
@@ -5345,3 +5356,26 @@ sh-wait-takes-any-word	userspace/services/sh/src/usage.rs	b"wait" => (args.iter(
 try-cell-keep-gives-back	crates/core/common/src/turns.rs	        core::mem::forget(self);\n	        drop(self);\n	sync-tests	kept_cell_is_never_lent_again	--test=shared_cells
 ramfb-static-mut	crates/drivers/display/src/ramfb.rs	const RAMFB_CFG_BYTES: usize = 28;\n	const RAMFB_CFG_BYTES: usize = 28;\nstatic mut CFG: [u8; RAMFB_CFG_BYTES] = [0; RAMFB_CFG_BYTES];\n	regression-tests	boot_and_recovery_keep_no_static_mut	-
 opt-level-cfg-always	tests/host/opt_level_cfg.rs	    if matches!(level.as_str(), "0" | "1") {\n	    if true {\n	crypto-tests	frame_tests_skip_only_unoptimised	--test=crng_stack
+resume-slots-static-mut	kernel/src/entry/x86_64/resume.rs	pub(super) const WANTED: bool = azos_limits::CPU_HOTPLUG;\n	pub(super) const WANTED: bool = azos_limits::CPU_HOTPLUG;\nstatic mut CPU_SAVE: [SaveArea; crate::MAX_HARTS] = [const { SaveArea::EMPTY }; crate::MAX_HARTS];\n	regression-tests	arch_and_kernel_keep_no_static_mut	-
+smoke-queue-static-mut	kernel/src/smokes/sched_hooks_smoke.rs	static WQ: azos_sync::waitqueue::WaitQueue	static mut WQ: azos_sync::waitqueue::WaitQueue	regression-tests	arch_and_kernel_keep_no_static_mut	-
+crash-buf-static-mut	kernel/src/panic.rs	static CRASH_BUF: azos_common::cell::TryCell<[u8; CRASH_ENTRY_MAX]> = azos_common::cell::TryCell::new([0u8; CRASH_ENTRY_MAX]);	static mut CRASH_BUF: [u8; CRASH_ENTRY_MAX] = [0u8; CRASH_ENTRY_MAX];	regression-tests	arch_and_kernel_keep_no_static_mut	-
+switch-tally-reset-keeps-slots	kernel/src/boot/inspect_metrics.rs	        self.seen.fill((0, 0, 0));\n		inspect-tests	a_reset_tally_counts_every_task_from_zero	-
+inspect-switches-static-mut	kernel/src/boot/inspect_metrics.rs	    static SWITCHES: Mutex<	    static mut SWITCHES: Mutex<	regression-tests	arch_and_kernel_keep_no_static_mut	-
+cbo-scratch-static-mut	arch/riscv/src/cache.rs	    static SCRATCH: Scratch = 	    static mut SCRATCH: Scratch = 	regression-tests	arch_and_kernel_keep_no_static_mut	-
+percpu-canary-static-mut	kernel/src/boot/percpu.rs	            static CANARY_AREA: 	            static mut CANARY_AREA: 	regression-tests	arch_and_kernel_keep_no_static_mut	-
+efi-buffers-static-mut	arch/uefi/boot/riscv64.rs	    static BUFFERS: TryCell<	    static mut BUFFERS: TryCell<	regression-tests	arch_and_kernel_keep_no_static_mut	-
+efi-x86-map-static-mut	arch/x86_64/boot/efi_main.rs	    static MAP: azos_common::cell::TryCell<	    static mut MAP: azos_common::cell::TryCell<	regression-tests	arch_and_kernel_keep_no_static_mut	-
+pt-slot-add-unbounded	crates/core/mm/src/vmm_walk.rs	        assert!(k < PAGE_WORDS - self.i, "vmm: entry {} + {k} leaves its table", self.i);\n		syscall-tests	a_table_entry_never_leaves_its_table	-
+pt-slot-unaligned-table	crates/core/mm/src/vmm_walk.rs	    assert!(table % PAGE_SIZE == 0 && i < PAGE_WORDS, 	    assert!(i < PAGE_WORDS, 	syscall-tests	a_table_entry_never_leaves_its_table	-
+rv-sie-rmw	arch/riscv/src/cpu/mod.rs	        core::arch::asm!("csrrci {}, sstatus, {}", out(reg) prev, const SSTATUS_SIE, options(nostack));	        core::arch::asm!("csrr {0}, sstatus", "csrw sstatus, {0}", out(reg) prev, options(nostack));	arch-api-tests	the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate	-
+rv-satp-public	arch/riscv/src/cpu/mod.rs	pub(crate) fn write_satp(val: usize) {	pub fn write_satp(val: usize) {	arch-api-tests	the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate	-
+a64-ttbr0-public	arch/aarch64/src/sysregs.rs	pub(crate) fn write_ttbr0_el1(root_phys: usize, asid: u16) {	pub fn write_ttbr0_el1(root_phys: usize, asid: u16) {	arch-api-tests	the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate	-
+x86-cr3-public	arch/x86_64/src/mmu.rs	    pub(crate) fn write_cr3(v: u64) {	    pub fn write_cr3(v: u64) {	arch-api-tests	the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate	-
+usb-hello-ignores-nothing	crates/drivers/usb/src/ring3/port.rs	if self.view.nothing_to_serve() || !self.sleep(&parks, None) {	if !self.sleep(&parks, None) {	usb-tests	unarmed_hello_is_told_nothing_to_serve	-
+usb-unarmed-not-said	crates/drivers/usb/src/ring3/bridge.rs	            view.say_nothing_to_serve();	            let _ = view;	usb-tests	unarmed_hello_is_told_nothing_to_serve	-
+usb-armed-taken-for-unarmed	crates/drivers/usb/src/ring3/bridge.rs	let unarmed = self.windows.iter().all(|w| w.is_none());	let unarmed = true;	usb-tests	unarmed_hello_is_told_nothing_to_serve	-
+shared-check-mtime-freshness	mk/lints.mk	$(if $(CHECK_SHARED),-Zchecksum-freshness -Zprofile-rustflags	$(if $(CHECK_SHARED),-Zprofile-rustflags	gate-tools-tests	test_a_unit_older_than_the_commit_is_never_fresh	-
+product-self-tests-let-through	mk/lints.mk	\t@if grep -E '^CONFIG_(BOOT_SELFTESTS|KTEST)=y' 	\t@if false && grep -E '^CONFIG_(BOOT_SELFTESTS|KTEST)=y' 	gate-tools-tests	test_a_system_with_self_tests_is_refused	-
+check-cells-no-ktest	tools/build/check_cells.py	for k in ("", ".ktest")]	for k in ("",)]	gate-tools-tests	test_the_native_and_ktest_cells_are_official_on_every_isa	-
+check-cells-unknown-flag	tools/build/check_cells.py	or not set(flags) <= {"native", "ktest"}	or False	gate-tools-tests	test_an_unknown_cell_has_no_arguments	-
+sdk-one-folder-for-every-config	mk/vars.mk	sdk_dir = $(AZOS_OUT)/sdk/$(1)$(if $(filter-out $(abspath $(2)),$(abspath $(3))),-$(basename $(notdir $(3))))	sdk_dir = $(AZOS_OUT)/sdk/$(1)	gate-tools-tests	test_two_configurations_never_share_an_sdk_folder	-

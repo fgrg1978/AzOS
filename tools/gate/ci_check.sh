@@ -5213,6 +5213,7 @@ gate_rows_thp_fault_over_a_promoted_block_canary "$@"
 gate_rows_pi_futex_exited_owner_set_canary "$@"
 gate_rows_pi_futex_native_shm_word_canary "$@"
 gate_rows_pi_lock_fast_path_canary "$@"
+gate_rows_pi_cell_dead_holder_canary "$@"
 gate_rows_linux_rt_pi_thread_names_canary "$@"
 gate_rows_pi_owner_release_wakes_canary "$@"
 gate_rows_aspace_reaped_object_records_canary "$@"
@@ -7702,7 +7703,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     #                               row above, so the table is what decides)
     x86_disk_prep() { # x86_disk_prep <disk target> <kernel copy> <disk copy> [kernel features]
         x86_kbuild "${4:-}" "$2" || { bad; echo "      make x86_64 did not build"; return 1; }
-        row_disk "$1" "$3" || { bad; echo "      make $1 did not build"; return 1; }
+        row_disk "$1" "$3" ${X86_KBUILD_ARGS:-$(x86_cell "${4:-}")} || { bad; echo "      make $1 did not build"; return 1; }
     }
     gate_rows_x86_user_shell_row "$@"
     gate_rows_x86_rng3_row "$@"
@@ -9273,6 +9274,7 @@ PY
     gate_rows_usb_mount_row "$@"
     gate_rows_usb_pkg_row "$@"
     gate_rows_usb_unplug_row "$@"
+    gate_rows_usb_check_beside_row "$@"
     gate_rows_usb_uas_row "$@"
     gate_rows_usb_lease_row "$@"
     gate_rows_release_power_off_keeps_a_written_file_desktop_x86_64 "$@"
@@ -9287,6 +9289,7 @@ PY
         gate_rows_usb_stick_volume_mounted_beside_fat_ush_isa "$@"
         gate_rows_usb_a_package_on_the_stick_reaches_the_installer_ush_isa "$@"
         gate_rows_usb_pulled_stick_retires_its_volume_ush_isa "$@"
+        gate_rows_usb_second_disk_while_checking_ush_isa "$@"
         gate_rows_usb_attached_drive_ush_isa "$@"
         gate_rows_net_lease_over_usb_ush_isa "$@"
         # The input server (Kconfig INPUTD, on in the QEMU defconfigs): `input
@@ -9578,6 +9581,7 @@ cat RTOUT.TXT"
     gate_rows_x86_acpi_service_row "$@"
     gate_rows_x86_corrected_error_row "$@"
     gate_rows_x86_acpi_service_unneeded_row "$@"
+    gate_rows_usb_hid_ring3_without_a_controller "$@"
     gate_rows_sh_power_off_keeps_a_written_file_x86 "$@"
     gate_rows_ntpd_boot_row "$@"
     for ush_isa in rv arm x86; do

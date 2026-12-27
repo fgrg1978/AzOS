@@ -241,20 +241,9 @@ pub fn read() -> IdleCpuid {
     r
 }
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-struct Installed {
-    /// 0 unprobed, 1 being probed, 2 ready.
-    state: AtomicU8,
-    ladder: UnsafeCell<Ladder>,
-}
-
-// SAFETY: `ladder` is written once, by the CPU that moves `state` 0 -> 1, and
-// read only after `state` is 2 (Release store, Acquire load).
-unsafe impl Sync for Installed {}
-
-static INSTALLED: Installed = Installed { state: AtomicU8::new(0), ladder: UnsafeCell::new(Ladder::EMPTY) };
+static INSTALLED: azos_common::cell::SetOnce<Ladder> = azos_common::cell::SetOnce::new();
 
 /// Deepest depth `cpu_idle` may enter. Boot lowers it when a state would be slower than I3's claim.
 static DEPTH_CAP: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -271,20 +260,7 @@ pub fn depth_cap() -> u8 {
 
 /// One ladder for the package, filled the first time it is needed.
 pub fn ladder() -> &'static Ladder {
-    loop {
-        match INSTALLED.state.load(Ordering::Acquire) {
-            // SAFETY: state 2 means the single write finished.
-            2 => return unsafe { &*INSTALLED.ladder.get() },
-            0 => {
-                if INSTALLED.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                    // SAFETY: the winner of the 0 -> 1 exchange is the only writer.
-                    unsafe { *INSTALLED.ladder.get() = build(&read()) };
-                    INSTALLED.state.store(2, Ordering::Release);
-                }
-            }
-            _ => core::hint::spin_loop(),
-        }
-    }
+    INSTALLED.get_or_put(|| build(&read()))
 }
 
 /// Until a store to `word` or an interrupt, unless the word no longer holds `expected` once it is monitored.

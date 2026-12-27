@@ -6,9 +6,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use crate::kprintln;
 
 // With no callbacks registered, `wait()` returns immediately, so a broken hook reads the counter near zero.
-// `&mut self` is what the type asks for. Both tasks share one hart and `inner` sits behind its spinlock, so one access is live.
-static mut WQ: azos_sync::waitqueue::WaitQueue =
-    azos_sync::waitqueue::WaitQueue::new();
+static WQ: azos_sync::waitqueue::WaitQueue = azos_sync::waitqueue::WaitQueue::new();
 static WQ_COUNTER: AtomicU32 = AtomicU32::new(0);
 static WQ_WAITER_DONE: AtomicU32 = AtomicU32::new(0);
 /// Large enough that a raced wait and a real block read nothing alike on QEMU-TCG.
@@ -20,14 +18,13 @@ fn wq_producer_task(_arg: usize) {
     for _ in 0..WQ_CEILING {
         WQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     }
-    let wq = unsafe { &mut *(&raw mut WQ) };
     // Repeat the wake. One `wake_one()` is lost if the waiter has not reached `wait()` yet, and the wake-stamp covers only a task caught mid-block.
     // A `wait()` that spins still returns early, with the counter far below the ceiling.
     let woken = azos_syscall::sleep::wait_until_ms(WQ_WAKE_FOR_MS, 1, || {
         if WQ_WAITER_DONE.load(Ordering::Acquire) == 1 {
             return true;
         }
-        wq.wake_one();
+        WQ.wake_one();
         false
     });
     if !woken {
@@ -38,8 +35,7 @@ fn wq_producer_task(_arg: usize) {
 }
 
 fn wq_waiter_task(_arg: usize) {
-    let wq = unsafe { &mut *(&raw mut WQ) };
-    wq.wait();
+    WQ.wait();
     let n = WQ_COUNTER.load(Ordering::Relaxed);
     WQ_AT_WAKE.store(n as u32, Ordering::Release);
     WQ_WAITER_DONE.store(1, Ordering::Release);

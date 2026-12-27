@@ -357,9 +357,7 @@ impl Mmu for Aarch64 {
         crate::tlb::publish(crate::cpu::hart_id(), root_phys);
         crate::sysregs::write_ttbr0_el1(root_phys, asid);
         // ISB so subsequent fetches see the new translation regime.
-        unsafe {
-            core::arch::asm!("isb", options(nomem, nostack, preserves_flags));
-        }
+        crate::sysregs::isb();
     }
 
     /// aarch64 splits the address space: the kernel's table goes in
@@ -369,13 +367,9 @@ impl Mmu for Aarch64 {
     #[inline]
     fn switch_kernel_pt(&self, root_phys: usize) {
         crate::sysregs::write_ttbr1_el1(root_phys, 0);
-        unsafe {
-            core::arch::asm!("isb", options(nomem, nostack, preserves_flags));
-        }
+        crate::sysregs::isb();
         crate::sysregs::tlbi_vmalle1is();
-        unsafe {
-            core::arch::asm!("isb", options(nomem, nostack, preserves_flags));
-        }
+        crate::sysregs::isb();
     }
 
     #[inline]
@@ -446,7 +440,7 @@ impl Mmu for Aarch64 {
     /// `tlb-local-only` (gate canary) issues the non-broadcast forms instead,
     /// which must leave another PE's entry live.
     fn tlb_shootdown(&self, root_phys: usize, va: usize, len: usize) -> usize {
-        unsafe { core::arch::asm!("dsb ishst", options(nostack, preserves_flags)); }
+        crate::sysregs::dsb_ishst();
         let asid = if azos_arch_api::tlb_gen::ASID_SCOPED {
             azos_arch_api::tlb_gen::broadcast_scope_asid((root_phys & 0x0000_ffff_ffff_fffe) >> 12)
         } else {
@@ -517,7 +511,8 @@ impl Mmu for Aarch64 {
                 }
             }
         }
-        unsafe { core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)); }
+        crate::sysregs::dsb_ish();
+        crate::sysregs::isb();
         0
     }
 

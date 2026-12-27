@@ -544,6 +544,20 @@ fn switch_counts_outlive_their_tasks_and_slots() {
     assert_eq!(t.totals(), (15, 3));
 }
 
+/// Mutant `switch-tally-reset-keeps-slots`.
+#[test]
+fn a_reset_tally_counts_every_task_from_zero() {
+    let mut t = SwitchTally::<2>::new();
+    t.task(0, 10, 5, 2);
+    t.task(1, 11, 1, 1);
+    t.reset();
+    assert_eq!(t.totals(), (0, 0));
+    // The same tasks again: their whole counts, not the growth since before the reset.
+    t.task(0, 10, 5, 2);
+    t.task(1, 11, 1, 1);
+    assert_eq!(t.totals(), (6, 3));
+}
+
 /// `None`: the producer has not finished.
 fn found(rule: Option<u8>) -> Found {
     rule.map_or(Found::Writing, Found::Rule)

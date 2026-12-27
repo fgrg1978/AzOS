@@ -150,9 +150,14 @@ impl Hid {
 #[cfg(feature = "usb-hid-ring3")]
 static DOOR: super::usb_ring3::Door = super::usb_ring3::Door::new();
 
-/// Make the driver's region, before any task is seeded (its row is granted it).
+/// Make the driver's region, before any task is seeded (its row is granted it). With no controller the row is left out:
+/// its hello would never be answered. Canary `canary=usb-hid-absent-starts`: it starts anyway.
 #[cfg(feature = "usb-hid-ring3")]
 pub(crate) fn install_region() {
+    if !super::usb::controllers_up() && !canary!("usb-hid-absent-starts") {
+        super::launch::leave_unneeded("[USB-HID]", azos_topology::builder::TASK_HIDDRV_IMAGE, format_args!("no USB controller is up"));
+        return;
+    }
     HID.lock().placed = super::usb_ring3::create(azos_ipc::kregion::Region::UsbHid, LAYOUT, "HID");
 }
 
@@ -161,6 +166,9 @@ pub(crate) fn install_region() {
 pub(crate) fn arm(index: usize, domain: &dyn azos_dma::DmaDomain, mask: u64) {
     let mut h = HID.lock();
     let Some(p) = h.placed else { return };
+    if canary!("usb-hid-window-refused") {
+        return;
+    }
     let Some(window) = p.window(index, domain, mask, "HID") else { return };
     let first = (0..azos_usb::HC_MAX as u8).all(|k| h.class.0.bridge().window(k).is_none());
     h.class.0.arm(p.view, index as u8, window);
@@ -169,6 +177,16 @@ pub(crate) fn arm(index: usize, domain: &dyn azos_dma::DmaDomain, mask: u64) {
     }
     DOOR.arm(&p);
     azos_sched::task_create("usb-hid-door", door_task, 0, azos_sched::DEFAULT_PRIORITY);
+}
+
+/// After every controller was armed: with no slice mapped, the driver's hello is answered with nothing to serve.
+#[cfg(feature = "usb-hid-ring3")]
+pub(crate) fn close_if_unarmed() {
+    let h = HID.lock();
+    let Some(p) = h.placed else { return };
+    if h.class.0.bridge().close_if_unarmed(&p.view) {
+        azos_records::kwarn!("[USB-HID] no USB controller has a window for the ring-3 HID driver: it is told there is nothing to serve");
+    }
 }
 
 #[cfg(feature = "usb-hid-ring3")]

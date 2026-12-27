@@ -63,7 +63,7 @@ pub enum AttachError {
 }
 
 /// What the block layer does for a run of the area. The sector is of the disk [`RunIo::disk`] names.
-pub trait RunIo {
+pub trait RunIo: Sync {
     /// The area changes length (a swap file); an area of fixed extents does not.
     const RESIZABLE: bool = false;
 

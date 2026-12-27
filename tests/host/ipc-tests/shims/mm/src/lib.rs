@@ -258,6 +258,16 @@ pub mod pmm {
     pub fn with_frame_read<R>(phys: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         with_frame_bytes(phys, |b| f(b))
     }
+
+    /// The real one's contract: a run of whole pool pages, shared for as long as `held` is borrowed, else `None`.
+    pub fn shared_run<H: ?Sized>(_held: &H, first: usize, bytes: usize) -> Option<azos_bytepipe::SharedMap<'_>> {
+        let whole = |p: usize| p % PAGE_SIZE == 0 && index_of(p).is_some();
+        if !(0..bytes.div_ceil(PAGE_SIZE).max(1)).all(|k| whole(first + k * PAGE_SIZE)) {
+            return None;
+        }
+        // SAFETY: whole pool pages (above) that stay allocated while `held` is borrowed, seen only through the map's atomics.
+        unsafe { azos_bytepipe::SharedMap::from_mapping(first, bytes) }
+    }
 }
 
 /// The slot word of a page (`memobj.rs` keeps one per page): the REAL

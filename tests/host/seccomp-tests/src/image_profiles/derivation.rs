@@ -4,6 +4,26 @@ use super::*;
 
 // ── The tests ───────────────────────────────────────────────────────
 
+/// The std port's calls into the libsys modules it compiles are followed into their bodies, and one the scan cannot
+/// follow is refused: a trap moved into a helper never drops out of a std image's row.
+///
+/// **Canary.** `stdrt-calls-unfollowed-canary`: only the names the std files spell count, and the console's handle
+/// lookup and its pipe are lost.
+#[test]
+fn std_port_calls_are_followed_into_libsys() {
+    let fns = libsys_fns();
+    let inline = stdrt_calls(&fns, "use crate::native::{caps, pipe};\nfn f() { let _ = caps::lookup_kind(1, 0); }\n");
+    assert!(inline.contains("SYS_CAP_INFO"), "{inline:?}");
+    let console = stdrt_calls(&fns, include_str!("../../../../../crates/core/stdrt/src/console.rs"));
+    assert!(console.contains("SYS_CAP_INFO") && console.contains("SYS_FUTEX_WAKE"), "{console:?}");
+    let start = stdrt_calls(&fns, include_str!("../../../../../crates/core/stdrt/src/start.rs"));
+    assert!(start.contains("MEMOBJ_ACQUIRE"), "a pipe end handed over by name is not followed: {start:?}");
+    let other = stdrt_calls(&fns, "use core::mem;\nfn f() { mem::forget(0); core::mem::drop(1); }\n");
+    assert!(other.is_empty(), "another crate's module is no libsys one: {other:?}");
+    let by_name = std::panic::catch_unwind(|| stdrt_calls(&libsys_fns(), "use crate::native::caps::lookup_kind;\n"));
+    assert!(by_name.is_err(), "an import by name passed unseen");
+}
+
 /// `DEV_KEYS` lists every interface of the registry, once, and no other.
 ///
 /// **Canary.** Add an interface to `azos_devif::IFACES` without a row

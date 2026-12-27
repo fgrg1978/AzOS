@@ -562,20 +562,22 @@ fn leftmost<S: Store>(s: &S, mut t: u32) -> Option<u32> {
 /// The pick with its way out of the lists: `claim` takes the picked task off its
 /// list, and a pick it refuses (the tree and the lists disagree) goes through
 /// `unlink`, so the next pick differs. After `tries` the answer is `exhausted`.
-pub fn take(
+/// `s` is lent to each step in turn: the three may reach state of which only one borrow may live at a time.
+pub fn take<S: ?Sized>(
     tries: usize,
     exhausted: Choice,
-    mut pick: impl FnMut() -> Choice,
-    mut claim: impl FnMut(usize) -> bool,
-    mut unlink: impl FnMut(usize),
+    s: &mut S,
+    mut pick: impl FnMut(&mut S) -> Choice,
+    mut claim: impl FnMut(&mut S, usize) -> bool,
+    mut unlink: impl FnMut(&mut S, usize),
 ) -> Choice {
     for _ in 0..tries {
-        match pick() {
+        match pick(&mut *s) {
             Choice::Task(idx) => {
-                if claim(idx) {
+                if claim(&mut *s, idx) {
                     return Choice::Task(idx);
                 }
-                unlink(idx);
+                unlink(&mut *s, idx);
             }
             other => return other,
         }

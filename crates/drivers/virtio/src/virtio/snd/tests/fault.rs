@@ -84,7 +84,7 @@ fn foreign_answer_stops_control_queue() {
     assert_eq!(r.open(DIR_PLAYBACK), Err(Error::Fault));
     let c = r.dev.ctl.lock();
     assert!(c.dead, "the control queue is given up on");
-    assert_eq!(c.vq.num - c.vq.free_count, 2, "both descriptors stay with the device");
+    assert_eq!(c.vq.num() - c.vq.free_count(), 2, "both descriptors stay with the device");
 }
 
 /// A device that stops answering is given up on within WAIT_MS, and the periods it held come back.

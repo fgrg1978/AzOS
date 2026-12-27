@@ -419,12 +419,10 @@ pub(crate) fn install_ring3_seams() {
             Some((t, fd))
         }
 
-        const FULL: i64 = azos_fs::FsErr::TableFull.errno();
-
-        /// The reference to the descriptor `take` allocates for the caller, its quota counted under the same lock, or `TableFull`.
+        /// The reference to the descriptor `take` allocates for the caller, its quota counted under the same lock, or why none.
         fn fd_claim(take: &mut dyn FnMut(&mut azos_fs::FdTable) -> i32) -> i64 {
             let (mut t, got) = super::fd_claim::fd_claim_in(&|| KERNEL_FD_TABLE.lock(), &fd_quota_available, take);
-            let Some(fd) = got else { return FULL };
+            let Some(fd) = got else { return super::fd_claim::refused(&*t, &fd_quota_available) };
             // The filesystem does not know who is running. A kernel opener keeps `FD_NO_OWNER`.
             let tid = azos_sched::current_proc_tid();
             if tid != azos_fs::FD_NO_OWNER && tid != u32::MAX {
@@ -490,7 +488,7 @@ pub(crate) fn install_ring3_seams() {
         impl azos_syscall::file_ops::FileOps for KernelFileOps {
             fn open_at(&self, root: &[u8], path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
                 // Again under the lock that allocates the slot.
-                if !fd_quota_available(&KERNEL_FD_TABLE.lock()) { return FULL; }
+                if !fd_quota_available(&KERNEL_FD_TABLE.lock()) { return super::fd_claim::OWN_CEILING; }
                 // Device access runs on a scratch table with `KERNEL_FD_TABLE` released. The descriptor moves in under the lock.
                 let mut scratch = azos_fs::ScratchFds::new();
                 let opened = {

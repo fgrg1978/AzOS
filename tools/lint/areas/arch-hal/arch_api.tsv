@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 21
+# api_level 22
 aging::const HARVEST_MAX_PAGES	const HARVEST_MAX_PAGES: usize = 64
 clock_scale::const COUNTER_HZ_RANGE	const COUNTER_HZ_RANGE: core::ops::RangeInclusive<u64> = 1_000..=10_000_000_000
 clock_scale::const Scale::IDENTITY	const IDENTITY: Scale = Scale { mult: 1 <<32 }
@@ -27,7 +27,7 @@ contig::const A64_HINT	const A64_HINT: bool = azos_limits::A64_CONTIG_HINT
 contig::const MAX_RUN_PAGES	const MAX_RUN_PAGES: usize = 128
 contig::fn is_run	fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool
 contig::fn step_pages	fn step_pages(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> usize
-crate::const API_LEVEL	const API_LEVEL: u16 = 21
+crate::const API_LEVEL	const API_LEVEL: u16 = 22
 crate::const GUEST_FRAME_WORDS	const GUEST_FRAME_WORDS: usize = 56
 crate::const PAGE_SHIFT	const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") { 16 } else if cfg!(feature = "page-16k") { 14 } else { 12 }
 crate::const PAGE_SIZE	const PAGE_SIZE: usize = 1 <<PAGE_SHIFT
@@ -262,7 +262,7 @@ crate::trait Mmu/fn guards_user_text	fn guards_user_text(&self) -> bool @dflt
 crate::trait Mmu/fn harvest_accessed	fn harvest_accessed(&self, root_phys: usize, va: usize, pages: usize) -> u64 @dflt
 crate::trait Mmu/fn harvest_dirty	fn harvest_dirty(&self, root_phys: usize, va: usize, pages: usize) -> Option<u64> @dflt
 crate::trait Mmu/fn levels	fn levels(&self) -> usize @req
-crate::trait Mmu/fn mark_user_written	fn mark_user_written(&self, slot: *const core::sync::atomic::AtomicU64, level: usize) @dflt
+crate::trait Mmu/fn mark_user_written	fn mark_user_written(&self, slot: &core::sync::atomic::AtomicU64, level: usize) @dflt
 crate::trait Mmu/fn pte_accessed_bit	fn pte_accessed_bit(&self) -> u64 @dflt
 crate::trait Mmu/fn pte_break_cow	fn pte_break_cow(&self, word: u64) -> u64 @req
 crate::trait Mmu/fn pte_clear_dirty	fn pte_clear_dirty(&self, word: u64) -> u64 @dflt

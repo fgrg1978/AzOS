@@ -17,7 +17,7 @@ fn main() {
 mod app {
     use azos_uefi::app::{self, say, Stay};
     use azos_uefi::{fdt, map, riscv, seed, tables::*};
-    use core::ptr;
+    use azos_common::cell::TryCell;
 
     include!("halt.rs");
 
@@ -34,8 +34,7 @@ mod app {
 
     #[repr(align(8))]
     struct MapBuffer([u8; map::MAP_BYTES]);
-    static mut MAP: MapBuffer = MapBuffer([0; map::MAP_BYTES]);
-    static mut TREE: [u8; app::TREE_BYTES] = [0; app::TREE_BYTES];
+    static BUFFERS: TryCell<(MapBuffer, [u8; app::TREE_BYTES])> = TryCell::new((MapBuffer([0; map::MAP_BYTES]), [0; app::TREE_BYTES]));
 
     unsafe extern "C" {
         static __image_start: u8;
@@ -88,8 +87,8 @@ mod app {
     /// # Safety
     /// The arguments of [`efi_main`].
     unsafe fn boot(image: Handle, system: &SystemTable) -> Result<core::convert::Infallible, Stay> {
-        // SAFETY: single-threaded; the only references to the buffers.
-        let (buf, made) = unsafe { (&mut (*ptr::addr_of_mut!(MAP)).0, &mut *ptr::addr_of_mut!(TREE)) };
+        let mut held = BUFFERS.try_lock().ok_or(Stay::Refused("entered twice"))?;
+        let (MapBuffer(buf), made) = &mut *held;
         // SAFETY: `app::exit` below ends its use.
         let bs = unsafe { system.boot_services() }.map_err(Stay::Refused)?;
         let (map_at, tree) = app::map_and_tree(system, bs, buf, made, |m, out| riscv::tree(m, out)).map_err(Stay::Refused)?;

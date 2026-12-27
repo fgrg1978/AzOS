@@ -116,8 +116,7 @@ pub fn text_is_rx(va: usize) -> Result<(), PokeError> {
         return Err(PokeError::NotLeaf);
     }
     let pte = vmm::walk(kpt, va, false).map_err(|_| PokeError::NotLeaf)?;
-    // SAFETY: a valid leaf entry of the kernel's own table.
-    let perms = ARCH.pte_perms(unsafe { core::ptr::read_volatile(pte) });
+    let perms = ARCH.pte_perms(vmm::pt_peek(pte));
     if perms.exec && !perms.write { Ok(()) } else { Err(PokeError::NotRx) }
 }
 

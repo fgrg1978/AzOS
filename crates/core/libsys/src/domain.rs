@@ -109,26 +109,26 @@ word64! {
 /// [`spawn`] of a child this process keeps no handle on: `req` goes as it is, and nobody can stop the child or wait for it by name.
 #[inline(always)]
 pub fn spawn_unheld(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut [u8]>) -> Result<TaskId, SpawnError> {
-    if !has_nul(path) || req.as_ref().is_some_and(|r| !SpawnReq::from_bytes(r).is_some_and(|h| h.version.size as usize == r.len())) {
-        return Err(SpawnError::Invalid);
-    }
-    let start = |block: u64| unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, path.as_ptr() as u64) };
-    let r = match req {
-        Some(req) => start_lending(req, start),
-        None => start(0),
-    };
+    let r = start(launch, path, req)?;
     if r > 0 { Ok(TaskId(r as u32)) } else { Err(spawn_error(r)) }
 }
 
-/// `start` the child of the encoded request `req`; a failure closes what came back of its move list.
+/// `SYS_SPAWN_EX` of `path` under `launch`, with the encoded request `req` lent for the call; a failure closes what came back of
+/// its move list. `Invalid` before the trap for a path without its NUL or a request whose header gives another length.
 #[inline(always)]
-fn start_lending(req: &mut [u8], start: impl FnOnce(u64) -> isize) -> isize {
-    let sent = super::spawn::lent(req);
-    let r = start(req.as_mut_ptr() as u64);
-    if r <= 0 {
+fn start(launch: CapRef<'_, Launch>, path: &[u8], mut req: Option<&mut [u8]>) -> Result<isize, SpawnError> {
+    if !has_nul(path) || req.as_ref().is_some_and(|r| !SpawnReq::from_bytes(r).is_some_and(|h| h.version.size as usize == r.len())) {
+        return Err(SpawnError::Invalid);
+    }
+    let sent = req.as_deref().map(super::spawn::lent);
+    let block = req.as_deref_mut().map_or(0, |r| r.as_mut_ptr() as u64);
+    // SAFETY: the kernel reads `path` up to its NUL, and reads and writes the request in place, for the length its header gives,
+    // which is the slice's.
+    let r = unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, path.as_ptr() as u64) };
+    if let (true, Some(req), Some(sent)) = (r <= 0, req, sent) {
         super::spawn::close_returned(req, &sent);
     }
-    r
+    Ok(r)
 }
 
 #[inline(always)]
@@ -147,7 +147,7 @@ fn spawn_with_domain(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut [
     prefix.domain_cap = 0;
     let fixed = prefix.fixed_len();
     req.get_mut(..fixed).ok_or(SpawnError::Invalid)?.copy_from_slice(&prefix.to_bytes()[..fixed]);
-    let r = start_lending(req, |block| unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, path.as_ptr() as u64) });
+    let r = start(launch, path, Some(&mut *req))?;
     if r <= 0 {
         return Err(spawn_error(r));
     }

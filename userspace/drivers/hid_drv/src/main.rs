@@ -95,6 +95,10 @@ fn main() -> ! {
     };
     let mut port = Port::new(view, Doors { busy: false }, mem, &RINGS);
     if !port.hello() {
+        if view.nothing_to_serve() {
+            log(b"[HIDDRV] no USB controller window: nothing to serve\n");
+            sys::exit(0);
+        }
         log(b"[HIDDRV] the kernel did not answer\n");
         sys::exit(1);
     }

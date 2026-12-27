@@ -547,14 +547,12 @@ static SAVE_SLOTS: core::sync::atomic::AtomicPtr<SaveArea> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static SAVE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// `entry` is the secondary entry (`hart_suspend`'s resume address). `hook` redoes the controller and timer. `slots` is one [`SaveArea`] per hart.
-///
-/// # Safety
-/// `slots` stays valid for `count` areas, and nothing else uses them.
-pub unsafe fn set_resume(entry: usize, hook: fn(usize), slots: *mut SaveArea, count: usize) {
+/// `entry` is the secondary entry (`hart_suspend`'s resume address). `hook` redoes the controller and timer. `slots` is one
+/// [`SaveArea`] per hart, given for good.
+pub fn set_resume(entry: usize, hook: fn(usize), slots: &'static mut [SaveArea]) {
     use core::sync::atomic::Ordering::Release;
-    SAVE_SLOTS.store(slots, Release);
-    SAVE_COUNT.store(count, Release);
+    SAVE_SLOTS.store(slots.as_mut_ptr(), Release);
+    SAVE_COUNT.store(slots.len(), Release);
     RESUME_HOOK.set(hook);
     RESUME_ADDR.store(entry, Release);
 }
@@ -571,8 +569,7 @@ pub fn resume_entry() -> Option<usize> {
 fn slot(hart: usize) -> Option<*mut SaveArea> {
     use core::sync::atomic::Ordering::Acquire;
     if hart < SAVE_COUNT.load(Acquire) {
-        // SAFETY: `set_resume`'s contract: `count` areas from `slots`.
-        Some(unsafe { SAVE_SLOTS.load(Acquire).add(hart) })
+        Some(SAVE_SLOTS.load(Acquire).wrapping_add(hart))
     } else {
         None
     }

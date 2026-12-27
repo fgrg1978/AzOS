@@ -97,6 +97,8 @@ host_job host_canary_row "usb: ring-3 gone pipe pinned canary" usb-tests canary-
     stuck_driver_frees_gone_pipe
 host_job host_canary_row "usb: ring-3 stale submission runs canary" usb-tests canary-stale-sub-runs \
     stale_transfer_skips_reused_pipe
+host_job host_canary_row "usb: ring-3 hello without a window unanswered canary" usb-tests canary-unarmed-silent \
+    unarmed_hello_is_told_nothing_to_serve
 } # gate rows
 
 # gate-slot: opt_s_canary_row 560
@@ -536,6 +538,51 @@ cat /usb/HELLO.TXT" 120 \
     }
 } # gate rows
 
+# gate-slot: usb_mount_row 35
+gate_rows_usb_check_beside_row() {
+    # A stick left unclean (FAT[1] says it was not shut down cleanly) is checked at its mount. `usb-check-holds` keeps the
+    # check at its first pause until another disk is served, so the second stick, plugged once the check waits, is served
+    # between two of its requests; the check then ends and the first volume reads. The canary, `usb-check-deaf`, leaves
+    # other disks' notes for the end of the check: the hold times out and says so.
+    usb_check_beside_row() { # usb_check_beside_row <label> <rv|arm> <features> <PASS|FAIL>
+        local dir="$CI_LOG_DIR/usb-beside-$2-$4" stick second append="canary=usb-check-holds"
+        [ "$4" = FAIL ] && append="$append,usb-check-deaf"
+        rm -rf "${dir:?}"; mkdir -p "$dir/files"; stick="$dir/stick.img"; second="$dir/second.img"
+        printf 'stick says hello\n' >"$dir/files/HELLO.TXT"
+        printf 'second says hello\n' >"$dir/files/OTHER.TXT"
+        if ! usb_stick_image "$stick" "$dir/files/HELLO.TXT" || ! usb_stick_image "$second" "$dir/files/OTHER.TXT" \
+                || ! python3 - "$stick" <<'PY'
+import sys
+p = 2048 * 512
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(p + 14); rsvd = int.from_bytes(f.read(2), 'little')
+    f.seek(p + rsvd * 512 + 4); e = int.from_bytes(f.read(4), 'little')
+    f.seek(p + rsvd * 512 + 4); f.write((e & ~0x0800_0000).to_bytes(4, 'little'))
+PY
+        then printf "  %-26s" "$1..."; bad; echo "      the stick images did not build"; rm -rf "${dir:?}"; return; fi
+        USH_MON=1 USH_QEMU_EXTRA="$(usb_stick_args "$stick") -drive if=none,id=second,format=raw,file=$second -append $append" \
+            USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|KERNEL PANIC|volume not mounted|volume at /usb retired|no other disk was served" \
+            ushell_row "$1" "$2" "$3" "$4" \
+            "#wait the volume's check waits for another disk
+#mon device_add driver=usb-storage bus=xhci.0 drive=second id=seconddev
+#wait another disk was served|no other disk was served
+#wait passed its check
+cat /usb/HELLO.TXT" 300 \
+            "[FAT32] the removable volume was not shut down cleanly: read-only until its check ends" \
+            "[USB] another disk was served during the volume's check" \
+            "[FAT32] the removable volume passed its check: writable" "stick says hello"
+        rm -rf "${dir:?}"
+    }
+} # gate rows
+
+# gate-slot: sh_prompt_exclusive_reader_ush_isa 45
+gate_rows_usb_second_disk_while_checking_ush_isa() {
+        par_row usb_check_beside_row "usb: second disk plugged while a stick is checked ($ush_isa)" "$ush_isa" \
+            "$ush_feat,pci,usb-xhci,usb-storage-volume" PASS
+        par_row usb_check_beside_row "usb: second disk plugged while a stick is checked canary ($ush_isa)" "$ush_isa" \
+            "$ush_feat,pci,usb-xhci,usb-storage-volume" FAIL
+} # gate rows
+
 # gate-slot: sh_prompt_exclusive_reader_ush_isa 50
 gate_rows_usb_attached_drive_ush_isa() {
         # NOT RUN YET (arm phase): written without a QEMU run; `CI_UAS=1` includes them.
@@ -560,13 +607,14 @@ gate_rows_usb_attached_drive_ush_isa() {
 
 # gate-slot: usb_mount_row 90
 gate_rows_release_usb_stick_desktop_x86_64() {
-# A person and a USB stick on the desktop preset on x86_64 (tools/gate/preset_release.tsv), on the preset's own build: q35
-# with the volume on NVMe and AMD-Vi (QEMU_DISK=nvme), the stick on a qemu-xhci, so the xHCI masters the bus only through
-# its IOMMU domain (DMA_MASTER_NEEDS_IOMMU). The desktop is Hardened and no [usb.*] row names the stick, so the prompt asks
-# about it (USB_APPROVE). Allowed: its volume mounts and a file is read. Refused: nothing mounts and it is not asked about
-# again. Not answered: nothing mounts and the next prompt asks again. Each canary types the other answer.
-release_usb_row() { # release_usb_row <label> <read|refused|waiting> <what is typed: yes|no|(nothing)> <PASS|FAIL>
-    local dir="$ROW_DIR/release-usb" stick want="$2" typed="$3" script forbid="volume mounted at|stick says hello"
+# A person and a USB stick on the desktop preset (tools/gate/preset_release.tsv), on the preset's own build: the volume on
+# NVMe (QEMU_DISK=nvme), which brings the machine's IOMMU (AMD-Vi on q35, SMMUv3 on aarch64's virt), the stick on a
+# qemu-xhci, so the xHCI masters the bus only through its IOMMU domain (DMA_MASTER_NEEDS_IOMMU). The desktop is Hardened
+# and no [usb.*] row names the stick, so the prompt asks about it (USB_APPROVE). Allowed: its volume mounts and a file is
+# read. Refused: nothing mounts and it is not asked about again. Not answered: nothing mounts and the next prompt asks
+# again. Each canary types the other answer.
+release_usb_row() { # release_usb_row <label> <x86|arm> <read|refused|waiting> <what is typed: yes|no|(nothing)> <PASS|FAIL>
+    local dir="$ROW_DIR/release-usb-$2-$3-$5" stick want="$3" typed="$4" script forbid="volume mounted at|stick says hello"
     local asked=1 shells=1 nl=$'\n'   # the preset's first user typed one passphrase and got one shell
     local -a markers
     rm -rf "${dir:?}"; mkdir -p "$dir/files"; stick="$dir/stick.img"
@@ -594,17 +642,31 @@ release_usb_row() { # release_usb_row <label> <read|refused|waiting> <what is ty
     esac
     USH_PRESET=desktop USH_PRESET_DISK=nvme USH_QEMU_EXTRA="$(usb_stick_args "$stick")" \
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|not probed|$forbid" \
-        ushell_row "$1" x86 - "$4" "$script" 300 "${markers[@]}"
+        ushell_row "$1" "$2" - "$5" "$script" 300 "${markers[@]}"
     rm -rf "${dir:?}"
 }
-par -s "release: a USB stick read (desktop x86_64)" release_usb_row "release: a USB stick read (desktop x86_64)" read yes PASS
+par -s "release: a USB stick read (desktop x86_64)" release_usb_row \
+    "release: a USB stick read (desktop x86_64)" x86 read yes PASS
 par -s "release: a USB stick read (desktop x86_64) canary" release_usb_row \
-    "release: a USB stick read (desktop x86_64) canary" read no FAIL
-par -s "release: a USB stick refused (desktop x86_64)" release_usb_row "release: a USB stick refused (desktop x86_64)" refused no PASS
+    "release: a USB stick read (desktop x86_64) canary" x86 read no FAIL
+par -s "release: a USB stick refused (desktop x86_64)" release_usb_row \
+    "release: a USB stick refused (desktop x86_64)" x86 refused no PASS
 par -s "release: a USB stick refused (desktop x86_64) canary" release_usb_row \
-    "release: a USB stick refused (desktop x86_64) canary" refused yes FAIL
+    "release: a USB stick refused (desktop x86_64) canary" x86 refused yes FAIL
 par -s "release: a USB stick not answered (desktop x86_64)" release_usb_row \
-    "release: a USB stick not answered (desktop x86_64)" waiting "" PASS
+    "release: a USB stick not answered (desktop x86_64)" x86 waiting "" PASS
 par -s "release: a USB stick not answered (desktop x86_64) canary" release_usb_row \
-    "release: a USB stick not answered (desktop x86_64) canary" waiting yes FAIL
+    "release: a USB stick not answered (desktop x86_64) canary" x86 waiting yes FAIL
+par -s "release: a USB stick read (desktop aarch64)" release_usb_row \
+    "release: a USB stick read (desktop aarch64)" arm read yes PASS
+par -s "release: a USB stick read (desktop aarch64) canary" release_usb_row \
+    "release: a USB stick read (desktop aarch64) canary" arm read no FAIL
+par -s "release: a USB stick refused (desktop aarch64)" release_usb_row \
+    "release: a USB stick refused (desktop aarch64)" arm refused no PASS
+par -s "release: a USB stick refused (desktop aarch64) canary" release_usb_row \
+    "release: a USB stick refused (desktop aarch64) canary" arm refused yes FAIL
+par -s "release: a USB stick not answered (desktop aarch64)" release_usb_row \
+    "release: a USB stick not answered (desktop aarch64)" arm waiting "" PASS
+par -s "release: a USB stick not answered (desktop aarch64) canary" release_usb_row \
+    "release: a USB stick not answered (desktop aarch64) canary" arm waiting yes FAIL
 } # gate rows

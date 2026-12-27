@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The rows tools/gate/close_rows.py finds booting a robot kernel under a robot, flight or stop name or area: key, TAB,
+# out (a rows run made from `close_rows.py --kept` leaves it out: it boots only robot, flight or stop code) or in
+# (it boots a piece other systems share and stays), TAB, the reason. `close_rows.py --check` refuses a candidate
+# missing here and a line that is no candidate.
+aarch64: flight recorder	in	the trace ring (flight recorder), a shared piece
+userspace: the manager stays down, safe mode (arm)	in	safe mode after failed boots (boot-good), a shared piece
+hung: safe stop action (arm)	in	the watcher of hung CPUs, which stays in this layer
+hung: safe stop action, canary (arm)	in	the watcher of hung CPUs, which stays in this layer
+rt watchdog recorded	in	the scheduler's real-time watchdog record, a shared piece
+rt watchdog recorded, canary	in	the scheduler's real-time watchdog record, a shared piece
+aarch64 rt watchdog recorded	in	the scheduler's real-time watchdog record, a shared piece
+rt: RT block I/O refused, canary (rv)	in	real-time admission of block I/O, a shared piece
+rt: RT block I/O refused, canary (arm)	in	real-time admission of block I/O, a shared piece
+panic: other CPUs parked, stop canary (rv)	in	the panic path parks the other CPUs, a shared piece
+panic: other CPUs parked, stop canary (arm)	in	the panic path parks the other CPUs, a shared piece
+aarch64: watchdog wired	in	the hardware watchdog, a shared piece
+aarch64 behavior ARP sleeps	in	the network stack's ARP wait; the behaviour engine is only its caller
+safe mode: attempts exhausted	in	safe mode after failed boots (boot-good), a shared piece
+rt7: panic safety (rv)	in	a panic under real-time load, a shared piece
+rt7: panic safety (arm)	in	a panic under real-time load, a shared piece
+ktest stop order look canary (rv)	out	the e-stop path's order
+ktest stop order look canary (arm)	out	the e-stop path's order
+ktest sensors virtual IMU stream (rv)	in	the sensor stream and its timestamps; doubtful, kept until the robot rows come back
+ktest sensors virtual IMU stream (arm)	in	the sensor stream and its timestamps; doubtful, kept until the robot rows come back
+ktest free_pages in flight canary (rv)	in	memory management, a shared piece
+ktest free_pages in flight canary (arm)	in	memory management, a shared piece
+ktest clone against maps in flight canary (rv)	in	memory management, a shared piece
+ktest clone against maps in flight canary (arm)	in	memory management, a shared piece
+ktest QoS armed-at canary (rv)	in	the scheduler's QoS timer, a shared piece
+ktest QoS armed-at canary (arm)	in	the scheduler's QoS timer, a shared piece
+ktest IMU frozen-stamp canary (rv)	in	the sensor stream and its timestamps; doubtful, kept until the robot rows come back
+ktest IMU frozen-stamp canary (arm)	in	the sensor stream and its timestamps; doubtful, kept until the robot rows come back
+robot: ring-3 engine chooses (arm)	out	the robot behaviour engine
+robot: engine switch canary (arm)	out	the robot behaviour engine
+robot: ring-3 engine chooses (rv)	out	the robot behaviour engine
+robot: engine switch canary (rv)	out	the robot behaviour engine
+userspace: reflex reacts	out	the reflex engine that drives actuators
+userspace: reflex COMMANDS	out	the reflex engine that drives actuators
+safety: actuation gate fails closed	out	the actuation gate
+safety: actuation record reaches the ring	out	actuation from ring 3
+safety: envelope refuses	out	the actuation envelope and its records
+safety: envelope RECORDS	out	the actuation envelope and its records
+safety: estop record is durable	out	the actuation envelope and its records
+userspace: the companion lies	out	the robot companion link and its e-stop
+safety: contained, signed clear over the link lifts it	out	the e-stop's signed clear over the link
+userspace: ring-3 drives motors	out	actuation from ring 3
+userspace: ring-3 holds stop w/o ML	out	actuation from ring 3
+userspace: ring-3 e-stop	out	actuation from ring 3
+safety: companion e-stop (tcp)	out	the robot companion link and its e-stop
+safety: e-stop release requires operator authority	out	who may release the e-stop
+safety: e-stop authority under link-provisioning-enforced	out	who may release the e-stop
+safety: kill switch (gpio)	out	the kill switch on a GPIO
+safety: latch survives reboot	out	the e-stop latch and its record
+safety: latch record flushed	out	the e-stop latch and its record
+aarch64: latch record flushed	out	the e-stop latch and its record
+aarch64: e-stop ingress over raw Ethernet	out	an e-stop that arrives over the network
+riscv64: signed operator key releases the stop	out	the operator's key that releases the e-stop
+aarch64: signed operator key releases the stop	out	the operator's key that releases the e-stop
+x86_64: signed operator key releases the stop	out	the operator's key that releases the e-stop
+riscv64: a silent station latches the stop	out	the operator's key that releases the e-stop
+x86_64: a silent station latches the stop	out	the operator's key that releases the e-stop
+riscv64: unsigned operator key releases nothing	out	the operator's key that releases the e-stop
+aarch64: unsigned operator key releases nothing	out	the operator's key that releases the e-stop
+x86_64: unsigned operator key releases nothing	out	the operator's key that releases the e-stop
+riscv64: signed change of the operator key	out	the operator's key that releases the e-stop
+aarch64: signed change of the operator key	out	the operator's key that releases the e-stop
+x86_64: signed change of the operator key	out	the operator's key that releases the e-stop
+hung: safe stop action (rv)	in	the watcher of hung CPUs, which stays in this layer
+hung: safe stop action, canary (rv)	in	the watcher of hung CPUs, which stays in this layer
+network: behavior ARP sleeps	in	the network stack's ARP wait; the behaviour engine is only its caller
+net: lease over USB, card replaced (rv)	in	a DHCP lease over a USB network card, not the effect lease
+net: lease over USB, card replaced (arm)	in	a DHCP lease over a USB network card, not the effect lease
+net: lease over USB, card replaced canary (rv)	in	a DHCP lease over a USB network card, not the effect lease
+net: lease over USB, card replaced canary (arm)	in	a DHCP lease over a USB network card, not the effect lease
+sh: safe mode (rv)	in	safe mode after failed boots (boot-good), a shared piece
+sh: safe mode (arm)	in	safe mode after failed boots (boot-good), a shared piece
+sh: safe mode canary (rv)	in	safe mode after failed boots (boot-good), a shared piece
+sh: safe mode canary (arm)	in	safe mode after failed boots (boot-good), a shared piece
+safe mode: signed minimal set (rv)	in	safe mode after failed boots (boot-good), a shared piece
+safe mode: signed minimal set (arm)	in	safe mode after failed boots (boot-good), a shared piece
+safe mode: signed minimal set canary (rv)	in	safe mode after failed boots (boot-good), a shared piece
+safe mode: signed minimal set canary (arm)	in	safe mode after failed boots (boot-good), a shared piece
+rc: link loss latches the e-stop (rv)	out	the radio-control link and its e-stop
+rc: link-loss canary (rv)	out	the radio-control link and its e-stop
+rc: sticks bounded by the envelope (rv)	out	the radio-control link and its e-stop
+rc: stick canary (rv)	out	the radio-control link and its e-stop
+geofence: outside refuses motors (rv)	out	the geofence of a drone
+geofence: no-fence canary (rv)	out	the geofence of a drone
+rc: link loss latches the e-stop (arm)	out	the radio-control link and its e-stop
+rc: link-loss canary (arm)	out	the radio-control link and its e-stop
+rc: silence, stalled wheels, kill switch (arm)	out	the radio-control link and its e-stop
+rc: silence, stalled wheels, kill switch canary (arm)	out	the radio-control link and its e-stop
+rc: sticks bounded by the envelope (arm)	out	the radio-control link and its e-stop
+rc: stick canary (arm)	out	the radio-control link and its e-stop
+geofence: outside refuses motors (arm)	out	the geofence of a drone
+geofence: a drone outside lands, motors on (arm)	out	the geofence of a drone
+geofence: no-fence canary (arm)	out	the geofence of a drone

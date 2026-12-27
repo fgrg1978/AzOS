@@ -404,20 +404,17 @@ azos_common::ro_hook! {
 }
 
 /// `entry_phys` is physical. The PE starts with the MMU off. `prepare` cleans the boot stack the entry uses both ways.
-///
-/// # Safety
-/// `slots` is valid for reads and writes of `count` areas for the life of the
-/// kernel, and nothing else uses them.
-pub unsafe fn set_resume(entry_phys: u64, hook: fn(usize), prepare: fn(usize), slots: *mut SaveArea, count: usize) {
+/// `slots` is one [`SaveArea`] per PE, given for good.
+pub fn set_resume(entry_phys: u64, hook: fn(usize), prepare: fn(usize), slots: &'static mut [SaveArea]) {
     use core::sync::atomic::Ordering::Release;
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     {
-        SAVE_SLOTS.store(slots, Release);
-        SAVE_COUNT.store(count, Release);
+        SAVE_SLOTS.store(slots.as_mut_ptr(), Release);
+        SAVE_COUNT.store(slots.len(), Release);
     }
     // Host build: no PE to save.
     #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
-    let _ = (slots, count);
+    let _ = slots;
     RESUME_HOOK.set(hook);
     RESUME_PREPARE.set(prepare);
     RESUME_ADDR.store(entry_phys, Release);
@@ -436,8 +433,7 @@ pub fn resume_entry() -> Option<u64> {
 fn slot(cpu: usize) -> Option<*mut SaveArea> {
     use core::sync::atomic::Ordering::Acquire;
     if cpu < SAVE_COUNT.load(Acquire) {
-        // SAFETY: `set_resume`'s contract: `count` areas from `slots`.
-        Some(unsafe { SAVE_SLOTS.load(Acquire).add(cpu) })
+        Some(SAVE_SLOTS.load(Acquire).wrapping_add(cpu))
     } else {
         None
     }

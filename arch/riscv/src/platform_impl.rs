@@ -292,7 +292,7 @@ impl ArchPlatform for Riscv64 {
     /// root it never ran.
     #[inline(always)]
     fn user_entry_prepare(&self, word: usize) {
-        crate::cpu::write_sstatus(crate::cpu::read_sstatus() & !crate::cpu::SSTATUS_SIE);
+        crate::cpu::sie_off();
         // percpu-hint: SIE was cleared on the line above, so the id cannot go stale
         crate::tlb::publish(crate::cpu::hart_id(), word);
     }

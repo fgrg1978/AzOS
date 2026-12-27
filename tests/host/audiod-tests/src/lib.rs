@@ -20,51 +20,19 @@ pub mod mixer;
 #[path = "../../../../userspace/services/audiod/src/server.rs"]
 pub mod server;
 
-#[path = "../../../../userspace/services/audiod/src/state.rs"]
-pub mod state;
-
+/// The state the two threads share is a libsys `PiCell`, which hands a value a thread ended holding to nobody
+/// (`libsys-tests` `pi_cell_tests`); on that answer the program ends, and its row starts it again.
+///
+/// Mutants `audiod-uses-dead-state` (in `pi.rs`), `audiod-dead-state-unwired`.
 #[cfg(test)]
 mod shared_state {
-    use crate::state::{with, Lost, StateLock};
-    use std::cell::Cell;
-
-    #[derive(Default)]
-    struct Word {
-        held: Cell<bool>,
-        died: bool,
-    }
-
-    impl StateLock for Word {
-        type Error = &'static str;
-        fn lock(&self) -> Result<(), Self::Error> {
-            if self.held.replace(true) { Err("held") } else { Ok(()) }
-        }
-        fn owner_died(&self) -> bool {
-            self.died
-        }
-        fn unlock(&self) -> Result<(), Self::Error> {
-            if self.held.replace(false) { Ok(()) } else { Err("free") }
-        }
-    }
-
-    /// State a thread left half-changed is not used, not even once, and its lock is not let go to the next thread.
-    ///
-    /// Mutants `audiod-uses-dead-state`, `audiod-dead-state-unwired`.
     #[test]
     fn dead_holder_state_is_refused() {
-        let ran = Cell::new(0);
-        let count = || ran.set(ran.get() + 1);
-        let whole = Word::default();
-        assert_eq!((with(&whole, count), with(&whole, count)), (Ok(()), Ok(())));
-        assert_eq!((ran.get(), whole.held.get()), (2, false));
-
-        let left = Word { died: true, ..Word::default() };
-        assert_eq!(with(&left, count), Err(Lost::HolderDied));
-        assert_eq!((ran.get(), left.held.get()), (2, true), "it ran on the state of a dead holder");
-        assert_eq!(with(&left, count), Err(Lost::Lock("held")));
-
         let main = include_str!("../../../../userspace/services/audiod/src/main.rs");
-        assert!(main.contains("SHARED.lock.owner_died()") && main.contains("state::with(&Mine(me)"));
+        assert!(main.contains("static SHARED: PiCell<Slot> = PiCell::new("), "the shared state is not a PiCell");
+        let code: String = main.split_whitespace().collect();
+        assert!(code.contains("Err(PiLost::HolderDied)=>{sys::println(b\"[audiod]FAILED:"), "a dead holder does not end the program");
+        assert!(!main.contains("unsafe impl Sync"), "the state is shared through a hand-written Sync");
     }
 }
 
@@ -1338,11 +1306,9 @@ mod state_lock {
     #[test]
     fn the_state_lock_is_a_priority_inheritance_word() {
         let body = with_body();
-        assert!(body.contains("state::with(&Mine(me), "), "`with` takes the lock as its thread");
+        assert!(body.contains("SHARED.with(me, "), "`with` takes the lock as its thread");
         let src = include_str!("../../../../userspace/services/audiod/src/main.rs");
-        assert!(src.contains("SHARED.lock.lock(self.0)"), "`Mine` takes the PI lock under that name");
-        assert!(src.contains("SHARED.lock.unlock(self.0)"), "`Mine` releases the PI lock");
-        assert!(src.contains("lock: PiLock"), "the state lock is a priority-inheriting lock");
+        assert!(src.contains("static SHARED: PiCell<Slot>"), "the state lock is a priority-inheriting lock");
         assert!(!body.contains("futex"), "no plain futex on the state lock");
     }
 }

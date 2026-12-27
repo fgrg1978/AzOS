@@ -2497,6 +2497,42 @@ mod tlb_space_mask_tests {
         }
     }
 
+    /// An interrupt between a read of `sstatus` and a write of the whole word changes another field (`FS` here): the write takes it
+    /// back. The mask writes `SIE` alone, and no safe riscv64 function writes `satp`, `stvec` or the whole `sstatus` from outside the
+    /// arch crate. Mutants `rv-sie-rmw` and `rv-satp-public`.
+    #[test]
+    fn the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate() {
+        const SIE: u64 = 1 << 1;
+        const FS: u64 = 3 << 13;
+        let interrupted = |rmw: bool| {
+            let mut csr = SIE | FS;
+            let read = csr;
+            csr &= !FS;
+            if rmw { csr = read & !SIE } else { csr &= !SIE }
+            csr
+        };
+        assert_eq!(interrupted(true) & FS, FS, "the model does not see the lost field");
+
+        const CPU: &str = include_str!("../../../../arch/riscv/src/cpu/mod.rs");
+        let body = |sig: &str| {
+            let at = CPU.find(sig).unwrap_or_else(|| panic!("`{sig}` left cpu/mod.rs"));
+            &CPU[at..at + CPU[at..].find("\n}\n").expect("its end")]
+        };
+        let masks_alone = body("pub fn sie_off(").contains("csrrci {}, sstatus, {}")
+            && body("pub fn sie_restore(").contains("csrsi sstatus, {}")
+            && !CPU.contains("csrw sstatus");
+        assert_eq!(interrupted(!masks_alone) & FS, 0, "a mask wrote back the FS an interrupt cleared");
+        for w in ["pub fn write_satp(", "pub fn leave_satp(", "pub fn write_stvec(", "pub fn write_sstatus("] {
+            assert!(!CPU.contains(w), "`{w}` is reachable from outside the arch crate");
+        }
+        assert!(!body("pub fn install_boot_trap_vector(").contains("val: usize"), "the vector is the kernel's, not the caller's");
+        const A64: &str = include_str!("../../../../arch/aarch64/src/sysregs.rs");
+        const X86: &str = include_str!("../../../../arch/x86_64/src/mmu.rs");
+        for (src, w) in [(A64, "pub fn write_ttbr0_el1("), (A64, "pub fn write_ttbr1_el1("), (X86, "pub fn write_cr3(")] {
+            assert!(!src.contains(w), "`{w}` is reachable from outside the arch crate");
+        }
+    }
+
     #[test]
     fn a_full_probe_window_overflows_and_a_miss_becomes_unknown() {
         let t: SpaceTable<4, 1> = SpaceTable::new();

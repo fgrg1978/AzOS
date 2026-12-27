@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Barrier asm: store 1 before `csrw sstatus` / `msr DAIF`, store 2 after; `irq-nomem-canary` lets LLVM drop the first store or move both (`irq order` rows, llvm-objdump).
+//! Barrier asm: store 1 before `csrrci sstatus` / `msr DAIF`, store 2 after; `irq-nomem-canary` lets LLVM drop the first store or move both (`irq order` rows, llvm-objdump).
 
 use azos_arch::ARCH;
 use azos_arch_api::Interrupts;

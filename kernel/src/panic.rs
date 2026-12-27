@@ -189,13 +189,16 @@ fn panic(info: &PanicInfo) -> ! {
     crate::smokes::panic_splice_smoke::panic_in_report();
 
     // Lock-free RAM record before anything below that takes a lock. A panic inside the filesystem still reaches the next boot, which copies it into /fat/CRASH.LOG.
-    {
-        // SAFETY: Only the console owner reaches this block. Recursion takes nested().
-        let buf = unsafe { &mut *(&raw mut CRASH_BUF) };
-        let n = build_entry(buf, info, hart, task_name, false);
-        ENTRY_LEN.store(n, Ordering::Relaxed);
-    }
-    let in_pstore = crate::pstore::panic_record(entry());
+    // Only the console owner gets here, once (a panic inside the report takes `nested`), so the cell is free and stays held.
+    let mut crash = CRASH_BUF.try_lock();
+    let entry: &[u8] = match crash.as_deref_mut() {
+        Some(buf) => {
+            let n = build_entry(buf, info, hart, task_name, false);
+            &buf[..n]
+        }
+        None => &[],
+    };
+    let in_pstore = !entry.is_empty() && crate::pstore::panic_record(entry);
 
     count_crash();
 
@@ -208,7 +211,7 @@ fn panic(info: &PanicInfo) -> ! {
     #[cfg(feature = "panic-splice-smoke")]
     crate::smokes::panic_splice_smoke::line_after_claim();
 
-    write_crash_log(in_pstore);
+    write_crash_log(entry, in_pstore);
 
     // Skip the trace dump when the UART lock is busy, so a hart holding it cannot wedge the handler.
     let uart_free_for_trace = azos_console::uart::flush_deferred_if_free();
@@ -484,7 +487,7 @@ fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
 
 /// Append `build_entry`'s line to `/fat/CRASH.LOG`. When `in_pstore` is set, this hart's RAM record is cleared once the write is confirmed.
 /// No heap, and it must not block. If the VFS `FS` lock or the FAT32 locks are held, skip and say so on the UART. Another hart can still take a lock before `vfs_open`, `vfs_write`, and `vfs_close`, which acquire each lock more than once.
-fn write_crash_log(in_pstore: bool) {
+fn write_crash_log(buf: &[u8], in_pstore: bool) {
     if !azos_fs::vfs_fs_lock_available(&[azos_fs::CRASH_LOG_PATH, azos_fs::CRASH_LOG_OLD_PATH]) {
         azos_console::uart::puts(
             "[PANIC] FS lock busy — skipping crash log dump to /fat/CRASH.LOG\n");
@@ -496,7 +499,6 @@ fn write_crash_log(in_pstore: bool) {
         return;
     }
 
-    let buf = entry();
     let pos = buf.len();
     if pos == 0 {
         return;
@@ -536,14 +538,9 @@ fn write_crash_log(in_pstore: bool) {
     }
 }
 
-/// Crash-log entry [`build_entry`] filled, shared by the RAM record and `/fat/CRASH.LOG`.
-static mut CRASH_BUF: [u8; CRASH_ENTRY_MAX] = [0u8; CRASH_ENTRY_MAX];
-static ENTRY_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-fn entry() -> &'static [u8] {
-    let n = ENTRY_LEN.load(Ordering::Relaxed).min(CRASH_ENTRY_MAX);
-    unsafe { &(&*(&raw const CRASH_BUF))[..n] }
-}
+/// Crash-log entry [`build_entry`] fills, for the RAM record and `/fat/CRASH.LOG`. Not on the stack: the report may run on a
+/// short one.
+static CRASH_BUF: azos_common::cell::TryCell<[u8; CRASH_ENTRY_MAX]> = azos_common::cell::TryCell::new([0u8; CRASH_ENTRY_MAX]);
 
 /// `[t=..] hart=.. task=.. [CONTAINED][ taint=..] at file:line message\n` into `buf`. Returns the length. No lock, no allocation.
 /// Only a contained panic formats a message with arguments: on the reset path other CPUs are parked.
@@ -567,10 +564,15 @@ fn refused_frees() -> (usize, Option<u64>) {
     (azos_mm::pmm::bad_frees().0, azos_mm::pmm::last_bad_free_offset())
 }
 
+/// ASCII digits only, so the check never fails.
+fn digits(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("?")
+}
+
 fn fmt_u32(mut val: u32, buf: &mut [u8; 10]) -> &str {
     if val == 0 {
         buf[0] = b'0';
-        return unsafe { core::str::from_utf8_unchecked(&buf[..1]) };
+        return digits(&buf[..1]);
     }
     let mut i = 10;
     while val > 0 {
@@ -578,13 +580,13 @@ fn fmt_u32(mut val: u32, buf: &mut [u8; 10]) -> &str {
         buf[i] = b'0' + (val % 10) as u8;
         val /= 10;
     }
-    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+    digits(&buf[i..])
 }
 
 fn fmt_usize(mut val: usize, buf: &mut [u8; 20]) -> &str {
     if val == 0 {
         buf[0] = b'0';
-        return unsafe { core::str::from_utf8_unchecked(&buf[..1]) };
+        return digits(&buf[..1]);
     }
     let mut i = 20;
     while val > 0 {
@@ -592,5 +594,5 @@ fn fmt_usize(mut val: usize, buf: &mut [u8; 20]) -> &str {
         buf[i] = b'0' + (val % 10) as u8;
         val /= 10;
     }
-    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+    digits(&buf[i..])
 }

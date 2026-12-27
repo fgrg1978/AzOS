@@ -176,6 +176,20 @@ pub enum NoCall {
     Badged,
 }
 
+impl NoCall {
+    /// What the `ipc-trace` line of a call that was not made says: each reason its own word.
+    pub const fn told(self) -> &'static str {
+        if cfg!(feature = "ipc-trace-one-word-canary") {
+            return "NO SLOT (or bad tid)";
+        }
+        match self {
+            NoCall::Refused => "NO SLOT (or bad tid)",
+            NoCall::Deadlock => "DEADLOCK (wait cycle or too deep)",
+            NoCall::Badged => "BADGED (descriptor form only)",
+        }
+    }
+}
+
 /// Register-form call: [`queue_call`] through an unbadged capability. A badged one is refused, because a server would read the call as one that came through no badge at all. A refused call gives back the use [`crate::endpoint::charge_dest`] took.
 #[inline]
 pub fn call(

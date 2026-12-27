@@ -580,6 +580,9 @@ choice DRV_USB_HID_PLACEMENT
           wake of the driver and one more of the `usb` task (the doors), on
           top of the kernel placement's path; input is not real time, and the
           kernel's own poll period (USB_POLL_MS) bounds both placements.
+          On a machine with no USB controller the row is not started and
+          the region is not made; when no controller can reach the window,
+          the driver is told there is nothing to serve and ends cleanly.
 
 endchoice
 

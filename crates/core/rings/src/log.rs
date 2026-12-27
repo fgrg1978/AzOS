@@ -12,6 +12,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use crate::log_slot::Next;
 
+/// C layout: a writer and its readers may be separate programs mapping one region.
+#[repr(C)]
 pub struct Log<T: Copy, const N: usize, D: Doorbell = ()> {
     /// Items published (the writer owns it), on a line of its own.
     head: Pad<AtomicU64>,
@@ -20,6 +22,13 @@ pub struct Log<T: Copy, const N: usize, D: Doorbell = ()> {
     data: UnsafeCell<[T; N]>,
     bell: D,
 }
+
+const _: () = {
+    use core::mem::offset_of;
+    type Probe = Log<u64, 2>;
+    assert!(offset_of!(Probe, head) == 0 && offset_of!(Probe, claims) == 64 && offset_of!(Probe, stamps) == 72);
+    assert!(offset_of!(Probe, data) == 88 && core::mem::size_of::<Probe>() == 128);
+};
 
 // Safety: one writer, claimed once. Readers only copy out under the stamp protocol.
 unsafe impl<T: Copy + Send, const N: usize, D: Doorbell + Sync> Sync for Log<T, N, D> {}

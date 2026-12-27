@@ -407,8 +407,7 @@ fn unmap_word(device: CapRef<'_, Mmio>, region: CapRef<'_, Shm>) -> isize {
 #[inline(always)]
 pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, DeviceError> {
     let range = ioport_range(first as u32, count as u32).ok_or(DeviceError::Invalid)?;
-    // SAFETY: the word a lookup of this type answered, never 0.
-    let cap: Cap<targets::IoPorts> = unsafe { Cap::from_raw_unchecked(lookup_word::<targets::IoPorts>(range)?) };
+    let cap: Cap<targets::IoPorts> = Cap::from_raw(lookup_word::<targets::IoPorts>(range)?).ok_or(DeviceError::Invalid)?;
     if let Err(e) = ioport_enable(cap.as_ref()) {
         // The word is the row's grant, shared by every thread: closing it would take the range back from them.
         let _grant = cap.into_raw();

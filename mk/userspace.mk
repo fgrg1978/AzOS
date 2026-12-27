@@ -88,7 +88,10 @@ BOARD_KEY_CHOICE := $(if $(TOPOLOGY_PUBKEY_PATH),key $(TOPOLOGY_PUBKEY_PATH) $(s
 # #[unstable] (azos_idl's `unstable`). The stamp holds the choice, so a change
 # rebuilds the service instead of shipping the other one.
 IDL_UNSTABLE_OPS = $(shell grep -qs '^CONFIG_IDL_UNSTABLE_OPS=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
-MLSRV_IDL_FEATURES = $(if $(IDL_UNSTABLE_OPS),--features azos_idl/unstable)
+# Extra infsrv cargo features: its gate canary, by hand (`MLSRV_FEATURES=journal-on-stack-canary`, the
+# `ring-3 stacks: server journal canary` row). In the same stamp, so a canary ELF is never reused.
+MLSRV_FEATURES ?=
+MLSRV_IDL_FEATURES = $(if $(IDL_UNSTABLE_OPS),--features azos_idl/unstable) $(if $(strip $(MLSRV_FEATURES)),--features $(strip $(MLSRV_FEATURES)))
 MLSRV_IDL_STAMP := $(OUT_BUILD)/mlsrv.features
 $(MLSRV_IDL_STAMP): FORCE
 	@mkdir -p $(OUT_BUILD)

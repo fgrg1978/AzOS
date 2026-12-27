@@ -139,6 +139,16 @@ impl<'q> Bridge<'q> {
         self.windows.get(index as usize)?.as_ref()
     }
 
+    /// Every controller is up and none has a slice: the driver's hello is answered with nothing to serve, so it ends
+    /// instead of waiting for an ack that never comes. `true` when it was told so.
+    pub fn close_if_unarmed(&self, view: &View) -> bool {
+        let unarmed = self.windows.iter().all(|w| w.is_none());
+        if unarmed && !cfg!(feature = "canary-unarmed-silent") {
+            view.say_nothing_to_serve();
+        }
+        unarmed
+    }
+
     /// Slots the driver sent that were out of contract since the last reset.
     pub fn strikes(&self) -> u32 {
         self.strikes

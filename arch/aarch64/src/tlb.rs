@@ -84,10 +84,7 @@ pub fn publish(hart: usize, word: usize) {
     if hart < TLB_MAX_HARTS {
         AZOS_HART_TTBR0[hart].store(word & BADDR_MASK, Ordering::Relaxed);
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-        // SAFETY: a barrier; it touches no register or memory.
-        unsafe {
-            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        }
+        crate::sysregs::dsb_ish();
         #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
         fence(Ordering::SeqCst);
     }

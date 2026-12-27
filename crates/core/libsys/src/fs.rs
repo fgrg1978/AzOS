@@ -46,7 +46,7 @@ pub fn root() -> Result<CapRef<'static, Dir>, FsError> {
 static OWN: AtomicUsize = AtomicUsize::new(0);
 
 /// Trees a topology can seed, `/` first. This bounds [`own_dir`]'s search (`azos_caps::file_cap::MAX_TREES`).
-pub const SEEDED_TREES: u32 = 16;
+pub const SEEDED_TREES: u32 = 32;
 
 /// This program's own directory: the lent `Role::Dir`, or else the row's directory other than `/`, found once and kept.
 /// Names stay relative to it, with at most the write trees beneath it also held.

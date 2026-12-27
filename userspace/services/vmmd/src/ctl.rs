@@ -13,9 +13,8 @@ use azos_devif::vmctl::{
     IMAGE_MAX, STATE_CREATED, STATE_FREE, STATE_PAUSED, STATE_PAUSING, STATE_RUNNING,
 };
 use azos_devif::{Lent, MsgDesc, Out};
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use azos_rings::{Consumer, Full, Producer, Push, Queue};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Rows this monitor serves: its row grants `vm.0` (`VMMD_VM`), so one.
 pub const ROWS: u32 = 1;
@@ -482,10 +481,6 @@ impl GuestMem for Limited<'_> {
     }
 }
 
-const IDLE: u32 = 0;
-const POSTED: u32 = 1;
-const DONE: u32 = 2;
-
 pub trait Wake {
     /// The loop sleeps on the trap port. This makes that wait return.
     fn wake_monitor(&self);
@@ -495,79 +490,70 @@ pub trait Wake {
 }
 
 /// One request at a time, between the thread that accepts the calls ([`Caller`]) and the loop ([`Answerer`]).
+/// Each end holds one side of both queues, so it exists once while it lives.
 pub struct Mailbox {
-    called: AtomicBool,
-    answered: AtomicBool,
-    state: AtomicU32,
-    req: UnsafeCell<MaybeUninit<MsgDesc>>,
-    rep: UnsafeCell<MaybeUninit<MsgDesc>>,
+    /// Bumped after each answer: the word the caller sleeps on.
+    answers: AtomicU32,
+    req: Queue<MsgDesc, 1>,
+    rep: Queue<MsgDesc, 1>,
 }
 
-// SAFETY: `req` is written before `POSTED` (Release) and read after that load (Acquire). `rep` is the same around `DONE`.
-// Neither word is touched in any other state, and each end exists once and lends itself to one call at a time.
-unsafe impl Sync for Mailbox {}
+pub struct Caller<'a> {
+    answers: &'a AtomicU32,
+    req: Producer<'a, MsgDesc, 1>,
+    rep: Consumer<'a, MsgDesc, 1>,
+}
 
-pub struct Caller<'a>(&'a Mailbox);
-pub struct Answerer<'a>(&'a Mailbox);
+pub struct Answerer<'a> {
+    answers: &'a AtomicU32,
+    req: Consumer<'a, MsgDesc, 1>,
+    rep: Producer<'a, MsgDesc, 1>,
+}
 
 impl Mailbox {
     pub const fn new() -> Mailbox {
-        Mailbox {
-            called: AtomicBool::new(false),
-            answered: AtomicBool::new(false),
-            state: AtomicU32::new(IDLE),
-            req: UnsafeCell::new(MaybeUninit::uninit()),
-            rep: UnsafeCell::new(MaybeUninit::uninit()),
-        }
+        Mailbox { answers: AtomicU32::new(0), req: Queue::new(Full::Backpressure), rep: Queue::new(Full::Backpressure) }
     }
 
-    /// The accepting thread's end, once.
+    /// The accepting thread's end, `None` while another one lives.
     pub fn caller(&self) -> Option<Caller<'_>> {
-        (!self.called.swap(true, Ordering::Relaxed)).then_some(Caller(self))
+        Some(Caller { answers: &self.answers, req: self.req.producer()?, rep: self.rep.consumer()? })
     }
 
-    /// The loop's end, once.
+    /// The loop's end, `None` while another one lives.
     pub fn answerer(&self) -> Option<Answerer<'_>> {
-        (!self.answered.swap(true, Ordering::Relaxed)).then_some(Answerer(self))
+        Some(Answerer { answers: &self.answers, req: self.req.consumer()?, rep: self.rep.producer()? })
     }
 }
 
 impl Caller<'_> {
     /// Hand `req` to the loop and sleep until it answers.
     pub fn call(&mut self, w: &impl Wake, req: &MsgDesc) -> MsgDesc {
-        let b = self.0;
-        // SAFETY: the state is IDLE: the loop does not touch `req`.
-        unsafe { (*b.req.get()).write(*req) };
-        b.state.store(POSTED, Ordering::Release);
+        // The last call took its answer, so the loop holds no request and the slot is free.
+        let posted = matches!(self.req.push(*req), Push::Pushed);
+        debug_assert!(posted, "one request at a time");
         w.wake_monitor();
         loop {
-            let s = b.state.load(Ordering::Acquire);
-            if s == DONE {
-                break;
+            let seen = self.answers.load(Ordering::Acquire);
+            if let Some(rep) = self.rep.pop() {
+                return rep;
             }
-            w.park(&b.state, s);
+            w.park(self.answers, seen);
         }
-        // SAFETY: DONE was loaded with Acquire: the loop is finished with `rep`.
-        let rep = unsafe { (*b.rep.get()).assume_init() };
-        b.state.store(IDLE, Ordering::Release);
-        rep
     }
 }
 
 impl Answerer<'_> {
     /// Run the request that waits, if one does, and answer it.
     pub fn serve(&mut self, w: &impl Wake, run: impl FnOnce(&MsgDesc) -> MsgDesc) -> bool {
-        let b = self.0;
-        if b.state.load(Ordering::Acquire) != POSTED {
+        let Some(req) = self.req.pop() else {
             return false;
-        }
-        // SAFETY: POSTED was loaded with Acquire: the caller is done with `req` and waits for DONE.
-        let req = unsafe { (*b.req.get()).assume_init() };
-        let rep = run(&req);
-        // SAFETY: the state is still POSTED: the caller only waits.
-        unsafe { (*b.rep.get()).write(rep) };
-        b.state.store(DONE, Ordering::Release);
-        w.unpark(&b.state);
+        };
+        // The caller took the last answer before it posted this request, so the slot is free.
+        let answered = matches!(self.rep.push(run(&req)), Push::Pushed);
+        debug_assert!(answered, "one answer per request");
+        self.answers.fetch_add(1, Ordering::Release);
+        w.unpark(self.answers);
         true
     }
 }

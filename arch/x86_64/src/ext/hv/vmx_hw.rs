@@ -5,9 +5,7 @@
 //! VMX operation stays on after the first guest. The sequence runs with interrupts off, on the CPU it was prepared for. Pages are allocated beforehand, with interrupts on.
 
 use core::arch::{asm, global_asm};
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::cpuid::Leaf;
 use super::probe::{FC_LOCK, FC_VMXON_OUTSIDE_SMX, MSR_IA32_FEATURE_CONTROL};
@@ -171,40 +169,14 @@ fn write_cr4(v: u64) {
 }
 
 
-struct CtlCell(UnsafeCell<MaybeUninit<Controls>>);
-
-// SAFETY: written once, under `CTL_STATE`'s claim, and read only after it
-// says ready.
-unsafe impl Sync for CtlCell {}
-
-static CTL: CtlCell = CtlCell(UnsafeCell::new(MaybeUninit::uninit()));
-/// 0 not resolved, 1 being resolved, 2 ready, 3 this CPU cannot run the backend.
-static CTL_STATE: AtomicU8 = AtomicU8::new(0);
+/// `None` inside: this CPU cannot run the backend.
+static CTL: azos_common::cell::SetOnce<Option<Controls>> = azos_common::cell::SetOnce::new();
 
 /// The controls this CPU runs a guest with, or `None` if it lacks one the
 /// backend needs ([`Controls::resolve`]). Every CPU of a machine has the
 /// same capability MSRs, so the boot CPU's reads stand for all.
 pub fn controls() -> Option<Controls> {
-    loop {
-        match CTL_STATE.load(Ordering::Acquire) {
-            2 => {
-                // SAFETY: state 2 is published after the write below.
-                return Some(unsafe { (*CTL.0.get()).assume_init() });
-            }
-            3 => return None,
-            0 if CTL_STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
-                match Controls::resolve(&Caps::read(rdmsr)) {
-                    Ok(k) => {
-                        // SAFETY: state 1 is ours.
-                        unsafe { (*CTL.0.get()).write(k) };
-                        CTL_STATE.store(2, Ordering::Release);
-                    }
-                    Err(_) => CTL_STATE.store(3, Ordering::Release),
-                }
-            }
-            _ => core::hint::spin_loop(),
-        }
-    }
+    *CTL.get_or_put(|| Controls::resolve(&Caps::read(rdmsr)).ok())
 }
 
 

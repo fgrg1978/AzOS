@@ -85,9 +85,7 @@ fn a_power_down_state_waits_for_the_resume_entry() {
 
     fn hook(_: usize) {}
     fn prepare(_: usize) {}
-    let slots: &'static mut [SaveArea] = Box::leak(Box::new([SaveArea::EMPTY, SaveArea::EMPTY]));
-    // SAFETY: the leaked slots are valid for the life of the process and nothing else uses them.
-    unsafe { set_resume(0x4020_0000, hook, prepare, slots.as_mut_ptr(), slots.len()) };
+    set_resume(0x4020_0000, hook, prepare, Box::leak(Box::new([SaveArea::EMPTY, SaveArea::EMPTY])));
     assert_eq!(resume_entry(), Some(0x4020_0000));
     assert_eq!(l.entry(1), Some(STANDBY));
     assert_eq!(l.entry(2), Some(POWERDOWN), "the power-down state is entered now, installed before or after");
