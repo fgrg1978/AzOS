@@ -5,11 +5,9 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 crates/drivers/console/src/uart.rs	4
-crates/drivers/console/src/uart_console.rs	4
 crates/drivers/console/src/uart_hw.rs	2
 crates/drivers/display/src/dc8200.rs	1
 crates/drivers/display/src/hdmi.rs	1
-crates/drivers/display/src/lib.rs	1
 crates/drivers/display/src/ramfb.rs	4
 crates/drivers/fb/src/blit.rs	3
 crates/drivers/fb/src/pixel.rs	1
@@ -19,5 +17,5 @@ crates/drivers/input/wire/src/screen.rs	7
 kernel/src/boot/fb.rs	1
 userspace/lib/compositor/src/lib.rs	1
 userspace/services/compositor/src/bands.rs	1
-userspace/services/compositor/src/main.rs	5
+userspace/services/compositor/src/main.rs	2
 userspace/services/inputd/src/main.rs	2

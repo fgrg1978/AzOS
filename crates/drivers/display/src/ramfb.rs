@@ -87,9 +87,15 @@ const RAMFB_CFG_BYTES: usize = 28;
 
 /// Descriptor and payload live in `.bss`, not on the stack. `virt_to_phys`
 /// names the image and the RAM map, so a stack address can fall outside
-/// that. `init` writes both, once, on the boot CPU.
-static mut DMA: Alone<DmaAccess> = Alone(DmaAccess { control: 0, length: 0, address: 0 });
-static mut CFG: Alone<[u8; RAMFB_CFG_BYTES]> = Alone([0; RAMFB_CFG_BYTES]);
+/// that. The first transfer keeps them: what fw_cfg was given stays its own.
+struct Pages {
+    dma: Alone<DmaAccess>,
+    cfg: Alone<[u8; RAMFB_CFG_BYTES]>,
+}
+static PAGES: azos_common::cell::TryCell<Pages> = azos_common::cell::TryCell::new(Pages {
+    dma: Alone(DmaAccess { control: 0, length: 0, address: 0 }),
+    cfg: Alone([0; RAMFB_CFG_BYTES]),
+});
 
 /// A page of its own, its value at the start: what a failed unmap leaves the device reaching is this alone.
 #[repr(C, align(4096))]
@@ -115,17 +121,23 @@ enum DmaFail {
     NoAnswer,
     /// Descriptor or payload could not be placed in fw_cfg's DMA domain.
     NotMapped,
+    /// An earlier transfer kept the descriptor pages.
+    Taken,
 }
 
 /// Classic DATA stores are ignored. QEMU reads the descriptor and the
 /// payload from guest memory, so both are bus addresses in fw_cfg's DMA
 /// domain, and only for this transfer.
-fn dma_write_file(sel: u16) -> Result<(), DmaFail> {
+fn dma_write_file(sel: u16, payload: [u8; RAMFB_CFG_BYTES]) -> Result<(), DmaFail> {
     use azos_dma::Direction;
     const DESC: usize = core::mem::size_of::<DmaAccess>();
+    let mut pages = PAGES.try_lock().ok_or(DmaFail::Taken)?;
+    pages.cfg.0 = payload;
+    let pages = pages.keep().as_ptr();
     let domain = azos_dma::registry::domain_for_mmio(FW_CFG_BASE as u64);
-    let dma = (&raw mut DMA).cast::<DmaAccess>();
-    let payload_pa = azos_mm::addr::virt_to_phys((&raw const CFG) as usize) as u64;
+    // SAFETY: `pages` is kept: nothing else reaches it, and it stays where it is.
+    let (dma, cfg) = unsafe { (&raw mut (*pages).dma.0, &raw const (*pages).cfg.0) };
+    let payload_pa = azos_mm::addr::virt_to_phys(cfg as usize) as u64;
     let dma_pa = azos_mm::addr::virt_to_phys(dma as usize) as u64;
     let payload_bus = domain.map(payload_pa, RAMFB_CFG_BYTES, Direction::ToDevice).map_err(|_| DmaFail::NotMapped)?;
     // The device stores `control` back, so this mapping is bidirectional.
@@ -140,7 +152,7 @@ fn dma_write_file(sel: u16) -> Result<(), DmaFail> {
 }
 
 fn dma_transfer(sel: u16, dma: *mut DmaAccess, payload_bus: u64, dma_bus: u64) -> Result<(), DmaFail> {
-    // SAFETY: `init` is the only user of `DMA`, once, on the boot CPU.
+    // SAFETY: `dma` is in the kept pages of `dma_write_file`.
     unsafe {
         core::ptr::write_volatile(
             core::ptr::addr_of_mut!((*dma).control),
@@ -239,10 +251,8 @@ pub fn init(fb_addr: usize, width: u32, height: u32, stride: u32) -> bool {
     payload[16..20].copy_from_slice(&width.to_be_bytes());
     payload[20..24].copy_from_slice(&height.to_be_bytes());
     payload[24..28].copy_from_slice(&stride.to_be_bytes());
-    // SAFETY: `init` is the only user of `CFG`, once, on the boot CPU.
-    unsafe { core::ptr::write_volatile(&raw mut CFG.0, payload) };
 
-    if let Err(why) = dma_write_file(sel) {
+    if let Err(why) = dma_write_file(sel, payload) {
         azos_records::kerr!("[RAMFB] DMA write of 'etc/ramfb' failed: {:?}", why);
         keep(domain, fb_bus, fb_bytes);
         return false;

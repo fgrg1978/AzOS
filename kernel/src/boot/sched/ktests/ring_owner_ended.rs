@@ -202,14 +202,32 @@ fn attempt(ops: &'static dyn FileOps, nth: u32) -> Result<Round, &'static str> {
     }
     read_stall::let_go();
     crate::ktest::wait("the worker never finished the write", || answer().is_some())?;
-    let size = next_file.size();
+    let (own, next_size) = (own_file.size(), next_file.size());
     NEXT_GO.store(true, Ordering::Release);
     crate::ktest::wait("the next task never ended", || idx_for_tid(heir_tid).is_none())?;
-    let refused = answer().is_some_and(|(_, r)| r.is_err());
-    if !refused || size? != 0 {
-        return Err("a write whose owner had ended was made for the task that got its slot");
-    }
+    judge(answer().map(|(_, r)| r), reused, own, next_size)?;
     Ok(if reused { Round::Refused } else { Round::NotReused })
+}
+
+/// What the worker made of the write of an ended owner. Only a refusal, with both files as they were, passes. The owner's own file
+/// may have been closed with its capability: then its size says nothing.
+fn judge(r: Option<OpResult>, reused: bool, own: Result<u64, &'static str>, next: Result<u64, &'static str>) -> Result<(), &'static str> {
+    if next? != 0 {
+        return Err(if reused {
+            "a write whose owner had ended was made for the task that got its slot"
+        } else {
+            "a write whose owner had ended grew a file nobody named"
+        });
+    }
+    if own.is_ok_and(|n| n != 0) {
+        return Err("a write whose owner had ended landed in its own file");
+    }
+    match r {
+        Some(Err(_)) => Ok(()),
+        Some(Ok(n)) if n < 0 => Err("the write of an ended owner was answered as made: only the file refused it"),
+        Some(Ok(_)) => Err("the write of an ended owner was answered as made, and neither file grew"),
+        None => Err("the worker never finished the write"),
+    }
 }
 
 fn round(ops: &'static dyn FileOps, nth: u32) -> Result<Round, &'static str> {

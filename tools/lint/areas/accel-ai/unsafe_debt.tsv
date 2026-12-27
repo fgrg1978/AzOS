@@ -7,7 +7,6 @@
 crates/core/accel/src/serve.rs	1
 userspace/services/infsrv/src/exec.rs	1
 userspace/services/infsrv/src/main.rs	3
-userspace/services/infsrv/src/selftest.rs	1
 userspace/services/infsrv/src/service.rs	1
 userspace/services/infsrv/src/sysplat.rs	2
 userspace/services/infsrv/src/verdict.rs	6

@@ -218,6 +218,26 @@ config MM_PRECOMMIT_RT
       in the fault path) would land inside its period.  Off: such tasks
       demand-fault like any other unless they ask for MAP_POPULATE.
 
+config MM_STACK_ON_DEMAND
+    bool "Demand-paged program stacks"
+    depends on MM_DEMAND_PAGING
+    default y if USE_BY_DEMAND
+    help
+      A program starts with the top page of its stack; the rest of the
+      stack it asked for is reserved and each page is taken at its first
+      touch. The whole stack is charged to the program's Domain when it
+      starts, so a touch never refuses on quota; a touch that finds no
+      frame ends the program (limit: pages), never the machine. The
+      guard page below the stack stays unmapped.
+
+      Taken whole regardless: the stack of a mem = "locked" program, of
+      a program that starts in a real-time class, of a Linux exec that
+      builds its own stack, and of a program that enters a real-time
+      class later (SYS_SCHEDCTL takes the rest before the call returns;
+      if a page cannot be had the class change is undone and refused).
+
+      Off: every stack is taken whole when its program starts.
+
 config KHEAP_SLAB_DEBUG
     bool "Poison freed objects and check red zones"
     default y if LOG_LEVEL_DEBUG && BUILD_TYPE_DEV

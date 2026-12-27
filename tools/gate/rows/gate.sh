@@ -201,34 +201,6 @@ native_not_unix_row() {
 ci_row "native: not unix" native_not_unix_row
 } # gate rows
 
-# gate-slot: size_microvm_row 20
-gate_rows_size_programs_row() {
-# What each ring-3 program takes at launch, against tools/lint/size_programs.tsv, and no static over
-# 64 KiB without its reason. The canary is the self-test's program with a 1 MiB static.
-size_programs_row() { # size_programs_row <isa>
-    local out cfg
-    printf "  %-26s" "program memory: $1..."
-    if ! out="$(python3 "${REPO_ROOT}/tools/lint/size_budget.py" --self-test 2>&1)"; then
-        bad; printf '%s\n' "$out" | sed -n 1,6p | sed 's/^/      /'; return
-    fi
-    if [ "$1" = x86_64 ]; then
-        # The generic cell's x86_64 configuration, as `x86_kbuild` expands it.
-        cfg="$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config"
-        logged make -s X86_64_DEFCONFIG="$GATE_CELLS/$GATE_DEFC_X86.config" X86_64_KCONFIG="$cfg" "$cfg" \
-            || { bad; echo "      no x86_64 configuration ($cfg)"; return; }
-    fi
-    if out="$(make -s "size-check-programs-$1" 2>&1)"; then
-        ok
-    else
-        bad; printf '%s\n' "$out" | grep -E "^FAIL|^size_budget|^error|\*\*\*" | sed -n 1,20p | sed 's/^/      /'
-        echo "      a lower number: KCONFIG_CONFIG=$KCONFIG_CONFIG make size-update-programs-$1"
-    fi
-}
-ci_row "program memory: riscv64" size_programs_row riscv64
-ci_row "program memory: aarch64" size_programs_row aarch64
-ci_row "program memory: x86_64" size_programs_row x86_64
-} # gate rows
-
 # gate-slot: default_qemu 10
 gate_rows_default_qemu() {
 build       "default (QEMU)"      --release
@@ -565,8 +537,6 @@ host_job mutant_row "sysimage: upcall table short canary" sysimage-upcall-table-
 host_job mutant_row "sysimage: upcalls share page canary" sysimage-upcalls-share-page
 host_job mutant_row "sysimage: upcall table length canary" sysimage-upcall-table-length
 host_job mutant_row "sysimage: data behind upcalls canary" sysimage-data-behind-upcalls
-host_job mutant_row "vdso: base word writable canary" vdso-base-stays-writable
-host_job mutant_row "vdso: base word folded canary" vdso-base-folded
 host_job mutant_row "vdso: base in one range canary" vdso-base-first-range-only
 host_job mutant_row "vdso: base into sealed page canary" vdso-base-into-sealed
 host_job mutant_row "loader: no vDSO word canary" native-without-vdso-word
@@ -582,6 +552,12 @@ host_job mutant_row "sysimage: vDSO word writable canary" sysimage-vdso-word-wri
 host_job mutant_row "sysimage: only RELRO sealed canary" seal-first-range-only
 host_job mutant_row "loader: missing page sealed canary" seal-missing-page-passes
 host_job mutant_row "loader: zeroed pages over a seal canary" zero-run-over-seal
+host_job mutant_row "loader: stack record dropped canary" stack-record-dropped
+host_job mutant_row "loader: stack taken, record kept canary" stack-take-keeps-record
+host_job mutant_row "loader: stack take stops at a page canary" stack-take-stops-at-a-page-there
+host_job mutant_row "loader: real-time stack lazy canary" stack-lazy-for-realtime
+host_job mutant_row "loader: real-time entry skips the stack canary" rt-entry-stack-skipped
+host_job mutant_row "loader: exec stack unbacked canary" exec-stack-unbacked
 host_job host_feature_row "sysimage: image without memory keeps nothing" syscall-tests sysimage short_image_keeps_nothing
 host_job mutant_row "sysimage: refused image keeps frames canary" sealed-draft-leaked
 host_job mutant_row "sysimage: slots taken one by one canary" sealed-slots-one-by-one

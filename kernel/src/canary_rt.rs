@@ -29,6 +29,8 @@ pub(crate) const NAMES: &[&str] = &[
     "x86-fork-wait-handle-cut",
     // EXT4D.ELF starts with no ext4 partition to serve, and its grants are refused (gate row `ext4: no partition, the server is not needed`).
     "ext4-absent-starts",
+    // ACPID.ELF starts on a machine with no DSDT, and its grant of the tables is refused (gate row `x86_64: no DSDT, the ACPI service is not needed`).
+    "acpi-absent-starts",
     "dma-ring3-refusal",
     // A writable window on a device that masters the bus is granted to ring 3 whatever the policy (the `ring-3 virtio-rng, refused` rows' canary).
     "dma-ring3-window-anyway",
@@ -229,6 +231,8 @@ pub(crate) const NAMES: &[&str] = &[
     "stall-bounds-unset",
     // Not a canary: the `sup-smoke` task spends the component manager's restarts instead of its driver's.
     "sup-manager-spent",
+    // Not a canary: the component manager is swapped and its successor stopped inside the flip (row `drivers: swap successor dies in the flip`).
+    "swap-flip-kill",
     "irq-move-skip",
     "panic-stop-skip",
     "panic-quiesce-skip",
@@ -286,6 +290,8 @@ pub(crate) const NAMES: &[&str] = &[
     "image-zeros-lazy",
     // The pages an image was promised are not charged to its row (ktest `untouched_buffer_is_charged`).
     "image-zeros-uncharged",
+    // Every stack is taken whole at launch (ktest `fair_stack_waits_for_touches`).
+    "stack-whole",
     // Not a canary: a kernel task prints the frames the images of PKGD.ELF and COMPSRV.ELF hold at rest (rows `memory: programs at rest`).
     "image-rest-run",
     "ipc-no-senders-wipe",

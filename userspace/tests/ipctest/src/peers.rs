@@ -213,6 +213,9 @@ pub fn server(name: &[u8], role: u32, tag: u8) -> Option<(Child, Cap<Endpoint>)>
 /// Start the client `role` and move `call`, the right on its server, to it. Reported under `name` when either fails.
 pub fn client(name: &[u8], role: u32, args: &[usize], call: Cap<Endpoint>) -> Option<Child> {
     let child = start_or_fail(name, role, args)?;
+    let mut l = Line::new();
+    l.s(b"[IPCTEST] root: role ").i(role as isize).s(b" started, root accepts its ask");
+    l.flush();
     let given = introduce(call);
     if !given {
         expect_true(name, false, -1);
@@ -246,7 +249,8 @@ fn introduce(call: Cap<Endpoint>) -> bool {
 pub fn peer() -> Cap<Endpoint> {
     let mut m = MsgDesc { version: MSG_VERSION, n_words: 1, reply_caps: 1, ..MsgDesc::default() };
     m.words[0] = PEER_MAGIC;
-    let asked = ep_ref(root_endpoint()).is_some_and(|root| sys::ipc::call_msg(root, &mut m).is_ok());
+    sys::println(b"[IPCTEST] child: asks root for its peer");
+    let asked =ep_ref(root_endpoint()).is_some_and(|root| sys::ipc::call_msg(root, &mut m).is_ok());
     let given = if asked && m.n_caps == 1 { m.caps[0].handle as HandleWord } else { 0 };
     Cap::from_raw(given).unwrap_or_else(|| {
         let why: &[u8] = if asked { b"[IPCTEST] child: root answered without a peer" } else { b"[IPCTEST] child: root refused the call for a peer" };

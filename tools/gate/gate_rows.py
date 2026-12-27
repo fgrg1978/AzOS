@@ -82,6 +82,7 @@ n1 (may run in `make check1` when the diff maps to it) or n2 (full gate only),
 and deps is a space-separated list of path globs (tools/gate/rows_for_diff.py).
 """
 
+import fnmatch
 import functools
 import os
 from collections import Counter
@@ -114,7 +115,7 @@ ASSIGN_RE = re.compile(r'^\s*(\w+)=(?:"([^"$`]*)"|([\w.-]+))\s*$')
 # `name=a; [ "$loopvar" = x ] && name=b`: a name derived from a loop variable.
 DERIVE_RE = re.compile(r'^\s*(\w+)=([\w.-]+);\s*\[\s+"\$(\w+)"\s+=\s+([\w.-]+)\s+\]\s*&&\s*\1=([\w.-]+)\s*$')
 IF_RE = re.compile(r'^(\s*)if\s+\[\s+"\$(\w+)"\s+(=|!=)\s+"?([\w.-]+)"?\s+\]\s*;\s*then\s*$')
-VAR_RE = re.compile(r'\$\{(\w+)\}|\$(\w+)')
+VAR_RE = re.compile(r'\$\{(\w+)(?:(%%|%|##|#)([^}]*))?\}|\$(\w+)')
 FN_RE = re.compile(r'^(\s*)([a-zA-Z_][a-zA-Z_0-9]*)\(\)\s*\{')
 
 # The rows that boot a std program (the SDK, `*-unknown-azos`) and what builds one.
@@ -247,11 +248,38 @@ def par_args(verb, rest):
 
 
 def _vars_in(*texts):
-    return {a or b for t in texts for a, b in VAR_RE.findall(t)}
+    return {a or b for t in texts for a, _, _, b in VAR_RE.findall(t)}
+
+
+def _trim(value, op, pat):
+    """The shell's `${v%pat}`, `${v%%pat}`, `${v#pat}` and `${v##pat}`."""
+    cuts = range(len(value) + 1)
+    if op[0] == "%":
+        for i in (cuts if op == "%%" else reversed(cuts)):
+            if fnmatch.fnmatchcase(value[i:], pat):
+                return value[:i]
+    else:
+        for i in (reversed(cuts) if op == "##" else cuts):
+            if fnmatch.fnmatchcase(value[:i], pat):
+                return value[i:]
+    return value
 
 
 def _subst(text, env):
-    return VAR_RE.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), text)
+    def one(m):
+        name = m.group(1) or m.group(4)
+        if name not in env:
+            return m.group(0)
+        return _trim(env[name], m.group(2), m.group(3)) if m.group(2) else env[name]
+    return VAR_RE.sub(one, text)
+
+
+# The verbs' own definitions pass a row through, they are none.
+ROW_VERBS = {"par", "par_row", "host_job"}
+# Labels known only when the gate runs, with what counts them instead of the tables.
+RUNTIME_LABELS = {
+    "fuzz: ${fuzz_spec#*:}": "tools/gate/ledger_expect.py fuzz_keys expands `fuzz.sh list`",
+}
 
 
 def _expansions(loops, derived, consts, used):
@@ -378,17 +406,20 @@ def write_row_paths():
     )
 
 
-def rows(text=None):
+def rows(text=None, lost=None):
     """The gate's rows. A key built from a literal `for v in a b; do` loop
     variable (or a name derived from one) is expanded once per iteration, so
-    the manifest names every label the gate prints; a key with any other
-    shell variable is left out, as it cannot be known statically."""
+    the manifest names every label the gate prints. A key that keeps any
+    other shell variable cannot be known statically: it is left out, and
+    `(line, key)` goes to `lost` (check_lost_labels refuses it)."""
     text = text if text is not None else azos_tools.gate_text()
     fns = functions(text)
     current = {"rv": "qemu", "arm": "qemu"}  # the kernel a top-level row boots
-    in_fn = set()
-    for a, b, _ in fns.values():
+    in_fn, in_verb = set(), set()
+    for name, (a, b, _) in fns.items():
         in_fn.update(range(a, b + 1))
+        if name in ROW_VERBS:
+            in_verb.update(range(a, b + 1))
     out = []
     loops, derived, consts = [], {}, {}  # loops: (indent, var, [values])
     conds = []  # open `if [ "$v" = x ]` blocks on a loop variable: [indent, v, op, x]
@@ -444,7 +475,11 @@ def rows(text=None):
                 k2 = _subst(key, env_v)
                 if any((env_v.get(c[1]) == c[3]) != (c[2] == "=") for c in conds):
                     continue  # inside an `if` this iteration does not take
-                if "$" not in k2 and k2 not in seen_keys:
+                if "$" in k2:
+                    if lost is not None and ln not in in_verb and (ln, key) not in lost:
+                        lost.append((ln, key))
+                    continue
+                if k2 not in seen_keys:
                     seen_keys.add(k2)
                     variants.append((k2, [_subst(a, env_v) for a in args]))
         else:
@@ -666,6 +701,26 @@ def write_manifest():
         if not path.exists() or path.read_text() != new:
             path.write_text(new)
     return len(manifest)
+
+
+def check_lost_labels(text=None, known=None):
+    """A row whose label keeps a variable the tables cannot expand would drop
+    out of every table, and with it its tier, deps and verdict count."""
+    where = (lambda ln: "line %d" % ln) if text is not None else (lambda ln: "%s:%s" % (locate(ln) or ("gate text", ln)))
+    text = text if text is not None else azos_tools.gate_text()
+    known = RUNTIME_LABELS if known is None else known
+    lost = []
+    rows(text, lost)
+    bad = 0
+    for ln, key in lost:
+        if key not in known:
+            print("gate_rows: row '%s' (%s) keeps a variable the tables cannot expand; write its labels literally"
+                  % (key, where(ln)))
+            bad = 1
+    for key in sorted(set(known) - {k for _, k in lost}):
+        print("gate_rows: RUNTIME_LABELS names '%s', which no row uses" % key)
+        bad = 1
+    return bad
 
 
 def check_manifest():
@@ -2270,6 +2325,22 @@ def self_test():
                 'par "two" boot_row rv\npar "two" boot_row arm\nhost_job host_row "unit" suite\n')
     got = isa_lines(["boot (rv)", "boot (arm)", "two", "unit", "a lint"], isa_text)
     expect("--isa: %r" % got, got == ["rv\tboot (rv)", "arm\tboot (arm)", "any\ttwo", "host\tunit", "any\ta lint"])
+    trim = 'for model in Haswell-v1 Nehalem-v1,+smep; do\n    par "boots (${model%%-*})" boot_row "$model"\ndone\n'
+    got = sorted(r["key"] for r in rows(trim))
+    expect("a ${v%%pat} label expands: %r" % got, got == ["boots (Haswell)", "boots (Nehalem)"])
+    expect("${v#pat}, ${v##pat}, ${v%pat}", [_trim("a:b:c", op, p) for op, p in
+                                              (("#", "*:"), ("##", "*:"), ("%", ":*"))] == ["b:c", "c", "a:b"])
+    runtime = 'for w in $(list); do\n    host_job w_row "w: ${w#*:}" "$w"\ndone\n'
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        lost = check_lost_labels(runtime, {})
+    expect("a label the tables cannot expand is refused by name",
+           lost == 1 and "row 'w: ${w#*:}' (line 2)" in said.getvalue())
+    with contextlib.redirect_stdout(io.StringIO()):
+        expect("a runtime label counted elsewhere passes", check_lost_labels(runtime, {"w: ${w#*:}": "x"}) == 0)
+        expect("canary: a stale runtime label passes", check_lost_labels(trim, {"w: ${w#*:}": "x"}) == 1)
+        expect("a verb's own definition is no row",
+               check_lost_labels('par_row() {\n    local mode=""\n    par $mode "$2" "$@"\n}\n', {}) == 0)
+    expect("canary: an unexpanded label still yields a row", "w: ${w#*:}" not in {r["key"] for r in rows(runtime)})
     for b in bad:
         print("gate_rows self-test: FAIL " + b)
     if not bad:
@@ -2300,6 +2371,9 @@ def main(argv):
         import skip_allow
         return skip_allow.layer_audit(argv[argv.index("--layer-audit") + 1], [r["key"] for r in rows()])
     if "--write" in argv:
+        if check_lost_labels():
+            print("gate_rows: tables not written: a row would drop out of them")
+            return 1
         print("gate_rows: %d rows written to %s" % (write_manifest(), MANIFEST))
         return 0
     if "--write-row-paths" in argv:
@@ -2320,7 +2394,7 @@ def main(argv):
     if "--check-linux-native" in argv:
         return check_linux_native()
     if "--check" in argv:
-        return (check_manifest() | check_areas() | check_functions() | row_args.check() | check_needs() | check_linux_native() | check_robot_rows() | check_labels() | check_deps() | check_kernels()
+        return (check_lost_labels() | check_manifest() | check_areas() | check_functions() | row_args.check() | check_needs() | check_linux_native() | check_robot_rows() | check_labels() | check_deps() | check_kernels()
                 | check_filters() | check_row_paths() | check_skips())
     if "--robot-features" in argv:
         print("\n".join(robot_features()))

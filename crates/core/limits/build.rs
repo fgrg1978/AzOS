@@ -213,17 +213,7 @@ fn check_target_features(workspace_root: &std::path::Path, config_path: &std::pa
 }
 
 fn run_validations(cfg: &ConfigMap) {
-    // A hand-edited .config can bypass the Kconfig ranges.
-    for (name, min, max) in [
-        ("EXEC_BOUNCE_KB", 8, 1024),
-        ("EXEC_BOUNCE_SLOTS", 1, 64),
-        ("EXEC_STREAM_MAX_MB", 1, 256),
-        ("EXEC_DIGEST_SLOTS", 2, 256),
-        ("EXEC_FRAME_SLOTS", 2, 64),
-    ] {
-        let value = get_u64_required(cfg, name);
-        assert!((min..=max).contains(&value), "{name} ({value}) outside {min}..={max}");
-    }
+    // Every literal Kconfig `range` is checked when the configuration is resolved (limits_split.py).
     if (get_bool(cfg, "VIRT_SPLIT") || get_bool(cfg, "SECURITY_CONFIDENTIAL"))
         && !get_bool(cfg, "ARCH_HAS_HYP_MONITOR")
     {

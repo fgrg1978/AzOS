@@ -129,6 +129,11 @@ pub(super) fn forget(slot: usize) {
     leaving(false);
 }
 
+/// Was the live Domain `key` started beneath `top`, whatever parent it hangs under now? One its line had no room for is not.
+pub(super) fn started_beneath(key: Key, top: Key) -> bool {
+    top != NONE && get(key).is_some() && LINES.get(index(key)).is_some_and(|l| l.above.iter().any(|k| k.load(Ordering::Acquire) == top))
+}
+
 /// May a line have had no room for `top`? Not known once [`TOLD`] more had its place.
 fn may_be_lost(top: Key) -> bool {
     let l = &LINES[index(top)];

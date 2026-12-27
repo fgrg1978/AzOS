@@ -29,7 +29,7 @@ const RECORDED: usize = PAGES + 1;
 /// Frames such a program may take at launch: its two pages, its stack, the seed's and its tables.
 const LAUNCH_FRAMES: usize = azos_limits::USER_STACK_SIZE_BYTES / PAGE_SIZE + 12;
 
-fn image() -> [u8; FILE] {
+pub(super) fn image() -> [u8; FILE] {
     let mut elf = [0; FILE];
     elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
@@ -73,7 +73,13 @@ fn launched_with(limit: usize, locked: bool) -> Result<(spawn::SpawnPrepared, Sp
     }
 }
 
-fn charged(tid: u32) -> usize {
+/// The pages of the stack still reserved (`MM_STACK_ON_DEMAND`): a record of their own.
+fn stack_pages(space: SpaceRef) -> usize {
+    let (lo, hi) = space.lazy_stack();
+    (hi - lo) / PAGE_SIZE
+}
+
+pub(super) fn charged(tid: u32) -> usize {
     azos_sched::tid_domain(tid).map_or(0, |key| azos_sched::domain::used_limit(key).0 as usize)
 }
 
@@ -81,7 +87,7 @@ fn gone(tid: u32) -> Verdict {
     crate::ktest::wait("the program never ended", || idx_for_tid(tid).is_none())
 }
 
-fn end(child: spawn::SpawnPrepared) -> Verdict {
+pub(super) fn end(child: spawn::SpawnPrepared) -> Verdict {
     let tid = child.tid();
     spawn::spawn_abort(child);
     gone(tid)?;
@@ -113,8 +119,9 @@ azos_ktest::ktest_late! {
         let untouched = pager::untouched_pages(space);
         let frames = charged(child.tid()).saturating_sub(untouched);
         let mapped = pager::user_leaves(space, DATA, DATA + BUFFER);
+        let stack = stack_pages(space);
         end(child)?;
-        if (promised, taken, untouched) != (RECORDED, 0, PAGES) || mapped != 1 {
+        if (promised, taken, untouched) != (RECORDED + stack, 0, PAGES + stack) || mapped != 1 {
             return Err("the launch took a page of the buffer no byte of the file fills");
         }
         if frames > LAUNCH_FRAMES {
@@ -188,7 +195,8 @@ fn syscall_probe() -> Verdict {
     }
     let _ = process::take_current_task_exec_ctx().ok_or("missing exec hand-off")?;
     let space = azos_sched::current_aspace().ok_or("the exec left no address space")?;
-    if DEMAND && pager::space_pages(space) != (RECORDED, 0) {
+    let stack = stack_pages(space);
+    if DEMAND && pager::space_pages(space) != (RECORDED + stack, 0) {
         return Err("the exec took the buffer");
     }
     let mut out = azos_syscall::SyscallOut::new();
@@ -199,7 +207,7 @@ fn syscall_probe() -> Verdict {
     if rc != DOMAIN_MEMORY_BYTES as i64 || !read || u64::from_le_bytes(told) & 1 << MEMORY_COMMITTED == 0 {
         return Err("a syscall did not write its answer into an untouched page");
     }
-    if DEMAND && pager::space_pages(space) != (RECORDED, 1) {
+    if DEMAND && pager::space_pages(space) != (RECORDED + stack, 1) {
         return Err("the answer took another number of frames");
     }
     Ok(())

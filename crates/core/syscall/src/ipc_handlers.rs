@@ -1266,6 +1266,8 @@ pub fn sys_shm_restore_typed(cap_raw: u64) -> i64 {
 ///
 /// Canary `swap-class-change-no-restore-canary`: nothing is brought back.
 pub(crate) fn restore_before_pinning(tid: u32) -> Result<(), i64> {
+    let stack = azos_sched::current_aspace().map_or(Ok(()), pager::take_stack_whole);
+    stack.map_err(|e| refused_pin_restore(tid, 0, PinSite::ClassChange, e))?;
     if cfg!(feature = "swap-class-change-no-restore-canary") {
         return Ok(());
     }

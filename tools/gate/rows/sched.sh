@@ -924,6 +924,7 @@ host_job mutant_row "wait graph: moved waiter lends nothing canary" waitgraph-mo
 # The cells a static shares (sync-tests tests/set_once.rs, tests/shared_cells.rs): one writer, one maker, one holder.
 host_job mutant_row "cells: second writer of a hook canary" set-once-two-writers
 host_job mutant_row "cells: two holders canary" try-cell-two-holders
+host_job mutant_row "cells: kept cell lent again canary" try-cell-keep-gives-back
 host_job mutant_row "cells: two makers of a table canary" once-obj-two-makers
 host_job mutant_row "cells: refused table never asked again canary" once-obj-refusal-final
 host_job mutant_row "cells: two owners of a table canary" once-obj-two-owners

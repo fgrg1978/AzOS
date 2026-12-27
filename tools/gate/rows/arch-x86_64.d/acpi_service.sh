@@ -18,3 +18,19 @@ echo after-acpi \$?" 240 "${want[@]}"
     }
     par_row x86_acpi_service_row "x86_64: ACPI service runs the firmware's AML (q35)"
 } # gate rows
+
+# gate-slot: boot_x86_64_desktop_reaches_the_shell 32
+gate_rows_x86_acpi_service_unneeded_row() {
+    # The same build on a machine with no ACPI tables: the service is told unneeded once, never started, and its grant of the
+    # tables is not refused. The canary starts it.
+    x86_acpi_unneeded_row() { # x86_acpi_unneeded_row <label> <PASS|FAIL> [qemu extra]
+        local def="$CI_LOG_DIR/ush-x86-acpi-unneeded.defconfig"
+        local forbid="$RECOVERY_PROMPT_RE|KERNEL PANIC|CAP-SEED\\] REFUSED kind=MemObj target=acpi\\.tables|\\[acpid\\]"
+        mkdir -p "$CI_LOG_DIR"
+        { python3 tools/build/gen_defconfigs.py --print generic-sbc-x86_64-dev+qemu+linux+gui+pci; echo CONFIG_X86_ACPI_SERVICE=y; } >"$def"
+        USH_X86_DEFCONFIG="$def" USH_QEMU_EXTRA="-nic none -machine acpi=off ${3:-}" USH_FORBID="$forbid" \
+            ushell_row "$1" x86 "" "$2" "echo no-dsdt-ok" 150 "[ACPI] ACPID.ELF not needed: the firmware gives no DSDT" "no-dsdt-ok"
+    }
+    par_row x86_acpi_unneeded_row "x86_64: no DSDT, the ACPI service is not needed" PASS
+    par_row x86_acpi_unneeded_row "x86_64: no DSDT, ACPI service started canary" FAIL "-append canary=acpi-absent-starts"
+} # gate rows

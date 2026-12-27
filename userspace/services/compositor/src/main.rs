@@ -56,7 +56,6 @@ use azos_idl::MsgDesc;
 use azos_libsys as sys;
 use azos_libsys::dev::{Cap, Ep};
 use bands::{plan, Bands, BANDS_MAX};
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 use panel::{Why, BANNER_BYTES, BANNER_H, PANEL_W, WHY_BYTES, WHY_DECISIONS, WHY_H};
 use trust::Trust;
@@ -166,7 +165,7 @@ struct Display {
     bands: Bands,
 }
 
-/// Shared by the three threads, and only touched under [`LOCK`].
+/// Shared by the three threads, and only touched under its lock (see `with`).
 /// Panel pixels stay out of here: a static that is not all zeroes would be
 /// stored in the image file.
 struct State {
@@ -194,20 +193,14 @@ impl State {
     }
 }
 
-struct Shared<T>(UnsafeCell<T>);
-
-// SAFETY: every access is under `LOCK` (see `with`).
-unsafe impl<T: Send> Sync for Shared<T> {}
-
-static STATE: Shared<State> = Shared(UnsafeCell::new(State::new()));
-/// All zero, so it is in `.bss`.
-static PANELS: Shared<Panels> = Shared(UnsafeCell::new(Panels { banner: [0; BANNER_BYTES], why: [0; WHY_BYTES] }));
-static LOCK: sys::Lock<()> = sys::Lock::new(());
+static STATE: sys::Lock<State> = sys::Lock::new(State::new());
+/// A lock of its own, all zero, so it is in `.bss`. Taken only after `STATE`.
+static PANELS: sys::Lock<Panels> = sys::Lock::new(Panels { banner: [0; BANNER_BYTES], why: [0; WHY_BYTES] });
 
 fn with<R>(f: impl FnOnce(&mut State, &mut Panels) -> R) -> R {
-    let _held = LOCK.lock();
-    // SAFETY: the lock is held; nothing else takes a reference to either.
-    f(unsafe { &mut *STATE.0.get() }, unsafe { &mut *PANELS.0.get() })
+    let mut st = STATE.lock();
+    let mut panels = PANELS.lock();
+    f(&mut *st, &mut *panels)
 }
 
 /// How many chords have asked for a panel, and the last count the why thread

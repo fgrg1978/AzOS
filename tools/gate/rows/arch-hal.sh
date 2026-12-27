@@ -945,6 +945,9 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         [ -z "$services" ] || [ "$verdict" != pass ] || preset_boot_wait '\[compmgr\] settled ' 60 ||
             verdict="the component manager did not settle"
     fi
+    if [ "$verdict" = pass ] && [ -n "${PRESET_BOOT_AFTER:-}" ]; then
+        verdict="$("$PRESET_BOOT_AFTER")" || verdict="${verdict:-the check at the prompt failed}"
+    fi
     gate_pgroup_kill "$pid"; wait "$pid" 2>/dev/null
     rm -f "$GATE_PGROUP_DIR/$pid"
     exec 8>&-; rm -f "$fifo"
@@ -968,6 +971,37 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         echo "      log kept: $log"
     fi
 }
+# What a freshly booted desktop or server holds at its prompt once the component manager settled, against
+# tools/gate/prompt_memory.tsv (tools/gate/prompt_memory.py). The canary judges the same boot against a copy
+# whose number is 4 % lower, past the 3 % line: it must turn red.
+prompt_memory_after() { # the PRESET_BOOT_AFTER hook of preset_boot_row: prints pass, or why not
+    local cell="$isa/$preset" out table="$REPO_ROOT/tools/gate/prompt_memory.tsv" leaf
+    for leaf in page_size pages_used; do
+        preset_boot_type "inspect memory/$leaf"
+        preset_boot_wait "^memory/$leaf = [0-9]+" 30 || { echo "no answer to inspect memory/$leaf ($verdict)"; return 1; }
+    done
+    if [ "${PROMPT_MEMORY_CANARY:-}" = 1 ]; then
+        table="$log.tsv"; cp "$REPO_ROOT/tools/gate/prompt_memory.tsv" "$table"
+        out="$(python3 "$REPO_ROOT/tools/gate/prompt_memory.py" "$cell" --lowered 4 --table "$table" 2>&1)" || { echo "$out"; return 1; }
+        out="$(python3 "$REPO_ROOT/tools/gate/prompt_memory.py" "$cell" "$log" --table "$table" 2>&1)"
+        rm -f "$table"
+        if printf '%s\n' "$out" | grep -q "^FAIL (prompt memory): $cell: grew from "; then echo pass; return 0; fi
+        echo "the judge did not turn red 4 % past the number: $out"; return 1
+    fi
+    if out="$(python3 "$REPO_ROOT/tools/gate/prompt_memory.py" "$cell" "$log" 2>&1)"; then echo pass; return 0; fi
+    echo "$out (a lower number: python3 tools/gate/prompt_memory.py $cell <log> --update)"; return 1
+}
+prompt_memory_row() { # prompt_memory_row <desktop|server> <isa> [canary]
+    local PRESET_BOOT_TAG="memory${3:+-$3}" PRESET_BOOT_AFTER=prompt_memory_after PROMPT_MEMORY_CANARY="${3:+1}" PRESET_BOOT_ALL=1
+    preset_boot_row "$1" "$2"
+}
+par -s "preset boot: desktop riscv64 (memory)" prompt_memory_row desktop riscv64
+par -s "preset boot: desktop aarch64 (memory)" prompt_memory_row desktop aarch64
+par -s "preset boot: desktop x86_64 (memory)" prompt_memory_row desktop x86_64
+par -s "preset boot: server riscv64 (memory)" prompt_memory_row server riscv64
+par -s "preset boot: server aarch64 (memory)" prompt_memory_row server aarch64
+par -s "preset boot: server x86_64 (memory)" prompt_memory_row server x86_64
+par -s "preset boot: server riscv64 (memory-canary)" prompt_memory_row server riscv64 canary
 } # gate rows
 
 # gate-slot: preset_boot_pb_preset_pb_isa 10

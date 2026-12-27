@@ -17,9 +17,8 @@ fn check_signature(data: &[u8], sig_path: &[u8]) -> Signature {
 }
 
 fn gguf_self_test() {
-    static mut BUF: [u8; 4096] = [0; 4096];
-    // SAFETY: single-threaded program; the only reference to BUF.
-    let buf = unsafe { &mut *(&raw mut BUF) };
+    static BUF: sys::Claim<[u8; 4096]> = sys::Claim::new([0; 4096]);
+    let Some(buf) = BUF.take() else { return };
     let Some(n) = read_file(POLICY_PATH, buf) else {
         sys::println(b"[GGUF] /fat/POLICY.GGF not found");
         return;

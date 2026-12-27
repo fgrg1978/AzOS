@@ -179,11 +179,8 @@ entropy_policy_row	$AZOS_OUT/build/disk.img	1
 entropy_policy_row	$CI_LOG_DIR/entropy-policy-$2.img	1
 entropy_policy_row	$CI_LOG_DIR/entropy-policy-$2.log	1
 entropy_process_row	$AZOS_OUT/build/disk-aarch64-abitest.img	1
-entropy_process_row	$AZOS_OUT/build/disk-aarch64-drv.img	1
 entropy_process_row	$AZOS_OUT/build/disk-abitest.img	1
-entropy_process_row	$AZOS_OUT/build/disk-drv.img	1
 entropy_process_row	$AZOS_OUT/build/disk-x86_64-abitest.img	1
-entropy_process_row	$AZOS_OUT/build/disk-x86_64.img	1
 entropy_scenario	$CI_LOG_DIR/entropy-$i.log	1
 entropy_scenario	$CI_LOG_DIR/entropy-1.log	2
 entropy_scenario	$CI_LOG_DIR/entropy-2.log	2
@@ -717,7 +714,6 @@ x86_sdktest_row	$CI_LOG_DIR/x86-${tag}.log	1
 x86_seclog_tpm_row	$CI_LOG_DIR/x86-${tag}-$n.log	1
 x86_seclog_tpm_row	$CI_LOG_DIR/x86-${tag}-1.log	1
 x86_seclog_tpm_row	$CI_LOG_DIR/x86-${tag}-2.log	1
-x86_seclog_tpm_row	$tdir/swtpm.log	1
 x86_selftests_off_row	$CI_LOG_DIR/x86-selftests-off.log	1
 x86_snd_row	$CI_LOG_DIR/x86-${tag}.log	1
 x86_tpm_crb_row	$CI_LOG_DIR/x86-${tag}.log	1

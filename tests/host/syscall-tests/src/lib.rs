@@ -869,6 +869,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod stack_demand {
+        use super::*;
+        include!("stack_demand.rs");
+    }
+
+    #[cfg(test)]
     mod budget_sites {
         use super::*;
         include!("budget_sites.rs");
@@ -1427,6 +1433,11 @@ mod handlers {
         mod window {
             use super::*;
             include!("ioring_window.rs");
+        }
+
+        mod owner_end {
+            use super::*;
+            include!("ioring_owner_end.rs");
         }
 
         mod containment {

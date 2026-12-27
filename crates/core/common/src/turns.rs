@@ -85,3 +85,12 @@ impl<T> DerefMut for TryGuard<'_, T> {
         &mut self.v
     }
 }
+
+impl<T> TryGuard<'static, T> {
+    /// Held for good: nobody is lent the value again and it never moves, so a device can be given its address.
+    pub fn keep(mut self) -> core::ptr::NonNull<T> {
+        let at = core::ptr::NonNull::from(&mut *self.v);
+        core::mem::forget(self);
+        at
+    }
+}

@@ -96,6 +96,24 @@ fn a_domain_with_no_task_is_esrch() {
     done(me, pd, cd);
 }
 
+/// **The handle of a top that ended still stops what it started**, with `KILL_SUBTREE`: those hang under other parents by then. A stop
+/// of the top alone is refused, the handle being of a Domain that ended.
+///
+/// **Canary (mutant `subtree-stop-needs-live-top`).** The subtree stop is refused and the orphans run on.
+#[test]
+fn subtree_stop_outlives_its_top() {
+    let _g = serial();
+    let (me, h, pd, cd) = caller_with_handle();
+    let _ = shim_take_stops();
+    assert!(domain::leave(cd));
+    let why = u64::from(StopReason::OPERATOR.word());
+    assert_eq!(stop([h, KILL_FORCE, why, 0, 0]), Status::CapStale.to_syscall_ret());
+    assert!(shim_take_stops().is_empty(), "nothing was asked");
+    assert_eq!(stop([h, KILL_FORCE, why, KILL_SUBTREE, 0]), 1);
+    assert_eq!(shim_take_stops(), vec![ShimStop { key: cd, subtree: true, force: true, reason: StopReason::OPERATOR }]);
+    done(me, pd, cd);
+}
+
 /// **A stop that withdraws says when all is over.** While a task is there to be told, what the Domain lent has not ended; once it ended
 /// the answer is 0 and nothing owed.
 ///

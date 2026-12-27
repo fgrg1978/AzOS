@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
+build = "../opt_level_cfg.rs"
 description = "Host-side tests for azos_crypto: published known answers (FIPS 180-4, RFC 4231/5869/8439/3686/7748/8032/5903, FIPS 197) for every primitive through its API, the SHA-256 backend paths, Noise, the keystore, the DRBG and the stack scrub after HMAC/HKDF. Excluded from workspace."
 
 # Run with:  cd tests/host/crypto-tests && cargo test
@@ -64,3 +65,8 @@ keyset-canary-format-ignored = ["azos_crypto/keyset-canary-format-ignored"]
 # (RFC 8032), so no RNG feature is needed.
 ed25519-dalek = "2"
 azos_fuzz_replay = { path = "../fuzz-replay" }
+
+# The stack tests read this crate's own frames, so it is built as the kernel builds it: without debug assertions,
+# whose larger frames hold slots no draw clears (tests/host/.cargo/config.toml turns them on for the rest).
+[profile.release.package.azos_crng]
+debug-assertions = false

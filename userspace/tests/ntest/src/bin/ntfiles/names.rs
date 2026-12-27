@@ -49,11 +49,24 @@ fn ram(t: &mut Tap) {
 /// file for its name again when its turn comes; canary `dcache-stale-canary` (the old name still found after the rename).
 fn fat(t: &mut Tap) {
     let (from, to) = (b"NAME1.TST\0", b"NAME2.TST\0");
-    let opened = fat_dir().and_then(|dir| Some((dir, fs::open_at(dir, from, MAKE).ok()?)));
-    let Some((dir, kept)) = opened.filter(|(_, f)| write_rec(f.as_ref(), 0, b'F', 1)) else {
+    let Some(dir) = fat_dir() else {
         t.check(b"names: a FAT32 file to keep open", false, -1);
         return;
     };
+    let kept = match fs::open_at(dir, from, MAKE) {
+        Ok(f) => f,
+        Err(e) => {
+            say(b"files: names: FAT32 open refused ", &[e.word() as i64]);
+            t.check(b"names: a FAT32 file to keep open", false, e.word());
+            return;
+        }
+    };
+    let first = fs::write_at(kept.as_ref(), 0, &rec(b'F', 1));
+    if first != Ok(REC) {
+        say(b"files: names: FAT32 first record ", &[first.map_or_else(|e| e.word() as i64, |n| n as i64)]);
+        t.check(b"names: a FAT32 file to keep open", false, first.map_or_else(IoError::word, |n| n as isize));
+        return;
+    }
     let h = kept.as_ref();
     let renamed = fs::rename_at(dir, from, to).is_ok() && write_rec(h, 1, b'F', 2);
     let seen = fs::open_at(dir, to, RW).is_ok_and(|f| holds(f.as_ref(), 0, b'F', 1) && holds(f.as_ref(), 1, b'F', 2));

@@ -57,6 +57,9 @@ fi
 fi; ci_row_end
 # The trusted plane (crates/drivers/fb/src/trusted.rs): nothing a program draws covers it, and it leaves nothing behind.
 host_job mutant_row "fb: frame over the trusted plane canary" fb-plane-covered
+# Buffers a device scans are kept cells, never a `static mut` (regression-tests src/static_buffers.rs).
+host_job mutant_row "display: unguarded ramfb page canary" ramfb-static-mut
+host_job mutant_row "boot: unguarded topology text canary" boot-text-static-mut
 host_job mutant_row "fb: console over the trusted plane canary" fb-plane-under-console
 host_job mutant_row "fb: late frame over the trusted plane canary" fb-plane-race-ignored
 host_job mutant_row "fb: trusted plane left on screen canary" fb-plane-code-stays

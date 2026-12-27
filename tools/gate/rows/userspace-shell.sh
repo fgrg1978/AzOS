@@ -43,6 +43,9 @@ host_job host_canary_row "sh: root not lent to cat canary" sh-tests sh-root-unle
 host_job host_canary_row "sh: root lent on canary" sh-tests sh-root-lent-on-canary root_goes_to_cat_to_look
 host_job mutant_row "sh: a memory limit rounded down canary" sh-limit-rounds-down
 host_job mutant_row "sh: a memory limit of 0 canary" size-zero-kept
+host_job mutant_row "sh: exit takes any word canary" sh-exit-takes-any-word
+host_job mutant_row "sh: kill with nothing to stop taken canary" sh-kill-alone-taken
+host_job mutant_row "sh: wait takes any word canary" sh-wait-takes-any-word
 } # gate rows
 
 # gate-slot: usb_mount_row 90
@@ -66,5 +69,45 @@ par -s "release: a program held to a memory limit (server aarch64)" release_limi
     "release: a program held to a memory limit (server aarch64)" arm PASS
 par -s "release: a program held to a memory limit (server aarch64) canary" release_limit_row \
     "release: a program held to a memory limit (server aarch64) canary" arm FAIL
+} # gate rows
+
+# gate-slot: input_focus_events_attention_key_ush_isa 40
+gate_rows_sh_builtins_asked_wrongly_ush_isa() {
+        # The shell's own commands asked with a word they have no use for: each says its usage and fails, and `exit abc` leaves the
+        # session open. The canary types the same words with every answer lost (runtime canary `console-answer-lost`).
+        # covers: cmd:kill bad
+        # covers: cmd:wait bad
+        # covers: cmd:jobs bad
+        # covers: cmd:history bad
+        # covers: cmd:help bad
+        # covers: cmd:pwd bad
+        # covers: cmd:exit bad
+        # covers: cmd:type bad
+        ush_builtin_wrong="kill
+kill -9
+wait x
+jobs x
+history x
+help x
+pwd x
+type
+type zz
+echo type=\$?
+exit abc
+echo exit=\$?"
+        ush_builtin_wrong_says=("kill: usage" "wait: usage" "jobs: usage" "history: usage" "help: usage" "pwd: usage" "type: usage" "type=1"
+            "exit=2")
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: builtins asked wrongly ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "$ush_builtin_wrong" 200 "${ush_builtin_wrong_says[@]}"
+        USH_NONE=1 USH_QEMU_EXTRA="-append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
+            par_row ushell_row "sh: builtins asked wrongly, answers lost canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            "$ush_builtin_wrong" 200 "${ush_builtin_wrong_says[@]}"
+} # gate rows
+
+# gate-slot: boot_x86_64_desktop_reaches_the_shell 25
+gate_rows_sh_builtins_asked_wrongly_x86() {
+    local ush_x86_def="$GATE_CELLS/$GATE_DEFC_X86.config"
+    USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: builtins asked wrongly (x86)" x86 "" PASS \
+        "$ush_builtin_wrong" 200 "${ush_builtin_wrong_says[@]}"
 } # gate rows
 

@@ -51,7 +51,7 @@ class AreaTables(unittest.TestCase):
         self.shard(flat.name, "build-gate", "@unsafe-share\t0\n")
         cur = {p: dict.fromkeys(unsafe_budget.FIELDS, i) | {"kernel": False, "forbid": 0}
                for i, p in enumerate(("a", "b"))}
-        unsafe_budget.write_baseline(flat, cur)
+        unsafe_budget.write_baseline(flat, *unsafe_budget.as_rows(cur))
         self.assertFalse(flat.exists())
         self.assertTrue((self.root / area_tables.AREAS / "b" / flat.name).exists())
         self.assertEqual(set(unsafe_budget.read_baseline(flat)[0]), {"a", "b"})

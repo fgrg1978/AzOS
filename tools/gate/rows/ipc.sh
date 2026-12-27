@@ -573,6 +573,10 @@ gate_rows_drvplace_row() {
 #   restart-canary  `restart-canary` (the manager is shown every row as
 #                `on-failure`): must print `FAIL buzzer restarted under
 #                restart = no`.
+#   swap-lost    `canary=swap-flip-kill` on a DRIVER_SWAP kernel: the
+#                manager's successor is stopped inside the flip; both tasks
+#                end, the manager is restarted and the buzzer answers
+#                (`drv_supervisor/swap_lost.rs`).
 #   buzz-kernel  `ring3-drv-smoke` with `buzzer-kernel` (Kconfig
 #                DRV_BUZZER_PLACEMENT = kernel): `[DRV1] buzzer PASS` with the
 #                same PWM checks as the ring-3 row, from `(kernel tid=` (the
@@ -596,6 +600,7 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
         ina-idle) canary_arg="canary=ina219-idle-busy" ;;
         restart) until="\[RESTART\] (PASS|FAIL)" ;;
         restart-canary) until="\[RESTART\] (PASS|FAIL)" ;;
+        swap-lost) until="\[SWAPLOST\] (PASS|FAIL)"; canary_arg="canary=swap-flip-kill" ;;
     esac
     local src_why=""
     if [ "$isa" = "rv" ]; then
@@ -667,6 +672,11 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
             grep -aqF "[RESTART] FAIL buzzer restarted under restart = no" "$log" \
                 || why="the canary did not fail on the restarted buzzer"
             ;;
+        swap-lost)
+            grep -aqF "[SWAPLOST] PASS" "$log" || why="no [SWAPLOST] PASS"
+            grep -aqF "[SWAPLOST] FAIL" "$log" && why="a [SWAPLOST] FAIL line"
+            grep -aqF "died as it took over; a restart is due" "$log" || why="${why:-no lost flip with a restart due}"
+            ;;
         buzz-kernel)
             grep -aqE "\[DRV1\] buzzer PASS .*\(kernel tid=" "$log" \
                 || why="no '[DRV1] buzzer PASS ... (kernel tid=' line"
@@ -683,7 +693,7 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
         rm -f "$log"
     else
         bad; echo "      $why"
-        grep -aE "\[DRV1\] (ina219|buzzer)|\[RESTART\]|\[INA219\]|\[BUZZER\]|\[SUP\]" "$log" | tr -d '\r' \
+        grep -aE "\[DRV1\] (ina219|buzzer)|\[RESTART\]|\[SWAPLOST\]|\[INA219\]|\[BUZZER\]|\[SUP\]" "$log" | tr -d '\r' \
             | sed -n '1,12p' | sed 's|^|        |'
         echo "      log kept: $log"
     fi

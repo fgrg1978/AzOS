@@ -14,4 +14,5 @@ crates/core/time	0	0	0	0	1	0
 crates/core/wcet	0	0	0	0	1	0
 crates/drivers/rtc	0	0	0	0	1	0
 crates/drivers/wdt	4	0	0	0	0	58
+userspace/services/ntpd	0	0	0	0	1	-
 userspace/services/ptpd	0	0	0	0	1	-

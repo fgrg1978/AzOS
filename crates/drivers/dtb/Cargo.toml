@@ -9,6 +9,8 @@ publish = false
 # `NumaScan::complete` accepts a tree where only some memory nodes name their NUMA node (host test `memory_node_without_id`).
 dtb-numa-partial-canary = []
 dtb-numa-cpu-width-canary = []
+# `check` does not read the structure block (host tests `checked_tree::hostile_trees_are_refused_each_for_its_reason`).
+dtb-check-skip-canary = []
 
 # Pure no_std FDT parser — zero external dependencies, zero alloc.
 # Parses a Flattened Device Tree blob from a raw pointer and extracts

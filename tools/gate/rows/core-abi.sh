@@ -52,6 +52,8 @@ host_job mutant_row "vdso: call entry at a fixed base canary" vdso-entry-fixed-b
 host_job mutant_row "vdso: unmap pins the fixed base canary" munmap-pins-the-fixed-vdso
 host_job mutant_row "abi: an earlier minor loses its tail canary" fixed-fields-take-the-tail
 host_job mutant_row "vdso: clock rate word moved canary" vdso-clock-rate-moved
+host_job mutant_row "vdso: base word writable canary" vdso-base-stays-writable
+host_job mutant_row "vdso: base word folded canary" vdso-base-folded
 # The exit note: a fault never reads as an exit, natively or in the Linux personality's wait4.
 host_job host_canary_row "exit note: faulted reads as exited canary" abi-tests faulted-reads-as-exited-canary a_fault_never_reads_as_an_exit
 } # gate rows

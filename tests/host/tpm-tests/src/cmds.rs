@@ -1046,7 +1046,7 @@ fn shared_x_seen_in_session<T: azos_tpm::Transport>(t: &mut Tpm<T>, above: usize
 ///
 /// **Mutant** `tpm-agreement-outlives-salt`.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn shared_secret_gone_in_session() {
     let (mut t, rig) = rig(Kind::Direct, 0);
     for (command, response) in salted_pairs().iter().take(3) {

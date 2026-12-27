@@ -65,12 +65,15 @@ fn ep_ref(ep: azos_abi::cap::HandleWord) -> Option<sys::CapRef<'static, sys::tar
 }
 
 /// Reply words, or `-errno`. `CAP_NULL` reaches nobody; the kernel refuses
-/// it with `-1`.
+/// it with `-1`. In the descriptor form: a child holds only badged copies of an
+/// endpoint, and the kernel refuses a badged call in the register form, which
+/// carries no badge.
 fn call_ep_status(ep: azos_abi::cap::HandleWord, words: [u64; 4]) -> Result<[u64; 4], isize> {
-    match ep_ref(ep) {
-        Some(ep) => sys::ipc::call(ep, words).map_err(|e| e.word()),
-        None => Err(sys::call_error::IpcError::Refused.word()),
-    }
+    let Some(ep) = ep_ref(ep) else { return Err(sys::call_error::IpcError::Refused.word()) };
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 4, ..MsgDesc::default() };
+    m.words[..4].copy_from_slice(&words);
+    sys::ipc::call_msg(ep, &mut m).map_err(|e| e.word())?;
+    Ok([m.words[0], m.words[1], m.words[2], m.words[3]])
 }
 
 fn call_ep(ep: azos_abi::cap::HandleWord, words: [u64; 4]) -> Option<u64> {
@@ -1346,16 +1349,16 @@ const E_SAW_ENDPOINT: u32 = 4;
 /// undelivered.
 const E_SAW_ACCEPTED: u32 = 8;
 
-/// Phase E's interface: one op, three arguments. `words = 4` because the
-/// call is the register-only fast path. The header and the three arguments
-/// are the four request registers. The reply is the status and one return.
+/// Phase E's interface: one op, three arguments. `words = 4`: the header and
+/// the three arguments are the four request words, as the register form would
+/// carry them. The reply is the status and one return.
 #[azos_interface(id = 0x4950_4345, level = 1, words = 4)]
 pub trait FastEcho {
     fn echo(&mut self, a: u64, b: u64, c: u64) -> u64;
 }
 
-/// Fast-path transport. The request registers are the first four words, and
-/// the reply comes back as four words. No capability rides along.
+/// Four-word transport ([`call_ep_status`]). The reply comes back as four
+/// words. No capability rides along.
 struct FastEp(azos_abi::cap::HandleWord);
 
 impl Transport for FastEp {

@@ -249,6 +249,12 @@ host_job mutant_row "dtb: Pi 3 bank as a line canary" dt-irq-bcm-bank-raw
 host_job host_group_row "dtb: structure block bound" dtb-tests structure_block_ends_where_stated
 host_job mutant_row "dtb: structure size ignored canary" dtb-struct-size-ignored
 host_job mutant_row "dtb: name prefix taken canary" dtb-name-prefix-matches
+host_job host_group_row "dtb: checked tree" dtb-tests checked_tree::
+# dtb-check-skip-canary: the check does not read the structure block.
+host_job host_canary_row "dtb: checked tree tokens canary" dtb-tests dtb-check-skip-canary hostile_trees_are_refused_each_for_its_reason
+host_job mutant_row "dtb: checked tree overlap canary" dtb-check-overlap-ignored
+host_job mutant_row "dtb: checked tree depth canary" dtb-check-depth-unbounded
+host_job mutant_row "dtb: tree by pointer unchecked canary" dtb-at-unchecked
 } # gate rows
 
 # gate-slot: ktest_row 45

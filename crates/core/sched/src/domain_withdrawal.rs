@@ -108,8 +108,9 @@ pub fn withdrawal(top: Key) -> Option<(Withdrawal, Key)> {
     Some((how, order))
 }
 
-/// Does a stop of `top` reach the Domain `key`? With `subtree` all beneath it, and those an order on it reached that hang elsewhere
-/// since their parent ended.
+/// Does a stop of `top` reach the Domain `key`? With `subtree` all beneath it, those that hang elsewhere since their parent ended
+/// (what their line keeps, as for a wait), and those an order on it reached, which its line may have had no room for.
 pub fn stop_reaches(key: Key, top: Key, subtree: bool) -> bool {
-    key == top && get(key).is_some() || subtree && (within(key, top) || get(key).is_some_and(|d| order_of(d) == top))
+    key == top && get(key).is_some()
+        || subtree && (within(key, top) || super::line::started_beneath(key, top) || get(key).is_some_and(|d| order_of(d) == top))
 }

@@ -11,7 +11,7 @@ struct Sector {
     _bytes: [u8; 512],
 }
 
-static mut BUF: Sector = Sector { _bytes: [0; 512] };
+static BUF: azos_common::cell::TryCell<Sector> = azos_common::cell::TryCell::new(Sector { _bytes: [0; 512] });
 
 azos_ktest::ktest_late! {
     fn blk_submit_instructions() {
@@ -20,11 +20,12 @@ azos_ktest::ktest_late! {
         if blkdev::raw_max_sectors(azos_drv_block::registry::Disk::Boot).is_none() {
             return skip!("no boot disk behind the request layer");
         }
-        let buf = (&raw mut BUF).cast::<u8>();
+        let mut sector = BUF.try_lock().ok_or("the sector buffer is another test's")?;
+        let buf = core::ptr::from_mut(&mut *sector).cast::<u8>();
         let (mut sum, mut min, mut max) = (0u64, u64::MAX, 0u64);
         for _ in 0..ROUNDS {
             let t0 = ARCH.now_ticks();
-            // SAFETY: `BUF` is one sector, owned by this test, and untouched until `wait_raw` returns for the ticket.
+            // SAFETY: `sector` is one sector, held by this test, and untouched until `wait_raw` returns for the ticket.
             let t = unsafe { blkdev::submit_raw(azos_drv_block::registry::Disk::Boot, azos_devif::block::OWNER_KERNEL, false, 0, 1, buf, 0) };
             let dt = ARCH.now_ticks().wrapping_sub(t0);
             blkdev::wait_raw(t.map_err(|_| "the submit was refused")?).map_err(|_| "the read failed")?;

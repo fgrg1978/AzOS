@@ -63,17 +63,14 @@ struct State {
     file: FileAt,
 }
 
-struct Shared(core::cell::UnsafeCell<State>);
-// SAFETY: this program is single-threaded.
-unsafe impl Sync for Shared {}
-static STATE: Shared = Shared(core::cell::UnsafeCell::new(State {
+static STATE: sys::Claim<State> = sys::Claim::new(State {
     table: Table::new(),
     log: Log::new(),
     asm: [const { Assembler::new() }; MAX_RINGS],
     kernel: Syms::new(),
     user: Syms::new(),
     file: FileAt::new(),
-}));
+});
 
 struct OutSink<'a>(&'a mut Out);
 
@@ -278,8 +275,7 @@ pub(crate) fn run() -> i32 {
             Err(code) => return code,
         }
     }
-    // SAFETY: the one reference to the static state, in a single-threaded program.
-    let st = unsafe { &mut *STATE.0.get() };
+    let Some(st) = STATE.take() else { return 1 };
     let r = match drain(&opts, st, perfetto.is_some()) {
         Ok(r) => r,
         Err(code) => return code,

@@ -140,13 +140,13 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 - The auditor contract (Kconfig `AUDIT`, `userspace/lib/audit`, contract version 1): the
   sealed security log's ring alone (`MemObj klog.sec`) for rows of the auditor role,
   certified by the topology's signer (`auditor = true` on a row and on a `[signer.NAME]`,
-  CAPS.TOML), read with a cursor of the reader's own; seclog 6 only, another major
+  CAPS.TOML), read with a cursor of the reader's own; seclog 1 only, another major
   refused by name; records of a later minor kept (`Other`, `Opaque`), an unknown trust claim
   refused. The reference auditor `AUDREF.ELF`
   (Kconfig `USERSPACE_AUDREF`) keeps the security records in `SECn.TXT` files of its own, in
   `logd`'s line format (`userspace/lib/logstore`, shared with `logd`).
 
-- The sealed security log, format 6.0 (`crates/core/seclog`, `userspace/services/logd`): 32
+- The sealed security log, format 1.0 (`crates/core/seclog`, `userspace/services/logd`): 32
   fixed class slots, an event's lineage (the subject task's creator and Domain), the image
   kind (Kconfig `SEC_LOG_IMAGE`);
   records chained per boot and sealed, with a TPM counter and extend anchor where
@@ -303,11 +303,11 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   echo and the size ([Documentation/design/user-shell.md](Documentation/design/user-shell.md)).
 
 - `SYS_SPAWN_EX` hands an endpoint call capability to the child (`Move::kind =
-  MOVE_KIND_ENDPOINT`, request version 2): a badged call right the caller holds
+  MOVE_KIND_ENDPOINT`, `SpawnReq` 3.0): a badged call right the caller holds
   with `TRANSFER`, moved with the call right alone, its badge and its place in
   the warrant tree kept, so the server that minted the badge revokes it where
-  it sits. Only into a row that names the endpoint in the new CAPS.TOML
-  format-8 task key `receives = ["term"]` (which grants nothing); a required
+  it sits. Only into a row that names the endpoint in the CAPS.TOML
+  task key `receives = ["term"]` (which grants nothing); a required
   entry the row does not receive is `-EACCES`, an offered one (`MOVE_F_OFFER`)
   is skipped. A badge the kernel stamped at seeding (a warrant-tree root) is
   never handed on, the endpoints move after every other entry, and a spawn

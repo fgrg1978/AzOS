@@ -35,6 +35,8 @@ pub struct SpawnPrepared {
     zero: (usize, usize),
     wide_va: bool,
     startup_pages: usize,
+    /// `Some`: the stack below its top page is reserved there, so a block written into it takes its pages first.
+    lazy_stack: Option<azos_mm::aspace::SpaceRef>,
     linux: bool,
     /// `Some`: the child starts at the ring-3 runtime, with the program entry in its auxiliary vector.
     rt_entry: Option<u64>,
@@ -53,11 +55,17 @@ impl SpawnPrepared {
         (self.user_sp, self.startup, self.seed_word)
     }
 
+    /// `(top, bytes)` of the stack the image asked for.
+    #[cfg(feature = "ktest")]
+    pub fn ktest_stack(&self) -> (usize, usize) {
+        (self.stack_top, self.stack)
+    }
+
     pub fn tid(&self) -> u32 {
         self.held.tid()
     }
 
-    /// `false` when the block does not fit `max` or the stack pages are not mapped yet (a demand-paged stack under `mem-locked-canary`).
+    /// `false` when the block does not fit `max` or its stack pages cannot be had.
     pub fn write_startup(
         &mut self,
         max: usize,
@@ -77,6 +85,12 @@ impl SpawnPrepared {
 
 impl SpawnPrepared {
     fn make_stack_room(&mut self, sp: u64) -> bool {
+        if let Some(space) = self.lazy_stack {
+            let lo = (sp as usize).max(self.stack_top - self.stack);
+            if azos_mm::pager::take_range(space, lo, self.stack_top - azos_arch_api::PAGE_SIZE).is_err() {
+                return false;
+            }
+        }
         stack::make_stack_room(self.tid(), self.user_pt, self.stack_top, self.stack, &mut self.startup_pages, sp)
     }
 
@@ -349,6 +363,12 @@ pub fn spawn_prepare(
         azos_mm::aspace::destroy(space);
         return Err(SpawnError::NoMemory);
     }
+    let lazy = crate::process::stack_lazy(mem.locked, realtime);
+    if !crate::process::back_stack(space, &mut ctx, lazy) {
+        azos_mm::aspace::destroy(space);
+        return Err(SpawnError::NoMemory);
+    }
+    let lazy_stack = (space.lazy_stack() != (0, 0)).then_some(space);
     let mut aux = aux;
     if linux {
         let (with, built) = crate::linux_vdso::with_vdso(user_pt, &aux);
@@ -438,6 +458,7 @@ pub fn spawn_prepare(
         stack: ctx.stack,
         stack_top: ctx.areas.stack_top,
         startup_pages: 0,
+        lazy_stack,
         linux,
         rt_entry,
         linux_stack: false,

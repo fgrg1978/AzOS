@@ -70,7 +70,7 @@ make help targets	Makefile mk/fetch.mk tools/build/make_help.txt @defconfigs
 cargo deny	@cargo deny.toml
 third_party versions	*
 fetch inventory	tools/** Makefile mk/fetch.mk .gitmodules rust-toolchain.toml third_party/** @kconfig *.sh
-deny ignores	@cargo deny.toml mk/vars.mk third_party/advisory-db/** third_party/vendor/paste/Cargo.toml tests/host/tls-tests/tests/rsa.rs tests/host/tls-tests/tests/nist.rs tools/lint/deny_stale_ignore.py tools/lint/deny_ignore_guards.tsv tools/lint/third_party_versions.py third_party/known_cves.tsv third_party/MANIFEST.json third_party/VENDOR_PIN tools/gate/netboot/uboot_build.sh
+deny ignores	@cargo deny.toml mk/vars.mk third_party/advisory-db/** third_party/vendor/paste/Cargo.toml tests/host/tls-tests/tests/rsa.rs tests/host/tls-tests/tests/nist.rs tools/lint/deny_stale_ignore.py tools/lint/deny_ignore_guards.tsv tools/lint/third_party_versions.py third_party/known_cves.tsv third_party/MANIFEST.json third_party/VENDOR_PIN third_party/patches/*/Cargo.toml tools/gate/netboot/uboot_build.sh
 lock freshness	@cargo tools/lint/lock_fresh.py
 tcb crate boundary	@cargo tools/lint/tcb_check.sh tools/lint/test_tcb_check.sh tools/lint/tcb_off_image.tsv tools/build/pick_python.sh tools/build/python_ok.py
 lint selection	tools/lint/lint_touched.sh @gaterows @areas @maint

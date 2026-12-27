@@ -516,6 +516,8 @@ slab-freelist-canary = ["azos_mm/slab-freelist-canary"]
 # zone and goes to the cache and the buddy lists. The `mm_zone_no_cross_type_reuse`
 # ktest must go red.
 zone-share-canary = ["azos_mm/zone-share-canary"]
+# Gate canary only: a freed kernel heap block keeps its tag (ktest a64_mte_freed_heap_block_is_retagged).
+mte-retag-off-canary = ["azos_mm/mte-retag-off-canary"]
 # Gate canary only: `pmm::free` takes a reserved frame back (ktest mm_reports_bad_free).
 pmm-claim-reserved-canary = ["azos_mm/pmm-claim-reserved-canary"]
 # Gate canary only: a refused frame free is not counted (the same ktest).

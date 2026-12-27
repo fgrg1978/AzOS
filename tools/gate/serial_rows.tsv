@@ -39,6 +39,7 @@ pci_net_rx_wake_riscv64	port 47123	datagrams reach the guest through this port
 preset_boot_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 preset_disk_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 preset_lines_row	dir	the same machine as preset_boot_row, which it calls
+prompt_memory_row	dir	the same machine as preset_boot_row, which it calls; it reads pages, not time
 preset_stack_row	dir	the preset's kernel is built and read in the gate's directory
 receipts_cost_canary_row	clock	a measured cost against its bound
 receipts_cost_row	clock	a measured cost against its bound

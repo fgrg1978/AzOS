@@ -12,6 +12,10 @@ fn boot_and_recovery_keep_no_static_mut() {
         ("recovery", include_str!("../../../../crates/core/recovery/src/lib.rs")),
         ("ota", include_str!("../../../../crates/core/recovery/src/ota.rs")),
         ("crash_log", include_str!("../../../../crates/fs/src/crash_log.rs")),
+        ("display", include_str!("../../../../crates/drivers/display/src/lib.rs")),
+        ("ramfb", include_str!("../../../../crates/drivers/display/src/ramfb.rs")),
+        ("console", include_str!("../../../../crates/drivers/console/src/uart_console.rs")),
+        ("blk_ktests", include_str!("../../../../kernel/src/boot/blk_ktests.rs")),
     ] {
         assert!(!src.contains("static mut "), "{name} shares a buffer that nothing guards");
     }

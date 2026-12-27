@@ -398,22 +398,6 @@ fn served_stats(st: &State) -> Out<PowerStats> {
     st.chip.power_stats()
 }
 
-/// A static the program's own threads take turns on, by its own rule.
-#[cfg(feature = "az")]
-struct Static<T>(core::cell::UnsafeCell<T>);
-// SAFETY: every user says which one thread touches it.
-#[cfg(feature = "az")]
-unsafe impl<T: Send> Sync for Static<T> {}
-#[cfg(feature = "az")]
-impl<T> Static<T> {
-    const fn new(v: T) -> Self {
-        Static(core::cell::UnsafeCell::new(v))
-    }
-    fn get(&self) -> *mut T {
-        self.0.get()
-    }
-}
-
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     sys::exit(2);

@@ -240,11 +240,29 @@ def baseline_rustflags(cfg: dict[str, str], user: bool = False, skip_base: bool 
                                   + kaslr_rustflags(cfg) + kasan_rustflags(cfg)
                                   + x86_soft_crypto_rustflags(cfg))
     if user:
-        extra += USER_LOCATION_DETAIL
+        extra += USER_LOCATION_DETAIL + user_relro_rustflags(cfg)
     if cfg.get("CONFIG_PROFILER") == "y" and "force-frame-pointers=yes" not in extra:
         # The profiler walks frame-pointer chains, kernel and user.
         extra += ["-C", "force-frame-pointers=yes"]
     return " ".join(w for w in [base] + extra if w)
+
+
+AARCH64_GRANULE_SHIFTS = (12, 14, 16)
+
+
+def user_relro_rustflags(cfg: dict[str, str]) -> list[str]:
+    """aarch64 user images: PT_GNU_RELRO ends on the configured granule. The
+    target spec's common page is the largest granule (64 KiB), and lld pads the
+    range up to it with zeroed bytes (`.relro_padding`) that the loader backs with
+    frames at every launch; segments still start on 64 KiB (`-z max-page-size`).
+    A granule this function does not know keeps the spec's 64 KiB: more memory,
+    never a range the kernel cannot seal."""
+    if cfg.get("CONFIG_ARCH_AARCH64") != "y":
+        return []
+    shift = cfg.get("CONFIG_PAGE_SHIFT", "")
+    if not shift.isdigit() or int(shift) not in AARCH64_GRANULE_SHIFTS:
+        return []
+    return ["-C", f"link-arg=-zcommon-page-size={1 << int(shift)}"]
 
 
 def x86_soft_crypto_rustflags(cfg: dict[str, str]) -> list[str]:

@@ -45,7 +45,7 @@ fn probe_sees_key_left_behind() {
 /// The block function alone: its initial words hold the key, its permuted words give it back. Neither may
 /// stay where the block ran; one word is a leak.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn block_leaves_keyless_stack() {
     paint();
     let out = below(|| block(&KEY, 1, &[7; 12]));
@@ -56,7 +56,7 @@ fn block_leaves_keyless_stack() {
 /// A draw on a slot: taking the subkey runs the block on the slot's key, which the slot has since replaced.
 /// Nothing expands after it, so nothing overwrites what the draw left.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn draw_leaves_keyless_stack() {
     let slot = Slot::new();
     assert!(slot.install(&KEY, 1));
@@ -69,7 +69,7 @@ fn draw_leaves_keyless_stack() {
 /// The two shallowest frames hold no key: the draw's entry frames lie there, and their unused slots are no
 /// callee's to clear.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn draw_clears_stale_stack() {
     let slot = Slot::new();
     assert!(slot.install(&[1; KEY_BYTES], 1));
@@ -86,7 +86,7 @@ fn draw_clears_stale_stack() {
 
 /// The same for `Subkey::expand` (a stream past 32 bytes): its scrub clears what its blocks did not overwrite.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn expand_clears_stale_stack() {
     paint();
     below(|| {
@@ -105,4 +105,10 @@ fn stack_scrub_clears_call_residue() {
         scrub_stack();
     });
     assert_eq!(words(0xa7), 0, "scrub_stack left the key on the stack");
+}
+
+/// **Canary** `opt-level-cfg-always`: the frame tests above are skipped only below opt-level 2, never in an optimised run.
+#[test]
+fn frame_tests_skip_only_unoptimised() {
+    assert_eq!(cfg!(azos_unoptimised), matches!(env!("AZOS_OPT_LEVEL"), "0" | "1"));
 }

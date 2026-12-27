@@ -437,6 +437,26 @@ azos_ktest::ktest! {
     }
 }
 
+// A use after free of a kernel heap block: the free retags the block, so the old pointer's next access fails its check.
+// Read through LDG, which checks nothing, instead of taking the fault. Canary: the feature `mte-retag-off-canary`.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn a64_mte_freed_heap_block_is_retagged() {
+        use azos_arch::mmu::mte;
+        if !mte::on() {
+            return Ok(());
+        }
+        let block = alloc::boxed::Box::new([0u8; 64]);
+        let p = core::hint::black_box(block.as_ptr());
+        let tag = ((p as usize >> 56) & 0xF) as u8;
+        if mte::load(p) != tag {
+            return Err("a live heap block's memory tag is not its pointer's");
+        }
+        drop(block);
+        if mte::load(p) == tag { Err("a freed heap block keeps its old tag: a use after free would not fault") } else { Ok(()) }
+    }
+}
+
 /// Entry point `entry/aarch64/asm/trap_entry.S`'s vector table jumps to once it
 /// has saved the register file + system registers into a `TrapFrame` on the
 /// kernel stack.

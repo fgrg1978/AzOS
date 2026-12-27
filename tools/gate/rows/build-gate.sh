@@ -514,3 +514,59 @@ hv_guest_judge() {
 }
 par -h "hv: guest banner judge" hv_guest_judge
 } # gate rows
+
+# gate-slot: size_microvm_row 20
+gate_rows_size_programs_row() {
+# What each ring-3 program takes at launch, against tools/lint/size_programs.tsv, and no static over
+# 64 KiB without its reason. The canary is the self-test's program with a 1 MiB static. A preset's cell
+# (desktop, server) holds its programs to the preset's own lines and the rest to the plain ones; its
+# canary drops the preset's lines from a copy of the table, and the server's installer must then fail.
+size_programs_row() { # size_programs_row <isa> [preset [canary]]
+    local out cfg mk=(make -s) table="" hint="$KCONFIG_CONFIG"
+    printf "  %-26s" "program memory: ${2:+$2 }$1${3:+ $3}..."
+    if ! out="$(python3 "${REPO_ROOT}/tools/lint/size_budget.py" --self-test 2>&1)"; then
+        bad; printf '%s\n' "$out" | sed -n 1,6p | sed 's/^/      /'; return
+    fi
+    if [ -n "${2:-}" ]; then
+        cfg="$AZOS_OUT/build/size-programs-$2-$1.config"
+        preset_cell_config "$2" "$1" "$cfg" "$cfg.make" || { bad; echo "      $PRESET_WHY"; return; }
+        hint="$cfg"
+        mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -s -C "$REPO_ROOT")
+        [ "$1" != x86_64 ] || mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" X86_64_KCONFIG="$cfg" make -s -C "$REPO_ROOT")
+        if [ "${3:-}" = canary ]; then
+            table="$cfg.programs.tsv"
+            grep -v "^$1/$2"$'\t' "$REPO_ROOT/tools/lint/size_programs.tsv" >"$table"
+            if out="$("${mk[@]}" SIZE_PROGRAMS_TABLE="$table" "size-check-programs-$1" 2>&1)"; then
+                bad; echo "      the $2 cell passed without its own lines"
+            elif printf '%s\n' "$out" | grep -q "^FAIL (program memory): pkgd: grew from .* on $1/$2, which has no number of its own"; then
+                ok; rm -f "$table" "$cfg.make"
+            else
+                bad; printf '%s\n' "$out" | grep -E "^FAIL|^size_budget|^error|\*\*\*" | sed -n 1,10p | sed 's/^/      /'
+                echo "      want: pkgd over the plain $1 number on $1/$2"
+            fi
+            return
+        fi
+    elif [ "$1" = x86_64 ]; then
+        # The generic cell's x86_64 configuration, as `x86_kbuild` expands it.
+        cfg="$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config"
+        logged make -s X86_64_DEFCONFIG="$GATE_CELLS/$GATE_DEFC_X86.config" X86_64_KCONFIG="$cfg" "$cfg" \
+            || { bad; echo "      no x86_64 configuration ($cfg)"; return; }
+    fi
+    if out="$("${mk[@]}" "size-check-programs-$1" 2>&1)"; then
+        ok; [ -z "${2:-}" ] || rm -f "$cfg.make"
+    else
+        bad; printf '%s\n' "$out" | grep -E "^FAIL|^size_budget|^error|\*\*\*" | sed -n 1,20p | sed 's/^/      /'
+        echo "      a lower number: KCONFIG_CONFIG=$hint make size-update-programs-$1 (a raise also REASON=\"..\")"
+    fi
+}
+ci_row "program memory: riscv64" size_programs_row riscv64
+ci_row "program memory: aarch64" size_programs_row aarch64
+ci_row "program memory: x86_64" size_programs_row x86_64
+ci_row "program memory: server riscv64" size_programs_row riscv64 server
+ci_row "program memory: server aarch64" size_programs_row aarch64 server
+ci_row "program memory: server x86_64" size_programs_row x86_64 server
+ci_row "program memory: desktop riscv64" size_programs_row riscv64 desktop
+ci_row "program memory: desktop aarch64" size_programs_row aarch64 desktop
+ci_row "program memory: desktop x86_64" size_programs_row x86_64 desktop
+ci_row "program memory: server riscv64 canary" size_programs_row riscv64 server canary
+} # gate rows

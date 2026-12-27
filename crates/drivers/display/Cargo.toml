@@ -25,6 +25,7 @@ ramfb-va-canary = ["qemu"]
 [dependencies]
 azos_drvkit = { workspace = true, features = ["window"] }
 azos_arch    = { workspace = true }
+azos_common  = { workspace = true }
 azos_drv_base = { workspace = true }
 azos_records = { workspace = true }
 azos_time = { workspace = true }

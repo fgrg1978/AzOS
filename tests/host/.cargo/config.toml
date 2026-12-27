@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Every host suite runs optimised and with the debug assertions of the code it tests; this beats the suites' own Cargo.toml.
+[profile.release]
+debug-assertions = true

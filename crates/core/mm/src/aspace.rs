@@ -159,6 +159,8 @@ pub struct AddressSpace {
     /// Written before the space runs and under the thread group's layout lock after.
     high_end: AtomicUsize,
     high_low: AtomicUsize,
+    /// `[lo, hi)` of the program's stack still reserved (`pager::reserve_stack`). Both 0: none.
+    lazy_stack: [AtomicUsize; 2],
     bill: SpaceBill,
     st: SpinLock<Space>,
 }
@@ -308,6 +310,19 @@ impl SpaceRef {
         tag_obj(self.tag).high_low.store(low, Ordering::Relaxed);
     }
 
+    /// Before the space runs, or by its own program.
+    pub fn set_lazy_stack(self, lo: usize, hi: usize) {
+        let [l, h] = &tag_obj(self.tag).lazy_stack;
+        l.store(lo, Ordering::Relaxed);
+        h.store(hi, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn lazy_stack(self) -> (usize, usize) {
+        let [l, h] = &tag_obj(self.tag).lazy_stack;
+        (l.load(Ordering::Relaxed), h.load(Ordering::Relaxed))
+    }
+
     /// Does `[start, end)` lie in the high area?
     #[inline]
     pub fn in_high(self, start: usize, end: usize) -> bool {
@@ -448,6 +463,7 @@ pub fn create(root: usize) -> Option<SpaceRef> {
             addr_of_mut!((*p).vdso).write(AtomicUsize::new(azos_abi::vdso::VDSO_USER_BASE));
             addr_of_mut!((*p).high_end).write(AtomicUsize::new(0));
             addr_of_mut!((*p).high_low).write(AtomicUsize::new(0));
+            addr_of_mut!((*p).lazy_stack).write([AtomicUsize::new(0), AtomicUsize::new(0)]);
             addr_of_mut!((*p).bill).write(SpaceBill::new());
             core::ptr::copy_nonoverlapping(&NEW_SPACE, addr_of_mut!((*p).st), 1);
             (*p).born.store(true, Ordering::Release);
@@ -461,6 +477,7 @@ pub fn create(root: usize) -> Option<SpaceRef> {
         (*p).root.store(root.get(), Ordering::Relaxed);
         (*p).high_end.store(0, Ordering::Relaxed);
         (*p).high_low.store(0, Ordering::Relaxed);
+        (*p).lazy_stack.iter().for_each(|w| w.store(0, Ordering::Relaxed));
         (*p).bill.reset();
         (*p).gen.load(Ordering::Relaxed)
     };

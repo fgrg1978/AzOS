@@ -172,13 +172,12 @@ pub struct Chip {
     stats: [u64; 4],
 }
 
-static FILE: crate::Static<[u8; FILE_MAX]> = crate::Static::new([0; FILE_MAX]);
+static FILE: sys::Claim<[u8; FILE_MAX]> = sys::Claim::new([0; FILE_MAX]);
 
 impl Chip {
     /// Load `INA219.AZ` and enter it with the I2C grant over `bus`.
     pub fn load(bus: &mut CapBus) -> Result<Chip, Refusal> {
-        // SAFETY: only `load` touches the buffer, once, from the main thread.
-        let file = unsafe { &mut *FILE.get() };
+        let file = FILE.take().ok_or(Refusal::Unsigned)?;
         let len = read_file(PATH, file).ok_or(Refusal::Unsigned)?;
         let base = azos_limits::AZ_MODULE_WINDOW_BASE as u64;
         let size = azos_limits::AZ_MODULE_WINDOW_SIZE as u64;

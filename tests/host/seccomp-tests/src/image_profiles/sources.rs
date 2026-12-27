@@ -756,6 +756,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/sh/src/jobs.rs"),
         src!("userspace/services/sh/src/limit.rs"),
         src!("userspace/services/sh/src/ident.rs"),
+        src!("userspace/services/sh/src/usage.rs"),
     ]),
     // The Terminal object's server: the loop, and the pure modules (the
     // editor, the discipline, the interface's implementation).

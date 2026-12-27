@@ -246,6 +246,44 @@ pub const ZERO_RUN_EAGER: u8 = 1;
 pub const ZERO_RUN_LAZY: u8 = 2;
 pub const ZERO_RUN_UNCHARGED: u8 = 3;
 
+/// Only the top page of a stack is mapped at load ([`finish_user_space`]); its program's admission maps or reserves the rest.
+const STACK_LATE: bool = azos_mm::pager::STACK_ON_DEMAND || cfg!(feature = "mem-locked-canary");
+
+/// Is the stack below its top page left to its first touches? Canary `mem-locked-canary`: every stack is, a locked or real-time
+/// program's too.
+pub(crate) fn stack_lazy(locked: bool, realtime: bool) -> bool {
+    cfg!(feature = "mem-locked-canary") || azos_mm::pager::stack_on_demand(locked, realtime)
+}
+
+/// The stack below its top page: reserved when `lazy`, else taken now. Charged with the image either way (`finish_user_space`).
+pub(crate) fn back_stack(space: aspace::SpaceRef, ctx: &mut ExecContext, lazy: bool) -> bool {
+    let top = ctx.areas.stack_top;
+    let (lo, hi) = (top - ctx.stack, top - PAGE_SIZE);
+    if !STACK_LATE || lo >= hi {
+        return true;
+    }
+    if lazy && !CANARY_STACK_WHOLE.load(core::sync::atomic::Ordering::Relaxed) {
+        match azos_mm::pager::reserve_stack(space, lo, hi) {
+            Ok(()) => return true,
+            Err(azos_mm::mapping::MapError::Full) => {}
+            Err(why) => {
+                azos_records::kwarn!("[EXEC] image REFUSED: its stack could not be reserved: {:?}", why);
+                return false;
+            }
+        }
+    }
+    let _ = crate::scheduler::take_current_pt_build();
+    let taken = vmm::user_range_vacant(space.root(), lo, hi) && map_zeroed(space.root(), lo, hi).is_some();
+    ctx.frames = ctx.frames.saturating_add(crate::scheduler::take_current_pt_build());
+    if !taken {
+        azos_records::kwarn!("[EXEC] image REFUSED: its stack could not be mapped");
+    }
+    taken
+}
+
+/// Runtime canary `stack-whole`: every stack is taken whole at launch.
+pub static CANARY_STACK_WHOLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Zeroed writable frames on `[lo, hi)`. What was mapped before a failure stays for the owner of the root.
 fn map_zeroed(user_pt: usize, lo: usize, hi: usize) -> Option<()> {
     for va in (lo..hi).step_by(PAGE_SIZE) {
@@ -434,6 +472,12 @@ fn exec_admit(
         aspace::destroy(space);
         return Err(LoadError::Image);
     }
+    // A Linux execve's builder writes its stack before any task runs there, so that stack is taken whole.
+    let lazy_stack = stack.is_none() && stack_lazy(spec.locked, realtime);
+    if !back_stack(space, &mut ctx, lazy_stack) {
+        aspace::destroy(space);
+        return Err(LoadError::Image);
+    }
     // Only the Linux execve passes a stack builder: the tag of the Linux vDSO goes with its auxiliary vector.
     let stack = stack.map(|(aux, fill)| {
         let (with, built) = crate::linux_vdso::with_vdso(ctx.user_pt as usize, aux);
@@ -470,10 +514,10 @@ fn exec_admit(
         aspace::destroy(space);
         return Err(LoadError::Image);
     }
-    let lazy_stack = cfg!(feature = "mem-locked-canary") && ctx.stack > PAGE_SIZE;
-    // Canary: the task starts below the eager top page, so its first push faults on a reserved page.
+    // Canary `mem-locked-canary`: the task starts below the top page, so its first push faults on a reserved page.
     let stack_top = ctx.areas.stack_top;
-    let native_sp = if lazy_stack { (stack_top - PAGE_SIZE) as u64 } else { ctx.user_sp };
+    let canary_sp = cfg!(feature = "mem-locked-canary") && lazy_stack && ctx.stack > PAGE_SIZE;
+    let native_sp = if canary_sp { (stack_top - PAGE_SIZE) as u64 } else { ctx.user_sp };
     let entry_stack = match stack {
         Some((aux, fill)) => fill(ctx.user_pt as usize, &aux).map(|sp| (sp, 0)),
         None => start_seed::write_start_seed(ctx.user_pt as usize, stack_top).map(|word| (native_sp, word)),
@@ -483,15 +527,6 @@ fn exec_admit(
         return Err(LoadError::Image);
     };
     ctx.user_sp = sp;
-    // The lazy part of the stack (`finish_user_space`), charged with the image. Reserved before any claim, so a refusal only drops the space.
-    if lazy_stack {
-        if let Err(why) = azos_mm::pager::reserve(space, stack_top - ctx.stack, stack_top - PAGE_SIZE, true) {
-            azos_records::kwarn!("[MEM] exec REFUSED: its stack could not be reserved: {:?}", why);
-            crate::scheduler::note_mm_quota_refusal();
-            aspace::destroy(space);
-            return Err(LoadError::Image);
-        }
-    }
     let row_change = spec.row != cur_row;
     if row_change && !crate::scheduler::row_claim(spec.row, spec.instances) {
         let live = crate::scheduler::row_live(spec.row);
@@ -1008,7 +1043,8 @@ fn finish_user_space(
         return None;
     }
     frames = frames.saturating_add((stack / PAGE_SIZE) as u32);
-    let from = if cfg!(feature = "mem-locked-canary") { top - PAGE_SIZE } else { top - stack };
+    // The rest is the admission's (`back_stack`), which knows whether the program is locked or real-time.
+    let from = if STACK_LATE { top - PAGE_SIZE } else { top - stack };
     map_zeroed(user_pt, from, top)?;
 
     // Refuse collisions before grafting shared kernel tables into the root.
@@ -1443,6 +1479,8 @@ fn fork_hooked_inner(
     child_space.set_vdso_base(parent.vdso_base());
     child_space.inherit_high(parent);
     child_space.inherit_returned(parent);
+    let (stack_lo, stack_hi) = parent.lazy_stack();
+    child_space.set_lazy_stack(stack_lo, stack_hi);
 
     let parent_brk = crate::scheduler::update_user_brk(0);
     let parent_mmap_low = crate::scheduler::update_user_mmap_low(0);

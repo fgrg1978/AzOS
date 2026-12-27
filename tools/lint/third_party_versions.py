@@ -104,6 +104,31 @@ def parse_vendor_pin(path):
     return pins, errs
 
 
+def parse_patches(root):
+    """(name, version) of each crate carried with our changes in third_party/patches: a path
+    dependency, so no lockfile scan sees it, and its advisories are only checked here."""
+    base = os.path.join(root, "third_party", "patches")
+    pins, errs = [], []
+    for d in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        if not os.path.isdir(os.path.join(base, d)):
+            continue
+        path = os.path.join(base, d, "Cargo.toml")
+        section, got = None, {}
+        for line in open(path) if os.path.exists(path) else []:
+            line = line.strip()
+            if line.startswith("["):
+                section = line
+            elif section == "[package]":
+                m = re.match(r'^(name|version)\s*=\s*"([^"]+)"\s*$', line)
+                if m:
+                    got.setdefault(m.group(1), m.group(2))
+        if "name" not in got or vkey(got.get("version", "")) is None:
+            errs.append(f"patches/{d}: no literal [package] name and version in Cargo.toml")
+            continue
+        pins.append((got["name"], got["version"]))
+    return pins, errs
+
+
 def _lines(path):
     if not os.path.exists(path):
         return
@@ -207,9 +232,11 @@ def check_packages(root, manifest):
     return errs
 
 
-def components(manifest, vendor):
-    return ([(t["name"], comp_version(t)) for t in manifest.get("trees", [])]
-            + [(p["name"], p["version"]) for p in manifest.get("packages", [])] + [(f"crate:{n}", v) for n, v in vendor])
+def components(manifest, vendor, patched=()):
+    comps = ([(t["name"], comp_version(t)) for t in manifest.get("trees", [])]
+             + [(p["name"], p["version"]) for p in manifest.get("packages", [])]
+             + [(f"crate:{n}", v) for n, v in list(vendor) + list(patched)])
+    return list(dict.fromkeys(comps))
 
 
 def check_ages(comps, checks, today):
@@ -226,7 +253,7 @@ def check_ages(comps, checks, today):
     return errs
 
 
-def report(root, manifest, vendor, cves, quiet=False):
+def report(root, manifest, vendor, cves, quiet=False, patched=()):
     """Print every pin; return the CVE findings."""
     out = print if not quiet else (lambda *a: None)
     for t in manifest.get("trees", []):
@@ -237,8 +264,9 @@ def report(root, manifest, vendor, cves, quiet=False):
     for p in manifest.get("packages", []):
         out(f"{p['name']:<10} {p['version']:<10} {len(p['files'])} files  pinned {p['pinned']}  {p['upstream']}")
     out(f"vendored crates: {len(vendor)} (third_party/VENDOR_PIN)")
+    out(f"patched crates: {len(patched)} (third_party/patches)")
     found = []
-    for comp, ver in components(manifest, vendor):
+    for comp, ver in components(manifest, vendor, patched):
         for c, cid, fixed, summary in cves:
             if c == comp and affected(ver, fixed):
                 found.append(f"{comp} {ver}: {cid} fixed in {fixed}: {summary}")
@@ -248,12 +276,13 @@ def report(root, manifest, vendor, cves, quiet=False):
 def run(root, cves_path, quiet=False, today=None):
     manifest = json.load(open(os.path.join(root, "third_party", "MANIFEST.json")))
     vendor, errs = parse_vendor_pin(os.path.join(root, "third_party", "VENDOR_PIN"))
+    patched, e1 = parse_patches(root)
     cves, e2 = parse_cves(cves_path)
     checks, e3 = parse_checks(cves_path)
-    errs += e2 + e3 + check_manifest(root, manifest) + check_packages(root, manifest)
-    errs += check_ages(components(manifest, vendor), checks, today or datetime.date.today())
+    errs += e1 + e2 + e3 + check_manifest(root, manifest) + check_packages(root, manifest)
+    errs += check_ages(components(manifest, vendor, patched), checks, today or datetime.date.today())
     accepted = deny_ignores(root)
-    for x in report(root, manifest, vendor, cves, quiet):
+    for x in report(root, manifest, vendor, cves, quiet, patched):
         if x.split(": ", 2)[1].split()[0] in accepted:
             if not quiet:
                 print(f"accepted in deny.toml: {x}")
@@ -320,6 +349,17 @@ def self_test():
         assert check_ages([("busybox", "1.37.0")], one, datetime.date(2026, 1, 2)), "canary: a bump keeps the old check"
         open(os.path.join(d, "deny.toml"), "w").write('[advisories]\nignore = [\n  { id = "RUSTSEC-2026-0001", reason = "r" },\n]\n')
         assert deny_ignores(d) == {"RUSTSEC-2026-0001"}
+        for name, text in (("pa", '[package]\nname = "pa"\nversion = "0.2.0"\n[dependencies]\nversion = "9.9.9"\n'),
+                           ("pb", '[package]\nname = "pb"\nversion.workspace = true\n'), ("pc", None)):
+            os.makedirs(os.path.join(d, "third_party/patches", name))
+            if text:
+                open(os.path.join(d, "third_party/patches", name, "Cargo.toml"), "w").write(text)
+        patched, errs = parse_patches(d)
+        assert patched == [("pa", "0.2.0")] and len(errs) == 2, (patched, errs)
+        assert components({}, [("pa", "0.2.0")], patched) == [("crate:pa", "0.2.0")], "a crate in both lists twice"
+        flaw = [("crate:pa", "RUSTSEC-2026-0002", "0.2.1", "flaw in the patched crate")]
+        assert report(d, {}, [], flaw, quiet=True, patched=patched), "canary: a flaw of a patched crate unreported"
+        assert check_ages(components({}, [], patched), {}, datetime.date(2026, 1, 2)), "canary: a patched crate never checked"
     print("third_party_versions self-test ok")
 
 

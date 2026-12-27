@@ -20,6 +20,36 @@ pub fn restore_private(r: SpaceRef) -> KResult<()> {
     Ok(())
 }
 
+/// Reserve `[lo, hi)`, the stack below its top page, and remember it for [`take_stack_whole`]. Before the space runs.
+pub fn reserve_stack(r: SpaceRef, lo: usize, hi: usize) -> Result<(), MapError> {
+    reserve(r, lo, hi, true)?;
+    r.set_lazy_stack(lo, hi);
+    Ok(())
+}
+
+/// Every page of `[lo, hi)` a reservation still holds back, taken now. A page already there, or no longer reserved, is left as it is.
+pub fn take_range(r: SpaceRef, lo: usize, hi: usize) -> KResult<()> {
+    azos_sync::lockdep::might_sleep("stack pages taken");
+    for va in (lo & !(PAGE_SIZE - 1)..hi).step_by(PAGE_SIZE) {
+        match resolve_fault(r, va) {
+            Ok(()) | Err(KernelError::AlreadyMapped | KernelError::NotMapped) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The reserved part of the program's stack, taken whole before the program runs in a real-time class: no touch of it faults after.
+pub fn take_stack_whole(r: SpaceRef) -> KResult<()> {
+    let (lo, hi) = r.lazy_stack();
+    if lo >= hi {
+        return Ok(());
+    }
+    take_range(r, lo, hi)?;
+    r.set_lazy_stack(0, 0);
+    Ok(())
+}
+
 /// The first private page of `r` at or after `at` that is out or on its way out.
 fn next_out(r: SpaceRef, mut at: usize) -> Option<usize> {
     loop {

@@ -23,24 +23,34 @@ and every `#[cfg(..)]` arm counts, so a per-ISA function is one per ISA.
 tools/lint/unsafe_budget.tsv is the checked-in baseline: `crate<TAB>blocks<TAB>fns<TAB>
 impls<TAB>attrs`, one line per crate with at least one, sorted. The gate
 compares the tree against it. A crate whose total is above its baseline (or a
-new crate with any) FAILS: the change grew the unsafe budget, and the commit
-must say so by updating the baseline (`--update`), which puts the growth in
-the diff for the reviewer. Any other difference (fewer, or the same total
+new crate with any) FAILS: the change grew the unsafe budget, and it stays red
+until the unsafe code comes out. Any other difference (fewer, or the same total
 split differently) fails too until the baseline is updated: it is a ratchet,
 so a removed `unsafe` cannot silently come back. The per-release number is
 the `--report` total at the release commit.
 
+A rise is never written: --update lowers every row the tree is below and keeps
+each row the tree is above, and fails. On a branch (--base REV, else $GATE_BASE,
+else the merge base with main when it is not HEAD) the check also fails on a row
+the base commit had lower, or a new row of a crate the base already had: a
+baseline edited by hand does not let a rise land either. Rows of crates the base
+did not have pass while they carry no more than the rows that left.
+
   unsafe_budget.py              check the tree against the baseline (the gate row)
-  unsafe_budget.py --update     rewrite the baseline from the tree
+  unsafe_budget.py --base REV   the same, with the rows of REV as the ceiling of the rows
+  unsafe_budget.py --update     lower the baseline to the tree; refuses any rise
   unsafe_budget.py --report     per-crate table and total
   unsafe_budget.py --self-test  the tool's own canaries, on fixtures
 """
 import bisect
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
@@ -618,16 +628,112 @@ HEADER = (
 )
 
 
-def write_baseline(path, cur):
+def as_rows(cur):
+    """scan() -> the baseline's (rows, totals)."""
+    rows = {cr: dict({k: v[k] for k in FIELDS}, forbid=int(v["forbid"]), share=share(v)) for cr, v in cur.items()}
+    return rows, totals(cur)
+
+
+def write_baseline(path, rows, tot):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    rows = []
-    for cr, v in cur.items():
-        s = share(v)
-        rows.append(cr + "\t" + "\t".join(str(v[k]) for k in FIELDS) + "\t%d\t%s\n"
-                    % (v["forbid"], "-" if s is None else s))
-    t = totals(cur)
-    rows.extend(f"@{k}\t{t[k]}\n" for k in TOTALS)
-    area_tables.write(path, HEADER, rows)
+    out = [cr + "\t" + "\t".join(str(r[k]) for k in FIELDS) + "\t%d\t%s\n"
+           % (r["forbid"], "-" if r["share"] is None else r["share"]) for cr, r in sorted(rows.items())]
+    out.extend(f"@{k}\t{tot[k]}\n" for k in TOTALS if k in tot)
+    area_tables.write(path, HEADER, out)
+
+
+def update(root, kernel=None):
+    """Lower the baseline to the tree. A row the tree is above keeps its old value, and the run fails."""
+    path = os.path.join(root, BASELINE)
+    cur = scan(root, kernel)
+    rows, tot = as_rows(cur)
+    if not area_tables.exists(path):
+        write_baseline(path, rows, tot)
+        return 0
+    base, base_tot = read_baseline(path)
+    refused = []
+    for cr in sorted(cur):
+        grew = compare({cr: base[cr]} if cr in base else {}, {cr: cur[cr]})[0]
+        if grew:
+            refused += grew
+            if cr in base:
+                rows[cr] = base[cr]
+            else:
+                del rows[cr]
+    for k in TOTALS:
+        if k in base_tot and tot[k] > base_tot[k]:
+            refused.append(f"kernel {k}: {base_tot[k] / 10:.1f}% -> {tot[k] / 10:.1f}%")
+            tot[k] = base_tot[k]
+    write_baseline(path, rows, tot)
+    for m in refused:
+        print("REFUSED (a rise is never written: take the unsafe code out): " + m)
+    return 1 if refused else 0
+
+
+def tables_at(root, rev, prefix="tools/lint"):
+    """-> (a new directory holding `prefix` as `rev` has it, the paths `rev` tracks). The caller removes the directory."""
+    git = ["git", "-C", root]
+    try:
+        tar = subprocess.run(git + ["archive", "--format=tar", rev, "--", prefix], check=True, capture_output=True).stdout
+        names = subprocess.run(git + ["ls-tree", "-r", "-z", "--name-only", rev], check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise SystemExit(f"unsafe_budget: cannot read {prefix} at {rev}: {e}")
+    tmp = tempfile.mkdtemp(prefix="unsafe-base-")
+    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+        t.extractall(tmp, filter="data")
+    return tmp, set(names.decode("utf-8", "replace").split("\0"))
+
+
+def diff_base(root, rev=None):
+    """The commit whose rows cap the baseline's, or None (main itself, or no git)."""
+    import test_names
+    try:
+        return test_names.diff_base(root, rev)
+    except ValueError as e:
+        raise SystemExit(f"unsafe_budget: {e}")
+
+
+def raised(old, old_tot, new, new_tot, old_paths):
+    """Rows of the baseline `new` above those of `old`, the base commit's. A row of a crate the base had no manifest for is a
+    move while the rows of new crates carry no more than the rows that left."""
+    out, moved, left = [], 0, 0
+    for cr in sorted(set(old) | set(new)):
+        o, n = old.get(cr), new.get(cr)
+        ot = sum(o[k] for k in FIELDS) if o else 0
+        nt = sum(n[k] for k in FIELDS) if n else 0
+        if not n:
+            left += ot
+        elif not o:
+            if ("Cargo.toml" if cr == "." else cr + "/Cargo.toml") not in old_paths:
+                moved += nt
+            elif nt:
+                out.append(f"{cr}: a new row of {nt} for a crate the base has")
+        else:
+            if nt > ot:
+                out.append(f"{cr}: row {ot} -> {nt}")
+            if o["forbid"] and not n["forbid"]:
+                out.append(f"{cr}: the row lost its forbid")
+            if o["share"] is not None and n["share"] is not None and n["share"] > o["share"]:
+                out.append(f"{cr}: row share {o['share']}% -> {n['share']}%")
+    if moved > left:
+        out.append(f"rows of new crates carry {moved}, the rows that left {left}")
+    for k in TOTALS:
+        if k in old_tot and new_tot.get(k, 0) > old_tot[k]:
+            out.append(f"@{k}: {old_tot[k]} -> {new_tot[k]}")
+    return out
+
+
+def rows_raised(root, base):
+    """raised() of the tree's baseline against the one `base` holds."""
+    tmp, paths = tables_at(root, base)
+    try:
+        old_path = os.path.join(tmp, BASELINE)
+        old, old_tot = read_baseline(old_path) if area_tables.exists(old_path) else ({}, {})
+    finally:
+        shutil.rmtree(tmp)
+    path = os.path.join(root, BASELINE)
+    new, new_tot = read_baseline(path) if area_tables.exists(path) else ({}, {})
+    return raised(old, old_tot, new, new_tot, paths)
 
 
 def compare(base, cur, base_tot=None):
@@ -675,20 +781,27 @@ def compare(base, cur, base_tot=None):
     return grew, stale, notes
 
 
-def check(root, kernel=None):
+def check(root, kernel=None, rev=None):
     path = os.path.join(root, BASELINE)
     if not area_tables.exists(path):
         print(f"FAIL: {BASELINE} is missing (python3 tools/lint/unsafe_budget.py --update)")
         return 1
+    base_commit = diff_base(root, rev)
+    up = rows_raised(root, base_commit) if base_commit else []
     base, base_tot = read_baseline(path)
     cur = scan(root, kernel)
     grew, stale, notes = compare(base, cur, base_tot)
+    for m in up:
+        print(f"FAIL (baseline raised since {base_commit[:10]}): " + m)
     for m in grew:
         print("FAIL (unsafe budget grew): " + m)
     for m in stale:
         print("FAIL (baseline stale): " + m)
     for m in notes:
         print("note (below the baseline; --update locks it in): " + m)
+    if up:
+        print("a row never rises: take the unsafe code out")
+        return 1
     if grew or stale:
         print("update the baseline in the same commit: python3 tools/lint/unsafe_budget.py --update")
         return 1
@@ -869,24 +982,35 @@ def self_test():
 
         # the gate: equal passes, growth and drift fail, --update repairs
         def run(argv):
-            old = sys.argv, sys.stdout
+            old = sys.argv, sys.stdout, os.environ.pop("GATE_BASE", None)
             sys.argv, sys.stdout = ["unsafe_budget.py"] + argv, open(os.devnull, "w")
             try:
                 return main(root, kernel)
             finally:
                 sys.stdout.close()
-                sys.argv, sys.stdout = old
+                sys.argv, sys.stdout = old[:2]
+                if old[2] is not None:
+                    os.environ["GATE_BASE"] = old[2]
 
         def diff():
             base, tot = read_baseline(os.path.join(root, BASELINE))
             return compare(base, scan(root, kernel), tot)
+
+        def lock():
+            """The tree as the baseline, rises included: what a hand edit of the table does."""
+            write_baseline(os.path.join(root, BASELINE), *as_rows(scan(root, kernel)))
         eq("missing baseline fails", run([]), 1)
         eq("update", run(["--update"]), 0)
         eq("equal passes", run([]), 0)
         _put(root, "a/src/ok.rs", "pub unsafe fn h() {}\npub unsafe fn h2() {}\n")
         eq("growth fails", run([]), 1)
         eq("growth message", "a: total 2 -> 3 (fns 1->2)" in diff()[0], True)
-        run(["--update"])
+        eq("update refuses growth", run(["--update"]), 1)
+        eq("refused update keeps the row", "a: total 2 -> 3 (fns 1->2)" in diff()[0], True)
+        _put(root, "a/inner/src/lib.rs", "unsafe impl Send for X {}\n")
+        eq("update under a rise still lowers", (run(["--update"]), read_baseline(os.path.join(root, BASELINE))[0]["a/inner"]["impls"]), (1, 1))
+        eq("the risen row stays", "a: total 2 -> 3 (fns 1->2)" in diff()[0], True)
+        lock()
         eq("updated passes", run([]), 0)
         # canary: a crate that loses #![forbid(unsafe_code)] fails, and so does
         # the kernel's allowed share it raises
@@ -902,25 +1026,60 @@ def self_test():
         _put(root, "a/src/ok.rs", "pub unsafe fn h() {}\npub unsafe fn h2() {}\nfn p() {}\nfn q() {}\n")
         eq("share growth fails", run([]), 1)
         eq("share growth message", diff()[0][0], "a: unsafe share 80% -> 86%")
-        run(["--update"])
+        eq("update refuses a share growth", run(["--update"]), 1)
+        lock()
         _put(root, "a/src/safe.rs", "pub fn s() {}\nfn t() {}\nfn u() {}\n")
         eq("share drop passes", run([]), 0)
         eq("share drop is a note", diff()[2][0], "a: unsafe share 86% -> 67%")
         kernel.add("s")
         eq("new kernel crate without forbid fails", diff()[0], ["s: now a kernel crate, without #![forbid(unsafe_code)]"])
-        run(["--update"])
+        eq("update refuses a kernel crate without forbid", run(["--update"]), 1)
+        lock()
         kernel.add("c")
         eq("new kernel crate with forbid is stale", diff()[:2], ([], ["c: now a kernel crate"]))
         run(["--update"])
         _put(root, "s/src/lib.rs", "fn f() { unsafe { x() } }\n")
         eq("new unsafe fails", run([]), 1)
-        run(["--update"])
+        eq("update refuses new unsafe", run(["--update"]), 1)
+        lock()
         _put(root, "s/src/lib.rs", "fn f() {}\n")
         eq("shrink is stale", run([]), 1)
         eq("shrink is not growth", diff()[0], [])
         run(["--update"])
         _put(root, "a/src/ok.rs", "pub fn h() { unsafe { x() } }\npub unsafe fn h2() {}\nfn p() {}\nfn q() {}\n")
         eq("same total, split differently, is stale", run([]), 1)
+        eq("a new split is no rise", run(["--update"]), 0)
+
+        # a branch: the base commit's rows cap the baseline's, so a row raised by hand fails
+        git = ["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run(git + ["add", "-u"], check=True)
+        subprocess.run(git + ["add", BASELINE], check=True)
+        subprocess.run(git + ["commit", "-qm", "base"], check=True)
+        first = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "branch"], check=True)
+        eq("base: equal passes", run(["--base", first]), 0)
+        eq("base at HEAD is no base", diff_base(root, "HEAD"), None)
+        subprocess.run(git + ["mv", "o", "o2"], check=True)
+        lock()
+        eq("a moved crate is no rise", rows_raised(root, first), [])
+        _put(root, "o2/src/m.rs", "unsafe fn o() {}\nunsafe fn p() {}\n")
+        lock()
+        eq("a moved crate that grew", rows_raised(root, first), ["rows of new crates carry 2, the rows that left 1"])
+        subprocess.run(git + ["mv", "o2", "o"], check=True)
+        _put(root, "o/src/m.rs", "unsafe fn o() {}\n")
+        lock()
+        eq("moved back passes", run(["--base", first]), 0)
+        _put(root, "a/src/ok.rs", "pub fn h() { unsafe { x() } }\npub unsafe fn h2() {}\npub unsafe fn h3() {}\nfn p() {}\nfn q() {}\n")
+        lock()
+        eq("a hand-raised row passes the plain check", run([]), 0)
+        eq("a hand-raised row fails against the base", run(["--base", first]), 1)
+        eq("raised message", [m.split(" -> ")[0] for m in rows_raised(root, first)][:1], ["a: row 3"])
+        try:
+            run(["--base", "no-such-rev"])
+            fails.append("a base that is no commit was accepted")
+        except SystemExit:
+            pass
         for bad in ("a\tx\n", "a\t1\t0\t0\t0\t2\t-\n", "@unsafe-share\tx\n", "@other\t1\n"):
             _put(root, BASELINE, bad)
             try:
@@ -940,10 +1099,11 @@ def main(root=ROOT, kernel=None):
     if args == ["--self-test"]:
         return self_test()
     if args == ["--update"]:
-        write_baseline(os.path.join(root, BASELINE), scan(root, kernel))
-        return 0
+        return update(root, kernel)
     if args == ["--report"]:
         return report(root, kernel)
+    if len(args) == 2 and args[0] == "--base":
+        return check(root, kernel, args[1])
     if args:
         print(__doc__)
         return 2

@@ -372,6 +372,9 @@ pub const fn decode_esr(esr: u64, far: u64, hpfar: u64) -> CommonExit {
 }
 
 #[cfg(test)]
+mod exit_regs;
+
+#[cfg(test)]
 mod bhb_guest_exit {
     const STUB: &str = include_str!("stub.rs");
 

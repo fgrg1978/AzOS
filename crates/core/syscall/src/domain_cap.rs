@@ -226,15 +226,15 @@ pub fn sys_stop([handle, how, reason, flags, a4]: [u64; 5], out: &mut SyscallOut
     }
     let me = azos_sched::current_task_tid();
     let withdraw = flags & STOP_WITHDRAW != 0;
-    // One that asked for the loans back asks again after the end, to hear that all is over.
-    let resolved = if withdraw { resolve_end(me, handle, CapPerms::WRITE, class_op(ty::DOMAIN, CLASS_CTL)) } else { resolve_alert(me, handle) };
+    let subtree = flags & KILL_SUBTREE != 0;
+    // One that asked for the loans back asks again after the end, to hear that all is over; what an ended top started still runs.
+    let resolved = if withdraw || subtree { resolve_end(me, handle, CapPerms::WRITE, class_op(ty::DOMAIN, CLASS_CTL)) } else { resolve_alert(me, handle) };
     let key = match resolved {
         Ok(k) if own(me, k) => return einval,
         Ok(k) => k,
         Err(e) => return e,
     };
     let reason = if cfg!(feature = "stop-reason-unrecorded-canary") { StopReason::OPERATOR } else { reason };
-    let subtree = flags & KILL_SUBTREE != 0;
     if withdraw {
         // Before the stop: an end that is quicker than this call is one too.
         azos_caps::cap_store::withdraw_at_end(key, subtree);

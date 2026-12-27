@@ -166,7 +166,8 @@ def self_test():
 def pinned_components():
     manifest = json.load(open(os.path.join(ROOT, "third_party", "MANIFEST.json"), encoding="utf-8"))
     vendor, _ = pins.parse_vendor_pin(os.path.join(ROOT, "third_party", "VENDOR_PIN"))
-    return pins.components(manifest, vendor)
+    patched, _ = pins.parse_patches(ROOT)
+    return pins.components(manifest, vendor, patched)
 
 
 def main():

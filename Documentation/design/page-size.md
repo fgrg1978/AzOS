@@ -57,10 +57,14 @@ translates once the MMU is on, so the boot checks `ID_AA64MMFR0_EL1.TGran`
 before enabling it and halts with an `[AARCH64-GRANULE] FATAL` message on the
 console.
 
-One user image runs on every aarch64 granule. It is linked for the largest
+The segments of a user image are laid out for every aarch64 granule, linked for the largest
 (`-z max-page-size` of 64 KiB, `sdk/targets/aarch64-unknown-azos.json`): each
 segment starts on a 64 KiB page of its own in the address space, and the file
-gets no padding for it. The loader refuses an image whose `PT_LOAD` alignment
+gets no padding for it. The read-only range after relocation (`PT_GNU_RELRO`)
+ends on the granule the image was built for (`-z common-page-size`,
+`tools/build/kconfig_to_cargo.py`), so a 4 KiB kernel backs no 64 KiB of zeroed
+padding per program; a kernel with a larger granule refuses such an image
+rather than leave its tail writable. The loader refuses an image whose `PT_LOAD` alignment
 is below the kernel's page. The exception is a client of the shared system
 image: that image is laid out for the one kernel that maps it, and its clients
 are linked with it. A program carries no page size: both native runtimes read the running

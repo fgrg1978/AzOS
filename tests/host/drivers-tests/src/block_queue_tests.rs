@@ -507,6 +507,7 @@ fn queue_in_place() -> &'static ReqQueue {
 #[test]
 fn queue_built_in_place_serves() {
     // One device tag: the late request below waits behind the first, so the clock moves before it could start.
+    let _clock = crate::clint::VirtualTime::start();
     let (q, hw) = (queue_in_place(), Fake::new(256, 8, 1));
     assert!(q.idle(), "a new queue holds nothing");
     write(q, &hw, 20, 43, 0, 3).unwrap();
@@ -535,7 +536,7 @@ fn queue_built_in_place_serves() {
     // SAFETY: waited for below.
     let t1 = unsafe { q.submit(&hw, &BlockRequest::rw(false, 10, 1, 7), b1.as_mut_ptr()).unwrap() };
     let t2 = unsafe { q.submit(&hw, &late, b2.as_mut_ptr()).unwrap() };
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    crate::clint::advance_us(2_000);
     hw.thaw();
     assert_eq!(q.wait(&hw, t1), Outcome::Ok, "a slot freed and used again has no deadline of its own");
     assert_eq!(q.wait(&hw, t2), Outcome::Deadline);
@@ -857,6 +858,7 @@ fn the_earliest_deadline_is_started_first() {
 
 #[test]
 fn a_request_past_its_deadline_is_not_started() {
+    let _clock = crate::clint::VirtualTime::start();
     let (q, hw) = (queue(), Fake::new(256, 8, 1));
     // Keep the device busy so the second request has to wait.
     hw.hold.store(true, Ordering::SeqCst);
@@ -867,7 +869,7 @@ fn a_request_past_its_deadline_is_not_started() {
     // SAFETY: waited for below.
     let t1 = unsafe { q.submit(&hw, &r1, b1.as_mut_ptr()).unwrap() };
     let t2 = unsafe { q.submit(&hw, &r2, b2.as_mut_ptr()).unwrap() };
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    crate::clint::advance_us(2_000);
     hw.thaw();
     assert_eq!(q.wait(&hw, t1), Outcome::Ok);
     assert_eq!(q.wait(&hw, t2), Outcome::Deadline);
@@ -909,6 +911,7 @@ fn none_starts_the_oldest_and_the_deadline_schedulers_the_earliest_deadline() {
 
 #[test]
 fn none_still_ends_a_request_past_its_deadline() {
+    let _clock = crate::clint::VirtualTime::start();
     let (q, hw) = (queue_with(Sched::None), Fake::new(256, 8, 1));
     hw.hold.store(true, Ordering::SeqCst);
     let (mut b1, mut b2) = (vec![0u8; 512], vec![0u8; 512]);
@@ -918,7 +921,7 @@ fn none_still_ends_a_request_past_its_deadline() {
     // SAFETY: waited for below.
     let t1 = unsafe { q.submit(&hw, &r1, b1.as_mut_ptr()).unwrap() };
     let t2 = unsafe { q.submit(&hw, &r2, b2.as_mut_ptr()).unwrap() };
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    crate::clint::advance_us(2_000);
     hw.thaw();
     assert_eq!(q.wait(&hw, t1), Outcome::Ok);
     assert_eq!(q.wait(&hw, t2), Outcome::Deadline);

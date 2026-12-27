@@ -5750,7 +5750,8 @@ cat RTOUT.TXT"
             #@slot compositor_window_damage_trusted_path_rv
         fi
     else
-        ci_skip_rows "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)"
+        ci_skip_rows "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)" \
+            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)"
     fi
 
     # ── console program (make config > Userspace programs) ─────────────────

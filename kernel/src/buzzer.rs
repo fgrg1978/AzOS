@@ -105,11 +105,13 @@ pub(crate) fn driver_tid() -> Option<u32> {
 // An image without the robot or driver smokes still places, restarts and moves the driver; the kernel never calls it.
 
 #[cfg(any(feature = "use-robot", feature = "ring3-drv-smoke", feature = "drv-contain-smoke",
-          feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke"))]
+          feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke",
+          all(feature = "canary-runtime", feature = "driver-swap", feature = "board-io")))]
 pub(crate) use callers::*;
 
 #[cfg(any(feature = "use-robot", feature = "ring3-drv-smoke", feature = "drv-contain-smoke",
-          feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke"))]
+          feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke",
+          all(feature = "canary-runtime", feature = "driver-swap", feature = "board-io")))]
 mod callers {
     use core::sync::atomic::Ordering;
 

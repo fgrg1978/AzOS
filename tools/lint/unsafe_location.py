@@ -13,12 +13,21 @@ core and without a row, or above its row, fails. A row above its file, or the
 row of a file that is clean or in the core, is stale and fails too until
 --update-debt shrinks it, so a removed site cannot silently come back.
 
+On a branch (--base REV, else $GATE_BASE, else the merge base with main when it
+is not HEAD) the check also fails on a debt row the base had lower, a new debt
+row of a file the base has, and a core row the base did not have: a table edited
+by hand does not let unsafe land outside the core, nor a widened core take it in.
+Rows of files the base did not have pass while they carry no more than the rows
+that left.
+
   unsafe_location.py                check the tree, then the canaries on it (the gate row)
-  unsafe_location.py --update-debt  shrink the debt to the tree; refuses any growth
+  unsafe_location.py --base REV     the same, with the tables of REV as the ceiling of the tables
+  unsafe_location.py --update-debt  shrink the debt to the tree; a row that grew stays, and the run fails
   unsafe_location.py --report       allowed set, debt per area, top debt files
   unsafe_location.py --self-test    the tool's canaries, on fixtures
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -127,17 +136,50 @@ def load(root):
     return cur, core, debt, owners(root, cur)
 
 
-def check(root):
+def tables(root):
+    """-> (debt, core globs) as the tables under `root` hold them; empty when a table is missing."""
+    debt, core = os.path.join(root, DEBT), os.path.join(root, CORE)
+    return (read_debt(debt) if area_tables.exists(debt) else {},
+            [g for g, _, _ in read_core(core)] if area_tables.exists(core) else [])
+
+
+def raised(old, new, old_paths):
+    """Rows of the tables `new` above those of `old`, the base commit's: (debt, core globs) pairs."""
+    (od, oc), (nd, nc) = old, new
+    out = [f"{r}: debt row {od[r]} -> {n}" for r, n in sorted(nd.items()) if r in od and n > od[r]]
+    out += [f"{r}: a new debt row of {n} for a file the base has" for r, n in sorted(nd.items()) if r not in od and r in old_paths]
+    moved = sum(n for r, n in nd.items() if r not in od and r not in old_paths)
+    left = sum(n for r, n in od.items() if r not in nd)
+    if moved > left:
+        out.append(f"debt rows of new files carry {moved}, the rows that left {left}")
+    out += [f"core row {g} is new: moving unsafe into the core is no way out of the debt" for g in nc if g not in oc]
+    return out
+
+
+def tables_raised(root, base):
+    tmp, paths = unsafe_budget.tables_at(root, base)
+    try:
+        old = tables(tmp)
+    finally:
+        shutil.rmtree(tmp)
+    return raised(old, tables(root), paths)
+
+
+def check(root, rev=None):
     if not area_tables.exists(os.path.join(root, DEBT)):
         print(f"FAIL: {DEBT} is missing")
         return 1
+    base_commit = unsafe_budget.diff_base(root, rev)
+    up = tables_raised(root, base_commit) if base_commit else []
+    for m in up:
+        print(f"FAIL (table raised since {base_commit[:10]}): " + m)
     cur, core, debt, owner = load(root)
     grew, stale = judge(cur, core, debt, owner)
     for m in grew:
         print("FAIL (unsafe outside the core grew): " + m)
     for m in stale:
         print("FAIL (stale): " + m)
-    if grew or stale:
+    if grew or stale or up:
         if stale and not grew:
             print("shrink the debt in the same commit: python3 tools/lint/unsafe_location.py --update-debt")
         return 1
@@ -153,12 +195,10 @@ def check(root):
 def update_debt(root):
     cur, core, debt, owner = load(root)
     grew, _ = judge(cur, core, debt, owner)
-    if grew:
-        for m in grew:
-            print("REFUSED (the debt only shrinks): " + m)
-        return 1
-    write_debt(os.path.join(root, DEBT), {r: n for r, n in cur.items() if r in debt and not core_row(r, core)})
-    return 0
+    write_debt(os.path.join(root, DEBT), {r: min(n, debt[r]) for r, n in cur.items() if r in debt and not core_row(r, core)})
+    for m in grew:
+        print("REFUSED (the debt only shrinks): " + m)
+    return 1 if grew else 0
 
 
 def report(root):
@@ -224,13 +264,15 @@ def self_test():
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
 
         def run(*argv):
-            old = sys.argv, sys.stdout
+            old = sys.argv, sys.stdout, os.environ.pop("GATE_BASE", None)
             sys.argv, sys.stdout = ["unsafe_location.py"] + list(argv), open(os.devnull, "w")
             try:
                 return main(root)
             finally:
                 sys.stdout.close()
-                sys.argv, sys.stdout = old
+                sys.argv, sys.stdout = old[:2]
+                if old[2] is not None:
+                    os.environ["GATE_BASE"] = old[2]
 
         eq("sites skip tests", sites(root), {"k/src/hw.rs": 1, "a/src/lib.rs": 2})
         eq("equal passes", run(), 0)
@@ -253,6 +295,52 @@ def self_test():
         eq("clean file is stale", run(), 1)
         eq("update deletes the row", (run("--update-debt"), read_debt(os.path.join(root, DEBT))), (0, {}))
         eq("no debt passes", run(), 0)
+
+        git = ["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null",
+               "-c", "commit.gpgsign=false"]
+        two = "fn t() { unsafe { g() } unsafe { g() } }\n"
+        unsafe_budget._put(root, "a/src/lib.rs", "fn f() { unsafe { g() } unsafe { g() } }\n")
+        unsafe_budget._put(root, "a/src/two.rs", two)
+        unsafe_budget._put(root, DEBT, "a/src/lib.rs\t2\na/src/two.rs\t2\n")
+        subprocess.run(git + ["add", "a/src/two.rs"], check=True)
+        unsafe_budget._put(root, "a/src/lib.rs", "fn f() { unsafe { g() } unsafe { g() } unsafe { g() } }\n")
+        unsafe_budget._put(root, "a/src/two.rs", "fn t() { unsafe { g() } }\n")
+        eq("update under a growth still shrinks", (run("--update-debt"), read_debt(os.path.join(root, DEBT))),
+           (1, {"a/src/lib.rs": 2, "a/src/two.rs": 1}))
+        unsafe_budget._put(root, "a/src/lib.rs", "fn f() { unsafe { g() } unsafe { g() } }\n")
+        eq("the shrunk table passes", run(), 0)
+
+        # a branch: the base commit's tables cap the tables, so a row raised by hand or a new core row fails
+        subprocess.run(git + ["add", "-u"], check=True)
+        subprocess.run(git + ["commit", "-qm", "base"], check=True)
+        first = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "branch"], check=True)
+        eq("base: equal passes", run("--base", first), 0)
+        unsafe_budget._put(root, "a/src/lib.rs", "fn f() { unsafe { g() } unsafe { g() } unsafe { g() } }\n")
+        unsafe_budget._put(root, DEBT, "a/src/lib.rs\t3\na/src/two.rs\t1\n")
+        eq("a hand-raised debt row passes the plain check", run(), 0)
+        eq("a hand-raised debt row fails against the base", run("--base", first), 1)
+        eq("raised debt message", tables_raised(root, first), ["a/src/lib.rs: debt row 2 -> 3"])
+        unsafe_budget._put(root, "a/src/lib.rs", "fn f() { unsafe { g() } unsafe { g() } }\n")
+        subprocess.run(git + ["mv", "a/src/two.rs", "a/src/three.rs"], check=True)
+        unsafe_budget._put(root, DEBT, "a/src/lib.rs\t2\na/src/three.rs\t1\n")
+        eq("a moved file is no rise", (tables_raised(root, first), run("--base", first)), ([], 0))
+        unsafe_budget._put(root, "a/src/three.rs", two)
+        unsafe_budget._put(root, DEBT, "a/src/lib.rs\t2\na/src/three.rs\t2\n")
+        eq("a moved file that grew", tables_raised(root, first), ["debt rows of new files carry 2, the rows that left 1"])
+        subprocess.run(git + ["mv", "a/src/three.rs", "a/src/two.rs"], check=True)
+        unsafe_budget._put(root, "a/src/two.rs", "fn t() { unsafe { g() } }\n")
+        unsafe_budget._put(root, DEBT, "a/src/lib.rs\t2\na/src/two.rs\t1\n")
+        unsafe_budget._put(root, "k/src/new.rs", "pub unsafe fn n() {}\n")
+        subprocess.run(git + ["add", "k/src/new.rs"], check=True)
+        unsafe_budget._put(root, CORE, "# c\nk/src/hw.rs\tk\thardware\nk/src/new.rs\tk\tmoved in\n")
+        eq("a new core row passes the plain check", run(), 0)
+        eq("a new core row fails against the base", [m.split(":")[0] for m in tables_raised(root, first)], ["core row k/src/new.rs is new"])
+        subprocess.run(git + ["rm", "-qf", "a/src/two.rs", "k/src/new.rs"], check=True)
+        unsafe_budget._put(root, CORE, "# c\nk/src/hw.rs\tk\thardware\n")
+        unsafe_budget._put(root, "a/src/lib.rs", "fn f() {}\n")
+        write_debt(os.path.join(root, DEBT), {})
+        eq("back to no debt", run(), 0)
         unsafe_budget._put(root, CORE, "k/src/hw.rs\tother\thardware\n")
         eq("core row of the wrong area fails", run(), 1)
         unsafe_budget._put(root, CORE, "k/src/hw.rs\tk\thardware\nk/src/none.rs\tk\tnothing\n")
@@ -280,6 +368,8 @@ def main(root=ROOT):
         return update_debt(root)
     if args == ["--report"]:
         return report(root)
+    if len(args) == 2 and args[0] == "--base":
+        return check(root, args[1])
     if args:
         print(__doc__)
         return 2

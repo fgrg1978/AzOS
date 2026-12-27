@@ -776,7 +776,7 @@ fn successor_joins_before_start() {
 #[test]
 fn lost_flip_leaves_neither_task() {
     let swap = kernel_body("\nfn swap(");
-    ordered(swap, &["sup_swap_flip(slot, now, || endpoint_rebind_all(old, new))", "Flip::Lost { restarts } =>"]);
+    ordered(swap, &["sup_swap_flip(slot, now, || {", "endpoint_rebind_all(old, new)\n    })", "Flip::Lost { restarts } =>"]);
     let lost = &swap[swap.find("Flip::Lost { restarts } =>").unwrap()..];
     ordered(lost, &["endpoint_swap_lost(old, new, restarts);", "for tid in [old, new]", "task_stop(tid, true,", "[old, new].iter().all(", "limit.wait("]);
 }

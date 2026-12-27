@@ -10,6 +10,10 @@ use std::path::Path;
 const GUARDED: &[&str] = &[
     "set_task_mem(",
     "pager::reserve(",
+    "reserve_stack(",
+    "take_range(",
+    "take_stack_whole(",
+    "back_stack(",
     "domain::charge(",
     "charge_request(",
     "row_claim(",
@@ -182,12 +186,21 @@ fn exec_moves_its_share() {
 #[test]
 fn exec_without_stack_is_refused() {
     let p = process();
-    let f = body(&p, "fn exec_admit(");
-    let reserve = f.find("if let Err(why) = azos_mm::pager::reserve(space").expect("the stack reservation is not checked");
-    let refused = &f[reserve..];
-    let destroy = refused.find("aspace::destroy(space)").expect("a refused stack keeps its space");
-    assert!(destroy < refused.find("return Err(").unwrap());
-    assert!(reserve < f.find("row_claim(spec.row").unwrap(), "the row is claimed before the stack: a refusal would keep it");
+    let back = body(&p, "pub(crate) fn back_stack(");
+    let reserve = back.find("match azos_mm::pager::reserve_stack(space, lo, hi) {").expect("the stack reservation is not checked");
+    let refused = &back[reserve..];
+    assert!(refused.find("Err(why) => {").unwrap() < refused.find("return false;").unwrap(), "a refused reservation is taken for a stack");
+    assert!(back.contains("taken = vmm::user_range_vacant(space.root(), lo, hi) && map_zeroed(space.root(), lo, hi).is_some();"));
+    let s = strip(include_str!("../../../../crates/core/sched/src/spawn.rs"));
+    for (f, call, row) in [
+        (body(&p, "fn exec_admit("), "if !back_stack(space, &mut ctx, lazy_stack) {", "row_claim(spec.row"),
+        (body(&s, "pub fn spawn_prepare("), "if !crate::process::back_stack(space, &mut ctx, lazy) {", "row_claim(mem.row"),
+    ] {
+        let at = f.find(call).expect("the stack is not backed, or its refusal is not checked");
+        let refused = &f[at..];
+        assert!(refused.find("aspace::destroy(space)").expect("a refused stack keeps its space") < refused.find("return Err(").unwrap());
+        assert!(at < f.find(row).unwrap(), "the row is claimed before the stack: a refusal would keep it");
+    }
 }
 
 #[test]

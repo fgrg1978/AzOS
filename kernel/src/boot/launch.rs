@@ -69,9 +69,13 @@ pub(crate) fn mark_unstartable(row: usize) {
     leave_out(&UNSTARTABLE, row);
 }
 
-#[cfg(any(feature = "hv", feature = "fs-ext4-ring3"))]
-pub(crate) fn mark_unneeded(row: usize) {
+/// The row of `image` has nothing to serve on this boot: left out of the plan and said once, not started to have its grants refused.
+#[cfg(any(feature = "hv", feature = "fs-ext4-ring3", target_arch = "x86_64"))]
+pub(crate) fn leave_unneeded(tag: &str, image: &[u8], why: core::fmt::Arguments<'_>) {
+    let Some(topo) = azos_topology::get() else { return };
+    let Some(row) = topo.tasks().iter().position(|r| r.name.as_bytes() == image) else { return };
     leave_out(&UNNEEDED, row);
+    azos_records::kprintln!("{} {} not needed: {}", tag, image.escape_ascii(), why);
 }
 
 /// The image of a row the manager would start is not on the volume. The row is left out of the plan and the miss is recorded.

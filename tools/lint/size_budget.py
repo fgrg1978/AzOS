@@ -25,7 +25,7 @@ stale: the gain is locked in by updating, so it cannot silently come back.
   size_budget.py --report LABEL=ELF ...              current sizes and deltas
   size_budget.py --diff OLD.elf NEW.elf              the symbols that grew most, per group (TOP: how many, 20)
   size_budget.py --memory [LABEL=ELF[,CONFIG] ...]   static memory report (below)
-  size_budget.py --programs ISA [--config FILE] [--update [--reason TEXT]] ELF...  the ring-3 programs (below)
+  size_budget.py --programs ISA [--config FILE] [--table TSV] [--update [--reason TEXT]] ELF...  the ring-3 programs (below)
   size_budget.py --self-test                         the tool's own canaries
 
 --programs: what each ring-3 program takes before it runs an instruction, against
@@ -34,12 +34,17 @@ and the 4 KiB pages its segments cover, per ISA. A program over its number, or
 with none, fails; so does one well under it, until `--update` records the lower
 number. `--update` never raises one without `--reason`. A static over 64 KiB
 fails without a line that says why it is one. A recorded program that is not
-among the ELFs fails too, so the check cannot shrink unseen.
+among the ELFs fails too, so the check cannot shrink unseen. The zeroed bytes
+that only end PT_GNU_RELRO on a page (past the file bytes of its segment) are
+told apart, and a program with more than one 4 KiB page of them fails: it was
+linked for a larger page than the kernel's.
 
 A preset may size a program's tables (a server has 4096 tasks). FILE, the .config the ELFs were built
 from, says which lines hold them: the plain ISA lines for the generic preset, the ISA/PRESET lines for
-another one. Those exist for the programs whose tables the preset sizes; the answer counts the others.
-A preset with no line fails, and so does a program that has one on another ISA and none on this.
+another one. Those exist for the programs whose tables the preset sizes; every other program of the
+preset stays under its plain ISA number (a lower one is not recorded from a preset), and one over it
+fails until `--update --reason` gives it a line of the preset's own. A program that has a line for the
+preset on another ISA and none on this fails.
 
 --memory: static memory of kernel ELFs: sections, image end, per-subsystem
 (crate) totals, the large static buffers, and what is left of a 16 / 64 MiB
@@ -529,6 +534,8 @@ PROGRAMS = "tools/lint/size_programs.tsv"
 ISAS = ("riscv64", "aarch64", "x86_64")
 PAGE = 4096
 STATIC_MAX = 64 * 1024
+PT_GNU_RELRO = 0x6474E552
+PADDING_MAX = PAGE
 PAGES_SLACK = 1
 
 PROGRAMS_HEADER = (
@@ -554,6 +561,31 @@ def program_memory(elf):
     for _, _, va, _, memsz in segs:
         pages.update(range(va // PAGE, (va + memsz - 1) // PAGE + 1))
     return (sum(m - f for _, _, _, f, m in segs), len(pages), sum(m for fl, _, _, _, m in segs if fl & 2))
+
+
+def relro_padding(elf):
+    """Zeroed bytes of the image's PT_GNU_RELRO past the file bytes of the PT_LOAD that holds it."""
+    from elf_page_perms import loads
+    with open(elf, "rb") as f:
+        data = f.read()
+    segs = loads(data) or []
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    pad = 0
+    for i in range(phnum):
+        p_type, _fl, _off, va, _pa, _fs, memsz = struct.unpack_from("<IIQQQQQ", data, phoff + i * phentsize)
+        if p_type != PT_GNU_RELRO or not memsz:
+            continue
+        end = va + memsz
+        pad += sum(max(0, end - max(va, lva + fs)) for _, _, lva, fs, lm in segs if lva <= va and end <= lva + lm)
+    return pad
+
+
+def padding_lines(cur, padding):
+    """-> the lines of the programs whose RELRO padding is over one page, with their own zeroed bytes beside it."""
+    return [f"{name}: {pad} B of its {cur[name][0]} B zeroed only pad RELRO to a page, over {PADDING_MAX} B"
+            f" ({cur[name][0] - pad} B its own): link it for the kernel's page (-z common-page-size)"
+            for name, pad in sorted(padding.items()) if pad > PADDING_MAX]
 
 
 def program_statics(elf):
@@ -640,7 +672,7 @@ def under(cur, rec):
 def compare_programs(sizes, statics, isa, cur):
     """-> the lines that fail the programs `cur` measured on `isa`."""
     bad = []
-    for name, (zeroed, pages, big) in sorted(cur.items()):
+    for name, (zeroed, pages, _) in sorted(cur.items()):
         now, rec = f"{zeroed} B zeroed, {pages} pages", sizes.get((isa, name))
         if rec is None:
             bad.append(f"{name}: no number recorded for {isa} ({now})")
@@ -648,6 +680,27 @@ def compare_programs(sizes, statics, isa, cur):
             bad.append(f"{name}: grew from {rec[0]} B zeroed, {rec[1]} pages to {now}")
         elif under((zeroed, pages), rec):
             bad.append(f"{name}: fell from {rec[0]} B zeroed, {rec[1]} pages to {now}: record it")
+    bad += static_lines(statics, cur)
+    bad += [f"{p}: recorded for {isa} and not among the programs given" for i, p in sorted(sizes) if i == isa and p not in cur]
+    return bad
+
+
+def ceiling_lines(sizes, isa, cell, cur):
+    """-> the lines that fail the programs of preset `cell` without a number of their own: over `isa`'s, or none."""
+    bad = []
+    for name, (zeroed, pages, _) in sorted(cur.items()):
+        now, rec = f"{zeroed} B zeroed, {pages} pages", sizes.get((isa, name))
+        if rec is None:
+            bad.append(f"{name}: no number recorded for {isa} nor {cell} ({now})")
+        elif over((zeroed, pages), rec):
+            bad.append(f"{name}: grew from {rec[0]} B zeroed, {rec[1]} pages to {now} on {cell}, which has no number of its own for it")
+    return bad
+
+
+def static_lines(statics, cur):
+    """-> the lines of the statics over STATIC_MAX without a reason, and of the reasons whose static is gone."""
+    bad = []
+    for name, (_, _, big) in sorted(cur.items()):
         if big is None:
             bad.append(f"{name}: over {STATIC_MAX // 1024} KiB writable and no symbols name it (no .sym beside it)")
             continue
@@ -657,7 +710,6 @@ def compare_programs(sizes, statics, isa, cur):
         for prog, sym in statics:
             if prog == name and sym not in {n for _, n in big}:
                 bad.append(f"{name}: static {sym} is not over {STATIC_MAX // 1024} KiB any more: delete its line")
-    bad += [f"{p}: recorded for {isa} and not among the programs given" for i, p in sorted(sizes) if i == isa and p not in cur]
     return bad
 
 
@@ -677,6 +729,21 @@ def update_programs(sizes, isa, cur, reason):
     return kept
 
 
+def update_ceilings(sizes, isa, cell, cur, reason):
+    """A preset's program over `isa`'s number, or with none, gets a line of `cell` with the reason. -> those left."""
+    kept = []
+    for name, (zeroed, pages, _) in sorted(cur.items()):
+        rec = sizes.get((isa, name))
+        if rec is not None and not over((zeroed, pages), rec):
+            continue
+        if reason:
+            sizes[cell, name] = (zeroed, pages, reason)
+        else:
+            was = f"{rec[0]} B, {rec[1]} pages on {isa}" if rec else f"no number on {isa}"
+            kept.append(f"{name}: {was} -> {zeroed} B, {pages} pages on {cell}")
+    return kept
+
+
 def programs(root, args):
     isa, args = (args or [""])[0], args[1:]
     update, reason = "--update" in args, None
@@ -691,46 +758,50 @@ def programs(root, args):
         i = args.index("--config")
         config = "".join(args[i + 1:i + 2])
         del args[i:i + 2]
-    if isa not in ISAS or config == "" or not args or any(a.startswith("-") for a in args) or reason == "":
-        raise SystemExit(__doc__)
     path = os.path.join(root, PROGRAMS)
+    if "--table" in args:
+        i = args.index("--table")
+        path = "".join(args[i + 1:i + 2])
+        del args[i:i + 2]
+    if isa not in ISAS or config == "" or path == "" or not args or any(a.startswith("-") for a in args) or reason == "":
+        raise SystemExit(__doc__)
     sizes, statics = read_programs(path) if os.path.isfile(path) else ({}, {})
-    isa, others = cell_of(isa, config) if config else isa, ""
-    if "/" in isa:
-        own = own_numbers(sizes, isa)
-        if not own:
-            print(f"FAIL (program memory): no program has a number for {isa}")
-            return 1
-        held = [e for e in args if os.path.splitext(os.path.basename(e))[0] in own]
-        others = f"; {len(args) - len(held)} without a number of their own"
-        args = held
+    plain, isa = isa, cell_of(isa, config) if config else isa
     cur = measure_programs(args)
+    own = own_numbers(sizes, isa) if isa != plain else cur
+    rest = {n: m for n, m in cur.items() if n not in own}
+    cur = {n: m for n, m in cur.items() if n in own}
+    others = f"; {len(rest)} held to the {plain} numbers" if isa != plain else ""
+    padding = {os.path.splitext(os.path.basename(e))[0]: relro_padding(e) for e in args}
     if update:
-        kept = update_programs(sizes, isa, cur, reason)
+        kept = update_programs(sizes, isa, cur, reason) + update_ceilings(sizes, plain, isa, rest, reason)
         write_programs(path, sizes, statics)
         for k in kept:
             print(f"FAIL (grew, not raised without REASON=\"..\"): {k}")
         return 1 if kept else 0
-    bad = compare_programs(sizes, statics, isa, cur)
+    bad = compare_programs(sizes, statics, isa, cur) + ceiling_lines(sizes, plain, isa, rest)
+    bad += static_lines(statics, rest) + padding_lines({**cur, **rest}, padding)
     for m in bad:
         print("FAIL (program memory): " + m)
     if not bad:
-        print(f"program memory ok: {isa}, {len(cur)} programs, {sum(z for z, _, _ in cur.values())} B zeroed,"
-              f" {sum(p for _, p, _ in cur.values())} pages{others}")
+        every = {**cur, **rest}.values()
+        print(f"program memory ok: {isa}, {len(cur) + len(rest)} programs, {sum(z for z, _, _ in every)} B zeroed,"
+              f" {sum(padding.values())} B of it RELRO padding, {sum(p for _, p, _ in every)} pages{others}")
     return 1 if bad else 0
 
 
 # ---- self-test -------------------------------------------------------------
 
-def craft_program(statics, symbols=True):
-    """A bare ELF64 with a text page and a .bss of `statics` [(name, bytes)]."""
+def craft_program(statics, symbols=True, relro=0):
+    """A bare ELF64 with a text page and a .bss of `statics` [(name, bytes)]; `relro`: bytes of it a PT_GNU_RELRO covers."""
     names, syms, at = b"\0", struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0), 0x2000
     for name, size in statics:
         syms += struct.pack("<IBBHQQ", len(names), 0x11, 0, 1, at, size)
         names += name.encode() + b"\0"
         at += size
     shnames = b"\0.bss\0.symtab\0.strtab\0.shstrtab\0"
-    body = 64 + 2 * 56
+    phnum = 3 if relro else 2
+    body = 64 + phnum * 56
     offs = [body, body + len(syms), body + len(syms) + len(names)]
     shoff = offs[2] + len(shnames)
 
@@ -740,9 +811,11 @@ def craft_program(statics, symbols=True):
              sh(b".symtab", 2, 0, 0, offs[0], len(syms), 3, 1, 8, 24), sh(b".strtab", 3, 0, 0, offs[1], len(names)),
              sh(b".shstrtab", 3, 0, 0, offs[2], len(shnames))]
     head = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 2, 183, 1, 0x1000, 64, shoff if symbols else 0,
-                                                            0, 64, 56, 2, 64, len(heads) if symbols else 0, 4 if symbols else 0)
+                                                            0, 64, 56, phnum, 64, len(heads) if symbols else 0, 4 if symbols else 0)
     head += struct.pack("<IIQQQQQQ", 1, 5, 0, 0x1000, 0x1000, body, body, PAGE)
     head += struct.pack("<IIQQQQQQ", 1, 6, 0, 0x2000, 0x2000, 0, at - 0x2000, PAGE)
+    if relro:
+        head += struct.pack("<IIQQQQQQ", PT_GNU_RELRO, 4, 0, 0x2000, 0x2000, 0, relro, 1)
     return head + syms + names + shnames + b"".join(heads)
 
 
@@ -770,6 +843,12 @@ def self_test_programs(eq):
         eq("record a program", says("--update", elf)[0], 0)
         eq("the recorded number", read_programs(table)[0], {("aarch64", "svc"): (8192, 3, "")})
         eq("a small program passes", says(elf)[0], 0)
+        put(elf, small, relro=PADDING_MAX)
+        eq("one page of RELRO padding passes", says(elf)[0], 0)
+        put(elf, small, relro=2 * PADDING_MAX)
+        red("RELRO padding over a page", "only pad RELRO to a page")
+        eq("the padding is told apart", relro_padding(elf), 2 * PADDING_MAX)
+        put(elf, small)
         put(elf, large)
         red("a program that grew", "grew from 8192 B")
         red("no raise without a reason", "not raised", "--update", elf)
@@ -806,18 +885,38 @@ def self_test_programs(eq):
         preset("GENERIC")
         eq("the generic preset has the plain lines", says("--config", cfg, elf)[0], 0)
         preset("SERVER")
+        eq("a preset with no line holds its programs to the ISA's", says("--config", cfg, elf)[0], 0)
         put(elf, large)
-        red("a preset without a line", "no program has a number for aarch64/server", "--config", cfg, elf)
+        red("a preset's program over the ISA's number", "grew from 8192 B zeroed, 3 pages", "--config", cfg, elf)
+        red("a preset's program with no number at all", "no number recorded for aarch64 nor aarch64/server", "--config", cfg, other)
+        red("no line for a preset without a reason", "not raised", "--config", cfg, "--update", elf)
+        put(elf, [])
+        eq("a preset does not ask for a lower number", says("--config", cfg, elf)[0], 0)
+        eq("a preset never lowers the ISA's number", (says("--config", cfg, "--update", elf)[0], read_programs(table)[0]["aarch64", "svc"]),
+           (0, (8192, 3, "a table")))
+        put(elf, large)
         with open(table, "a") as f:
             f.write("static\tsvc\tLARGE\tthe test needs one\nx86_64/server\tsvc\t1056768\t260\t4096 tasks\n")
         red("a preset's line on another ISA only", "no number recorded for aarch64/server", "--config", cfg, elf, other)
-        eq("the first number of an ISA", says("--config", cfg, "--update", elf, other)[0], 0)
+        eq("the first number of an ISA", says("--config", cfg, "--update", elf)[0], 0)
         eq("the preset's number and why, the generic one as it was",
            {k: v for k, v in read_programs(table)[0].items() if k[0] != "x86_64/server"},
            {("aarch64", "svc"): (8192, 3, "a table"), ("aarch64/server", "svc"): (1056768, 259, "4096 tasks")})
-        eq("only the program with a number is held", [w in says("--config", cfg, elf, other)[1] for w in
-                                                     ("aarch64/server, 1 programs", "; 1 without a number of their own")], [True, True])
+        with open(table, "a") as f:
+            f.write("aarch64\tother\t8192\t3\n")
+        eq("a program with a number and one held to the ISA's", [w in says("--config", cfg, elf, other)[1] for w in
+                                                               ("aarch64/server, 2 programs", "; 1 held to the aarch64 numbers")], [True, True])
         red("a held program left out", "not among the programs given", "--config", cfg, other)
+        alone = os.path.join(root, "plain.tsv")
+        with open(table) as f, open(alone, "w") as g:
+            g.writelines(line for line in f if "/server\t" not in line.split("\t", 1)[0] + "\t")
+        red("the table a row names", "grew from 8192 B zeroed, 3 pages to 1056768", "--config", cfg, "--table", alone, elf, other)
+        put(other, large)
+        red("a static of a program held to the ISA's", "static LARGE is 1048576 B", "--config", cfg, elf, other)
+        eq("a preset's own line with its reason", (says("--config", cfg, "--update", "--reason", "server tables", elf, other)[0],
+                                                   read_programs(table)[0]["aarch64/server", "other"][2], read_programs(table)[0]["aarch64", "other"]),
+           (0, "server tables", (8192, 3, "")))
+        put(other, small)
         put(elf, [("SMALL", 8192), ("LARGE", 1 << 21)])
         red("a preset's program that grew", "grew from 1056768 B", "--config", cfg, elf)
         red("no raise in a preset without a reason", "not raised", "--config", cfg, "--update", elf)

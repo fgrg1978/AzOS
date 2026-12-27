@@ -9,6 +9,9 @@ mod placement;
 mod numa;
 
 #[cfg(test)]
+mod checked_tree;
+
+#[cfg(test)]
 mod tests {
     use azos_dtb::{dtb_compatible_str, dtb_cpu_regs, dtb_drop_harts, dtb_parse, DtbInfo};
 

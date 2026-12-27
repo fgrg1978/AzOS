@@ -35,6 +35,11 @@ pub const PRECOMMIT_RT: bool = azos_limits::MM_PRECOMMIT_RT;
 pub const fn taken_whole(locked: bool, realtime: bool) -> bool {
     !DEMAND_PAGING || locked || (PRECOMMIT_RT && realtime)
 }
+pub const STACK_ON_DEMAND: bool = azos_limits::MM_STACK_ON_DEMAND;
+/// Is a program's stack below its top page taken page by page? A real-time program's never is, whatever `MM_PRECOMMIT_RT` says.
+pub const fn stack_on_demand(locked: bool, realtime: bool) -> bool {
+    STACK_ON_DEMAND && DEMAND_PAGING && !locked && !realtime
+}
 /// 64 MiB. One `mmap` may not promise more, slot chunks and page tables included.
 pub const MAX_MAP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAPPINGS_PER_SPACE: usize = azos_limits::MM_REGIONS_PER_SPACE as usize;

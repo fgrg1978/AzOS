@@ -204,6 +204,7 @@ check	crate:ff	0.13.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/a
 check	crate:fiat-crypto	0.2.9	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:fiat-crypto	0.3.0	2026-12-25	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:find-msvc-tools	0.1.14	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
+check	crate:fluent	0.17.0	2026-12-27	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db): no advisory for the crate; our changes in third_party/patches
 check	crate:foldhash	0.2.0	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:fortanix-sgx-abi	0.6.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:futures-core	0.3.34	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
@@ -216,6 +217,7 @@ check	crate:getrandom	0.2.17	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_
 check	crate:ghash	0.5.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:gimli	0.32.3	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:globset	0.4.21	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
+check	crate:grep	0.4.1	2026-12-27	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db): no advisory for the crate; our changes in third_party/patches
 check	crate:grep-cli	0.1.12	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:grep-matcher	0.1.9	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:grep-printer	0.3.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
@@ -315,6 +317,7 @@ check	crate:rustc_version	0.4.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (thi
 check	crate:rustix	1.1.6	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:rustls	0.23.47	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:rustls-pki-types	1.15.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
+check	crate:rustls-rustcrypto	0.0.2-alpha	2026-12-27	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db): no advisory for the crate; our changes in third_party/patches
 check	crate:rustls-webpki	0.103.16	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:rustversion	1.0.23	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:same-file	1.0.6	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
@@ -341,6 +344,7 @@ check	crate:spki	0.7.3	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/
 check	crate:stable_deref_trait	1.2.1	2026-12-25	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:strsim	0.11.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:subtle	2.6.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
+check	crate:sunset	0.6.0	2026-12-27	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db): no advisory for the crate; our changes in third_party/patches
 check	crate:sunset-sshwire-derive	0.3.0	2026-12-25	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:syn	3.0.9	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:syn	2.0.119	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
@@ -361,9 +365,12 @@ check	crate:untrusted	0.9.0	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_p
 check	crate:unwinding	0.2.8	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:utf8parse	0.2.2	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:uu_basename	0.13.0	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
+check	crate:uu_cat	0.13.0	2026-12-27	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db): no advisory for the crate; our changes in third_party/patches
+check	crate:uu_dirname	0.13.0	2026-12-27	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db): no advisory for the crate; our changes in third_party/patches
 check	crate:uu_false	0.13.0	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:uu_pwd	0.13.0	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:uu_true	0.13.0	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
+check	crate:uucore	0.13.0	2026-12-27	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db): no advisory for the crate; our changes in third_party/patches
 check	crate:uucore_procs	0.13.0	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:version_check	0.9.5	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)
 check	crate:vex-sdk	0.27.1	2026-12-03	RustSec advisory-db 7a3b44c6877a (third_party/advisory-db)

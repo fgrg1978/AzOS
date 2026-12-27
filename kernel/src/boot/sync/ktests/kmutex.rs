@@ -19,7 +19,33 @@ const RUNNER_PRIO: u32 = 1;
 const RT_WAITER_PRIO: u32 = 4;
 /// A fair owner: at or past RT_PRIORITY_THRESHOLD (12).
 const FAIR_OWNER_PRIO: u32 = azos_sched::task::RT_PRIORITY_THRESHOLD + 4;
-const HOLD_WORK: u32 = 2_000_000;
+/// A boosted owner runs above the wheel loop (HARD_RT_PRIORITY, CPU 0): its hold is bounded in time, far under ESTOP_STALL_GROUND_MS, however slow the host makes each instruction.
+const HOLD_MS: u64 = 20;
+
+/// Spins with the Mutex held for [`HOLD_MS`], keeping in `best` the best priority it read of itself.
+fn hold_sampling(best: &AtomicU32) {
+    let me = current_task_tid();
+    let end = azos_time::now() + azos_time::freq() * HOLD_MS / 1_000;
+    let mut i = 0u32;
+    loop {
+        if i % 4_096 == 0 {
+            if let Some(now) = task_priority(me) {
+                best.fetch_min(now, Ordering::SeqCst);
+            }
+            if azos_time::now() >= end {
+                break;
+            }
+        }
+        i = core::hint::black_box(i.wrapping_add(1));
+    }
+}
+
+/// The stall word changed while `body` ran: a safety loop stood still under this test.
+fn stalled_during(body: impl FnOnce() -> Result<(), &'static str>) -> Result<bool, &'static str> {
+    let before = azos_actuation::estop::last_stall();
+    body()?;
+    Ok(azos_actuation::estop::last_stall() != before)
+}
 
 static PM: Mutex<u32> = Mutex::new(0);
 static PI_RUNNER: AtomicU32 = AtomicU32::new(0);
@@ -35,21 +61,10 @@ fn pi_owner(_: usize) {
     // The flag precedes the waiter's `lock`: only its queueing is the contention.
     let _ = crate::ktest::until_for(10_000, || PI_CONTENDING.load(Ordering::SeqCst)
         && PM.wait_node().has_waiters());
-    // No yield: only the boost lets this fair task run past the RT
-    // waiter's band; sample the best priority seen while holding.
-    let me = current_task_tid();
-    let mut acc = 0u32;
-    for i in 0..HOLD_WORK {
-        acc = acc.wrapping_add(i);
-        if i % 4_096 == 0 {
-            if let Some(now) = task_priority(me) {
-                PI_HELD.fetch_min(now, Ordering::SeqCst);
-            }
-        }
-    }
-    core::hint::black_box(acc);
+    // No yield: only the boost lets this fair task run past the RT waiter's band.
+    hold_sampling(&PI_HELD);
     drop(g);
-    PI_AFTER.store(task_priority(me).unwrap_or(u32::MAX), Ordering::SeqCst);
+    PI_AFTER.store(task_priority(current_task_tid()).unwrap_or(u32::MAX), Ordering::SeqCst);
     PI_OUT.store(true, Ordering::SeqCst);
     task_exit();
 }
@@ -74,10 +89,12 @@ fn pi_run(_: usize) {
 // graph, and the owner is back at its base priority after the unlock.
 azos_ktest::ktest_late! {
     fn kmutex_pi_rt_waiter_boosts_fair_owner() {
-        crate::ktest::probe("kmx-pi", pi_run, 0, RUNNER_PRIO, CPU0)?;
+        let stalled = stalled_during(|| crate::ktest::probe("kmx-pi", pi_run, 0, RUNNER_PRIO, CPU0))?;
         let (held, after) = (PI_HELD.load(Ordering::SeqCst), PI_AFTER.load(Ordering::SeqCst));
         azos_records::kprintln!("# kmutex_pi_rt_waiter_boosts_fair_owner: priority {} holding, {} after, own {}", held, after, FAIR_OWNER_PRIO);
-        if !PI_ACQUIRED.load(Ordering::SeqCst) {
+        if stalled {
+            Err("a safety loop stood still while the boosted owner held CPU 0 (the [SAFETY] line above)")
+        } else if !PI_ACQUIRED.load(Ordering::SeqCst) {
             Err("the RT waiter never acquired the Mutex")
         } else if held > RT_WAITER_PRIO {
             Err("no boost: the fair owner ran below the RT waiter's priority while it held the Mutex")
@@ -107,17 +124,7 @@ fn r_owner(_: usize) {
     let _ = task_create_affinity("kmx-r3-waiter", r_waiter, 0, RT_WAITER_PRIO, CPU0);
     let _ = crate::ktest::until_for(10_000, || R_CONTENDING.load(Ordering::SeqCst)
         && RM.wait_node().has_waiters());
-    let me = current_task_tid();
-    let mut acc = 0u32;
-    for i in 0..HOLD_WORK {
-        acc = acc.wrapping_add(i);
-        if i % 4_096 == 0 {
-            if let Some(now) = task_priority(me) {
-                R_HELD.fetch_min(now, Ordering::SeqCst);
-            }
-        }
-    }
-    core::hint::black_box(acc);
+    hold_sampling(&R_HELD);
     drop(g);
     azos_sched::scheduler::ktest_flag_ring3(None);
     task_exit();

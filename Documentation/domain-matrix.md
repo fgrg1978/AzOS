@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1227. Domains: 13.
+Options and choices: 1228. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1188 | 312 | 39 | 0 |
-| robot | 1221 | 365 | 6 | 32 |
-| industrial | 1189 | 339 | 38 | 0 |
-| automotive | 1188 | 339 | 39 | 0 |
-| firmware | 1138 | 255 | 89 | 0 |
-| iot-hmi | 1188 | 355 | 39 | 0 |
-| wearable | 1138 | 272 | 89 | 0 |
-| gateway | 1188 | 336 | 39 | 0 |
-| desktop | 1189 | 378 | 38 | 0 |
-| laptop | 1189 | 378 | 38 | 0 |
-| server | 1188 | 380 | 39 | 0 |
-| ia | 1189 | 380 | 38 | 0 |
-| microvm | 1188 | 293 | 39 | 0 |
+| generic | 1189 | 313 | 39 | 0 |
+| robot | 1222 | 366 | 6 | 32 |
+| industrial | 1190 | 339 | 38 | 0 |
+| automotive | 1189 | 339 | 39 | 0 |
+| firmware | 1139 | 256 | 89 | 0 |
+| iot-hmi | 1189 | 356 | 39 | 0 |
+| wearable | 1139 | 273 | 89 | 0 |
+| gateway | 1189 | 337 | 39 | 0 |
+| desktop | 1190 | 379 | 38 | 0 |
+| laptop | 1190 | 379 | 38 | 0 |
+| server | 1189 | 381 | 39 | 0 |
+| ia | 1190 | 381 | 38 | 0 |
+| microvm | 1189 | 294 | 39 | 0 |
 
 ### Domain-specific features
 
@@ -146,7 +146,7 @@ does not reach it yet.
 | `AHCI_XFER_KB` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 64 | 64 | 64 | 64 | 64 |
 | `ASYNC_LEND_EDGES` | machine | 64 | 64 | 64 | 64 | 8 | 64 | 8 | 64 | 64 | 64 | 128 | 64 | 64 |
 | `AUTORUN_MEM_PAGES` | program | 2048 | 2048 | 2048 | 2048 | 256 | 2048 | 256 | 2048 | 2048 | 2048 | 2048 | 2048 | 2048 |
-| `CANARY_RUNTIME_MAX` | machine | 320 | 320 | 320 | 320 | 320 | 320 | 320 | 320 | 320 | 320 | 320 | 320 | 320 |
+| `CANARY_RUNTIME_MAX` | machine | 384 | 384 | 384 | 384 | 384 | 384 | 384 | 384 | 384 | 384 | 384 | 384 | 384 |
 | `CAP_CHUNK_SLOTS` | machine | 64 | 1024 | 1024 | 1024 | 32 | 64 | 32 | 64 | 64 | 64 | 64 | 64 | 64 |
 | `CAP_LOOKUP_CACHE` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 8 | 16 | 8 | 8 |
 | `CAP_SWEEP_BUDGET` | timing | 8192 | 1024 | 1024 | 1024 | 8192 | 8192 | 8192 | 8192 | 8192 | 8192 | 8192 | 8192 | 8192 |
@@ -1419,6 +1419,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `MM_PRECOMMIT_RT` | Pre-commit mmap for real-time-class tasks | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `MM_RECLAIM_COMPRESS` | reclaim+compress: anonymous pages are compressed before anything else | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ○ |
 | `MM_RECLAIM_OFF` | off: no reclaim; admission instead of overcommit | ● | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
+| `MM_STACK_ON_DEMAND` | Demand-paged program stacks | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `MM_SWAP_BACKEND_EXTENTS` | extents: fixed extents of an azvol volume, by capability (desktop, iot-hmi) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ | ● | ○ |
 | `MM_SWAP_BACKEND_FILE` | file: a swap file on FAT32 or azvol, by path (board option) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `MM_SWAP_BACKEND_OFF` | off: no swap | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ |

@@ -1266,6 +1266,45 @@ fn long_line_says_so() {
     assert_eq!((domain::beneath(top), domain::beneath(before)), (Ended, Ended));
 }
 
+/// **A stop of a subtree reaches all its top started, whatever parent each hangs under now**, as a wait on the top looks: after the
+/// top ended and with its place taken; never one beside or above it, nor the next Domain of its place. Past what a line keeps only an
+/// order given before reaches.
+///
+/// **Canary (mutants `stop-misses-the-orphan`, `stop-loses-the-moved`).** A child of the ended top runs on after the stop.
+#[test]
+fn subtree_stop_takes_orphans() {
+    let _s = serial();
+    let up = domain::create().unwrap();
+    let top = domain::create_child(up).unwrap();
+    let child = domain::create_child(top).unwrap();
+    let beside = domain::create_child(up).unwrap();
+    assert!(domain::leave(top));
+    let again = domain::create().unwrap();
+    assert_eq!(domain::index(again), domain::index(top), "its place is another's");
+    let late = domain::create_child(child).unwrap();
+    assert!(!domain::within(child, top), "it hangs elsewhere");
+    for k in [child, late] {
+        assert!(domain::stop_reaches(k, top, true) && !domain::stop_reaches(k, top, false), "{k:#x}");
+    }
+    assert!(!domain::stop_reaches(beside, top, true) && !domain::stop_reaches(up, top, true));
+    assert!(!domain::stop_reaches(again, top, true), "the next Domain of its place");
+    for k in [late, again, child, beside, up] {
+        free_all(k);
+    }
+    let first = domain::create().unwrap();
+    let _ = order(first, true);
+    let (mut last, mut before) = (first, first);
+    for _ in 0..=domain::LINE_KEPT {
+        before = last;
+        last = domain::create_child(before).unwrap();
+        assert!(domain::leave(before));
+    }
+    assert_eq!(domain::beneath(first), domain::Beneath::Untold, "its line lost it");
+    assert!(domain::stop_reaches(last, first, true), "the order reaches past the line");
+    domain::close_out(last);
+    free_all(last);
+}
+
 /// A program that starts one Domain through another without end loses those far above it, and says nothing of anybody else's.
 ///
 /// **Canary (mutant `short-line-spoils-all`).** Every wait answers that it cannot tell while that program runs.

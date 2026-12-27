@@ -38,13 +38,13 @@ pub struct Fdt<'a> {
 }
 
 impl<'a> Fdt<'a> {
-    /// The tree at `ptr`, as long as its header says.
+    /// The tree at `ptr`, as long as its header says, once it passed [`check`](super::check): a damaged tree is no tree.
     ///
     /// # Safety
     /// Same precondition as [`dtb_parse`](super::dtb_parse), and nothing writes to the blob during `'a`.
     pub unsafe fn at(ptr: *const u8) -> Option<Fdt<'a>> {
         // SAFETY: the caller's precondition.
-        Self::parse(unsafe { blob_at(ptr) }?)
+        super::check(unsafe { blob_at(ptr) }?).ok()?.fdt()
     }
 
     /// `None` for a bad magic, a version below 16, or blocks that do not fit in the blob.

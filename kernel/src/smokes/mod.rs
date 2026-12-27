@@ -215,6 +215,9 @@ mod start_seed;
 // What an image's zeroed pages cost: at launch, at a touch, at a refusal and at the end.
 #[cfg(feature = "ktest")]
 mod zero_run;
+// A program's stack: left to its touches, or taken whole for a locked or real-time program.
+#[cfg(feature = "ktest")]
+mod stack_demand;
 #[cfg(feature = "canary-runtime")]
 mod image_rest;
 #[cfg(feature = "ktest")]
@@ -405,6 +408,10 @@ pub(crate) fn spawn_system_smokes() {
     drv_supervisor::start_smoke();
     #[cfg(feature = "restart-smoke")]
     drv_supervisor::start_restart_smoke();
+    #[cfg(all(feature = "canary-runtime", feature = "driver-swap", feature = "board-io"))]
+    if canary!("swap-flip-kill") {
+        drv_supervisor::start_swap_flip_smoke();
+    }
     #[cfg(feature = "hung-smoke")]
     drv_supervisor::start_hung_smoke();
 

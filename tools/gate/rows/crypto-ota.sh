@@ -136,6 +136,7 @@ gate_rows_crypto_jitter_credit_canary() {
 host_job mutant_row "sha256: hook in programs canary" sha256-hook-in-programs
 host_job mutant_row "crypto: jitter credit canary" jitter-no-credit
 host_job mutant_row "ecdh: stack left unscrubbed canary" ecdh-no-stack-scrub
+host_job mutant_row "stack frame tests skipped when optimised canary" opt-level-cfg-always
 host_job mutant_row "ecdh: refusal keeps the earlier secret canary" ecdh-refusal-keeps-secret
 host_job mutant_row "ecdh: drop keeps the secret canary" ecdh-drop-keeps-secret
 host_job mutant_row "ecdh: scalar range unchecked canary" ecdh-scalar-unchecked

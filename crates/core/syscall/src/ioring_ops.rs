@@ -446,6 +446,8 @@ fn file_io(owner_tid: u32, cap_raw: u64, place: azos_abi::fs::Place, write: bool
         (CapPerms::READ, azos_abi::invoke::NODE_READ)
     };
     let Some(ops) = crate::file_ops::file_ops() else { return Err(errno(Status::Unsupported)) };
+    // Before the handle is resolved: the look-up that finds the file is the owner's last, so one that sees the owner gone stops the write.
+    let mut page = bounce(owner_tid)?;
     let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(owner_tid, cap_raw).map_err(|e| e as i32)?);
     let _call = azos_caps::cap_store::Call::begin();
     azos_caps::cap_store::uses(owner_tid, cap.raw());
@@ -459,7 +461,6 @@ fn file_io(owner_tid: u32, cap_raw: u64, place: azos_abi::fs::Place, write: bool
     };
     let mut done = 0usize;
     let mut first = 0i64;
-    let mut page = bounce(owner_tid)?;
     loop {
         let step = (buf.len() - done).min(BOUNCE);
         let Some(win) = buf.part(done, step) else { break };

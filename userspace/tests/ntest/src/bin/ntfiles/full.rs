@@ -54,15 +54,22 @@ fn data_byte(file: usize, at: u64) -> u8 {
 }
 
 const CHUNK: usize = 4096;
-const DATA_FILES: usize = 12;
+/// Below the descriptors one task may hold (`FDS_PER_TASK`, half of `MAX_FDS`): every file stays open at once, and the size
+/// of each makes the refusal come at the last file at the latest, so no open is refused before the volume is full.
+const DATA_FILES: usize = {
+    let per_task = azos_limits::MAX_FDS / 2;
+    if per_task < 12 { per_task } else { 12 }
+};
 
 /// Files are written until a write is refused: the refusal is `NoSpace`, the mount took no more than statfs said was free,
-/// every earlier file reads back whole at its size, and the room comes back after the unlinks. The files stay open, so `/tmp`,
-/// which drops a closed file to make room, may take none. Kernel faults: a refused or short write that frees or changes an older
-/// file, an open file dropped for its room, a write past the stated room. Mutant: `evict_oldest` takes a file with `refs`.
+/// every earlier file reads back whole at its size through its own handle, and the room comes back after the unlinks. The files
+/// stay open, so `/tmp`, which drops a closed file to make room, may take none. Kernel faults: a refused or short write that frees
+/// or changes an older file, an open file dropped for its room, a write past the stated room. Mutant: `evict_oldest` takes a file
+/// with `refs`.
 fn data(t: &mut Tap, dir: CapRef<'_, Dir>) {
     let free = room(dir).map_or(0, |r| r.bytes);
-    let per = (free / (DATA_FILES as u64 - 2)).max(256 * 1024).next_multiple_of(CHUNK as u64);
+    let share = (DATA_FILES as u64).saturating_sub(2).max(1);
+    let per = (free / share).max(256 * 1024).next_multiple_of(CHUNK as u64);
     let mut held = [const { None::<Cap<File>> }; DATA_FILES];
     let mut sizes = [0u64; DATA_FILES];
     let (mut taken, mut refusal, mut files) = (0u64, 0isize, 0usize);
@@ -98,8 +105,8 @@ fn data(t: &mut Tap, dir: CapRef<'_, Dir>) {
     t.check(b"full: the write that does not fit is NoSpace", refusal == IoError::NoSpace.word(), refusal);
     t.check(b"full: the mount took no more than statfs said was free", taken > 0 && taken <= free, taken as isize);
     let mut whole = 0usize;
-    for (i, &size) in sizes[..files].iter().enumerate() {
-        let Ok(f) = fs::open_at(dir, numbered(&mut name, b'd', i as u32), RW) else { continue };
+    for (i, (f, &size)) in held[..files].iter().zip(&sizes).enumerate() {
+        let Some(f) = f else { continue };
         let mut at = 0u64;
         let mut same = file_size(f.as_ref()) == Some(size);
         while same && at < size {

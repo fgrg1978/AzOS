@@ -227,7 +227,10 @@ fn publish(offer: Offer<'_>) {
     let p = platform();
     let dsdt = p.acpi.fadt.map_or(0, |f| f.dsdt);
     let Some(len) = table_len(dsdt, b"DSDT") else {
-        kprintln!("[ACPI] no DSDT for the service");
+        // No AML on this machine: the service would only have its grants refused. Canary `canary=acpi-absent-starts`: it starts anyway.
+        if !canary!("acpi-absent-starts") {
+            crate::boot::leave_unneeded("[ACPI]", azos_topology::builder::TASK_ACPID_IMAGE, format_args!("the firmware gives no DSDT"));
+        }
         return;
     };
     let (mut at, mut sizes, mut n, mut missing) = ([0u64; TABLES_MAX], [0usize; TABLES_MAX], 0, 0u32);

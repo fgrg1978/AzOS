@@ -1029,6 +1029,22 @@ def test_ring3_images_drop_panic_locations_and_the_kernel_keeps_them() -> None:
             assert "location-detail" not in _isa(t / "l.config", "--rustflags"), isa
 
 
+def test_aarch64_user_relro_ends_on_the_configured_granule() -> None:
+    """aarch64 ring-3 images end PT_GNU_RELRO on the kernel's granule, not on the
+    spec's 64 KiB; the kernel and the other ISAs carry no such flag."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        for gran, page in (("4K", 4096), ("16K", 16384), ("64K", 65536)):
+            _expand(["CONFIG_ARCH_AARCH64=y", f"CONFIG_AARCH64_PAGE_{gran}=y", NO_SLIDE], t, "g.config")
+            assert f"link-arg=-zcommon-page-size={page}" in _isa(t / "g.config", "--user-rustflags"), gran
+            assert "common-page-size" not in _isa(t / "g.config", "--rustflags"), gran
+        for isa in ("RISCV64", "X86_64"):
+            _expand([f"CONFIG_ARCH_{isa}=y", NO_SLIDE], t, "o.config")
+            assert "common-page-size" not in _isa(t / "o.config", "--user-rustflags"), isa
+
+
 def test_cfi_pads_follow_each_isas_extension_choices() -> None:
     """Hardware control-flow integrity (plan item I4): the landing pads and
     signed returns are built into the kernel AND the user images whenever the
@@ -2182,6 +2198,7 @@ def _run_all_tests() -> int:
         test_page_size_reaches_the_build,
         test_isa_level_and_require_reach_the_codegen,
         test_ring3_images_drop_panic_locations_and_the_kernel_keeps_them,
+        test_aarch64_user_relro_ends_on_the_configured_granule,
         test_x86_64_level_and_require_reach_the_codegen,
         test_profile_defconfigs_generic_robot_variants_robot,
         test_generic_drops_only_the_domain_feature,

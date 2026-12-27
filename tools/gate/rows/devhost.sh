@@ -332,6 +332,7 @@ par "aarch64 restart = no" drvplace_row "aarch64 restart = no" arm "qemu,restart
 # gate-slot: aarch64_restart_key_canary 10
 gate_rows_aarch64_restart_key_canary() {
 par "aarch64 restart key canary" drvplace_row "aarch64 restart key canary" arm "qemu,restart-canary" restart-canary
+par "aarch64 swap successor dies in the flip" drvplace_row "aarch64 swap successor dies in the flip" arm "qemu,board-io,driver-swap" swap-lost
 } # gate rows
 
 # gate-slot: console_splice_row 20
@@ -1630,6 +1631,7 @@ gate_rows_drivers_moving_driver_supervised() {
 gate_rows_drivers_restart_no() {
     par_row drvplace_row "drivers: restart = no" rv "qemu,restart-smoke" restart
     par_row drvplace_row "drivers: restart key canary" rv "qemu,restart-canary" restart-canary
+    par_row drvplace_row "drivers: swap successor dies in the flip" rv "qemu,board-io,driver-swap" swap-lost
 } # gate rows
 
 # gate-slot: pci_enum_row_riscv64 10

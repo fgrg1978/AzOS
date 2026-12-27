@@ -1308,6 +1308,50 @@ gate_rows_ring_3_stacks_canary() {
     ci_row "ring-3 stacks: canary" user_stacks_canary_row "ring-3 stacks: canary"
 } # gate rows
 
+# gate-slot: user_stacks_row 45
+gate_rows_ring_3_stacks_presets() {
+    # The same reading over what each preset builds: a preset's options size frames and tables the gate's own
+    # configuration never builds (a server's MLSRV died at every start). Each preset in an output root of its own.
+    user_stacks_preset_row() { # user_stacks_preset_row <label> <preset> <riscv64|aarch64|x86_64> [KB: canary, every image over it]
+        printf "  %-26s" "${1}..."
+        local root="$AZOS_OUT/stacks-$2-$3" cfg var imgs kcfg out e
+        cfg="$root/build/preset.config"
+        AZOS_OUT="$root" preset_cell_build "$2" "$3" "$cfg" "$root/make.log" || { bad; echo "      $PRESET_WHY"; return; }
+        case "$3" in
+            riscv64) var=IMAGE_ELF_PATHS_ON ;;
+            aarch64) var=IMAGE_ELF_PATHS_AARCH64_ON ;;
+            x86_64)  var=IMAGE_ELF_PATHS_X86_64_ON ;;
+        esac
+        imgs="$(env AZOS_OUT="$root" KCONFIG_CONFIG="$cfg" make -s -C "$REPO_ROOT" "print-$var")"
+        [ -n "${imgs// /}" ] || { bad; echo "      the $2 preset names no ring-3 image on $3"; return; }
+        for e in $imgs; do
+            [ -f "$e" ] || { bad; echo "      make build of the $2 preset left no $e"; return; }
+        done
+        kcfg="$(env AZOS_OUT="$root" KCONFIG_CONFIG="$cfg" make -s -C "$REPO_ROOT" print-SYSTEM_KCONFIG)"
+        [ -f "$kcfg" ] || { bad; echo "      no expanded configuration of the $2 preset ($kcfg)"; return; }
+        if [ -z "${4:-}" ]; then
+            if out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$kcfg" $imgs 2>&1)"; then ok
+            else bad; echo "$out" | grep -a "^OVER\|^UNMEASURED\|UNBOUNDED\|rror\|rac" | sed 's/^/      /'; fi
+        else
+            out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$kcfg" --stack-kb "$4" $imgs 2>&1)"
+            if [ $? -ne 0 ] && grep -aq '^OVER mlsrv\.elf: main thread:' <<<"$out"; then ok
+            else bad; echo "      expected MLSRV of the $2 preset over a $4 KiB stack:"; echo "$out" | sed -n '1,6p' | sed 's/^/        /'; fi
+        fi
+        # A full build per preset: the canary leaves it to the row that follows on the same preset, the rows remove it.
+        [ -n "${4:-}" ] || rm -rf "${root:?}"
+    }
+    ci_row "ring-3 stacks: desktop riscv64" user_stacks_preset_row "ring-3 stacks: desktop riscv64" desktop riscv64
+    ci_row "ring-3 stacks: desktop aarch64" user_stacks_preset_row "ring-3 stacks: desktop aarch64" desktop aarch64
+    ci_row "ring-3 stacks: desktop x86_64" user_stacks_preset_row "ring-3 stacks: desktop x86_64" desktop x86_64
+    ci_row "ring-3 stacks: server canary" user_stacks_preset_row "ring-3 stacks: server canary" server riscv64 1
+    ci_row "ring-3 stacks: server riscv64" user_stacks_preset_row "ring-3 stacks: server riscv64" server riscv64
+    ci_row "ring-3 stacks: server aarch64" user_stacks_preset_row "ring-3 stacks: server aarch64" server aarch64
+    ci_row "ring-3 stacks: server x86_64" user_stacks_preset_row "ring-3 stacks: server x86_64" server x86_64
+    ci_row "ring-3 stacks: robot riscv64" user_stacks_preset_row "ring-3 stacks: robot riscv64" robot riscv64
+    ci_row "ring-3 stacks: robot aarch64" user_stacks_preset_row "ring-3 stacks: robot aarch64" robot aarch64
+    ci_row "ring-3 stacks: robot x86_64" user_stacks_preset_row "ring-3 stacks: robot x86_64" robot x86_64
+} # gate rows
+
 # gate-slot: user_stacks_row 70
 gate_rows_shell_answers_help() {
     # covers: recovery:help good
@@ -2650,16 +2694,17 @@ input watch -n 1
 input watch -n 100 &
 #wait input: focus granted, generation 2" 240 \
             "input: take_focus refused (outcome 1)" "[inputd] focus 1 -> 1 (refused: no grant)" "[inputd] focus 1 -> 2 (moved)" "input: focus granted, generation 2"
-    # `memory: programs at rest (arm)`, on riscv64's ramfb.
-    local rest_run rest_word rest_label
-    for rest_run in ok OVER; do
-        rest_word=image-rest-run; rest_label="memory: programs at rest (rv)"
-        [ "$rest_run" = ok ] || { rest_word=image-rest-run,image-zeros-eager; rest_label="memory: programs at rest canary (rv)"; }
-        USH_QEMU_EXTRA="-device ramfb -append canary=$rest_word" USH_KERNEL="$ush_ck" \
-            USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAGE-REST\] .* is not running" \
-            par_row ushell_row "$rest_label" rv qemu,ramfb PASS "#wait \[IMAGE-REST\] done
-echo rest-ok" 300 "re:\[IMAGE-REST\] PKGD\.ELF holds [0-9]+ KiB, limit [0-9]+: (ok|$rest_run)" "re:\[IMAGE-REST\] COMPSRV\.ELF holds [0-9]+ KiB, limit [0-9]+: $rest_run"
-    done
+    # `memory: programs at rest (arm)`, on riscv64's ramfb. Literal labels: the row tables are read from them.
+    local rest_forbid="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAGE-REST\] .* is not running"
+    local rest_script="#wait \[IMAGE-REST\] done
+echo rest-ok"
+    USH_QEMU_EXTRA="-device ramfb -append canary=image-rest-run" USH_KERNEL="$ush_ck" USH_FORBID="$rest_forbid" \
+        par_row ushell_row "memory: programs at rest (rv)" rv qemu,ramfb PASS "$rest_script" 300 \
+        're:\[IMAGE-REST\] PKGD\.ELF holds [0-9]+ KiB, limit [0-9]+: ok' 're:\[IMAGE-REST\] COMPSRV\.ELF holds [0-9]+ KiB, limit [0-9]+: ok' \
+        "[IMAGE-REST] done, at rest: yes"
+    USH_QEMU_EXTRA="-device ramfb -append canary=image-rest-run,image-zeros-eager" USH_KERNEL="$ush_ck" USH_FORBID="$rest_forbid" \
+        par_row ushell_row "memory: programs at rest canary (rv)" rv qemu,ramfb PASS "$rest_script" 300 \
+        're:\[IMAGE-REST\] COMPSRV\.ELF holds [0-9]+ KiB, limit [0-9]+: OVER'
 } # gate rows
 
 # gate-slot: ush_safe_mode_row 10

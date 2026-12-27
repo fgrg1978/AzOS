@@ -269,6 +269,7 @@ a64-bhb-fw-not-required-counts	arch/aarch64/src/ext/mitigations.rs	0 if matches!
 a64-bhb-firmware-only-dropped	arch/aarch64/src/ext/mitigations.rs	implementer == IMPL_ARM && matches!(part, A73 | A75)	false && implementer == IMPL_ARM && matches!(part, A73 | A75)	cfi-tests	a73_needs_firmware_wa3	-
 a64-v2-call-under-csv2	arch/aarch64/src/ext/mitigations.rs	                (HARDWARE, false)	                (HARDWARE, matches!(pr.fw.wa1, FwState::Offered))	cfi-tests	the_v2_call_runs_only_where_the_firmware_flushes	-
 a64-bhb-guest-exit-dropped	arch/aarch64/src/ext/hv/stub.rs	ldr     x9, [x2, #{bhb}]	mov     x9, xzr	hv-tests	exit_clears_bhb_before_eret	-
+a64-guest-exit-gprs-kept	arch/aarch64/src/ext/hv/stub.rs	    mov     \\reg, xzr	    mov     \\reg, \\reg	hv-tests	guest_exit_hands_the_host_no_guest_value	-
 dt-seed-no-wipe	crates/drivers/dtb/src/lib.rs	    value.fill(0);		dtb-tests	seed_wipe_covers_uncopied_bytes	-
 dtb-keep-unmapped	kernel/src/boot/dtb_placement.rs	    if source_pa >= ram.0 && end <= ram.1 {	    if true {	dtb-tests	dtb_above_ceiling_stays_readable	-
 dt-mem-first-entry	crates/drivers/dtb/src/dt_memory.rs	entries.filter_map(|e|	entries.take(1).filter_map(|e|	dtb-tests	all_reg_entries_are_banks	-
@@ -1234,6 +1235,9 @@ filter-iface-one-word	crates/core/sched/src/filter.rs	            self.ifaces[ke
 power-key-wake-counted	crates/core/syscall/src/power.rs	    if azos_sched::scheduler::freezer::request_full() {\n        return;\n    }\n	    let _ = azos_sched::scheduler::freezer::request_full();\n	syscall-tests	wake_press_is_no_power_off	-
 dtb-struct-size-ignored	crates/drivers/dtb/src/cursor.rs	            size => struct_off.checked_add(size)?.min(blob.len()),	            _ => blob.len(),	dtb-tests	structure_block_ends_where_stated	-
 dtb-name-prefix-matches	crates/drivers/dtb/src/cursor.rs	rest.strip_prefix(needle).is_some_and(|r| r.first() == Some(&0))	rest.starts_with(needle)	dtb-tests	reg_names_is_not_reg	-
+dtb-check-overlap-ignored	crates/drivers/dtb/src/check.rs	w[1].0 < w[0].1 && w[1].0 != w[1].1	w[1].0 < w[0].1 && false	dtb-tests	hostile_headers_are_refused_each_for_its_reason	-
+dtb-check-depth-unbounded	crates/drivers/dtb/src/check.rs	if depth > fdt::MAX_DEPTH {	if false {	dtb-tests	nesting_is_held_to_the_depth_the_lookups_follow	-
+dtb-at-unchecked	crates/drivers/dtb/src/fdt.rs	super::check(unsafe { blob_at(ptr) }?).ok()?.fdt()	Self::parse(unsafe { blob_at(ptr) }?)	dtb-tests	hostile_trees_are_refused_each_for_its_reason	-
 energy-mode-not-emitted	crates/core/topology/src/emit.rs	    writeln!(out, "mode = \"{}\"", spec.mode.as_str())?;		energy-tests	emitted_energy_reads_back	-
 energy-wcet-not-emitted	crates/core/topology/src/emit.rs	        if d.wcet_ref_khz != 0 {	        if false {	energy-tests	emitted_energy_reads_back	-
 dt-image-window-ignored	crates/drivers/dtb/src/dt_image.rs	 || !ram.ram().iter().all(|b| window.bank_of(b.0, b.1).is_some()) {	 {	dtb-tests	ram_outside_image_is_refused	-
@@ -2133,7 +2137,7 @@ payload-move-unmarked	crates/domains/robot/behavior/src/payload.rs	        if !t
 read-stop-line-driven	crates/core/devhost/src/devices.rs	        || azos_drv_gpio::gpio::gpio_edge_pin() == Some(pin)\n		syscall-tests	line_read_now_is_kept	-
 tick-rate-free-in-flight	crates/core/syscall/src/power.rs	        if setting_held(StopSetting::TickRate { hz }) {	        if false {	syscall-tests	tick_rate_holds_in_flight	-
 ignored-fork-charge	crates/core/sched/src/process.rs	    let refused = charged.and_then(|()| before_release(child_tid)).err();	    let refused = before_release(child_tid).err();	sched-policy-tests	overcharged_fork_abandons_child	-
-ignored-exec-stack	crates/core/sched/src/process.rs	        if let Err(why) = azos_mm::pager::reserve(space, stack_top - ctx.stack, stack_top - PAGE_SIZE, true) {	        let _ = azos_mm::pager::reserve(space, stack_top - ctx.stack, stack_top - PAGE_SIZE, true);\n        if let Err(why) = Ok::<(), azos_mm::mapping::MapError>(()) {	sched-policy-tests	no_refusal_is_thrown_away	-
+ignored-exec-stack	crates/core/sched/src/process.rs	        match azos_mm::pager::reserve_stack(space, lo, hi) {	        let _ = azos_mm::pager::reserve_stack(space, lo, hi);\n        match Ok::<(), azos_mm::mapping::MapError>(()) {	sched-policy-tests	no_refusal_is_thrown_away	-
 ignored-spawn-row	crates/core/sched/src/spawn.rs	        crate::scheduler::row_release(mem.row);\n        return Err(match why {	        return Err(match why {	sched-policy-tests	overcharged_spawn_returns_row	-
 ignored-adopt-charge	crates/core/sched/src/scheduler/adopt.rs	    if used != 0 && domain::charge(key, used).is_none() {	    if used != 0 && { let _ = domain::charge(key, used); false } {	ipc-tests	adoption_refusal_releases_meta	--features driver-swap
 shared-source-adopt	crates/core/sched/src/domain.rs	    if d.live.load(Ordering::Relaxed) != 1 || d.departing	    if d.departing	ipc-tests	shared_source_adoption_refused	--features driver-swap
@@ -3456,6 +3460,7 @@ ring-send-envelope-now	crates/core/syscall/src/ioring_ops.rs	    let _acting = a
 ring-vacate-in-flight	crates/core/ipc/src/io_ring/state.rs	    debug_assert!(!state.in_flight, "ring {} vacated under a pass", state.ring_id);\n		ipc-tests	vacate_stops_under_a_pass	--config profile.release.debug-assertions=true
 blk-init-broken	crates/drivers/block/src/queue.rs	(*p).broken).write(AtomicBool::new(false))	(*p).broken).write(AtomicBool::new(true))	drivers-tests	queue_built_in_place_serves	-
 blk-init-busy	crates/drivers/block/src/queue.rs	(*p).used).write([const { AtomicU32::new(0) }; HARTS])	(*p).used).write([const { AtomicU32::new(1) }; HARTS])	drivers-tests	queue_built_in_place_serves	-
+blk-deadline-never-ends	crates/drivers/block/src/queue.rs	if e.due_ns != u64::MAX && now >= e.due_ns {\n                    e.st = St::Done;\n                    e.out = Outcome::Deadline;	if e.due_ns != u64::MAX && now >= e.due_ns && false {\n                    e.st = St::Done;\n                    e.out = Outcome::Deadline;	drivers-tests	a_request_past_its_deadline_is_not_started	-
 dir-rename-place-beneath	crates/core/caps/src/file_cap.rs	        if is_minted_resource(resource) || !fat_tree_covers_path(name, root) {	        if true {	syscall-tests	rename_shows_no_more	-
 fork-grant-room-ignored	crates/core/ipc/src/cap_seed.rs	        Seeding::NoRoom => None,	        Seeding::NoRoom => Some((RowEntry::Nothing, None)),	topology-tests	fork_grant_needs_its_room	-
 unplug-waits-as-power-off	crates/core/caps/src/folder.rs	    let by = last.then(|| 	    let by = Some(()).map(|()| 	cap-tests	unplug_waits_for_its_calls	-
@@ -3472,7 +3477,7 @@ launch-id-wraps-over	crates/core/sched/src/domain.rs	        if DOMAINS[slot].wr
 stop-withdraw-says-done	crates/core/syscall/src/domain_cap.rs	            Some(Withdrawn::All) => 0,\n	            Some(_) => 0,\n	syscall-tests	stop_answers_as_a_revoke	-
 guessed-word-unrecorded	crates/core/syscall/src/caps.rs	peek_handle(tid, w).ok_or_else(|| no_handle(tid, w))	peek_handle(tid, w).ok_or(Status::CapStale.to_syscall_ret())	syscall-tests	guessed_word_is_recorded	-
 revoked-folder-ends	crates/core/caps/src/cap_store.rs	let folder = (kind == crate::cap::ty::FILE).then_some(resource);	let folder = None::<u32>;	syscall-tests	file_falls_with_its_folder	-
-stop-withdraw-deaf-at-end	crates/core/syscall/src/domain_cap.rs	let resolved = if withdraw {	let resolved = if false {	syscall-tests	stop_answers_as_a_revoke	-
+stop-withdraw-deaf-at-end	crates/core/syscall/src/domain_cap.rs	let resolved = if withdraw || subtree {	let resolved = if subtree {	syscall-tests	stop_answers_as_a_revoke	-
 end-withdraws-nothing	crates/core/caps/src/withdraw.rs	    if table.wipe(withdraw) {	    if table.wipe(false) {	cap-tests	asked_end_takes_back_loans	-
 owner-low-half	crates/core/crypto/src/keystore.rs	    let bytes = if owner >> 32 == 0 { &bytes[4..] } else { &bytes[..] };	    let bytes = &bytes[4..];	crypto-tests	whole_principal_owns_a_key	-
 undone-loan-keeps-quota	crates/core/syscall/src/spawn_handoff.rs	                azos_caps::cap_store::quota_back(me, m.handle, ctid, h);\n		syscall-tests	undone_loan_returns_its_uses	-
@@ -3489,7 +3494,9 @@ closed-loans-escape	crates/core/caps/src/cap_anchor.rs	        if key == 0 {\n	 
 loans-left-unsaid	crates/core/caps/src/withdraw.rs	    if table.wipe(withdraw) {	    if table.wipe(withdraw) && false {	cap-tests	too_many_lenders_are_told	-
 file-step-is-no-call	crates/core/syscall/src/handlers.rs	    azos_caps::cap_store::uses(tid, cap.raw());\n    match azos_caps::cap_store::get_op_read	    match azos_caps::cap_store::get_op_read	syscall-tests	late_call_holds_the_zero	-
 late-child-without-order	crates/core/sched/src/domain.rs	p.map_or(NONE, |p| p.order.load(Ordering::Relaxed))	p.map_or(NONE, |_| NONE)	sched-wake-tests	order_outlives_its_top	-
-stop-loses-the-moved	crates/core/sched/src/domain_withdrawal.rs	(within(key, top) || get(key).is_some_and(|d| order_of(d) == top))	within(key, top)	sched-wake-tests	order_outlives_its_top	-
+stop-loses-the-moved	crates/core/sched/src/domain_withdrawal.rs	 || get(key).is_some_and(|d| order_of(d) == top))	)	sched-wake-tests	subtree_stop_takes_orphans	-
+stop-misses-the-orphan	crates/core/sched/src/domain_withdrawal.rs	 || super::line::started_beneath(key, top) ||	 ||	sched-wake-tests	subtree_stop_takes_orphans	-
+subtree-stop-needs-live-top	crates/core/syscall/src/domain_cap.rs	let resolved = if withdraw || subtree {	let resolved = if withdraw {	syscall-tests	subtree_stop_outlives_its_top	-
 meeting-orders-forget-one	crates/core/sched/src/domain_withdrawal.rs	        if old != NONE && old != order {	        if false && old != order {	sched-wake-tests	orders_that_meet_are_one	-
 too-deep-says-full	crates/core/syscall/src/ending.rs	        CapError::TooDeep => Status::TooDeep,\n		syscall-tests	too_deep_is_not_full	-
 stuck-call-holds-all	crates/core/caps/src/below.rs	e.what != What::None && e.past.contains(&name)) ||	e.what != What::None) ||	cap-tests	revoke_waits_for_late_calls	-
@@ -5040,9 +5047,11 @@ devhost-queue-word-unrecorded	crates/core/devhost/src/devices.rs	crate::caller::
 devhost-queue-slot-unrecorded	crates/core/devhost/src/devices.rs	crate::caller::held(tid, handle)	azos_caps::cap_store::read_table(tid, |t| t.peek_raw(handle)).flatten()	syscall-tests	attach_records_dead_queues	-
 devhost-object-word-unrecorded	crates/core/devhost/src/display.rs	crate::caller::opened(who.tid, raw)	azos_caps::cap_store::open_handle(who.tid, raw as u64)	syscall-tests	open_records_each_dead_handle	-
 size-preset-held-to-generic	tools/lint/size_budget.py	    return isa if presets[0] == "GENERIC" else f"{isa}/{presets[0].lower()}"	    return isa	gate-tools-tests	test_the_server_installer_has_its_own_number	-
-size-preset-without-a-line-passes	tools/lint/size_budget.py	        if not own:\n            print(f"FAIL (program memory): no program	        if False:\n            print(f"FAIL (program memory): no program	gate-tools-tests	test_the_self_test_of_the_budget_passes	-
+size-preset-without-a-line-passes	tools/lint/size_budget.py	        if rec is None:\n            bad.append(f"{name}: no number recorded for {isa} nor	        if False:\n            bad.append(f"{name}: no number recorded for {isa} nor	gate-tools-tests	test_the_self_test_of_the_budget_passes	-
 size-preset-line-without-reason	tools/lint/size_budget.py	and "".join(c[4:]).strip()))	))	gate-tools-tests	test_the_self_test_of_the_budget_passes	-
-size-preset-others-unsaid	tools/lint/size_budget.py	        others = f"; {len(args) - len(held)} without a number of their own"\n		gate-tools-tests	test_the_self_test_of_the_budget_passes	-
+size-preset-ceiling-not-held	tools/lint/size_budget.py	        elif over((zeroed, pages), rec):\n            bad.append(f"{name}: grew from {rec[0]} B zeroed, {rec[1]} pages to {now} on {cell}	        elif False:\n            bad.append(f"{name}: grew from {rec[0]} B zeroed, {rec[1]} pages to {now} on {cell}	gate-tools-tests	test_the_self_test_of_the_budget_passes	-
+size-relro-padding-unseen	tools/lint/size_budget.py	for name, pad in sorted(padding.items()) if pad > PADDING_MAX]	for name, pad in sorted(padding.items()) if False]	gate-tools-tests	test_the_self_test_of_the_budget_passes	-
+size-relro-padding-whole-range	tools/lint/size_budget.py	end - max(va, lva + fs)	end - va - memsz	gate-tools-tests	test_the_self_test_of_the_budget_passes	-
 pkg-no-signer-unsaid	crates/core/pkg/src/verify.rs	    if topo.signers().is_empty() {	    if false {	pkg-tests	device_without_signers_says_so	-
 package-disk-unsigned	mk/system.mk	topo_signed = $(or $(call topo_required,$(1)),$(call topo_packages,$(1)))	topo_signed = $(call topo_required,$(1))	gate-tools-tests	test_a_development_disk_with_packages_has_the_signed_set	-
 package-disk-release-signed	mk/system.mk	PKG_VOLUME BUILD_TYPE_DEV BOARD_QEMU	PKG_VOLUME BOARD_QEMU	gate-tools-tests	test_no_other_disk_has_one_for_its_packages	-
@@ -5324,3 +5333,15 @@ unfinished-rule-releases	crates/core/actuation/src/estop.rs	        _ if unfinis
 unfinished-always-held	crates/core/actuation/src/unfinished.rs	    if s == Start::Told {\n        return;\n    }\n		actuation-tests	told_start_takes_the_release	-
 unfinished-stop-refused	crates/core/actuation/src/estop.rs	    let held = ESTOP_STATE.load(Ordering::Acquire) & 1 != 0;\n    if held && cfg!	    let held = ESTOP_STATE.load(Ordering::Acquire) & 1 != 0;\n    if held && unfinished_held() {\n        return false;\n    }\n    if held && cfg!	actuation-tests	held_start_still_takes_a_stop	-
 unfinished-record-latches	crates/core/actuation/src/logger_replay.rs	        crate::estop::ESTOP_ACTION_UNFINISHED => None,\n		actuation-tests	held_start_still_takes_a_stop	-
+stack-record-dropped	crates/core/mm/src/pager_restore.rs	    reserve(r, lo, hi, true)?;\n    r.set_lazy_stack(lo, hi);	    reserve(r, lo, hi, true)?;	syscall-tests	reserved_stack_paged_then_whole	-
+stack-take-keeps-record	crates/core/mm/src/pager_restore.rs	    take_range(r, lo, hi)?;\n    r.set_lazy_stack(0, 0);	    take_range(r, lo, hi)?;	syscall-tests	reserved_stack_paged_then_whole	-
+stack-take-stops-at-a-page-there	crates/core/mm/src/pager_restore.rs	Ok(()) | Err(KernelError::AlreadyMapped | KernelError::NotMapped) => {}	Ok(()) | Err(KernelError::NotMapped) => {}	syscall-tests	partial_take_keeps_present_pages	-
+stack-lazy-for-realtime	crates/core/mm/src/pager.rs	STACK_ON_DEMAND && DEMAND_PAGING && !locked && !realtime	STACK_ON_DEMAND && DEMAND_PAGING && !locked	syscall-tests	rt_stack_never_on_demand	-
+rt-entry-stack-skipped	crates/core/syscall/src/ipc_handlers.rs	    let stack = azos_sched::current_aspace().map_or(Ok(()), pager::take_stack_whole);	    let stack: azos_common::error::KResult<()> = Ok(());	syscall-tests	rt_entry_takes_the_stack	-
+exec-stack-unbacked	crates/core/sched/src/process.rs	    if !back_stack(space, &mut ctx, lazy_stack) {	    if !true {	sched-policy-tests	exec_without_stack_is_refused	-
+sh-exit-takes-any-word	userspace/services/sh/src/usage.rs	[code] => exit_code(code).is_some(),	[_] => true,	sh-tests	a_word_no_builtin_takes_is_refused	-
+sh-kill-alone-taken	userspace/services/sh/src/usage.rs	(!targets.is_empty() && !targets.iter()	(!targets.iter()	sh-tests	kill_forces_only_when_asked_first	-
+sh-wait-takes-any-word	userspace/services/sh/src/usage.rs	b"wait" => (args.iter().all(|a| is_job_word(a)),	b"wait" => (true,	sh-tests	a_word_no_builtin_takes_is_refused	-
+try-cell-keep-gives-back	crates/core/common/src/turns.rs	        core::mem::forget(self);\n	        drop(self);\n	sync-tests	kept_cell_is_never_lent_again	--test=shared_cells
+ramfb-static-mut	crates/drivers/display/src/ramfb.rs	const RAMFB_CFG_BYTES: usize = 28;\n	const RAMFB_CFG_BYTES: usize = 28;\nstatic mut CFG: [u8; RAMFB_CFG_BYTES] = [0; RAMFB_CFG_BYTES];\n	regression-tests	boot_and_recovery_keep_no_static_mut	-
+opt-level-cfg-always	tests/host/opt_level_cfg.rs	    if matches!(level.as_str(), "0" | "1") {\n	    if true {\n	crypto-tests	frame_tests_skip_only_unoptimised	--test=crng_stack

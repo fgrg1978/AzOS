@@ -59,10 +59,7 @@ pub(crate) fn install_hv(num_cpus: usize) {
     let Some(i) = topo.tasks().iter().position(|r| r.name.as_bytes() == image) else { return };
     match monitor_row(topo.guests(), hosted) {
         MonitorRow::Start => {}
-        MonitorRow::Unneeded => {
-            super::launch::mark_unneeded(i);
-            kprintln!("[HV] {} not needed: no guest is declared", image.escape_ascii());
-        }
+        MonitorRow::Unneeded => super::launch::leave_unneeded("[HV]", image, format_args!("no guest is declared")),
         MonitorRow::NoHost => {
             super::launch::mark_unstartable(i);
             azos_records::kwarn!("[HV] {} not started: this boot hosts none of the declared guests", image.escape_ascii());

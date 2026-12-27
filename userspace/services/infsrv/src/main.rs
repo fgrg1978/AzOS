@@ -29,7 +29,7 @@ type Svc = Service<'static, SysPlatform>;
 
 /// Static, so the broker tables stay off the stack.
 static mut SERVICE: Option<Svc> = None;
-static mut RECORDS: Records = NO_RECORDS;
+static RECORDS: sys::Claim<Records> = sys::Claim::new(NO_RECORDS);
 
 fn serve_endpoint(svc: &mut Svc) -> ! {
     loop {
@@ -66,8 +66,8 @@ fn init() {
     plat.watch_pressure();
 
     let mut arena = Arena::new(&mut []);
-    // SAFETY: one thread, and `init` runs once: no other reference to `RECORDS` is ever made.
-    let mut broker = Broker::new(Limits::from_config(), unsafe { &mut *core::ptr::addr_of_mut!(RECORDS) });
+    let Some(records) = RECORDS.take() else { sys::exit(2) };
+    let mut broker = Broker::new(Limits::from_config(), records);
     match plat.make_blobs() {
         Some(blobs) => arena.reset(blobs),
         None => sys::println(b"[infsrv] blob arena: no memory object: no model can be held"),

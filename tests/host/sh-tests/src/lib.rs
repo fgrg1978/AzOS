@@ -48,6 +48,9 @@ pub mod ps_view;
 #[path = "../../../../userspace/services/sh/src/jobs.rs"]
 pub mod jobs;
 
+#[path = "../../../../userspace/services/sh/src/usage.rs"]
+pub mod usage;
+
 #[path = "../../../../third_party/patches/uucore/src/lib/mods/messages.rs"]
 pub mod messages;
 
@@ -830,5 +833,50 @@ mod redirect {
             assert_eq!(f.contains(F::TRUNCATE), !append, "`>` empties the file, `>>` keeps it");
         }
         assert_eq!(redirect_flags(false, false), F::READ);
+    }
+}
+
+#[cfg(test)]
+mod builtin_use {
+    use crate::usage::{exit_code, kill_targets, misuse};
+
+    fn said(line: &str) -> Option<&'static str> {
+        let words: Vec<&[u8]> = line.split(' ').filter(|w| !w.is_empty()).map(str::as_bytes).collect();
+        misuse(words[0], &words[1..]).map(|u| core::str::from_utf8(u).unwrap())
+    }
+
+    #[test]
+    fn a_word_no_builtin_takes_is_refused() {
+        for line in ["exit abc", "exit 256", "exit -1", "exit 1 2", "help x", "pwd x", "pwd -P x", "history 3", "jobs -l", "wait 12",
+                     "wait %", "wait %x", "type", "kill", "kill -9", "kill -KILL", "kill -15 4", "kill 4 -9", "cd /a /b"] {
+            let name = line.split(' ').next().unwrap();
+            assert!(said(line).is_some_and(|u| u.starts_with(&format!("usage: {name}"))), "{line}: {:?}", said(line));
+        }
+    }
+
+    #[test]
+    fn every_use_a_builtin_has_is_taken() {
+        for line in ["exit", "exit 0", "exit 255", "help", "pwd", "pwd -L", "pwd --physical", "history", "jobs", "wait", "wait %1 %2",
+                     "type cd", "kill %1", "kill -9 7", "kill abc", "cd", "cd /fat", "echo -x y", "true x", "take", "cat a b"] {
+            assert_eq!(said(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn exit_takes_a_status_from_0_to_255() {
+        assert_eq!(exit_code(b"0"), Some(0));
+        assert_eq!(exit_code(b"007"), Some(7));
+        assert_eq!(exit_code(b"255"), Some(255));
+        for bad in [&b"256"[..], b"1000", b"", b"+1", b"1x"] {
+            assert_eq!(exit_code(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn kill_forces_only_when_asked_first() {
+        let w = |s: &'static str| -> Vec<&'static [u8]> { s.split(' ').map(str::as_bytes).collect() };
+        assert_eq!(kill_targets(&w("-9 3 %1")), Some((true, &w("3 %1")[..])));
+        assert_eq!(kill_targets(&w("3")), Some((false, &w("3")[..])));
+        assert_eq!(kill_targets(&[]), None);
     }
 }

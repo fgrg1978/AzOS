@@ -813,6 +813,12 @@ gate_rows_ktest_heap_guard_rv() {
     par "ktest image zeros lazy canary (arm)" ktest_row "ktest image zeros lazy canary (arm)" arm "" "+locked_image_is_taken_whole" "canary=image-zeros-lazy"
     par "ktest image zeros uncharged canary (arm)" ktest_row "ktest image zeros uncharged canary (arm)" arm "" \
         "+untouched_buffer_is_charged" "canary=image-zeros-uncharged"
+    # A program's stack (kernel/src/smokes/stack_demand.rs): left to its touches, taken whole for a locked or real-time program.
+    # covers: CONFIG_MM_STACK_ON_DEMAND boot red
+    for isa in rv arm; do
+        par "ktest stack whole canary ($isa)" ktest_row "ktest stack whole canary ($isa)" "$isa" "" "+fair_stack_waits_for_touches" "canary=stack-whole"
+        par "ktest stack locked canary ($isa)" ktest_row "ktest stack locked canary ($isa)" "$isa" ",mem-locked-canary" "+locked_and_rt_stacks_whole"
+    done
     # With reclaim on, a program that finds no frame waits in its fault, then in the trap, and while the machine has frames it is the
     # one that ends.
     ktest_reclaim_row() { # <label> <rv|arm>
@@ -1300,6 +1306,8 @@ gate_rows_ktest_x86() {
 gate_rows_ktest_ipc_direct_canary_x86() {
     par "ktest ipc direct canary (x86)" x86_ktest_row "ktest ipc direct canary (x86)" "" "ipc_fastpath_switches_directly_beside_a_reservation" "canary=ipc-direct-resv"
     par "ktest reclaim rt pin canary (x86)" x86_ktest_row "ktest reclaim rt pin canary (x86)" "" "reclaim_spares_a_domain_with_a_real_time_task" "canary=reclaim-rt-pin-skip"
+    par "ktest stack whole canary (x86)" x86_ktest_row "ktest stack whole canary (x86)" "" "+fair_stack_waits_for_touches" "canary=stack-whole"
+    par "ktest stack locked canary (x86)" x86_ktest_row "ktest stack locked canary (x86)" ",mem-locked-canary" "+locked_and_rt_stacks_whole"
     par "ktest fair late unlink canary (x86)" x86_ktest_row "ktest fair late unlink canary (x86)" ",eevdf-late-unlink-canary" "fair_unlink_keeps_the_claim zz_no_tree_refusal_since_boot"
     par "ktest group mm_lock PI canary (x86)" x86_ktest_row "ktest group mm_lock PI canary (x86)" ",mm-lock-yield-canary" "an_rt_waiter_for_the_group_mm_lock_lets_its_holder_run"
     par "ktest fair enqueue priority canary (x86)" x86_ktest_row "ktest fair enqueue priority canary (x86)" ",eevdf-place-reread-canary" "fair_enqueue_reads_one_priority"

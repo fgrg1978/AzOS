@@ -92,6 +92,11 @@ use azos_sched::WaitReason;
 #[cfg(all(feature = "ktest", feature = "board-io"))]
 mod panic_ktest;
 
+#[cfg(all(feature = "canary-runtime", feature = "driver-swap", feature = "board-io"))]
+mod swap_lost;
+#[cfg(all(feature = "canary-runtime", feature = "driver-swap", feature = "board-io"))]
+pub(crate) use swap_lost::start as start_swap_flip_smoke;
+
 const TASK_NAME: &str = "drv-supervisor";
 
 /// The supervisor task's TID, 0 until it runs.
@@ -352,7 +357,8 @@ pub(crate) fn child_gone(parent: u32) {
 /// Wake the supervisor task: a placement move is waiting for it
 /// (`crate::buzzer`'s callers).
 #[cfg(any(feature = "use-robot", feature = "ring3-drv-smoke", feature = "drv-contain-smoke",
-          feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke"))]
+          feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke",
+          all(feature = "canary-runtime", feature = "driver-swap", feature = "board-io")))]
 pub(crate) fn wake() {
     let sup = SUP_TID.load(Ordering::Acquire);
     if sup != 0 {
@@ -823,7 +829,13 @@ fn swap(slot: usize) {
     }
     // 4) The flip. Nothing in service, nothing delivered: the queued calls'
     // capabilities are in the table both servers have.
-    match sup_swap_flip(slot, now, || endpoint_rebind_all(old, new)) {
+    match sup_swap_flip(slot, now, || {
+        #[cfg(all(feature = "canary-runtime", feature = "board-io"))]
+        if canary!("swap-flip-kill") {
+            swap_lost::stop_in_flip(new);
+        }
+        endpoint_rebind_all(old, new)
+    }) {
         Flip::Done(n) => {
             // Calls queued during the handover wait for a server blocked in its
             // accept: the queue's wake went to the old one.

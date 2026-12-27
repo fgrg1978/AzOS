@@ -981,6 +981,7 @@ config SCHED_IDLE_POLL_US
 
 config SCHED_CORE
     bool "Core scheduling: SMT siblings run one Domain at a time"
+    default y if SECURITY_CONFIDENTIAL
     default y if (PRESET_SERVER || USE_DESKTOP) && NR_CPUS != 1
     default n
     help
@@ -1005,11 +1006,12 @@ config SCHED_CORE
       on a core-scheduled hart; across Domains it goes through the queue.
 
       A hart without SMT siblings, or a kernel whose topology names none (a
-      device tree without `cpu-map`, QEMU), is not affected. Off by default
-      everywhere but the server and desktop presets: a robot, an industrial
-      or a small board has no hostile Domain to keep off the sibling thread,
-      and the cost is a short lock per switch and, when Domains share a core,
-      idle siblings.
+      device tree without `cpu-map`, QEMU), is not affected. On by default
+      under the Confidential posture, whose workloads are kept apart from
+      the host, and in the server, desktop, laptop and ia presets; off
+      elsewhere: a robot, an industrial or a small board has no hostile
+      Domain to keep off the sibling thread, and the cost is a short lock per
+      switch and, when Domains share a core, idle siblings.
 
 config SCHED_CORE_PATIENCE_US
     int "Core scheduling: wait before a fair task displaces its siblings (us)"

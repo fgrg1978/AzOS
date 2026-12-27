@@ -96,6 +96,18 @@ fn held_cell_turns_away() {
     assert_eq!(cell.try_lock().map(|g| *g), Some(2));
 }
 
+/// **Canary** `try-cell-keep-gives-back`: a kept cell is lent again, so a buffer a device scans gets a second writer.
+#[test]
+fn kept_cell_is_never_lent_again() {
+    static CELL: TryCell<[u8; 64]> = TryCell::new([0; 64]);
+    let mut g = CELL.try_lock().expect("free");
+    g[0] = 5;
+    let at = g.as_ptr() as usize;
+    let kept = g.keep();
+    assert_eq!(kept.as_ptr() as usize, at, "the value moved");
+    assert!(CELL.try_lock().is_none(), "a kept cell was lent again");
+}
+
 /// **Canary** `try-cell-two-holders`: taking the cell leaves it free for another thread.
 #[test]
 fn holders_lose_no_update() {

@@ -13,3 +13,4 @@
 crates/core/image	0	0	0	0	1	0
 crates/core/topology	4	0	1	0	0	1
 userspace/services/compmgr	0	0	0	0	1	-
+userspace/services/pressd	0	0	0	0	1	-

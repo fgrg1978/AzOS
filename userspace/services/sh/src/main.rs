@@ -29,6 +29,7 @@ mod limit;
 mod parse;
 mod path;
 mod req;
+mod usage;
 
 use azos_idl as idl;
 use azos_libsys as sys;
@@ -492,11 +493,26 @@ impl Shell {
         self.line.arg(0, i)
     }
 
+    /// The words of the builtin's line, its name first, and how many there are.
+    fn words(&self) -> ([&[u8]; parse::MAX_ARGS], usize) {
+        let argc = self.line.cmds[0].argc.min(parse::MAX_ARGS);
+        let mut w = [&b""[..]; parse::MAX_ARGS];
+        for (i, slot) in w.iter_mut().enumerate().take(argc) {
+            *slot = self.arg(i);
+        }
+        (w, argc)
+    }
+
     fn builtin(&mut self, o: Sink) -> i32 {
         let argc = self.line.cmds[0].argc;
         let mut name = [0u8; 16];
         let nl = self.arg(0).len().min(16);
         name[..nl].copy_from_slice(&self.arg(0)[..nl]);
+        let (words, n) = self.words();
+        if let Some(u) = usage::misuse(&name[..nl], words.get(1..n).unwrap_or(&[])) {
+            err_line(&name[..nl], u);
+            return usage::MISUSE;
+        }
         match &name[..nl] {
             b"help" => {
                 o.put(b"builtins: help echo cd pwd exit jobs wait kill take history\n\
@@ -545,8 +561,11 @@ impl Shell {
                 0
             }
             b"exit" => {
-                let code = if argc > 1 { parse_num(self.arg(1)).unwrap_or(2) as i32 } else { exit_code_of(self.status) };
-                self.quit(code)
+                let code = if argc > 1 { usage::exit_code(self.arg(1)) } else { Some(exit_code_of(self.status)) };
+                match code {
+                    Some(c) => self.quit(c),
+                    None => usage::MISUSE,
+                }
             }
             b"history" => {
                 // The terminal stores newest first. Collect the lines, then print oldest first.
@@ -581,9 +600,17 @@ impl Shell {
             b"wait" => {
                 let mut st = 0;
                 for j in 0..JOBS {
-                    if self.jobs[j].used {
+                    if argc == 1 && self.jobs[j].used {
                         st = self.wait_job(j);
-                        self.jobs[j].used = false;
+                    }
+                }
+                for i in 1..argc {
+                    match self.job_of(self.arg(i)) {
+                        Some(j) => st = self.wait_job(j),
+                        None => {
+                            err_line(self.arg(i), b"no such job");
+                            st = 127;
+                        }
                     }
                 }
                 st
@@ -681,6 +708,7 @@ impl Shell {
                 st
             }
             b"type" => {
+                let mut st = 0;
                 for i in 1..argc {
                     let a = self.arg(i);
                     o.put(a);
@@ -702,11 +730,12 @@ impl Shell {
                                 o.put(b": ");
                                 o.put(e.message());
                                 o.put(b"\n");
+                                st = 1;
                             }
                         }
                     }
                 }
-                0
+                st
             }
             _ => 127,
         }
@@ -768,16 +797,12 @@ impl Shell {
     }
 
     fn kill_builtin(&mut self) -> i32 {
-        let argc = self.line.cmds[0].argc;
-        let mut force = false;
-        let mut first = 1;
-        if argc > 1 && (self.arg(1) == b"-9" || self.arg(1) == b"-KILL") {
-            force = true;
-            first = 2;
-        }
+        let (words, n) = self.words();
+        let Some((force, targets)) = usage::kill_targets(words.get(1..n).unwrap_or(&[])) else {
+            return usage::MISUSE;
+        };
         let mut st = 0;
-        for i in first..argc {
-            let a = self.arg(i);
+        for &a in targets {
             if a.starts_with(b"%") {
                 match self.job_of(a) {
                     Some(j) => stop(&self.jobs[j], force),
@@ -788,10 +813,10 @@ impl Shell {
                 }
                 continue;
             }
-            match parse_num(a) {
+            match parse_num(a).and_then(|t| u32::try_from(t).ok()) {
                 Some(t) if t > 0 => {
                     let how = sys::domain::Stop::new(force, sys::StopReason::OPERATOR).subtree();
-                    if !self.domain_of(t as u32).is_some_and(|d| sys::domain::stop(d, how).is_ok()) {
+                    if !self.domain_of(t).is_some_and(|d| sys::domain::stop(d, how).is_ok()) {
                         err_line(a, b"no such descendant (only the shell's own children can be stopped)");
                         st = 1;
                     }
@@ -1208,9 +1233,11 @@ impl Shell {
         }
     }
 
+    /// Wait for job `j` and free its place.
     fn wait_job(&mut self, j: usize) -> i32 {
         let mut job = self.jobs[j];
         let st = self.wait_job_inline(&mut job);
+        job.used = false;
         self.jobs[j] = job;
         st
     }

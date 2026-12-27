@@ -103,3 +103,5 @@ gate	nightly_rows.py	placed	-
 gate	randconfig_nightly.py	placed	-
 gate	randconfig_nightly.sh	manual	run by the nightly row of tools/gate/rows/nightly/randconfig.tsv
 gate	test_randconfig_nightly.py	placed	-
+gate	prompt_memory.py	placed	-
+gate	prompt_memory.tsv	placed	-

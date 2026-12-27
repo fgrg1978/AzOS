@@ -470,7 +470,8 @@ pub const SYS_EXIT: u64 = 8;
 /// `a2 = reason` (a `ushell::StopReason` word: a reason of the native table and
 /// the caller's tag), `a3 = flags` (`KILL_SUBTREE`, `STOP_WITHDRAW`), `a4 = 0` (reserved for a
 /// grace deadline; any other word is `Invalid`). Tell every task of that
-/// Domain to stop (with `KILL_SUBTREE`, of every Domain beneath it too).
+/// Domain to stop (with `KILL_SUBTREE`, of every Domain started beneath it too,
+/// whatever parent it hangs under now, and also once that Domain ended).
 /// Holding the handle is the whole authority: no ancestry is looked at. A
 /// reason outside the table is `Invalid`, a word that is no live handle of the
 /// caller `CapStale`, a handle without `WRITE` `CapPerms`, the caller's own

@@ -69,9 +69,12 @@ pub fn file_operand(image: &[u8], words: &[&[u8]]) -> Option<u8> {
 /// `pwd`, with nothing but the options that ask for the path itself: a program works in its folder as in its root, so only the
 /// shell can say where that is.
 pub fn asks_where(words: &[&[u8]]) -> bool {
-    words.split_first().is_some_and(|(name, options)| {
-        *name == b"pwd" && options.iter().all(|o| matches!(*o, b"-L" | b"-P" | b"--logical" | b"--physical"))
-    })
+    words.split_first().is_some_and(|(name, options)| *name == b"pwd" && options.iter().all(|o| asks_the_path(o)))
+}
+
+/// An option of `pwd` that asks for the path itself.
+pub fn asks_the_path(option: &[u8]) -> bool {
+    matches!(option, b"-L" | b"-P" | b"--logical" | b"--physical")
 }
 
 /// Image an applet runs from, or `None` when `name` is not an applet.

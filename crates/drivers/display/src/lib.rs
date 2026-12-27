@@ -49,8 +49,10 @@ mod imp {
     const FB_SIZE_BYTES: usize = FB_WIDTH * FB_HEIGHT * BYTES_PER_PIXEL;
 
     /// Plane 0 DMA buffer, in `.bss`. Too big for the stack, and there is
-    /// no heap. The loader zeroes it, so the image does not grow.
-    static mut FRAMEBUFFER: [u8; FB_SIZE_BYTES] = [0u8; FB_SIZE_BYTES];
+    /// no heap. The loader zeroes it, so the image does not grow. Kept by the
+    /// first `display_init`: the controller scans it from then on.
+    static FRAMEBUFFER: azos_common::cell::TryCell<[u8; FB_SIZE_BYTES]> =
+        azos_common::cell::TryCell::new([0u8; FB_SIZE_BYTES]);
 
     /// Opaque mid-blue. A lit panel shows up before any font work.
     fn fill_solid_color(fb: &mut [u8]) {
@@ -69,9 +71,12 @@ mod imp {
             FB_WIDTH, FB_HEIGHT, FB_SIZE_BYTES
         );
 
-        let fb = unsafe { &mut *core::ptr::addr_of_mut!(FRAMEBUFFER) };
-        fill_solid_color(fb);
-        let fb_addr = fb.as_ptr() as usize;
+        let Some(mut fb) = FRAMEBUFFER.try_lock() else {
+            azos_records::kerr!("[DISPLAY] init again: the controller already scans the framebuffer");
+            return;
+        };
+        fill_solid_color(&mut fb[..]);
+        let fb_addr = fb.keep().as_ptr() as usize;
 
         crate::dc8200::init(dc8200_main, fb_addr, STRIDE as u32);
         crate::hdmi::init(hdmi_tx);
@@ -110,17 +115,17 @@ mod qemu_imp {
     const _: () = assert!(FB_SIZE_BYTES % 4096 == 0, "whole pages: the kernel remaps them as write-combining");
 
     /// Page-aligned `.bss`. The kernel remaps these pages write-combining,
-    /// so nothing else may share them.
+    /// so nothing else may share them. Kept by the first `qemu_display_init`.
     #[repr(C, align(4096))]
     struct Buffer([u8; FB_SIZE_BYTES]);
-    static mut FRAMEBUFFER: Buffer = Buffer([0u8; FB_SIZE_BYTES]);
+    static FRAMEBUFFER: azos_common::cell::TryCell<Buffer> = azos_common::cell::TryCell::new(Buffer([0u8; FB_SIZE_BYTES]));
 
     /// Program QEMU ramfb through `fw_cfg`. `None` if `-device ramfb` is
     /// missing (`ramfb::init` logs why). The device scans guest physical
     /// memory. With KASLR the `.bss` symbol is not that address, so the
     /// pointer goes through `virt_to_phys`.
     pub fn qemu_display_init() -> Option<FbInfo> {
-        let va = core::ptr::addr_of_mut!(FRAMEBUFFER) as usize;
+        let va = FRAMEBUFFER.try_lock()?.keep().as_ptr() as usize;
         // Gate canary `ramfb-va-canary`: the virtual address again.
         let pa = if cfg!(feature = "ramfb-va-canary") { va } else { azos_mm::addr::virt_to_phys(va) };
         if !crate::ramfb::init(pa, FB_WIDTH as u32, FB_HEIGHT as u32, STRIDE as u32) {

@@ -11,6 +11,8 @@ description = "Host-side tests for azos_dtb (Flattened Device Tree parser). Excl
 [features]
 dtb-numa-partial-canary = ["azos_dtb/dtb-numa-partial-canary"]
 dtb-numa-cpu-width-canary = ["azos_dtb/dtb-numa-cpu-width-canary"]
+dtb-check-skip-canary = ["azos_dtb/dtb-check-skip-canary"]
 
 [dependencies]
 azos_dtb = { path = "../../../crates/drivers/dtb" }
+azos_fuzz_replay = { path = "../fuzz-replay" }

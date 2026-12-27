@@ -2915,6 +2915,10 @@ use cursor::{be32_at, be64_at, blob_at, Tok, TokCursor};
 #[path = "fdt.rs"]
 pub mod fdt;
 
+#[path = "check.rs"]
+mod check;
+pub use check::{check, Damage, Dtb};
+
 #[path = "dt_energy.rs"]
 mod dt_energy;
 pub use dt_energy::*;

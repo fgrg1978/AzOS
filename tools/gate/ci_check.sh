@@ -113,7 +113,6 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/hmi-audio.sh" || exit 2
 . "$CI_GATE_SRC/rows/hmi.sh" || exit 2
 . "$CI_GATE_SRC/rows/hv.sh" || exit 2
-. "$CI_GATE_SRC/rows/ipc.d/ntest_cut.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.d/timer_step.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.sh" || exit 2
 . "$CI_GATE_SRC/rows/irq.sh" || exit 2
@@ -126,6 +125,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/net-stack.sh" || exit 2
 . "$CI_GATE_SRC/rows/ota-pkg.sh" || exit 2
 . "$CI_GATE_SRC/rows/pci-virtio.sh" || exit 2
+. "$CI_GATE_SRC/rows/platform.d/ntest_cut.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.d/power_key.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.sh" || exit 2
 . "$CI_GATE_SRC/rows/records-debug.sh" || exit 2
@@ -5657,6 +5657,7 @@ else
     gate_rows_user_stacks_canary_row "$@"
     gate_rows_ring_3_stacks_riscv64 "$@"
     gate_rows_ring_3_stacks_canary "$@"
+    gate_rows_ring_3_stacks_presets "$@"
     gate_rows_riscv64_trap_path_size "$@"
     gate_rows_boot_smp_scheduling "$@"
     gate_rows_shell_answers_help "$@"
@@ -9319,6 +9320,7 @@ PY
         gate_rows_input_focus_events_attention_key_ush_isa "$@"
         gate_rows_sh_rg_finds_a_string_in_a_file_ush_isa "$@"
         gate_rows_sh_fd_lists_a_directory_ush_isa "$@"
+        gate_rows_sh_builtins_asked_wrongly_ush_isa "$@"
         # NOT RUN YET (arm phase): written without a QEMU run; `CI_KIBI=1` includes
         # them; until they have passed once on arm they are not part of the gate.
         # The ported editor (Kconfig USERSPACE_KIBI) on the terminal the shell lends
@@ -9571,9 +9573,11 @@ cat RTOUT.TXT"
     gate_rows_boot_x86_64_desktop_reaches_the_shell "$@"
     gate_rows_ush_drain_row "$@"
     gate_rows_sh_daily_commands_x86 "$@"
+    gate_rows_sh_builtins_asked_wrongly_x86 "$@"
     gate_rows_x86_power_button_row "$@"
     gate_rows_x86_acpi_service_row "$@"
     gate_rows_x86_corrected_error_row "$@"
+    gate_rows_x86_acpi_service_unneeded_row "$@"
     gate_rows_sh_power_off_keeps_a_written_file_x86 "$@"
     gate_rows_ntpd_boot_row "$@"
     for ush_isa in rv arm x86; do
@@ -9745,7 +9749,8 @@ cat RTOUT.TXT"
             gate_rows_compositor_window_damage_trusted_path_rv "$@"
         fi
     else
-        ci_skip_rows "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)"
+        ci_skip_rows "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)" \
+            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)"
     fi
 
     # ── console program (make config > Userspace programs) ─────────────────

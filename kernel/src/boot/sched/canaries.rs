@@ -77,6 +77,9 @@ pub(in crate::boot) fn install_ipc_runtime() {
             azos_sched::process::ZERO_RUN_CANARY.store(how, core::sync::atomic::Ordering::Relaxed);
         }
     }
+    if canary!("stack-whole") {
+        azos_sched::process::CANARY_STACK_WHOLE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // Every send capability to an
     // endpoint is counted where a table slot changes, and an endpoint left
     // with none tells the port its server bound it to. Before the first

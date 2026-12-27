@@ -1153,7 +1153,7 @@ Source: `crates/core/image/src/elf_bounds.rs`, `crates/core/sched/src/process.rs
 
 ## User stacks
 
-A user stack is mapped whole at exec and never grown. The size is the image's
+A user stack is never grown past what its image asked for. The size is the image's
 own: the loader reads the `p_memsz` of its `PT_GNU_STACK` header, rounds it up to
 a page and maps that many pages below `USER_STACK_TOP`; an image that asks for
 nothing (`p_memsz == 0`, every Linux image) gets Kconfig `USER_STACK_SIZE_KB`
@@ -1165,12 +1165,20 @@ it (`MLSRV.ELF`, whose image asks for 64 KiB: a small row's 64 pages plus 16,
 `MLSRV_MEM_PAGES` in `crates/core/topology/src/builder.rs`). The cached image of a spawn keeps the
 size with its entry and break.
 
+With Kconfig `MM_STACK_ON_DEMAND` (on where `MM_DEMAND_PAGING` is) a program starts with the top page of its stack mapped;
+the rest is reserved (`pager::reserve_stack`) and each page is taken at its first touch, already charged, so a touch is
+never refused on quota and one that finds no frame ends the program as any demand page does. A startup block or a Linux
+stack the kernel writes at a spawn takes its pages first (`pager::take_range`). Taken whole at launch: the stack of a
+`mem = "locked"` row, of a row that starts in a real-time class (whatever `MM_PRECOMMIT_RT` says), and of a Linux
+`execve`, whose stack the kernel builds. A program that enters a real-time class through `SYS_SCHEDCTL` has the rest of
+its stack taken before the call returns (`pager::take_stack_whole`); if a page cannot be had the class change is undone
+and refused with `NoMemory`.
+
 With Kconfig `USER_ASLR` a native image's stack ends up to 128 MiB below `USER_STACK_TOP`, at a place drawn per spawn
 ([contracts/image-placement.md](contracts/image-placement.md)). Below the stack lies nothing mapped down to
 `USER_STACK_FLOOR`, which is that span and `USER_STACK_MAX_KB` under `USER_STACK_TOP`: the locked rows' regions end there, so a stack that outgrows its request faults instead
 of running into a mapping. The fault report says so (`stack: below the stack
-this image asked for`). There is no demand growth on purpose: a `mem = "locked"`
-row must take no fault at run time, and a stack sized from the program is
+this image asked for`). There is no growth past the request on purpose: a stack sized from the program is
 deterministic where a grown one is not.
 
 How an image asks: its crate's `build.rs` passes the linker `-z stack-size`

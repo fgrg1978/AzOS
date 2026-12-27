@@ -737,8 +737,24 @@ pub fn domain_untouched(key: u32) -> u32 {
     members.into_iter().filter_map(task_aspace).map(azos_mm::pager::untouched_pages).sum::<usize>() as u32
 }
 
-/// Mirrors `azos_sched::domain_of_tid`. No slot is reused under a read here.
+/// What another CPU does at the next [`domain_of_tid`] of a TID, before it is read.
+static AT_DOMAIN_LOOKUP: std::sync::Mutex<Option<(u32, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(None);
+
+/// `f` runs once, at the next [`domain_of_tid`] of `tid`, before the Domain is read.
+pub fn shim_at_domain_lookup(tid: u32, f: impl FnOnce() + Send + 'static) {
+    *AT_DOMAIN_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((tid, Box::new(f)));
+}
+
+pub fn shim_clear_domain_lookup() {
+    *AT_DOMAIN_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Mirrors `azos_sched::domain_of_tid`. No slot is reused under a read here, except by [`shim_at_domain_lookup`].
 pub fn domain_of_tid(tid: u32) -> u32 {
+    let next = AT_DOMAIN_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(t, _)| *t == tid);
+    if let Some((_, f)) = next {
+        f();
+    }
     idx_for_tid(tid).map_or(domain::NONE, task_domain)
 }
 

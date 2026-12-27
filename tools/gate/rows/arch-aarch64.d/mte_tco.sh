@@ -24,4 +24,8 @@ gate_rows_a64_mte_tco() {
         "a64_mte_checks_on_and_off_in_user_windows" "canary=mte-entry-tco-kept"
     par "ktest mte user window canary (arm)" ktest_mte_row "ktest mte user window canary (arm)" arm "" \
         "a64_mte_checks_on_and_off_in_user_windows" "canary=mte-user-window-checked"
+    # A use after free of a kernel heap block (ktest `a64_mte_freed_heap_block_is_retagged`, run by the first row): the
+    # canary's free keeps the block's tag, so the stale pointer would still pass its check.
+    par "ktest mte freed block keeps its tag canary (arm)" ktest_mte_row "ktest mte freed block keeps its tag canary (arm)" arm \
+        ",mte-retag-off-canary" "a64_mte_freed_heap_block_is_retagged" "" '\[MM\] aarch64 heap tags=true \(synchronous checks\)'
 } # gate rows

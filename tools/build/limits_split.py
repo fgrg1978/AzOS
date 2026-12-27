@@ -137,12 +137,33 @@ class SplitError(Exception):
 
 class Sym:
     __slots__ = ("name", "file", "is_bool", "always_written", "is_value", "is_hex", "is_string",
-                 "literal_default")
+                 "literal_default", "ranges")
 
     def __init__(self, name, file):
         self.name, self.file = name, file
         self.is_bool = self.always_written = self.is_value = self.is_hex = self.is_string = False
         self.literal_default = None
+        self.ranges = []
+
+
+def _number(word):
+    """Integer of a Kconfig int or hex literal, None for a symbol or an expression."""
+    neg = word.startswith("-")
+    digits = word[1:] if neg else word
+    try:
+        n = int(digits[2:], 16) if digits[:2] in ("0x", "0X") else int(digits, 10) if digits.isdigit() else None
+    except ValueError:
+        return None
+    return None if n is None else -n if neg else n
+
+
+def _range(rest):
+    """(low, high) of a `range` line, None when a bound is not a literal or the tail is not `if ...`."""
+    words = rest.split()
+    if len(words) < 2 or (len(words) > 2 and words[2] != "if"):
+        return None
+    low, high = _number(words[0]), _number(words[1])
+    return None if low is None or high is None else (low, high)
 
 
 def _literal(s, rest):
@@ -232,6 +253,9 @@ def read_tree(root, kconfig="Kconfig"):
             elif word == "default":
                 if cur is not None and cur.is_value and cur.literal_default is None:
                     cur.literal_default = _literal(cur, rest)
+            elif word == "range":
+                if cur is not None:
+                    cur.ranges.append(_range(rest))
             elif word in ("bool", "def_bool", "int", "hex", "string", "tristate", "prompt"):
                 if cur is None:
                     continue
@@ -251,6 +275,38 @@ def read_tree(root, kconfig="Kconfig"):
 
 def hidden_bools(syms):
     return sorted({s.name for s in syms if s.is_bool and not s.always_written})
+
+
+def value_ranges(syms):
+    """{name: [(low, high)]} of each int or hex symbol whose every `range`, over all its definitions, has
+    literal bounds. kconfiglib applies the first range whose condition holds; a value outside all of them
+    is outside that one too, so the union refuses no value kconfiglib accepts."""
+    out, unknown = {}, set()
+    for s in syms:
+        if not s.is_value or s.is_string or not s.ranges:
+            continue
+        if None in s.ranges:
+            unknown.add(s.name)
+        out.setdefault(s.name, []).extend(r for r in s.ranges if r is not None)
+    return {n: r for n, r in out.items() if n not in unknown}
+
+
+def out_of_range(lines, ranges):
+    """One message per value of `lines` outside every range its symbol declares."""
+    bad = []
+    for name in sorted(ranges):
+        line = lines.get(name, "")
+        if not line.startswith("CONFIG_"):
+            continue
+        word = line.split("=", 1)[1].strip()
+        if not word:
+            continue
+        v = _number(word)
+        if v is None:
+            bad.append(f"{name}={word} is not a number")
+        elif not any(lo <= v <= hi for lo, hi in ranges[name]):
+            bad.append(f"{name}={word} outside " + " or ".join(f"{lo}..={hi}" for lo, hi in ranges[name]))
+    return bad
 
 
 def hidden_value_defaults(syms):
@@ -304,6 +360,10 @@ def resolve(root, config):
         if name not in lines:
             s = next(s for s in syms if s.name == name and s.literal_default == default)
             lines[name] = f'CONFIG_{name}="{default}"' if s.is_string else f"CONFIG_{name}={default}"
+    bad = out_of_range(lines, value_ranges(syms))
+    if bad:
+        raise SplitError(f"{config}: a value outside its Kconfig range ({'; '.join(bad)}). "
+                         "Fix: set it with `make menuconfig`; a .config edited by hand passes no range.")
     decl = {}
     for s in syms:
         decl.setdefault(s.name, s.file)
@@ -524,7 +584,32 @@ def self_test():
                                           ("ZERO", "0")],
           f"hidden hex and strings keep a literal default only: {hidden_value_defaults(syms)}")
 
+    d = _tree({
+        "Kconfig": 'mainmenu "t"\nconfig TOP\n    bool "top"\nsource "config/Kconfig.a"\n',
+        "config/Kconfig.a": (
+            'config N\n    int "n"\n    range 1 64\n    default 8\n'
+            'config C\n    int "c"\n    range 1 4 if TOP\n    range 10 20\n'
+            'config H\n    hex "h"\n    range 0x1000 0xFFFF\n'
+            'config S\n    int "s"\n    range 1 N\n'
+            'config TWICE\n    int "t"\n    range 1 8\nconfig TWICE\n    int\n    range 1 MAX\n'
+            'config NEG\n    int "g"\n    range -5 5\n'),
+    })
+    syms, _ = read_tree(d)
+    r = value_ranges(syms)
+    check(r == {"N": [(1, 64)], "C": [(1, 4), (10, 20)], "H": [(0x1000, 0xFFFF)], "NEG": [(-5, 5)]},
+          f"literal ranges are read, a symbol bound anywhere drops the symbol: {r}")
+    ok = {"N": "CONFIG_N=64", "C": "CONFIG_C=15", "H": "CONFIG_H=0x2000", "S": "CONFIG_S=999", "NEG": "CONFIG_NEG=-5",
+          "TOP": "# CONFIG_TOP is not set"}
+    check(out_of_range(ok, r) == [], f"values inside a range pass: {out_of_range(ok, r)}")
+    for key, line in (("N", "CONFIG_N=65"), ("N", "CONFIG_N=0"), ("C", "CONFIG_C=7"), ("H", "CONFIG_H=0x10000"),
+                      ("NEG", "CONFIG_NEG=-6"), ("N", "CONFIG_N=ten")):
+        check(len(out_of_range(dict(ok, **{key: line}), r)) == 1, f"canary: {line} passes its range")
+
     syms, _ = read_tree(ROOT)
+    real = value_ranges(syms)
+    check(real.get("EXEC_BOUNCE_KB") == [(8, 1024)], f"the tree's ranges are read: {real.get('EXEC_BOUNCE_KB')}")
+    check(out_of_range({n: f"CONFIG_{n}={v}" for n, v in hidden_value_defaults(syms)}, real) == [],
+          "a hidden literal default lies outside its own range")
     hb = hidden_bools(syms)
     check("ROBOT_DRONE" in hb, "the Robot menu is `visible if USE_ROBOT`")
     check("LINK_PROVISIONING_ENFORCED" in hb, "a Robot-only switch is filled in a Generic .config")

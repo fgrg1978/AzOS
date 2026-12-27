@@ -81,3 +81,4 @@ readahead-off-canary	host-shared	crates/core/mm/src/memobj/ahead.rs (window): ip
 readahead-waste-ignored-canary	host-shared	crates/core/mm/src/memobj/ahead.rs (evicted): ipc-tests builds the same source with this feature
 fill-after-cut-canary	host-shared	crates/core/mm/src/memobj/paged.rs (fill): ipc-tests builds the same source with this feature
 module-wx-canary	hot	crates/core/mm/src/vmm_user.rs: the page-table walk
+mte-retag-off-canary	host-shared	crates/core/mm/src/kheap_tags.rs: mm-tests builds the same source with this feature

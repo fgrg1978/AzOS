@@ -441,7 +441,9 @@ reason (`StopReason`: the shell's is `OPERATOR`) and a flags word (`KILL_SUBTREE
   same path a user-mode fault takes, with the forced stop's exit. It is never
   applied inside a syscall: console output holds a line lock, and a task ended
   while holding it would leave the console wedged.
-- `KILL_SUBTREE` applies to the target and its descendants (a bounded walk).
+- `KILL_SUBTREE` applies to the target and to every Domain started beneath it,
+  whatever parent each hangs under now, also once the target ended: the same
+  line of ancestors `WAIT_SUBTREE` looks at, which keeps a bounded number.
   The call returns how many tasks were signalled.
 
 The shell uses it for `^C`: it asks, remembers the time, forces after a grace of
@@ -453,8 +455,8 @@ the handle), without blocking, and on nothing else. It is no subreaper: a job is
 the Domains its spawns handed over, and it ends when each of them has. `DOMAIN_WAIT`
 as the shell calls it tells the end of the Domain it names, not of the Domains
 beneath it (`WAIT_SUBTREE` does, for a caller that wants all of a job over), so a process
-that outlives its stage is no longer the shell's: `kill` reaches it only while the
-stage runs (`KILL_SUBTREE`), and its end is told to nobody. A blocked call to the terminal server does not wake when a
+that outlives its stage is no longer the shell's child: `kill` still reaches it
+through the stage's handle (`KILL_SUBTREE`), and only a `WAIT_SUBTREE` wait hears its end. A blocked call to the terminal server does not wake when a
 child exits either, so the shell asks the server for events with a timeout that
 starts at 1 ms and doubles to 32 ms while a foreground job runs, and looks at its
 jobs between calls.

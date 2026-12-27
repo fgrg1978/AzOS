@@ -76,40 +76,21 @@ pub static CANARY_CONSOLE: CanaryConsole = CanaryConsole;
 //
 // `ARCH` is fixed at compile time. This has to be a runtime choice, so ring 3
 // does not care when the console is something other than the platform UART.
-// One method: a `&dyn Console`, not three function pointers.
-//
-// A `dyn` reference is a fat pointer and there is no `AtomicFatPtr`. The
-// reference lives in a `static mut`. An `AtomicBool` carries the
-// happens-before. `console_register` writes the pointer, then `Release`-stores
-// the flag. Every reader `Acquire`-loads the flag before the read. The write
-// is a place write and the read is a place copy. No `&` or `&mut` of the
-// `static mut` is ever formed. That is what `static_mut_refs` forbids.
-static mut CONSOLE_IMPL: Option<&'static dyn Console> = None;
+// One method: a `&dyn Console`, not three function pointers. Until it is
+// registered every console write takes the direct path, which early boot
+// depends on. The panic path never consults it.
+static CONSOLE_IMPL: azos_common::cell::SetOnce<&'static dyn Console> = azos_common::cell::SetOnce::new();
 
-/// Set once `CONSOLE_IMPL` is published. Before that, every console write
-/// uses the direct path. Early boot depends on that. The panic path never
-/// consults this.
-static CONSOLE_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-/// Register the console device.
-///
-/// Once, from `kernel_main` on the boot hart, before [`enable_smp_lock`]
-/// lets a second hart onto the console path. A later call is not unsound.
-/// The `Release`/`Acquire` pair orders it. A write that races another hart's
-/// read can send one line to the old device and the next to the new one.
+/// Register the console device: once, from `kernel_main` on the boot hart. A second call panics, so the
+/// console is never swapped under a hart that is printing.
 pub fn console_register(console: &'static dyn Console) {
-    unsafe { CONSOLE_IMPL = Some(console) };
-    CONSOLE_REGISTERED.store(true, Ordering::Release);
+    CONSOLE_IMPL.put(console);
 }
 
 /// The registered console, or `None` before boot has registered one.
 #[inline]
 fn registered_console() -> Option<&'static dyn Console> {
-    if !CONSOLE_REGISTERED.load(Ordering::Acquire) {
-        return None;
-    }
-    // Copy the place. Never form `&CONSOLE_IMPL`.
-    unsafe { CONSOLE_IMPL }
+    CONSOLE_IMPL.get()
 }
 
 #[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]

@@ -4,9 +4,9 @@
 """No user ELF maps read-only data executable.
 
 Five checks per image, at the page size the kernel maps (`--page`; 4096 by
-default). One aarch64 image runs on every granule, so it is checked at 64 KiB
-whatever `--page` says, but for a client of the system image, which only the
-kernel that maps that image runs:
+default). The segments of an aarch64 image are laid out for every granule, so
+they are checked at 64 KiB whatever `--page` says, but for a client of the
+system image, which only the kernel that maps that image runs:
 
   * no page is touched by two PT_LOAD segments mapped differently. The
     kernel loader maps each page with the permissions of its own segment and
@@ -27,9 +27,10 @@ kernel that maps that image runs:
   * no PT_LOAD is aligned (`p_align`) below that page: the loader refuses it
     (`elf_bounds::check_align`).
   * the PT_GNU_RELRO of a native image (one with the AZOS ABI note) ends on the
-    page: the kernel seals only whole pages of it (`elf_bounds::relro_range`),
-    so a range that stops short of the page leaves its tail writable. A
-    foreign image is not looked at: it seals its own RELRO.
+    `--page` page, the granule the image was built for on aarch64 too: the kernel
+    seals only whole pages of it (`elf_bounds::relro_range`), so a range that
+    stops short of the page leaves its tail writable. A foreign image is not
+    looked at: it seals its own RELRO.
 
 The lint names each image so a linker change that brings any of these back
 is named here instead of as an exec refused at boot (or not refused at all).
@@ -244,6 +245,7 @@ def findings(data, page=PAGE, *, mixed_only=False):
     """Each check's findings as lines; None when not a 64-bit LE ELF."""
     if loads(data) is None:
         return None
+    sealed = page
     if not mixed_only and struct.unpack_from("<H", data, 18)[0] == EM_AARCH64 and not sysimage_client(data):
         page = AARCH64_PAGE
     mixed = mixed_pages(data, page)
@@ -253,7 +255,7 @@ def findings(data, page=PAGE, *, mixed_only=False):
     out += [f"segment at {va:#x} is aligned to {al:#x}, below the {page:#x} page" for va, al in under_aligned(data, page)]
     out += [f"executable segment at {va:#x} maps the ELF headers" for va in exec_headers(data)]
     out += [f"{nm} at {a:#x} lies in an executable segment" for nm, a in exec_data_sections(data)]
-    out += [f"RELRO ends at {e:#x}, short of the page: its tail stays writable" for e in relro_gaps(data, page)]
+    out += [f"RELRO ends at {e:#x}, short of the page: its tail stays writable" for e in relro_gaps(data, sealed)]
     return out
 
 
@@ -284,9 +286,9 @@ def crafted(text_end, ro_start, text_off=0x1000, sections=()):
     return bytes(hdr)
 
 
-def with_relro(end, native=True):
+def with_relro(end, native=True, ro_start=0x11850):
     """`crafted` plus a PT_GNU_RELRO ending at `end` and, when `native`, a PT_NOTE with the AZOS ABI note."""
-    base = bytearray(crafted(0x10850, 0x11850))
+    base = bytearray(crafted(0x10850, ro_start))
     note = struct.pack("<III", len(ABI_NOTE_NAME), 4, 2) + ABI_NOTE_NAME + b"\0\0\0" + b"\0" * 4
     if not native:
         note = struct.pack("<III", 4, 4, 2) + b"GNU\0" + b"\0" * 4
@@ -355,6 +357,14 @@ def self_test():
         return 1
     if relro_gaps(with_relro(0x20800, native=False)) != [] or relro_gaps(with_relro(0x20800), 0x800) != []:
         print("self-test: a foreign image, or a RELRO on a 2 KiB page, was reported")
+        return 1
+    # An aarch64 image built for 4 KiB: segments on 64 KiB, its RELRO sealed on the granule it was built for.
+    a64 = bytearray(with_relro(0x31000, ro_start=0x21850))
+    struct.pack_into("<H", a64, 18, EM_AARCH64)
+    for ph in (64, 120):
+        struct.pack_into("<Q", a64, ph + 48, AARCH64_PAGE)
+    if findings(bytes(a64)) != [] or len(findings(bytes(a64), 16384)) != 1:
+        print(f"self-test: an aarch64 RELRO on 4 KiB read {findings(bytes(a64))}, at 16 KiB {findings(bytes(a64), 16384)}")
         return 1
     return 0
 

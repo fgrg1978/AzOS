@@ -95,7 +95,7 @@ fn left_on_stack(secret: &[u8; 32]) -> bool {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn the_scrub_covers_agree() {
     let (scalar, p) = (arr(I), peer(GRX, GRY));
     let mut a = Agreement::new();
@@ -106,7 +106,7 @@ fn the_scrub_covers_agree() {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn no_secret_bytes_survive_agree() {
     let (scalar, p, shared) = (arr(I), peer(GRX, GRY), arr(SHARED));
     let mut a = Agreement::new();

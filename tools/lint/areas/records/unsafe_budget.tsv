@@ -22,6 +22,5 @@ userspace/lib/decisions	0	0	0	0	1	-
 userspace/lib/inspect	0	0	0	0	1	-
 userspace/services/audref	0	0	0	0	1	-
 userspace/services/decisd	0	0	0	0	1	-
-userspace/services/pressd	0	0	0	0	1	-
-userspace/services/tracectl	2	0	1	0	0	-
+userspace/services/tracectl	1	0	0	0	0	-
 userspace/services/why	0	0	0	0	1	-

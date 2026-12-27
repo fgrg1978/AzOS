@@ -24,7 +24,7 @@ fn patterns(secret: u8) -> [u8; 3] {
 }
 
 #[test]
-#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+#[cfg_attr(azos_unoptimised, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
 fn the_scrub_covers_each_call() {
     let mut okm = [0u8; 64];
     let calls: [(&str, &dyn Fn(&mut [u8; 64])); 4] = [

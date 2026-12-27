@@ -90,7 +90,9 @@ A row's ceiling says what a program may reach, not what it takes while it does n
 
 `make size-update-programs-<isa>` records lower numbers and new programs. It raises one only with `REASON=".."`, which stays in the program's line.
 
-Kconfig sizes the tables of some programs, so a preset may need a number of its own: a line whose first column is `<isa>/<preset>` (`aarch64/server`), with the reason. Under a configuration of that preset the check holds the programs that have such a line and says how many have none. The plain lines hold the generic preset alone.
+Kconfig sizes the tables of some programs, so a preset may need a number of its own: a line whose first column is `<isa>/<preset>` (`aarch64/server`), with the reason. Under a configuration of that preset the check holds the programs that have such a line to it, and every other program to its plain number as a ceiling: one over it fails until `REASON=".."` gives it a line of the preset's own, and a lower one is not recorded from the preset. The gate runs the check on the generic, desktop and server cells of each ISA.
+
+What a whole image holds once it is up is recorded apart: `tools/gate/prompt_memory.tsv` has, per desktop and server cell, the KiB in use at the prompt after the component manager settled (the console's `inspect memory/pages_used`: kernel, programs, shared library and page tables together). More than 3 % over is red; more than 3 % under is red until `tools/gate/prompt_memory.py <cell> <log> --update` records it, and a raise needs `--reason`.
 
 `PKGD.ELF` is the one that needs it. It parses the signed topology into one static of the kernel's own limits, because an installer with smaller ones would refuse a topology its kernel boots, or admit a package the kernel then turns away. The server class sets `MAX_TASKS` to 4096 and `MAX_CAPS_TOTAL` to 65536, and that static goes from 73 KB to 3.2 MB on every ISA, some 700 pages more. The value of an empty topology is not all zeros, so those pages are in the file.
 
