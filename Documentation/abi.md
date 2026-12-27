@@ -871,7 +871,7 @@ status. A number is never renumbered or reused; a new status takes `LAST + 1`,
 so `LAST` tells which statuses a kernel names. The numbers overlap Linux's
 errnos and mean other things.
 
-The errors surface is versioned by `error::STATUS_VERSION` alone (1.8); `ABI`
+The errors surface is versioned by `error::STATUS_VERSION` alone (1.9); `ABI`
 versions the syscall surface. An added status, family member or fault kind raises
 the minor, and a renumbering or a removal is not allowed. The enum, `Status::ALL`
 and the text come from one list in `error.rs`, and `tests/host/abi-tests` holds
@@ -883,11 +883,11 @@ every (name, number) pair written out.
 | Call shape and waits | `Invalid` 2, `Fault` 3, `Unsupported` 4, `NoMemory` 5, `Again` 6, `Busy` 7, `Interrupted` 8, `TimedOut` 9, `Canceled` 10, `Deadline` 11, `Deadlock` 12, `Quota` 13, `AbiVersion` 14, `IsaFeature` 53, `NotRecoverable` 61 |
 | Handles and authority | `BadHandle` 15, `CapKind` 16, `CapPerms` 17, `CapStale` 18, `Revoked` 19, `TableFull` 20, `Denied` 21, `NotOwner` 22, `TooDeep` 60 |
 | Names and storage | `NotFound` 23, `Exists` 24, `NotDir` 25, `IsDir` 26, `NotEmpty` 27, `NameTooLong` 28, `NoSpace` 29, `ReadOnly` 30, `Io` 31, `NoDevice` 32 |
-| Streams and memory objects | `BrokenPipe` 33, `Eof` 34, `Purged` 35 |
+| Streams and memory objects | `BrokenPipe` 33, `Eof` 34, `Purged` 35, `PeerReset` 58, `PeerLost` 62 |
 | Tasks and IPC | `NoTask` 36, `NotChild` 37, `PeerDied` 38, `NoSenders` 39, `Over` 40, `MsgForm` 41, `RtProxy` 42, `Admission` 43 |
 | Policy and integrity | `Topology` 44, `Safety` 45, `Auth` 46, `Replay` 47, `Signature` 48, `Rollback` 49 |
 | Messages | `MessageTooLong` 50 |
-| Reserved for later call paths | `Medium` 51, `DataCheck` 52, `CrossDevice` 55, `FileTooLarge` 56, `LinkLoop` 57, `PeerReset` 58, `Unreachable` 59 |
+| Reserved for later call paths | `Medium` 51, `DataCheck` 52, `CrossDevice` 55, `FileTooLarge` 56, `LinkLoop` 57, `Unreachable` 59 |
 | Containment | `Contained` 54 |
 
 A call that reads or writes the caller's memory answers `Fault` only when the
@@ -1277,7 +1277,7 @@ next to its struct:
 | `SpawnReq` (`SPAWN_REQ_*`) | 3 | 2 | 72 + tails | the spawner | the kernel (`check_shape`) |
 | `StartupBlock` (`STARTUP_*`) | 3 | 0 | 64 + tails | the kernel | `libsys`, `stdrt` (`StartupBlock::read`) |
 | `MsgDesc` (`MSG_*`) | 1 | 4 | 320 | both | the kernel (`version_ok`), servers |
-| io_ring page (`IO_RING_*`) | 1 | 8 | 3952 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
+| io_ring page (`IO_RING_*`) | 1 | 9 | 3952 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
 
 Spawn 3.2 sizes include the counted tails in `Header.size`. The
 72-byte request prefix (64 bytes in minors 0 and 1, which have no `page_limit`) is followed by `nmoves * 32` bytes of `Move`,
@@ -1463,7 +1463,7 @@ major.
 | syscall table, `SYS_INVOKE` ops | `ABI` 1.8, provisional | `abi::syscall_nr`, `abi::invoke` |
 | shared types | `ABI` 1.8, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
 | `cap` (register-wide handle word, non-negative return) | `ABI` 1.8, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
-| errors | `STATUS_VERSION` 1.8, frozen | `abi::error`, `abi::exit_note` |
+| errors | `STATUS_VERSION` 1.9, frozen | `abi::error`, `abi::exit_note` |
 | `SpawnReq`, `StartupBlock` | 3.2, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
 | the ring-3 file system methods `Node.read`, `Node.write`, `Node.seek`, `Dir.readdir` | provisional | `azos_devif::fs` |
@@ -1471,7 +1471,7 @@ major.
 | `ENDPOINT_JOIN`, `ENDPOINT_LEAVE`, `CLASS_SERVE` | provisional | `abi::invoke` |
 | `SOCKET`, `DOMAIN_SOCKET`, `DOMAIN_NET_GETIP`, the socket ops of `Node` | provisional | `abi::cap`, `abi::invoke` |
 | file record `Stat`, `NODE_STATAT` | provisional | `abi::fs`, `abi::invoke`, `abi::syscall_nr` |
-| io_ring page | 1.8, provisional | `abi::io_ring` |
+| io_ring page | 1.9, provisional | `abi::io_ring` |
 | `MsgDesc` | 1.4, frozen | `abi::ipc_msg` |
 | vDSO page, per-task page | `VDSO_LAYOUT` 1.4, `VDSO_TASK` 1.6, provisional | `abi::vdso` |
 | ELF note | type 2, the `ABI` word | `abi` |

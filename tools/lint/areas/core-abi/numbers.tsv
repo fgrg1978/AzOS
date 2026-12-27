@@ -135,6 +135,7 @@ io_ring minor	5	IO_RING_MINOR_HANDLE64	core-abi
 io_ring minor	6	IO_RING_MINOR_FILE_PLACE	core-abi
 io_ring minor	7	IO_RING_MINOR_SIZED	core-abi
 io_ring minor	8	IO_RING_MINOR_RESTRICT	core-abi
+io_ring minor	9	IO_RING_MINOR_FIXED_BLOCK	core-abi
 io_ring op	0	OP_NOP	core-abi
 io_ring op	8	OP_NET_SEND	core-abi
 io_ring op	9	OP_NET_RECV	core-abi

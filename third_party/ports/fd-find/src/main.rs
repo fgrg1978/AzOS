@@ -25,11 +25,14 @@ mod walk;
 
 use std::env;
 use std::io::IsTerminal;
+#[cfg(any(windows, feature = "completions"))]
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{CommandFactory, Parser};
+#[cfg(feature = "completions")]
+use clap::CommandFactory;
+use clap::Parser;
 use lscolors::LsColors;
 use patterns::PatternType;
 use regex::bytes::RegexSetBuilder;

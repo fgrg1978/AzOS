@@ -10,3 +10,4 @@ userspace/lib/quic/**	net-secure
 userspace/services/sshd/**	net-secure
 tools/gate/rows/net-secure.{sh,tsv,d/**}	net-secure
 tools/lint/areas/net-secure/**	net-secure
+tests/fuzz/{tls,quic,sshd}-fuzz/**	net-secure

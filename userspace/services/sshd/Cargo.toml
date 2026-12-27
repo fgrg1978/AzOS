@@ -59,7 +59,7 @@ panic = "abort"
 
 # `azos` is not a target_os rustc knows; the program's entropy hook is built only for it.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(feature, values("sh-root-unlent-canary"))'] }
 
 # The FAT32 image(s) this crate builds and their board-volume defaults
 # (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs"). The

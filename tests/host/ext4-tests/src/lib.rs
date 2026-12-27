@@ -7,6 +7,9 @@ use azos_ext4::{BlockSource, DirEntry, Error, Inode, IoError, Volume};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod fuzz_entry;
+
+
 /// A partition in memory.
 pub struct Mem(pub Vec<u8>);
 

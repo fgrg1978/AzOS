@@ -356,13 +356,14 @@ choice
       enable it. That needs M-mode to set menvcfg.SSE (SBI FWFT SHADOW_STACK),
       a shadow stack per task with ssp switched in the context switch, and a
       compiler that emits the instructions; the pinned one does not.
-      n: no difference. probe: no difference (the boot line only). require: a
-      hart whose device tree does not declare it is refused.
+      n: no difference. probe: no difference (the boot line only); a CPU
+      without it is not named as lacking a protection, at any security level.
+      require: a hart whose device tree does not declare it is refused.
 
     config RV_ZICFISS_NEVER
         bool "n: never use it"
     config RV_ZICFISS_PROBE
-        bool "probe: use it when the boot finds it, fall back otherwise"
+        bool "probe: the boot reports it; the kernel does not turn it on"
     config RV_ZICFISS_REQUIRE
         bool "require: baseline; refuse to boot without it"
 endchoice
@@ -377,15 +378,16 @@ choice
       LANDING_PAD), an lpad at every function entry and in the entry assembly
       (the pinned compiler lists the LLVM feature as unstable), and the
       sstatus.SPELP state in the trap path.
-      n: no difference. probe: no difference (the boot line only). require: a
-      hart whose device tree does not declare it is refused.
+      n: no difference. probe: no difference (the boot line only); a CPU
+      without it is not named as lacking a protection, at any security level.
+      require: a hart whose device tree does not declare it is refused.
       A ring-0 native module (AZ_MODULES_KERNEL) carries no landing pads, so
       with probe or require the kernel refuses to load one; n allows it.
 
     config RV_ZICFILP_NEVER
         bool "n: never use it"
     config RV_ZICFILP_PROBE
-        bool "probe: use it when the boot finds it, fall back otherwise"
+        bool "probe: the boot reports it; the kernel does not turn it on"
     config RV_ZICFILP_REQUIRE
         bool "require: baseline; refuse to boot without it"
 endchoice

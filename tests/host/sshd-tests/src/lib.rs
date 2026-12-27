@@ -21,7 +21,13 @@ pub mod session;
 pub mod disc;
 #[path = "../../../../userspace/services/termd/src/edit.rs"]
 pub mod edit;
+pub mod fuzz_entry;
 
+
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
 #[cfg(test)]
 mod harness;
 #[cfg(test)]

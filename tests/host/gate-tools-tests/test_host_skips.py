@@ -24,7 +24,7 @@ HELPERS = "".join(fn(PIECE, n) for n in ("host_skips", "host_skips_unmet", "host
 FILE = re.search(r"^opt_host_file\(\) \{.*\}\n", ROWS, re.M)[0]
 STUBS = ('ok() { echo PASS; }\nbad() { echo FAIL; }\nci_tier_skips() { return 1; }\nopt_host_cfg() { :; }\nzpool_host_cfg() { :; }\n'
          'qgrep() { grep "$@"; }\n'
-         'host_cargo() { printf -v "$1" "%s" "$CANNED"; }\nAZOS_OUT=/nonexistent\nREPO_ROOT=/nonexistent\n')
+         'host_cargo() { printf -v "$1" "%s" "$CANNED"; }\nhost_group_cargo() { printf -v "$1" "%s" "$CANNED"; }\nAZOS_OUT=/nonexistent\nREPO_ROOT=/nonexistent\n')
 LAZY_OFF = "HOST SKIP topology_tests::lazy_rows::lazy_refused_when_off: needs CONFIG_LAZY_START=n\n"
 LAZY_ON = "HOST SKIP topology_tests::lazy_rows::lazy_row_accepted_when_on: needs CONFIG_LAZY_START=y\n"
 OK = "test result: ok. 4 passed; 0 failed; 0 ignored\n"

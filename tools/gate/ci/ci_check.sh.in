@@ -218,7 +218,7 @@ CI_T_LAST=$SECONDS
 CI_TIMING=""
 printf() {
     case "${1:-}" in
-        "  %-26s"*) CI_ROW_LABEL="${2%...}"; PAR_SEEN="${PAR_SEEN:-}${CI_ROW_LABEL}
+        "  %-26s"*) CI_ROW_LABEL="${2%...}"; PAR_SEEN+="${CI_ROW_LABEL}
 "
             # A kept row outside `par` is starting: a kernel a deferred kbuild
             # left pending is built before the row can read it (CI_TIER=rows;
@@ -432,12 +432,18 @@ export CI_TABLE_CELLS="$AZOS_OUT/build/image_hashes.rs=$PRIMARY_CONFIG;$AZOS_OUT
 #@fn board_config_applied
 
 #@fn host_cargo
+#@fn host_group_cargo
 
 #@fn ci_debug_dump
+#@fn ktest_tap_failed
+#@fn ktest_tap_extras
 #@fn ktest_tap_why
 #@fn host_skips
 #@fn host_skips_unmet
 #@fn host_skips_told
+#@fn host_tool_skips
+#@fn host_tool_told
+#@fn ci_tool_skips_report
 #@fn test_host
 
 # ── QEMU ────────────────────────────────────────────────────────────────────
@@ -533,6 +539,8 @@ rm -f "${CI_LOG_ABS:?}"/build-note* "${CI_LOG_ABS:?}"/build-*.log  # of the run 
 CI_ROWS_TSV="$CI_LOG_ABS/rows.tsv"
 CI_SKIP_LOG="$CI_LOG_ABS/skips.tsv"
 : >"$CI_SKIP_LOG"
+CI_TOOL_SKIP_LOG="$CI_LOG_ABS/tool_skips.tsv"
+: >"$CI_TOOL_SKIP_LOG"
 CI_LEDGER="$CI_LOG_ABS/ledger.tsv"
 : >"$CI_LEDGER"
 if ci_fast; then printf '# FAST\n' >"$CI_LEDGER"; fi
@@ -737,7 +745,11 @@ GATE_NEEDS_KEYS="
 $(printf '%s\n' "$GATE_NEEDS_TSV" | cut -f1)
 "
 #@fn par_wait_needs
+#@fn row_table_load
+#@fn row_table_has
 #@fn fast_keeps
+#@fn fast_keeps_list
+#@fn fast_keeps_load
 #@fn ci_tier_skips
 #@fn companion_peer_required
 PAR_SEEN="${PAR_SEEN:-}"   # keys of `par` calls and labels of printed rows
@@ -746,6 +758,8 @@ PAR_SEEN="${PAR_SEEN:-}"   # keys of `par` calls and labels of printed rows
 #@fn ci_isa_wanted
 #@fn ci_table_wanted
 #@fn ci_key_isa
+#@fn ci_key_isa_load
+#@fn ci_has_line
 #@fn ci_table_dropped
 #@fn ci_wants_re
 #@fn ci_skip_rows
@@ -6304,6 +6318,7 @@ fi
 echo ""
 ci_phase_report
 ci_console_report
+ci_tool_skips_report
 echo ""
 if [ "$SKIP" -gt 0 ]; then
     echo "[4/4] Results: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped (CI_TIER=${CI_TIER}${CI_FAST:+, FAST}; each is marked above); $CI_MACHINE"

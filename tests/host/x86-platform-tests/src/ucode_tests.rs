@@ -365,7 +365,7 @@ fn a_malformed_image_is_refused_before_any_section_is_read() {
 }
 
 /// `$AZOS_DL` (default `~/azos-dl`), where mk/firmware.mk reads the vendors'
-/// files from; the test says so and passes when they are not there.
+/// files from; without them the test is a host skip the gate counts.
 fn dl() -> Option<std::path::PathBuf> {
     let d = std::env::var_os("AZOS_DL").map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join("azos-dl")))?;
@@ -375,8 +375,7 @@ fn dl() -> Option<std::path::PathBuf> {
 #[test]
 fn every_published_intel_update_parses_and_is_chosen_for_its_own_cpu() {
     let Some(dir) = dl().map(|d| d.join("intel-ucode/intel-ucode")).filter(|d| d.is_dir()) else {
-        eprintln!("intel-ucode not downloaded: skipped");
-        return;
+        host_lacks_tool!("azos-dl/intel-ucode");
     };
     let mut n = 0;
     for e in std::fs::read_dir(&dir).unwrap() {
@@ -397,8 +396,7 @@ fn every_published_intel_update_parses_and_is_chosen_for_its_own_cpu() {
 #[test]
 fn every_published_amd_container_parses() {
     let Some(dir) = dl().map(|d| d.join("amd-fw/amd-ucode")).filter(|d| d.is_dir()) else {
-        eprintln!("amd-ucode not downloaded: skipped");
-        return;
+        host_lacks_tool!("azos-dl/amd-ucode");
     };
     let mut found = 0;
     for e in std::fs::read_dir(&dir).unwrap() {

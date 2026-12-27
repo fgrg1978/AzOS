@@ -131,6 +131,25 @@ fn writer() {
     );
 }
 
+/// A relayed number keeps its kind: a float with no fraction, or a negative zero, comes back a `Float`, with its sign.
+/// **Mutant** `mcp-float-written-as-int`: red.
+#[test]
+fn float_keeps_its_kind() {
+    for (f, t) in [(1.0, "1.0"), (-0.0, "-0.0"), (0.0, "0.0"), (1e18, "1000000000000000000.0"), (-3.0, "-3.0"), (0.25, "0.25")] {
+        let v = Value::Float(f);
+        assert_eq!(v.to_json(), t);
+        let Ok(Value::Float(back)) = p(t) else { panic!("{t} did not come back a Float") };
+        assert_eq!(back.to_bits(), f.to_bits(), "{t}");
+    }
+    let big = Value::Float(1e300).to_json();
+    assert_eq!(p(&big), Ok(Value::Float(1e300)));
+    let tiny = Value::Float(f64::MIN_POSITIVE).to_json();
+    assert_eq!(p(&tiny), Ok(Value::Float(f64::MIN_POSITIVE)));
+    let relayed = p(r#"{"a":[1,1.0,-0.0,2.5e1]}"#).unwrap();
+    assert_eq!(relayed.to_json(), r#"{"a":[1,1.0,-0.0,25.0]}"#);
+    assert_eq!(p(&relayed.to_json()), Ok(relayed));
+}
+
 #[test]
 fn text_round_trips() {
     for t in [

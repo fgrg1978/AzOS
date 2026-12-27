@@ -12,6 +12,11 @@
 //! ```
 
 #[cfg(test)]
+#[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
+
+#[cfg(test)]
 mod entropy_tests;
 
 #[cfg(test)]

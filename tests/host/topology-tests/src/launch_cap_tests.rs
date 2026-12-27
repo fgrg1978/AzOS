@@ -1086,8 +1086,8 @@ fn scratch_is_private_per_row() {
 }
 
 /// **Every tree of a build with every row has a place.** The hypervisor's, the installer's, the records', the USB volume's,
-/// the Linux test rows' and the file test rows' trees are 17; with a table of 16 the last one a row names, `NTFILES.ELF`'s
-/// `/fat/NTEST.D`, was refused at its spawn and the row ran with its RAM tree alone.
+/// the Linux test rows' and the file test rows' trees are 17; past the table, the last one a row names would be refused at its
+/// spawn.
 /// Mutant `trees-sixteen`: the table holds 16.
 #[test]
 fn every_row_tree_fits() {

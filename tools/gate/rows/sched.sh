@@ -1644,6 +1644,10 @@ gate_rows_ktest_asid_partner_canary() {
         par "ktest asid partner canary ($isa)" ktest_row "ktest asid partner canary ($isa)" "$isa" "" "asid_rollover_no_stale_translation" \
             "canary=asid-partner-absent" '^not ok [0-9]+ - asid_rollover_no_stale_translation # X or Y waited for the other past half the limit of the test$'
     done
+    # `canary=asid-rollover-noflush`: the rollover flush is skipped, so Y reads A's frame through the entry A's ASID left. aarch64
+    # only: QEMU riscv64 drops its whole TLB on every `satp` write, so the same canary stays green there and a row would prove nothing.
+    par "ktest asid rollover noflush canary (arm)" ktest_row "ktest asid rollover noflush canary (arm)" arm "" "asid_rollover_no_stale_translation" \
+        "canary=asid-rollover-noflush" "^not ok [0-9]+ - asid_rollover_no_stale_translation # stale translation: B read A's frame after the ASID rollover$"
 } # gate rows
 
 # gate-slot: ktest_row_coreoff 150

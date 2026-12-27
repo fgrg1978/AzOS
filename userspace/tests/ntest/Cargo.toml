@@ -13,6 +13,10 @@ azos_inspect_lib = { path = "../../lib/inspect" }
 azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }
 azos_rt_core = { path = "../../../crates/core/rt-core" }
 
+[features]
+# Canary (host suite `net-tests`, `send_fill`): a send that takes the last bytes is not counted. Never in a real build.
+fill-uncounted-canary = []
+
 [profile.release]
 opt-level = "s"
 lto = true

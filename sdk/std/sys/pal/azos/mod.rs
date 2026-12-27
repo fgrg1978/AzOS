@@ -95,6 +95,7 @@ const KINDS: [(S, K); S::ALL.len()] = [
     (S::Unreachable, K::HostUnreachable),
     (S::TooDeep, K::QuotaExceeded),
     (S::NotRecoverable, K::Uncategorized),
+    (S::PeerLost, K::TimedOut),
 ];
 
 const _: () = {

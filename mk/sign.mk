@@ -34,9 +34,8 @@ sign-pkg:
 	@test -n "$(PKG)" || { echo "usage: make sign-pkg PKG=<dir>/package.toml [SIGN_KEY=<prefix>]"; exit 2; }
 	@test -f "$(SIGN_KEY).priv" || { echo "no key $(SIGN_KEY).priv: make sign-key makes one"; exit 2; }
 	@mkdir -p $(PKG_OUT)
-	$(AZPKG) build $(PKG) -o $(PKG_FILE)
-	$(AZPKG) sign $(PKG_FILE) --key $(SIGN_KEY).priv
-	$(AZPKG) verify $(PKG_FILE) --signer `$(AZPKG) keyid $(SIGN_KEY).pub`
+	$(AZPKG) build $(PKG) -o $(PKG_FILE) && $(AZPKG) sign $(PKG_FILE) --key $(SIGN_KEY).priv \
+	    && $(AZPKG) verify $(PKG_FILE) --signer `$(AZPKG) keyid $(SIGN_KEY).pub` || { rm -f $(PKG_FILE); exit 1; }
 
 sign-index:
 	@test -n "$(PKGS)" && test -n "$(SERIAL)" || { echo 'usage: make sign-index PKGS="a.azpkg ..." SERIAL=<n> [SIGN_KEY=<prefix>]'; exit 2; }

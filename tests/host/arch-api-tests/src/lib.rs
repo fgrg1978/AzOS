@@ -2039,7 +2039,21 @@ mod lat_tests {
 /// three-way choice, its resolution against the probe, and the boot line.
 #[cfg(test)]
 mod isa_tests {
-    use azos_arch_api::isa::{first_missing, lacking, write_refusal, write_report, Ext, ExtPolicy, ExtState, PROTECTIONS};
+    use azos_arch_api::isa::{first_missing, lacking, protection_bits, write_refusal, write_report, Ext, ExtPolicy, ExtState, PROTECTIONS};
+
+    /// The rows the kernel never turns on, as the bits a boot takes out of what it names as lacking. A name that is no row adds nothing.
+    ///
+    /// **Mutation.** Start the fold at the first row's bit: `smep` is in, red.
+    #[test]
+    fn unused_protections_take_only_their_own_bits() {
+        assert_eq!(protection_bits(["zicfiss", "zicfilp"]), 1 << 10 | 1 << 11);
+        assert_eq!(protection_bits(["shadow stack in ring 0", "sse4.2"]), 0);
+        let none: [&str; 0] = [];
+        assert_eq!(protection_bits(none), 0);
+        let e = |name| Ext { name, symbol: "S", policy: ExtPolicy::Probe, present: false };
+        let exts = [e("zicfiss"), e("zicfilp"), e("smep")];
+        assert_eq!(lacking(&exts) & !protection_bits(["zicfiss", "zicfilp"]), 1, "a CPU without Zicfiss and Zicfilp loses only smep");
+    }
 
     /// What goes in the security log: a protection the build wants and the CPU lacks, at its own bit. `n`, `require` and a row that protects nothing are not in it.
     ///

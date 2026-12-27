@@ -1699,10 +1699,10 @@ The index lists every declared option: 2126.
 | `RV_ZICBOZ_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: use it when the boot finds it, fall back otherwise |
 | `RV_ZICBOZ_REQUIRE` | `config/arch/Kconfig.isa-riscv64` | require: baseline; refuse to boot without it |
 | `RV_ZICFILP_NEVER` | `config/arch/Kconfig.isa-riscv64` | n: never use it |
-| `RV_ZICFILP_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: use it when the boot finds it, fall back otherwise |
+| `RV_ZICFILP_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: the boot reports it; the kernel does not turn it on |
 | `RV_ZICFILP_REQUIRE` | `config/arch/Kconfig.isa-riscv64` | require: baseline; refuse to boot without it |
 | `RV_ZICFISS_NEVER` | `config/arch/Kconfig.isa-riscv64` | n: never use it |
-| `RV_ZICFISS_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: use it when the boot finds it, fall back otherwise |
+| `RV_ZICFISS_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: the boot reports it; the kernel does not turn it on |
 | `RV_ZICFISS_REQUIRE` | `config/arch/Kconfig.isa-riscv64` | require: baseline; refuse to boot without it |
 | `RV_ZIHINTPAUSE_NEVER` | `config/arch/Kconfig.isa-riscv64` | n: never use it |
 | `RV_ZIHINTPAUSE_PROBE` | `config/arch/Kconfig.isa-riscv64` | probe: use it when the boot finds it, fall back otherwise |

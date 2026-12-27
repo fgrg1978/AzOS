@@ -127,7 +127,7 @@ pub struct SqEntry {
     /// file entry's place word is ([`OP_FILE_READ`]).
     pub addr: u16,
     /// Bits 16..32 of a block entry's first sector, or a registered buffer's
-    /// slot.
+    /// slot (also of a block entry with [`SQE_F_FIXED`]).
     pub reg: u16,
     /// The high half of the handle word of an entry that names a capability, or
     /// bits 32..64 of a block entry's first sector ([`SqEntry::block_sector`]);
@@ -148,8 +148,13 @@ impl SqEntry {
         (word as u32, (word >> 32) as u32)
     }
 
-    /// The 64-bit first sector of a block entry, from `addr`, `reg` and `param3`, low to high.
+    /// The first sector of a block entry, from `addr`, `reg` and `param3`, low to high: 64 bits. With
+    /// [`SQE_F_FIXED`] `reg` is the buffer's slot and the sector is `addr` and `param3`, below
+    /// [`FIXED_BLOCK_SECTORS`].
     pub const fn block_sector(&self) -> u64 {
+        if self.flags & SQE_F_FIXED != 0 {
+            return self.addr as u64 | (self.param3 as u64) << 16;
+        }
         self.addr as u64 | (self.reg as u64) << 16 | (self.param3 as u64) << 32
     }
 }
@@ -401,8 +406,10 @@ pub const IO_RING_MINOR_FILE_PLACE: u16 = 6;
 pub const IO_RING_MINOR_SIZED: u16 = 7;
 /// Minor 8: [`SQE_F_SLOT`] and [`OP_DOMAIN_WAIT`] are served, with the op that restricts a ring (`invoke::QUEUE_RING_RESTRICT`).
 pub const IO_RING_MINOR_RESTRICT: u16 = 8;
+/// Minor 9: [`OP_BLOCK_READ`] and [`OP_BLOCK_WRITE`] take [`SQE_F_FIXED`] ([`FIXED_BLOCK_SECTORS`]).
+pub const IO_RING_MINOR_FIXED_BLOCK: u16 = 9;
 /// The page's minor.
-pub const IO_RING_MINOR: u16 = IO_RING_MINOR_RESTRICT;
+pub const IO_RING_MINOR: u16 = IO_RING_MINOR_FIXED_BLOCK;
 /// The oldest minor ring 3 of this ABI takes.
 pub const IO_RING_MIN_MINOR: u16 = IO_RING_MINOR_HANDLE64;
 /// The bytes of the layout of [`IO_RING_MIN_MINOR`]: fixed, where
@@ -449,9 +456,13 @@ pub const CQE_BUFFER_SHIFT: u32 = 16;
 /// buffer's slot ([`OP_BUF_REGISTER`]), `param1` the byte offset inside it and
 /// `param2` the length, in place of a window of the data buffer. Only the
 /// data-moving opcodes take it ([`OP_NET_SEND`], [`OP_NET_RECV`],
-/// [`OP_FILE_READ`], [`OP_FILE_WRITE`]); any other opcode refuses it with
-/// `Invalid`.
+/// [`OP_FILE_READ`], [`OP_FILE_WRITE`], [`OP_BLOCK_READ`], [`OP_BLOCK_WRITE`]);
+/// any other opcode refuses it with `Invalid`.
 pub const SQE_F_FIXED: u16 = 1 << 1;
+/// The sectors a block entry with [`SQE_F_FIXED`] can name: its `reg` holds the
+/// buffer's slot, so the first sector has 48 bits (`addr`, `param3`), 128 PiB
+/// of 512-byte sectors into the partition.
+pub const FIXED_BLOCK_SECTORS: u64 = 1 << 48;
 /// `SqEntry::flags` bit: link the next entry to this one. The next entry
 /// runs only if this one completed now and succeeded; otherwise it
 /// completes with `Canceled` and `CQE_F_REFUSED` without running.
@@ -530,7 +541,9 @@ pub const OP_FSYNC: u16 = 19;
 /// endpoint's badge (partition `n` is badge `n + 1`), `param1` the buffer
 /// offset, `param2` the length in bytes (a multiple of 512), and the entry's
 /// `addr`, `reg` and `param3` (low to high) the 64-bit first sector, relative
-/// to the partition. Needs `READ`.
+/// to the partition. Needs `READ`. With [`SQE_F_FIXED`] the bytes are those of
+/// the registered buffer in slot `reg` at offset `param1`, and the first sector
+/// is `addr` and `param3` ([`FIXED_BLOCK_SECTORS`]).
 pub const OP_BLOCK_READ: u16 = 20;
 /// Write sectors of a partition from the data buffer, as [`OP_BLOCK_READ`].
 /// Needs `WRITE`, and is refused while contained.

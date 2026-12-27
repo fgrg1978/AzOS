@@ -150,25 +150,30 @@ impl RxModeration {
     }
 }
 
-/// Create the net-poll task once a NIC is bound. Boot does it after `net_init`
-/// finds one. The USB network function does it later (`boot::usb`). No NIC
-/// means no task: nothing arrives, and a waiter is woken by whoever delivers
-/// the event (`install_net_hooks`). CPU comes from `TASK_NET_POLL_PLACE`.
-/// `false`: there is a NIC, and no room for the task.
+/// Create the net-poll task at boot, with or without a NIC: a connection to the node's own address needs its timers too
+/// (retransmission, delayed ACK), or one lost segment stops the stream for good. The pollers of further receive queues
+/// start once a NIC is bound: after `net_init` finds one, or later from the USB network function (`boot::usb`). CPU comes
+/// from `TASK_NET_POLL_PLACE`. `false`: no room for the task.
 #[cfg(feature = "net")]
 pub(crate) fn start_net_poll() -> bool {
     static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !azos_drv_net::net_queue::is_ready() || STARTED.load(Ordering::Acquire) {
+    static QUEUES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let nic = azos_drv_net::net_queue::is_ready();
+    if !nic && canary!("netpoll-needs-nic") {
         return true;
     }
-    let cpu = azos_sched::place::pin(azos_sched::place::NET_POLL);
-    if !crate::boot::start_once(&STARTED, "net-poll", net_poll_task, azos_sched::NET_POLL_PRIORITY, cpu) {
-        return false;
+    if !STARTED.load(Ordering::Acquire) {
+        let cpu = azos_sched::place::pin(azos_sched::place::NET_POLL);
+        if !crate::boot::start_once(&STARTED, "net-poll", net_poll_task, azos_sched::NET_POLL_PRIORITY, cpu) {
+            return false;
+        }
+        // Print the bound the tick grants. The line is not a measured rate.
+        kprintln!("[SCHED] Created net-poll task (IO-wait, <= sched_hz={} Hz) [hart {}]",
+                  azos_time::sched_hz_get(), cpu);
     }
-    // Print the bound the tick grants. The line is not a measured rate.
-    kprintln!("[SCHED] Created net-poll task (IO-wait, <= sched_hz={} Hz) [hart {}]",
-              azos_time::sched_hz_get(), cpu);
-    start_queue_polls();
+    if nic && !QUEUES.swap(true, Ordering::AcqRel) {
+        start_queue_polls();
+    }
     true
 }
 

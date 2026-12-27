@@ -661,6 +661,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/tests/ntest/src/bin/ntfiles/main.rs"),
         src!("userspace/tests/ntest/src/lib.rs"),
         src!("userspace/tests/ntest/src/bin/ntfiles/cut.rs"),
+        src!("userspace/tests/ntest/src/bin/ntfiles/fill.rs"),
         src!("userspace/tests/ntest/src/bin/ntfiles/full.rs"),
         src!("userspace/tests/ntest/src/bin/ntfiles/names.rs"),
         src!("userspace/tests/ntest/src/bin/ntfiles/race.rs"),

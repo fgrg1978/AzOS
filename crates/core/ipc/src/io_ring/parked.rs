@@ -17,9 +17,11 @@ pub(super) enum ParkedOn {
     /// [`OP_FSYNC`]: the flush ticket [`IoRingOps::file_fsync`] answered.
     Flush(u64),
     /// [`OP_BLOCK_READ`] / [`OP_BLOCK_WRITE`] queued on the block request
-    /// layer: the token [`IoRingOps::block_start`] answered, the data-buffer
-    /// offset and byte length of the window, and whether it is a write.
-    Block(u32, u16, u16, bool),
+    /// layer: the token [`IoRingOps::block_start`] answered, the offset and
+    /// byte length of the window, the pin of the registered buffer in slot
+    /// `reg` the window lies in (0: the data buffer, and `reg` means nothing),
+    /// and whether it is a write.
+    Block { token: u32, off: u32, len: u32, pin: u32, reg: u16, write: bool },
     /// [`OP_NET_ACCEPT`]: the listener's `Cap<Socket>` handle, resolved again
     /// on every look.
     Accept(u64),
@@ -166,13 +168,13 @@ pub(super) fn post_parked(i: usize, wake: ParkedWake<'_>) -> bool {
     };
     let Some(mut claim) = claim else { return true };
     let (phys, owner_tid) = (claim.phys(), claim.owner_tid());
-    let parked = claim.parked();
+    let (parked, bufs) = claim.sets();
     // SAFETY: the claim keeps the page alive until its release below.
-    let done = unsafe { reap_parked(&View::of(i, phys), parked, ops, owner_tid) };
+    let done = unsafe { reap_parked(&View::of(i, phys), parked, bufs, ops, owner_tid) };
     if parked.e.iter().any(|p| matches!(p.on, ParkedOn::Flush(_))) {
         FLUSH_PARKED[i].store(true, Ordering::Release);
     }
-    if parked.e.iter().any(|p| matches!(p.on, ParkedOn::Block(..))) {
+    if parked.e.iter().any(|p| matches!(p.on, ParkedOn::Block { .. })) {
         BLOCK_PARKED[i].store(true, Ordering::Release);
     }
     if !parked.e.iter().any(|p| matches!(p.on, ParkedOn::Child(_))) {
@@ -185,7 +187,7 @@ pub(super) fn post_parked(i: usize, wake: ParkedWake<'_>) -> bool {
 /// Park an entry in a free slot of `parked`; `false` when every slot it may take is taken.
 #[inline(never)]
 pub(super) fn park_entry(parked: &mut ParkedSet, on: ParkedOn, attempt: u32, user_data: u64, link: bool) -> bool {
-    if parked.n >= RING_MAX_PARKED as u32 && !matches!(on, ParkedOn::Block(..)) {
+    if parked.n >= RING_MAX_PARKED as u32 && !matches!(on, ParkedOn::Block { .. }) {
         return false;
     }
     match parked.e.iter_mut().find(|p| p.on == ParkedOn::Free) {
@@ -206,9 +208,9 @@ pub(super) fn park_entry(parked: &mut ParkedSet, on: ParkedOn, attempt: u32, use
 /// pass stops, as the SQ loop does, and the entries stay parked.
 ///
 /// # Safety
-/// `view` is the claimed ring's and `parked` its parked set.
+/// `view` is the claimed ring's, `parked` its parked set and `bufs` its registered buffers.
 #[inline(never)]
-pub(super) unsafe fn reap_parked(view: &View, parked: &mut ParkedSet, ops: &IoRingOps, owner_tid: u32) -> i32 {
+pub(super) unsafe fn reap_parked(view: &View, parked: &mut ParkedSet, bufs: &RegBufSet, ops: &IoRingOps, owner_tid: u32) -> i32 {
     let ring = view.ring;
     let mut done = 0;
     for p in parked.e.iter_mut() {
@@ -262,15 +264,24 @@ pub(super) unsafe fn reap_parked(view: &View, parked: &mut ParkedSet, ops: &IoRi
                 None => continue,
                 Some(r) => Ok(r),
             },
-            // The window was bounded when the entry parked; a read's bytes
-            // land in it now, in the ring page this claim keeps alive.
-            ParkedOn::Block(token, offset, len, _) => {
-                let win = data_window(ring).part(offset as usize, len as usize);
-                match win.and_then(|w| (ops.block_poll)(token, w)) {
-                    None => continue,
+            // A read's bytes land in its window now, in the ring page or the
+            // registered buffer this claim keeps alive; a write's were taken
+            // when it was queued. A window that is gone ends the request unread.
+            ParkedOn::Block { token, off, len, pin, reg, write } => {
+                let win = match (write, pin) {
+                    (true, _) => data_window(ring).part(0, 0).ok_or(IO_ERR_INVALID_PARAM),
+                    (false, 0) => data_window(ring).part(off as usize, len as usize).ok_or(IO_ERR_INVALID_PARAM),
+                    (false, _) => pinned_window(owner_tid, reg, pin, off, len, bufs, ops),
+                };
+                match win.map(|w| (ops.block_poll)(token, w)) {
+                    Ok(None) => continue,
                     // Never started: refused, unlike a run the device failed.
-                    Some(IO_ERR_DEADLINE) => Err(IO_ERR_DEADLINE),
-                    Some(r) => Ok(r),
+                    Ok(Some(IO_ERR_DEADLINE)) => Err(IO_ERR_DEADLINE),
+                    Ok(Some(r)) => Ok(r),
+                    Err(e) => {
+                        (ops.block_orphan)(token);
+                        Err(e)
+                    }
                 }
             }
             ParkedOn::Accept(cap) => match (ops.net_accept)(owner_tid, cap) {
@@ -293,7 +304,7 @@ pub(super) unsafe fn reap_parked(view: &View, parked: &mut ParkedSet, ops: &IoRi
             Ok(0) if matches!(p.on, ParkedOn::Flush(_)) => (0, CQE_F_DURABLE),
             // A block write the device completed is on the device, not yet
             // durable: `OP_FSYNC` is the flush point.
-            Ok(v) if v > 0 && matches!(p.on, ParkedOn::Block(_, _, _, true)) => (v, CQE_F_QUEUED),
+            Ok(v) if v > 0 && matches!(p.on, ParkedOn::Block { write: true, .. }) => (v, CQE_F_QUEUED),
             Ok(v) => (v, 0),
             Err(e) => (e, CQE_F_REFUSED),
         };

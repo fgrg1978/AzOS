@@ -1191,6 +1191,16 @@ host_job mutant_row "io_ring: child waiter uncounted canary" ring-child-uncounte
 host_job mutant_row "io_ring: child waiter count leaks canary" ring-child-count-leaks
 host_job mutant_row "io_ring: list takes a null handle canary" ring-list-takes-null
 host_job mutant_row "io_ring: library queues the word canary" ring-lib-word-for-place
+# Block entries in a registered buffer: SQE_F_FIXED gives `reg` to the slot.
+host_job opt_host_row "io_ring: block entries in registered buffers" ipc-tests CONFIG_IORING_REGBUFS=y+CONFIG_IORING_ASYNC=y fixed_block_tests::
+host_job mutant_row "io_ring: fixed block bounded by data canary" ring-fixed-block-data-only
+host_job mutant_row "io_ring: fixed block pin unchecked canary" ring-fixed-block-pin-unchecked
+host_job mutant_row "io_ring: fixed block never orphaned canary" ring-fixed-block-never-orphaned
+host_job mutant_row "io_ring: fixed block write relooked canary" ring-fixed-block-write-relooked
+host_job mutant_row "io_ring: fixed block read not sink canary" ring-fixed-block-read-not-sink
+host_job mutant_row "io_ring: fixed block sector wide canary" abi-fixed-block-sector-wide
+host_job mutant_row "io_ring: library cuts fixed sector canary" ring-lib-fixed-block-sector-cut
+host_job mutant_row "io_ring: library fixed sector unbounded canary" ring-lib-fixed-block-sector-unbounded
 # The SQ poller and the registered buffers are off by default: their tests run with both on, and one checks that off is off.
 host_job opt_host_row "io_ring: poller and buffers on" ipc-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y io_ring::
 host_job opt_canary_row "io_ring: retired poller leaves entry canary" ipc-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y \

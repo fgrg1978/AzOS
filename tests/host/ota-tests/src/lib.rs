@@ -3,6 +3,11 @@
 //! Host-side unit tests for the pure OTA logic.
 //! Pulls in `crates/core/ota/src/pure.rs` directly via `#[path]` so the tests run the kernel's source, without the driver crates (they do not build for the host). The store's VFS comes from fs-tests.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
+
 #[path = "../../../../crates/core/ota/src/pure.rs"]
 pub mod pure;
 

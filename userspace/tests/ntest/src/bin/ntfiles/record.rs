@@ -108,6 +108,19 @@ fn granted(kind: u32) -> Option<CapRef<'static, Dir>> {
     (1..fs::SEEDED_TREES).filter_map(|i| sys::caps::find::<Dir>(ROOT_DIR_RESOURCE + i).ok()).find(|&d| room(d).is_some_and(|r| r.kind == kind))
 }
 
+/// For each tree the row holds, its number and what its statfs answers: the file system's type, or the refusal's word.
+pub fn say_trees() {
+    for i in 1..fs::SEEDED_TREES {
+        let Ok(d) = sys::caps::find::<Dir>(ROOT_DIR_RESOURCE + i) else { continue };
+        let mut out = [0u8; STATFS_BYTES];
+        let answer = match fs::statfs_at(d, b".\0", &mut out) {
+            Ok(()) => i64::from(u32::from_le_bytes([out[STATFS_OFF_TYPE], out[STATFS_OFF_TYPE + 1], out[STATFS_OFF_TYPE + 2], out[STATFS_OFF_TYPE + 3]])),
+            Err(e) => e.word() as i64,
+        };
+        say(b"files: names: tree, statfs ", &[i64::from(i), answer]);
+    }
+}
+
 /// The scratch, on the RAM file system of `/tmp`.
 pub fn ram_dir() -> Option<CapRef<'static, Dir>> {
     granted(TMPFS)

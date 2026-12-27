@@ -111,6 +111,11 @@ pub fn lacking(exts: &[Ext]) -> u64 {
         .fold(0, |m, i| m | 1 << i)
 }
 
+/// The [`PROTECTIONS`] bits of `names`; a name that is no row adds none.
+pub fn protection_bits<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
+    names.into_iter().filter_map(|n| PROTECTIONS.iter().position(|p| *p == n)).fold(0, |m, i| m | 1 << i)
+}
+
 /// `[ISA] baseline=<level> <name>=<state> ...`, no newline.
 pub fn write_report<W: fmt::Write>(w: &mut W, baseline: &str, exts: &[Ext]) -> fmt::Result {
     write!(w, "[ISA] baseline={}", baseline)?;

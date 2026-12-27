@@ -450,6 +450,18 @@ impl Ring<'_> {
         self.push_wide(op, 0, [badge, off, len], sector, tag)
     }
 
+    /// [`Ring::block`] with the bytes in registered buffer `slot` at offset `off` ([`Ring::register`]), so a run is not
+    /// bounded by the data buffer. `false` for a `sector` the entry cannot spell (`azos_abi::io_ring::FIXED_BLOCK_SECTORS`):
+    /// its `reg` is the slot, so the sector is `addr` and `param3`, low to high.
+    #[inline(always)]
+    pub fn block_fixed(&self, write: bool, badge: u32, slot: u16, off: u32, len: u32, sector: u64, tag: u64) -> bool {
+        if sector >= azos_abi::io_ring::FIXED_BLOCK_SECTORS {
+            return false;
+        }
+        let op = if write { OP_BLOCK_WRITE } else { OP_BLOCK_READ };
+        self.push_wide(op, SQE_F_FIXED, [badge, off, len], (sector >> 16) << 32 | (slot as u64) << 16 | (sector & 0xFFFF), tag)
+    }
+
     /// [`Ring::block`] on the partition the badge of `ep` names, for a ring whose list holds `ep` ([`restrict_to`]). Also `false` when it does not.
     #[inline(always)]
     pub fn block_on(&self, write: bool, ep: CapRef<'_, Endpoint>, off: u32, len: u32, sector: u64, tag: u64) -> bool {

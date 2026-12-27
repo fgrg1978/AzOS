@@ -1,0 +1,26 @@
+[package]
+name = "azos_ext4_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the ext2/3/4 reader (userspace/lib/ext4) on a whole image: mount, then a bounded walk of directories, files and links. Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The real sources, through the host-test crate's `fuzz_entry` module.
+azos_ext4_tests = { path = "../../host/ext4-tests" }
+
+[[bin]]
+name = "ext4_image"
+path = "fuzz_targets/ext4_image.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

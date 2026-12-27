@@ -995,7 +995,7 @@ errors	const NOT_A_STATUS	NonZeroU16=NonZeroU16::MAX
 errors	const OTA_OP_ROLLBACK	u64=2
 errors	const OTA_OP_STATUS	u64=1
 errors	const OTA_OP_SWITCH	u64=3
-errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,8)
+errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,9)
 errors	const Status::LAST	u16=Status::ALL.len()as u16
 errors	const Status::RESERVED_MAX	u16=4095
 errors	const code::FAULT_ACCESS	i32=ExitNote::Faulted(FaultKind::Access).code()
@@ -1100,6 +1100,7 @@ errors	variant Status::NotOwner	=22
 errors	variant Status::NotRecoverable	=61
 errors	variant Status::Over	=40
 errors	variant Status::PeerDied	=38
+errors	variant Status::PeerLost	=62
 errors	variant Status::PeerReset	=58
 errors	variant Status::Purged	=35
 errors	variant Status::Quota	=13
@@ -1320,12 +1321,14 @@ io_ring	const CQ_TAIL	usize=1044
 io_ring	const DATA	usize=1560
 io_ring	const DATA_SIZE	usize=2048
 io_ring	const DEADLINE	usize=3616
+io_ring	const FIXED_BLOCK_SECTORS	u64=1<<48
 io_ring	const GEOMETRY	usize=DEADLINE+8
 io_ring	const HEADER	usize=0
 io_ring	const IO_RING_MAJOR	u16=1
-io_ring	const IO_RING_MINOR	u16=IO_RING_MINOR_RESTRICT
+io_ring	const IO_RING_MINOR	u16=IO_RING_MINOR_FIXED_BLOCK
 io_ring	const IO_RING_MINOR_BLOCK_SECTOR	u16=2
 io_ring	const IO_RING_MINOR_FILE_PLACE	u16=6
+io_ring	const IO_RING_MINOR_FIXED_BLOCK	u16=9
 io_ring	const IO_RING_MINOR_HANDLE64	u16=5
 io_ring	const IO_RING_MINOR_MULTISHOT	u16=4
 io_ring	const IO_RING_MINOR_RESERVED_OPS	u16=3
@@ -2759,6 +2762,7 @@ libsys	fn PiSelf::learn	pub fn learn()->Result<PiSelf,Status>
 libsys	fn PiSelf::name	pub const fn name(self)->u32
 libsys	fn Ring::accept	pub fn accept<T:Accepts>(&self,socket:CapRef<'_,T>,tag:u64)->bool
 libsys	fn Ring::block	pub fn block(&self,write:bool,badge:u32,off:u32,len:u32,sector:u64,tag:u64)->bool
+libsys	fn Ring::block_fixed	pub fn block_fixed(&self,write:bool,badge:u32,slot:u16,off:u32,len:u32,sector:u64,tag:u64)->bool
 libsys	fn Ring::block_on	pub fn block_on(&self,write:bool,ep:CapRef<'_,Endpoint>,off:u32,len:u32,sector:u64,tag:u64)->bool
 libsys	fn Ring::call	pub fn call(&self,ep:CapRef<'_,Endpoint>,window:u32,words:&[u64],tag:u64)->bool
 libsys	fn Ring::cancel	pub fn cancel(&self,target:u64,tag:u64)->bool

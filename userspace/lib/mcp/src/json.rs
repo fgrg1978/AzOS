@@ -121,7 +121,8 @@ impl Value {
         matches!(self, Value::Object(_))
     }
 
-    /// The compact JSON text of the value. A `Float` that is not finite has no JSON form and is written as `null`.
+    /// The compact JSON text of the value. A `Float` keeps a fraction, so it reads back a `Float`; one that is not
+    /// finite has no JSON form and is written as `null`.
     pub fn to_json(&self) -> String {
         let mut s = String::new();
         self.write(&mut s);
@@ -137,7 +138,12 @@ impl Value {
                 let _ = write!(out, "{i}");
             }
             Value::Float(f) if f.is_finite() => {
+                let at = out.len();
                 let _ = write!(out, "{f}");
+                // Display has no exponent and drops an integral float's fraction: without one, 1.0 would come back an Int.
+                if !out[at..].contains('.') {
+                    out.push_str(".0");
+                }
             }
             Value::Float(_) => out.push_str("null"),
             Value::Str(s) => write_str(out, s),

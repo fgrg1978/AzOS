@@ -34,6 +34,9 @@ azos_topology = { path = "../../../crates/core/topology", features = ["dev-key"]
 [patch.crates-io]
 rustls-rustcrypto = { path = "../../../third_party/patches/rustls-rustcrypto" }
 
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
+
 [profile.release]
 overflow-checks = true
 

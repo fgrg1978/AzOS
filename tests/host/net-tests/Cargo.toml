@@ -82,6 +82,15 @@ tcp-cookie-unseeded-canary = []
 tcp-accept-by-port-canary = []
 # Canary (crates/net/stack): a closed listener leaves what nobody accepted behind.
 tcp-orphan-children-canary = []
+# Canary (crates/net/stack): a cut connection keeps no cause.
+tcp-end-unmarked-canary = []
+# Canaries (crates/net/stack, tcp_loopback_loss.rs): a refused resend counts as sent; a refused ACK of data is not held
+# again; one hart takes every slot of the loopback hold.
+tcp-resend-refused-canary = []
+tcp-ack-refused-canary = []
+loopback-hold-fair-canary = []
+# Canary (ntfiles `fill.rs`, pulled in by `send_fill`): a send that takes the last bytes is not counted.
+fill-uncounted-canary = []
 # Canary (crates/net/stack): a closed UDP socket still reaches its table entry.
 udp-handle-gen-canary = []
 # Canary (crates/net/stack): a second bind of a UDP socket loses the first entry.

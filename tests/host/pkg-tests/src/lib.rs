@@ -16,6 +16,9 @@ use ed25519_dalek::{Signer, SigningKey};
 
 extern crate alloc;
 
+#[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
 mod api;
 mod auditor;
 mod required;

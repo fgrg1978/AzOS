@@ -69,6 +69,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
@@ -98,9 +99,17 @@ PRESET_ARG = "preset:"
 HOST_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host_env.sh")
 # What a host test that returns early on an option prints (tests/host/host_skip.rs); not anchored: stderr may land mid-line.
 HOST_SKIP_RE = re.compile(r"HOST SKIP (\S+): needs (\S+)")
+# What a host test that lacks a program of the host prints (tests/host/host_tool.rs).
+TOOL_SKIP_RE = re.compile(r"HOST SKIP (\S+): lacks tool (\S+)")
 # What libtest captured of one test, and the line of a test that checked nothing.
 CAPTURED_RE = re.compile(r"^---- (\S+) stdout ----\n(.*?)(?=^---- \S+ stdout ----$|^(?:successes|failures|test result):|\Z)", re.M | re.S)
 NOT_RUN_RE = re.compile(r"^\s*(NOT RUN\b[^\n]*)", re.M)
+TIMEOUT_MARK = "mutate: timeout"
+# Seconds. A cold release build of the largest host suite takes minutes, more on a loaded machine; the test without the
+# mutant has nothing measured yet; with it, ten times its own time, never under two minutes.
+BUILD_DEADLINE = 3600
+FIRST_RUN_DEADLINE = 1800
+RUN_FLOOR, RUN_FACTOR = 120, 10
 
 
 class Interrupted(Exception):
@@ -312,6 +321,9 @@ def returned_early(out, test):
     need = next((need for name, need in HOST_SKIP_RE.findall(out) if is_mine(name)), None)
     if need:
         return "returned early, it needs %s: the row's args name %s%s" % (need, KCONFIG_ARG, need)
+    tool = next((tool for name, tool in TOOL_SKIP_RE.findall(out) if is_mine(name)), None)
+    if tool:
+        return "returned early: this host lacks the tool %s" % tool
     said = next((m.group(1) for name, body in CAPTURED_RE.findall(out) if is_mine(name) for m in [NOT_RUN_RE.search(body)] if m), None)
     return "returned early: %s" % said[:200] if said else None
 
@@ -364,9 +376,12 @@ def split_args(args):
     return [a for a in args if not a.startswith((KCONFIG_ARG, PRESET_ARG))], env
 
 
-def run_test(tree, suite, args, test, key, out_root, timeout=None):
-    """(output, exit code) of `cargo test --release <args> -- --show-output <test>` (a Python suite: tool_tests.py) in the scratch tree.
+def test_command(tree, suite, args, test, key, out_root, build=False):
+    """(cmd, cwd, env) of `cargo test --release <args> -- --show-output <test>` (a Python suite: tool_tests.py) in the scratch tree;
+    `build`: `--no-run` in place of the test, None for a Python suite.
     Kconfig lines or a preset in the args: under tools/test/host_env.sh with them, in a target dir of their own."""
+    if build and is_python(suite):
+        return None
     args, config = split_args(args)
     if config:
         key += "-" + hashlib.sha1(json.dumps(config, sort_keys=True).encode()).hexdigest()[:10]
@@ -374,7 +389,7 @@ def run_test(tree, suite, args, test, key, out_root, timeout=None):
     env.pop("CARGO_MANIFEST_DIR", None)
     for var in ("HOST_ENV_LINES", "HOST_ENV_PRESET"):
         env.pop(var, None)
-    cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", "--show-output", test]
+    cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + (["--no-run"] if build else ["--", "--show-output", test])
     if config:
         # The checkout's script, like the runner below: the configuration is not the mutant's to change.
         env.update(config)
@@ -382,22 +397,73 @@ def run_test(tree, suite, args, test, key, out_root, timeout=None):
     if is_python(suite):
         # The checkout's runner, not the scratch copy's: a mutant of the runner must not judge itself.
         cmd = [sys.executable, "-B", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../gate/tool_tests.py"), "--root", tree, "--case", test]
-    proc = subprocess.Popen(cmd, cwd=os.path.join(tree, suite_dir(suite)), env=env, start_new_session=bool(timeout),
+    return cmd, os.path.join(tree, suite_dir(suite)), env
+
+
+def alive_pid(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def kill_group(pgid, sig):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, sig)
+
+
+def spawn(cmd, cwd, env, timeout):
+    """(output, exit code, seconds, ended in time) of `cmd` in a process group of its own, which is ended whole at `timeout` and on any exit."""
+    start = time.monotonic()
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     try:
         out, _ = proc.communicate(timeout=timeout)
-        return out, proc.returncode
+        return out, proc.returncode, time.monotonic() - start, True
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+        kill_group(proc.pid, signal.SIGKILL)
         out, _ = proc.communicate()
-        return out + "\n" + TIMEOUT_MARK + "\n", -signal.SIGKILL
+        return out, -signal.SIGKILL, time.monotonic() - start, False
     finally:
         if proc.poll() is None:
-            proc.terminate()
+            kill_group(proc.pid, signal.SIGTERM)
             try:
                 proc.wait(10)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                kill_group(proc.pid, signal.SIGKILL)
+                proc.wait()
+        kill_group(proc.pid, signal.SIGKILL)
+
+
+def run_test(tree, suite, args, test, key, out_root, timeout):
+    """(output, exit code) of one build and run under `timeout` (--operators); a run it ended carries TIMEOUT_MARK."""
+    out, rc, _, in_time = spawn(*test_command(tree, suite, args, test, key, out_root), timeout)
+    return (out, rc) if in_time else (out + "\n" + TIMEOUT_MARK + "\n", rc)
+
+
+def run_deadline(seconds):
+    """The deadline of a test that ran in `seconds` without the mutant."""
+    return max(RUN_FLOOR, RUN_FACTOR * seconds)
+
+
+def run_timed(tree, suite, args, test, key, out_root, deadline, without=False):
+    """(output, exit code, seconds of the test, None or the line of a hang): the build under BUILD_DEADLINE, then the test under `deadline`."""
+    build = test_command(tree, suite, args, test, key, out_root, build=True)
+    out = ""
+    if build:
+        out, rc, took, in_time = spawn(*build, BUILD_DEADLINE)
+        if not in_time:
+            return out, rc, took, "hung: the build of %s did not end in %d s" % (suite, BUILD_DEADLINE)
+        if rc != 0:
+            return out, rc, took, None
+    ran, rc, took, in_time = spawn(*test_command(tree, suite, args, test, key, out_root), deadline)
+    if not in_time:
+        return out + ran, rc, took, "hung: test %s did not end in %d s%s: a test that hangs needs a deadline of its own" % (
+            test, deadline, " without the mutant" if without else "")
+    return out + ran, rc, took, None
 
 
 @contextlib.contextmanager
@@ -418,12 +484,19 @@ def target_of(rows):
     return r["suite"], () if r["args"] in ("", "-") else tuple(shlex.split(r["args"])), r["test"]
 
 
+def unmutated_verdict(tree, suite, args, test, key, out_root):
+    """(ok, line, seconds of the test) of the run without the mutant."""
+    out, rc, took, hung = run_timed(tree, suite, args, test, key, out_root, FIRST_RUN_DEADLINE, without=True)
+    if hung:
+        return False, hung, took
+    return judge_unmutated(out, test, rc) + (took,)
+
+
 def prime(root, mutants, out_root, unmutated):
     """Fill `unmutated` before any mutant: one build for each suite and args, where a run between two mutants would build again."""
     for suite, args, test in sorted({target_of(rows) for rows in mutants}):
         with scratch(root, out_root, suite) as (tree, key):
-            out, rc = run_test(tree, suite, list(args), test, key, out_root)
-            unmutated[suite, args, test] = judge_unmutated(out, test, rc)
+            unmutated[suite, args, test] = unmutated_verdict(tree, suite, list(args), test, key, out_root)
 
 
 def run_mutant(root, mid, rows, out_root, unmutated=None, judges=(judge_unmutated, judge), timeout=None):
@@ -452,19 +525,25 @@ def run_mutant(root, mid, rows, out_root, unmutated=None, judges=(judge_unmutate
         # A test already red would make any mutant look caught.
         ukey = (suite, tuple(args), test)
         if unmutated is None or ukey not in unmutated:
-            out, rc = run_test(tree, suite, args, test, key, out_root, timeout)
-            verdict = judges[0](out, test, rc)
+            if timeout is None:
+                verdict = unmutated_verdict(tree, suite, args, test, key, out_root)
+            else:
+                out, rc = run_test(tree, suite, args, test, key, out_root, timeout)
+                verdict = judges[0](out, test, rc) + (None,)
             if unmutated is not None:
                 unmutated[ukey] = verdict
         else:
             verdict = unmutated[ukey]
         if not verdict[0]:
-            return verdict
+            return verdict[:2]
         try:
             for f, t in mutated.items():
                 write_now(os.path.join(tree, f), t.encode("utf-8"))
-            out, rc = run_test(tree, suite, args, test, key, out_root, timeout)
-            return judges[1](out, test, rc)
+            if timeout is not None:
+                out, rc = run_test(tree, suite, args, test, key, out_root, timeout)
+                return judges[1](out, test, rc)
+            out, rc, _, hung = run_timed(tree, suite, args, test, key, out_root, run_deadline(verdict[2]))
+            return (False, hung) if hung else judges[1](out, test, rc)
         finally:
             for f in mutated:
                 with open(os.path.join(root, f), "rb") as fh:
@@ -600,7 +679,6 @@ def check(root):
 
 # ── --operators ──────────────────────────────────────────────────────────────
 
-TIMEOUT_MARK = "mutate: timeout"
 OPS = {"==": ("!=",), "!=": ("==",), "<": ("<=", ">="), "<=": ("<", ">"), ">": (">=", "<="), ">=": (">", "<"),
        "&&": ("||",), "||": ("&&",)}
 OP_RE = re.compile(r"(?<= )(==|!=|<=|>=|&&|\|\||<|>)(?= )")
@@ -1037,6 +1115,17 @@ def from_canaries(root, feats, write=False):
 STUB_CARGO = r'''#!/usr/bin/env python3
 import os, sys, time
 src = open("src/lib.rs").read()
+if "--no-run" in sys.argv:
+    if "BROKEN" in src:
+        print("error[E0425]: cannot find value `BROKEN`"); sys.exit(101)
+    if "BUILD_HANG" in src:
+        time.sleep(30)
+    sys.exit(0)
+if "HANG" in src:
+    import subprocess
+    child = subprocess.Popen(["sleep", "30"])
+    open(os.environ["STUB_PIDS"], "a").write("%d\n" % child.pid)
+    child.wait()
 if os.environ.get("STUB_MARK") and "MUTATED" in src:
     open(os.environ["STUB_MARK"], "w").write("started")
     time.sleep(30)
@@ -1132,7 +1221,6 @@ def operators_self_test(expect):
 def self_test():
     import contextlib
     import io
-    import time
     bad = []
 
     def expect(what, ok):
@@ -1187,6 +1275,8 @@ def self_test():
         put("tests/host/needs-tests/src/lib.rs", "#[test]\nfn guard() {} // NEEDS_X\n")
         put("tests/host/quiet-tests/Cargo.toml", '[package]\nname = "quiet-tests"\n')
         put("tests/host/quiet-tests/src/lib.rs", "#[test]\nfn guard() {} // SAYS_NOTHING\n")
+        put("tests/host/hang-tests/Cargo.toml", '[package]\nname = "hang-tests"\n')
+        put("tests/host/hang-tests/src/lib.rs", "#[test]\nfn guard() {} // HANG\n")
         put("tools/gate/ci_check.sh", 'host_job host_canary_row "pipe: eof canary" pipe-tests canary-no-eof \\\n'
             '    guard\nhost_job host_canary_row "pipe: block canary" pipe-tests block-canary other\n'
             'host_job host_canary_row "pipe: wake canary" pipe-tests skip-wake-canary guard\n'
@@ -1264,6 +1354,9 @@ def self_test():
             fh.write("skipped\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { NEEDS_X }\tpipe-tests\tguard\t-\n")
             fh.write("quiet-other\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { SAYS_NOTHING OF_ANOTHER }\t"
                      "pipe-tests\tguard\t-\n")
+            fh.write("hangs\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { HANG }\tpipe-tests\tguard\t-\n")
+            fh.write("build-hangs\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { BUILD_HANG }\tpipe-tests\tguard\t-\n")
+            fh.write("first-hangs\ttests/host/hang-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED }\thang-tests\tguard\t-\n")
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
         subprocess.run(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "y"], check=True)
         env_keep = {k: os.environ.get(k) for k in ("CARGO", "AZOS_OUT", "STUB_MARK", "HOST_ENV_LINES")}
@@ -1340,6 +1433,34 @@ def self_test():
             with open(p) as fh:
                 expect("canary: an interrupt leaves the copy mutated: %s" % o, "MUTATED" not in fh.read())
             expect("an interrupt is not a pass", proc.returncode == 130)
+            expect("a test that ran 0.5 s or 60 s without the mutant gets 120 s or 600 s", (run_deadline(0.5), run_deadline(60)) == (120, 600))
+            pids = os.path.join(d, "pids")
+            limits = {k: globals()[k] for k in ("BUILD_DEADLINE", "FIRST_RUN_DEADLINE", "RUN_FLOOR", "RUN_FACTOR")}
+            globals().update(BUILD_DEADLINE=2, FIRST_RUN_DEADLINE=2, RUN_FLOOR=2, RUN_FACTOR=1)
+            os.environ["STUB_PIDS"] = pids
+            try:
+                start = time.monotonic()
+                with contextlib.redirect_stdout(io.StringIO()) as buf:
+                    hung = {m: run_ids(root, [m]) for m in ("hangs", "build-hangs", "first-hangs")}
+                took = time.monotonic() - start
+            finally:
+                globals().update(limits)
+                os.environ.pop("STUB_PIDS", None)
+            o = buf.getvalue()
+            for m, line in (("hangs", "hung: test guard did not end in 2 s: a test that hangs needs a deadline of its own"),
+                            ("build-hangs", "hung: the build of pipe-tests did not end in 2 s"),
+                            ("first-hangs", "hung: test guard did not end in 2 s without the mutant: a test that hangs needs a "
+                                            "deadline of its own")):
+                expect("canary: a planted hang is %r, a failure: %s" % (line, o), "mutate: %s %s\n" % (m, line) in o and hung[m] == 1)
+            expect("canary: a hang ends at its deadline, not the stub's 30 s: %.1f s" % took, took < 20)
+            with open(pids) as fh:
+                left = [int(x) for x in fh.read().split()]
+            for _ in range(40):
+                alive = [x for x in left if alive_pid(x)]
+                if not alive:
+                    break
+                time.sleep(0.05)
+            expect("canary: the hung test's own child outlives its process group: %r of %r" % (alive, left), len(left) == 2 and not alive)
         finally:
             globals()["HOST_ENV"] = host_env_keep
             for k, v in env_keep.items():

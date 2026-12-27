@@ -536,7 +536,7 @@ Operations on the handle (`SYS_INVOKE` with the handle and an op from
 |----|-------|--------|
 | `NODE_BIND` | `WRITE` | Bind to the local `sockaddr` |
 | `NODE_CONNECT` | `WRITE` | Connect; for TCP waits for the handshake, sleeping between polls |
-| `NODE_SEND` | `WRITE` | Send on a connected socket |
+| `NODE_SEND` | `WRITE` | Send on a connected socket; on a stream the stack cut, `PeerReset` after a reset it took and `PeerLost` once its retransmissions, keep-alive or window probes went unanswered |
 | `NODE_SENDTO` | `WRITE` | Send to an explicit address (unconnected UDP); address 0 means the connected peer |
 | `NODE_RECV` | `READ` | Receive without blocking: a stream answers 0 when nothing is queued and `Eof` once it ended; a datagram socket answers `Again` when nothing is queued, 0 for an empty datagram and `MessageTooLong` for one longer than the buffer (consumed, not copied) |
 | `NODE_RECVFROM` | `READ` | Receive and report the sender's address |
@@ -784,7 +784,7 @@ that fails leaves no socket behind.
 | `NET_DGRAM(bind)` | `Net` | 12 | `DGRAM` | Bind; returns a `Datagram` |
 | `NET_GETIP` | `Net` | `CLASS_READ` | the grant | The node's IPv4 address |
 | `NET_ACCEPT` | `Listener` | `CLASS_NET` | the `Listener` capability | Takes one connection the listener received as a `Stream`, and replies a tag of the network its peer is in (the IPv4 address, or the first 64 bits of the IPv6 one), equal for one network, for one program, until the next boot: a server can tell two networks apart, learns no address, and cannot compare its clients with another program's; 0 when the peer is gone or the pool has no seed; what nobody accepted is reset when it closes |
-| `NET_SEND(buf)` | `Stream` | `CLASS_NET` | the `Stream` capability | What the window takes, and the count |
+| `NET_SEND(buf)` | `Stream` | `CLASS_NET` | the `Stream` capability | What the window takes, and the count; `PeerReset` or `PeerLost` once the stack cut the connection, as `NODE_SEND` |
 | `NET_RECV(buf)` | `Stream` | `CLASS_NET` | the `Stream` capability | Up to `buf` bytes; `Eof` at the peer's end |
 | `NET_SENDTO(addr, buf)` | `Datagram` | `CLASS_NET` | the `Datagram` capability | One datagram to `addr` |
 | `NET_RECVFROM(buf)` | `Datagram` | `CLASS_NET` | the `Datagram` capability | One datagram and its sender |

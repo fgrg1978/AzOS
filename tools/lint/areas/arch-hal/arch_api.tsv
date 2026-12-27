@@ -453,6 +453,7 @@ isa::fn ExtState::in_use	const fn in_use(self) -> bool
 isa::fn ExtState::label	const fn label(self) -> &'static str
 isa::fn first_missing	fn first_missing(exts: &[Ext]) -> Option<&Ext>
 isa::fn lacking	fn lacking(exts: &[Ext]) -> u64
+isa::fn protection_bits	fn protection_bits<'a>(names: impl IntoIterator<Item = &'a str>) -> u64
 isa::fn write_level_refusal	fn write_level_refusal<W: fmt::Write>(w: &mut W, level: &str, missing: &str) -> fmt::Result
 isa::fn write_patch_line	fn write_patch_line<W: fmt::Write>(w: &mut W, pool_bytes: usize, site_bytes: usize, entry_nops: usize) -> fmt::Result
 isa::fn write_refusal	fn write_refusal<W: fmt::Write>(w: &mut W, e: &Ext) -> fmt::Result

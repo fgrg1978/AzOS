@@ -157,8 +157,8 @@ config IORING_REGBUFS
     help
       crates/core/ipc/src/io_ring/regbuf.rs. y: OP_BUF_REGISTER pins a range of
       a memory object under an index (IORING_MAX_REGBUFS per ring), and
-      SQE_F_FIXED makes a file or socket entry use it instead of the 2 KiB data
-      buffer of the ring page.
+      SQE_F_FIXED makes a file, socket or block entry use it instead of the
+      2 KiB data buffer of the ring page.
       n: both opcodes complete Unsupported and the flag is refused Invalid; the
       data buffer is the only memory an entry can name.
       On in the server preset. The vsbench lane `ioring-rfix` uses it.

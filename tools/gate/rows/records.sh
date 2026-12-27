@@ -558,7 +558,8 @@ gate_rows_ktest_row() {
         fi
         [ -z "$why" ] && why="$qwhy"
         if [ -z "$why" ]; then
-            ok; grep -aE '^# (ktest|spin_lock_fifo_bounded|leak):|^#   block ' "$log" | sed 's/^/      /'
+            ok; if [ -n "$atleast" ]; then ktest_tap_extras "$log" "$want"; fi
+            grep -aE '^# (ktest|spin_lock_fifo_bounded|leak):|^#   block ' "$log" | sed 's/^/      /'
             grep -aoE 'kernel reserve = [0-9]+ of [0-9]+ free pages' "$log" | sed 's/^/      memory admission: /'; rm -f "$log" "$kimg" "$kimg.elf" "$kimg.features"; return
         fi
         bad; echo "      $why"
@@ -1284,7 +1285,8 @@ gate_rows_x86_ktest_row() {
         fi
         [ -z "$why" ] && why="$qwhy"
         if [ -z "$why" ]; then
-            ok; grep -aE '^# (ktest|spin_lock_fifo_bounded|leak):|^#   block ' "$log" | sed 's/^/      /'
+            ok; if [ -n "$atleast" ]; then ktest_tap_extras "$log" "$want"; fi
+            grep -aE '^# (ktest|spin_lock_fifo_bounded|leak):|^#   block ' "$log" | sed 's/^/      /'
             grep -aoE 'kernel reserve = [0-9]+ of [0-9]+ free pages' "$log" | sed 's/^/      memory admission: /'; rm -f "$log" "$kimg" "$kimg.elf" "$kimg.features"; return
         fi
         bad; echo "      $why"
@@ -1307,6 +1309,7 @@ gate_rows_ktest_x86() {
 # gate-slot: ktest_x86 30
 gate_rows_ktest_ipc_direct_canary_x86() {
     par "ktest ipc direct canary (x86)" x86_ktest_row "ktest ipc direct canary (x86)" "" "ipc_fastpath_switches_directly_beside_a_reservation" "canary=ipc-direct-resv"
+    par "ktest user call settle once canary (x86)" x86_ktest_row "ktest user call settle once canary (x86)" ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
     par "ktest reclaim rt pin canary (x86)" x86_ktest_row "ktest reclaim rt pin canary (x86)" "" "reclaim_spares_a_domain_with_a_real_time_task" "canary=reclaim-rt-pin-skip"
     par "ktest stack whole canary (x86)" x86_ktest_row "ktest stack whole canary (x86)" "" "+fair_stack_waits_for_touches" "canary=stack-whole"
     par "ktest stack locked canary (x86)" x86_ktest_row "ktest stack locked canary (x86)" ",mem-locked-canary" "+locked_and_rt_stacks_whole"

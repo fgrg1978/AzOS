@@ -162,6 +162,8 @@ pub const OP_FSYNC: u16 = 19;
 /// offset, `param2` the length in bytes (a multiple of 512), and the entry's
 /// `addr`, `reg` and `param3` (low to high) the 64-bit first sector, relative
 /// to the partition. Needs `READ`, and `ImageProfile::ifaces` listing `block`.
+/// With [`SQE_F_FIXED`] the window is in the registered buffer of slot `reg`
+/// and the first sector is `addr` and `param3` (48 bits).
 pub const OP_BLOCK_READ: u16 = 20;
 /// Write sectors of a partition from the data buffer, as [`OP_BLOCK_READ`].
 /// Needs `WRITE`, and is refused while contained.
@@ -198,9 +200,8 @@ pub const SQE_F_LINK: u16 = 1 << 0;
 /// ([`OP_BUF_REGISTER`]): `reg` is its slot, `param1` the byte offset inside it
 /// and `param2` the length, in place of a window of `data_buf`. The data-moving
 /// opcodes take it ([`OP_NET_SEND`], [`OP_NET_RECV`], [`OP_FILE_READ`],
-/// [`OP_FILE_WRITE`]); any other opcode refuses it with `Invalid`
-/// ([`IO_ERR_INVALID_PARAM`]), the block opcodes included (their `reg` is half
-/// of a sector number).
+/// [`OP_FILE_WRITE`], [`OP_BLOCK_READ`], [`OP_BLOCK_WRITE`]); any other opcode
+/// refuses it with `Invalid` ([`IO_ERR_INVALID_PARAM`]).
 pub const SQE_F_FIXED: u16 = 1 << 1;
 
 /// [`SqEntry::flags`] bit: `param0` is an index in the ring's list of handles ([`io_ring_restrict_ref`]), not a handle.

@@ -47,6 +47,9 @@ with its minor raised. The tree-wide changelog is
 
 ### Added
 
+- `STATUS_VERSION` 1.9: `Status::PeerLost` (62) and `NetError::Lost`. A stream send on a connection the stack gave up, its
+  peer silent through the retransmissions, keep-alive or window probes, answers it, and one on a connection a reset ended
+  answers `PeerReset` (58). Both were the bare `Refused`. The Linux personality maps them to `ETIMEDOUT` and `ECONNRESET`.
 - `STATUS_VERSION` 1.8: `families::ota_status_running` and `ota_status_with_running`: bits 40..48 of `OTA_OP_STATUS`'s word, zero until now, hold the
   slot this boot runs from plus one. An older kernel leaves them 0, which reads as not known: the installer then stages no
   system update. No other field moves.
@@ -130,6 +133,9 @@ with its minor raised. The tree-wide changelog is
   service leaves out a press of the last 60 s that nobody has answered.
 - `POLICY_STATE_WATCHDOG` (9): the watchdog in force and its armed timeout, with the kinds `WATCHDOG_NONE`, `WATCHDOG_HARDWARE`
   and `WATCHDOG_SIMULATED`.
+- io_ring 1.9 (`IO_RING_MINOR_FIXED_BLOCK`): `OP_BLOCK_READ` and `OP_BLOCK_WRITE` take `SQE_F_FIXED`. Their `reg` is then
+  the registered buffer's slot and `param1` the offset in it, so a run is no longer bounded by the 2 KiB data buffer; the
+  first sector is `addr` and `param3`, low to high, below `FIXED_BLOCK_SECTORS` (2^48).
 - io_ring 1.8 (`IO_RING_MINOR_RESTRICT`): `QUEUE_RING_RESTRICT` is served. It narrows a ring for good to a mask of
   opcodes and, with `RING_RESTRICT_F_SLOTS`, to the list of handles at `w2` (`w3` of them), which entries name by index
   with `SQE_F_SLOT`. `RingRestrict` carries the list's address and count. `OP_DOMAIN_WAIT` is served: it completes with

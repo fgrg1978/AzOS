@@ -32,6 +32,7 @@ host_job mutant_row "time: awake clock runs on at the freeze canary" freeze-cloc
 host_job mutant_row "time: awake clock runs on at the redark canary" redark-clock-runs
 host_job mutant_row "time: awake clock stands in a partial wake canary" partial-wake-clock-stands
 host_job mutant_row "time: awake clock stands after the thaw canary" thaw-clock-stands
+host_job mutant_row "ntp: an answer to no question of ours canary" fuzz-ntp-origin-unchecked
 } # gate rows
 
 

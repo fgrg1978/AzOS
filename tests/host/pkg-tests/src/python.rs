@@ -91,7 +91,7 @@ fn device_for(kid: &str) -> Device0 {
 
 #[test]
 fn a_package_built_and_signed_by_the_tool_installs() {
-    let Some((d, kid, sbom)) = built("ok") else { eprintln!("skipped: python3 + cryptography not available"); return };
+    let Some((d, kid, sbom)) = built("ok") else { host_lacks_tool!("python3-cryptography") };
     let bytes = std::fs::read(d.join("p.azpkg")).unwrap();
     let dev0 = device_for(&kid);
     let mut topo = dev0.topology();
@@ -113,7 +113,7 @@ fn a_package_built_and_signed_by_the_tool_installs() {
 /// A driver package: the tool writes format 1.3 and this crate reads the devices it names.
 #[test]
 fn tool_writes_the_driver_section() {
-    let Some((d, kid, _)) = built("driver") else { eprintln!("skipped: python3 + cryptography not available"); return };
+    let Some((d, kid, _)) = built("driver") else { host_lacks_tool!("python3-cryptography") };
     let toml = PACKAGE_TOML.replace("[api]", "[driver]\nplace = \"ring3\"\nmatch = [\"virtio:4\", \"dt:sifive,test1\"]\n\n[api]");
     std::fs::write(d.join("package.toml"), toml).unwrap();
     for args in [&["build", "package.toml", "-o", "v.azpkg"][..], &["sign", "v.azpkg", "--key", "author.priv"]] {
@@ -136,7 +136,7 @@ fn tool_writes_the_driver_section() {
 /// of this assertion goes red.
 #[test]
 fn what_the_tool_builds_before_signing_is_refused() {
-    let Some((d, kid, _)) = built("unsigned") else { eprintln!("skipped"); return };
+    let Some((d, kid, _)) = built("unsigned") else { host_lacks_tool!("python3-cryptography") };
     let (ok, _) = run(&d, &["build", "package.toml", "-o", "u.azpkg"]).unwrap();
     assert!(ok);
     let bytes = std::fs::read(d.join("u.azpkg")).unwrap();
@@ -148,7 +148,7 @@ fn what_the_tool_builds_before_signing_is_refused() {
 /// A byte changed anywhere after signing is refused by both implementations.
 #[test]
 fn a_tampered_package_is_refused_by_both() {
-    let Some((d, kid, _)) = built("tamper") else { eprintln!("skipped"); return };
+    let Some((d, kid, _)) = built("tamper") else { host_lacks_tool!("python3-cryptography") };
     let good = std::fs::read(d.join("p.azpkg")).unwrap();
     let dev0 = device_for(&kid);
     // Every region: key, signature, metadata, rows, images. (The key bytes
@@ -165,7 +165,7 @@ fn a_tampered_package_is_refused_by_both() {
 
 #[test]
 fn the_tool_refuses_a_licence_off_the_allowlist_and_a_foreign_section() {
-    let Some((d, _, _)) = built("lint") else { eprintln!("skipped"); return };
+    let Some((d, _, _)) = built("lint") else { host_lacks_tool!("python3-cryptography") };
     std::fs::write(d.join("package.toml"), PACKAGE_TOML.replace("\"Apache-2.0 OR MIT\"", "\"GPL-3.0-only\"")).unwrap();
     let (ok, out) = run(&d, &["build", "package.toml", "-o", "g.azpkg"]).unwrap();
     assert!(!ok && out.contains("GPL-3.0-only"), "{out}");
@@ -187,7 +187,7 @@ fn the_tool_refuses_a_licence_off_the_allowlist_and_a_foreign_section() {
 /// A set the tool built: the crate admits it with one row, and an image without a mark needs a row of its own.
 #[test]
 fn tool_builds_a_set() {
-    let Some((d, kid, _)) = built("set") else { eprintln!("skipped"); return };
+    let Some((d, kid, _)) = built("set") else { host_lacks_tool!("python3-cryptography") };
     let spec = format!("{PACKAGE_TOML}\n[image.\"HELPER.ELF\"]\npath = \"helper.elf\"\nlicence = \"MIT\"\n");
     std::fs::write(d.join("helper.elf"), b"a second program").unwrap();
     std::fs::write(d.join("package.toml"), &spec).unwrap();
@@ -213,13 +213,13 @@ fn tool_builds_a_set() {
 #[test]
 fn the_tools_own_selftest_passes() {
     let d = scratch("selftest");
-    let Some((ok, out)) = run(&d, &["selftest"]) else { eprintln!("skipped"); return };
+    let Some((ok, out)) = run(&d, &["selftest"]) else { host_lacks_tool!("python3-cryptography") };
     assert!(ok, "{out}");
 }
 
 #[test]
 fn the_sbom_is_spdx_and_deterministic() {
-    let Some((d, _, sbom)) = built("sbom") else { eprintln!("skipped"); return };
+    let Some((d, _, sbom)) = built("sbom") else { host_lacks_tool!("python3-cryptography") };
     let text = String::from_utf8(sbom.clone()).unwrap();
     for needle in ["\"spdxVersion\": \"SPDX-2.3\"", "\"dataLicense\": \"CC0-1.0\"", "\"SHA256\"", "\"libfoo\"",
                    "\"relationshipType\": \"DESCRIBES\"", "\"./PYVIS.ELF\""] {
@@ -240,7 +240,7 @@ fn the_sbom_is_spdx_and_deterministic() {
 /// **Canary** `pkg-verify-skip-canary`: the tampered index verifies.
 #[test]
 fn an_index_built_and_signed_by_the_tool_is_the_one_the_crate_verifies() {
-    let Some((d, kid, _)) = built("index") else { eprintln!("skipped: python3 + cryptography not available"); return };
+    let Some((d, kid, _)) = built("index") else { host_lacks_tool!("python3-cryptography") };
     let (ok, out) = run(&d, &["index", "p.azpkg", "--key", "author.priv", "--serial", "9", "--floor", "pyvision=0.3.0", "-o", "INDEX.AZX"]).unwrap();
     assert!(ok, "{out}");
     let bytes = std::fs::read(d.join("INDEX.AZX")).unwrap();

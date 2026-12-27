@@ -1120,8 +1120,8 @@ next entry: it runs only if this one completed in the same pass and succeeded,
 otherwise it completes with `Canceled` and `CQE_F_REFUSED` without running.
 `SQE_F_FIXED` (bit 1) names a registered buffer instead of a data-buffer window:
 `reg` is the buffer's slot, `param1` the offset inside it and `param2` the length
-(see below); only `OP_NET_SEND`, `OP_NET_RECV`, `OP_FILE_READ` and `OP_FILE_WRITE`
-take it, any other opcode refuses it with `Invalid`. `SQE_F_SLOT` (bit 2) names a capability
+(see below); only `OP_NET_SEND`, `OP_NET_RECV`, `OP_FILE_READ`, `OP_FILE_WRITE`,
+`OP_BLOCK_READ` and `OP_BLOCK_WRITE` take it, any other opcode refuses it with `Invalid`. `SQE_F_SLOT` (bit 2) names a capability
 by its place in the list of a restricted ring (see below). `SQE_F_MULTISHOT` (bit 3) is reserved: an entry that carries a flag outside `SQE_F_KNOWN` is refused with `Invalid`.
 
 **Completion entry (16 bytes):** `user_data` u64 at 0 (copied from the
@@ -1151,7 +1151,7 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | `OP_NOTIFY_WAIT` | 17 | complete when a futex word in a `Cap<Shm>` region changes (1 if it already differs) |
 | `OP_SQPOLL_START` | 18 | (Kconfig `IORING_SQPOLL`, else `Unsupported`) start a kernel poller that consumes the queue without a syscall; allowed only when the owner's topology row declares `sqpoll_idle_ms`, else `Refused`. The poller runs at the owner's base priority in the fair range and follows it; a real-time owner gets none (`NoMemory`, recorded as a refused class, site `SITE_SQPOLL_RT_OWNER`) and keeps submitting |
 | `OP_FSYNC` | 19 | make the writes queued before it durable; completes with `CQE_F_DURABLE` after the flush, never by waiting in the submit |
-| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer; `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512, the first sector 64 bits (`addr`, `reg`, `param3`, low to high; ring minor 2). Queued on the block request layer and parked; the bytes land in the window when the completion is posted. A run the device failed completes `Io`, `Medium`, `DataCheck`, `TimedOut` (the device's budget), `Deadline` (with `CQE_F_REFUSED`: the pass's `DEADLINE` word went by before the request started, so it never does), `NoDevice` or `Unsupported`, and the window is untouched. A real-time owner's entry, and one a real-time thread runs for its process, is refused `RtProxy` at the submit with an `rt-block-io` record, in every build: the worker is fair |
+| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer (or a registered buffer, `SQE_F_FIXED`); `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512, the first sector 64 bits (`addr`, `reg`, `param3`, low to high; ring minor 2). Queued on the block request layer and parked; the bytes land in the window when the completion is posted. A run the device failed completes `Io`, `Medium`, `DataCheck`, `TimedOut` (the device's budget), `Deadline` (with `CQE_F_REFUSED`: the pass's `DEADLINE` word went by before the request started, so it never does), `NoDevice` or `Unsupported`, and the window is untouched. A real-time owner's entry, and one a real-time thread runs for its process, is refused `RtProxy` at the submit with an `rt-block-io` record, in every build: the worker is fair |
 | `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied when a pass takes the entry, which may be the worker's, after the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable), or a failure as `OP_BLOCK_READ`. Refused for a real-time owner as `OP_BLOCK_READ` is |
 | `OP_NET_CONNECT` | 22 | start the handshake of a socket handle (`WRITE`) to the peer of an `azos_abi::net::ConnectReq` at `param1` in the data buffer (`param2` its length); completes when it ends: 0 connected, `TimedOut` at the request's deadline, `-1` refused or reset. A datagram socket only fixes its peer and completes at once |
 | `OP_NET_ACCEPT` | 23 | take one connection from a listening socket handle (`READ`, `param0`); completes when one is there, with `CQE_F_HANDLE` and the new `Cap<Socket>` (`READ \| WRITE \| DELEGATE`, the ring owner's) in `result`; `TableFull` with `CQE_F_REFUSED` when the table is full, the connection then closed |
@@ -1175,8 +1175,15 @@ to share a frame of the object. While the pin lives the object counts for the ri
 owner unmapped or released it (`memobj_buffer_pin`). The pin is given back by
 `OP_BUF_UNREGISTER`, the ring's destruction or its owner's exit. Registration
 is gated, like any entry, by the owner's seccomp profile (it stands for
-`MEMOBJ_ACQUIRE`) and its Domain's pledge mask. The block opcodes do not take
-the flag (their `reg` is half of a sector number).
+`MEMOBJ_ACQUIRE`) and its Domain's pledge mask. A block entry with the flag
+(ring minor 9) gives `reg` to the slot, so its first sector is `addr` and
+`param3`, low to high: 48 bits, `FIXED_BLOCK_SECTORS`, 128 PiB of 512-byte
+sectors into the partition; a run past that takes the data buffer. Its run is
+bounded by the buffer instead of the 2 KiB data buffer. The parked entry keeps
+the slot and the pin it was queued with: a read whose slot was given back, or
+registered again, before the device answered completes `Busy` with
+`CQE_F_REFUSED` and nothing is written; a write's bytes were taken when it was
+queued, so it completes as the device answers.
 
 **Bytes ring 3 can rewrite.** The data buffer and the registered buffers stay
 writable by ring 3 while a pass runs. The kernel never holds a Rust reference to

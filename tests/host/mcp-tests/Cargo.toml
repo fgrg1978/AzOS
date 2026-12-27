@@ -11,6 +11,9 @@ description = "Host-side tests for the MCP codec (userspace/lib/mcp): JSON, JSON
 [dependencies]
 azos_mcp = { path = "../../../userspace/lib/mcp" }
 
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
+
 [profile.release]
 overflow-checks = true
 

@@ -58,3 +58,21 @@ pub(super) fn fixed_window<'p>(owner_tid: u32, reg: u16, offset: usize, len: usi
     }
     Ok(win)
 }
+
+/// The pin behind the registered buffer a fixed entry names, 0 for an entry of the data buffer.
+pub(super) fn entry_pin(sqe: &SqEntry, bufs: &RegBufSet) -> u32 {
+    if sqe.flags & SQE_F_FIXED == 0 {
+        return 0;
+    }
+    reg_slot(sqe.reg).map_or(0, |slot| bufs.e[slot].r)
+}
+
+/// The window of a parked block read in registered buffer `reg`, as it was queued: refused once the slot no longer
+/// holds the pin `pin` (given back, or another buffer registered there), so the bytes never land in memory the entry
+/// did not name.
+pub(super) fn pinned_window<'p>(owner_tid: u32, reg: u16, pin: u32, off: u32, len: u32, bufs: &'p RegBufSet, ops: &IoRingOps) -> Result<SharedWindow<'p>, i32> {
+    if bufs.e[reg_slot(reg)?].r != pin {
+        return Err(IO_ERR_BUF_GONE);
+    }
+    fixed_window(owner_tid, reg, off as usize, len as usize, bufs, ops, true)
+}

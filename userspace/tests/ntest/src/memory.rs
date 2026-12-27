@@ -21,7 +21,7 @@ pub(crate) fn page() -> usize {
 }
 const STACK_PAGES: usize = 4;
 /// Bytes one leaf page table maps.
-fn leaf_span() -> usize {
+pub(crate) fn leaf_span() -> usize {
     page() * (page() / 8)
 }
 

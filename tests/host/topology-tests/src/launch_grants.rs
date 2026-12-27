@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A `node` row that is not a directory tree is a launch grant: `EXEC` on one image, or on every image of one signed package (`pkg.` plus 64 hex digits). Any other spelling is a parse error, so a grant seeded to nothing never gets that far.
 
-use azos_abi::cap::{launch_name, CapKind, CapPerms};
+use azos_abi::cap::{launch_name, CapKind, CapPerms, DirRights};
 use azos_topology::builder::default_minimal;
 use azos_topology::{parse_caps, ParseError, Topology};
 
@@ -316,6 +316,31 @@ fn ntfiles_row_is_narrow() {
     let images = include_str!("../../../../mk/images.mk");
     assert!(images.contains("mmd -i $@ ::NTEST.D)"), "no image carries the directory");
     assert_eq!(images.lines().filter(|l| *l == "\t$(ntest_dir)").count(), 3, "one recipe per ISA makes it");
+}
+
+/// **Each tree of the `NTFILES.ELF` row, seeded as a spawn seeds it, holds the classes its checks use:** a statfs to tell the
+/// volumes apart (`LIST`), a file made (`CREATE`), renamed and unlinked (`DELETE`), and its bytes. A directory spelled by the
+/// letters of another grant holds read and write alone: the FAT32 directory was minted, its statfs refused, and the names checks
+/// found no FAT32 tree.
+///
+/// Mutant: `ntfiles-fat-tree-rw-only`.
+#[test]
+fn ntfiles_trees_hold_their_classes() {
+    let topo = default_minimal();
+    let Some(row) = topo.tasks().iter().position(|t| t.name.as_str() == "NTFILES.ELF") else { return };
+    let task = &topo.tasks()[row];
+    let trees: Vec<_> = topo.caps_of(task).iter().filter(|c| c.dir_rights().is_some()).collect();
+    assert_eq!(trees.len(), 2, "the RAM tree and the FAT32 one");
+    for c in trees {
+        let tid = super::cap_seed_bridge_tests::fresh_tid();
+        let outcome = crate::row_seed::mint_row_grant(&topo, task, tid, row, c);
+        let crate::cap_seed::SeedOutcome::Minted(h) = outcome else {
+            assert!(!crate::cap::SLOT_EXT, "{} was not minted: {outcome:?}", c.target.as_str());
+            continue;
+        };
+        let held = crate::cap_store::with_table(tid, |t| t.dir_rights(h)).flatten();
+        assert_eq!(held, Some(DirRights::WORK), "{}", c.target.as_str());
+    }
 }
 
 /// **A program finds the scratch of every row it may start:** the loader makes them before the `autorun` program runs, on a volume

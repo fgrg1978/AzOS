@@ -1129,7 +1129,7 @@ zpool_host_row() { # <label> <test fn>...
     shift
     zpool_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_RECLAIM_COMPRESS"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-zpool" \
-        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$@"
+        host_group_cargo out zpool "${REPO_ROOT}/tests/host/syscall-tests" "$@"
     if [ -n "$(host_skips "$out")" ]; then
         bad; echo "      MM_RECLAIM_COMPRESS is set, yet tests returned early:"; host_skips "$out" | sed -n '1,6s/^/        /p'
     elif echo "$out" | qgrep -qE "test result: ok\. $# passed; 0 failed"; then ok

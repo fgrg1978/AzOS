@@ -486,6 +486,8 @@ pub fn net_info() {
     let tpus = (azos_time::TIMER_FREQ / 1_000_000).max(1);
     azos_records::kconsoleln!("[NET]       tcp timers: {} fired, latest {} us past its deadline",
         fired, late / tpus);
+    azos_records::kconsoleln!("[NET]       tcp: {} segments resent; loopback: {} packets lost",
+        tcp::retransmits(), ip::loopback_drops());
 }
 
 /// Set the primary address, mask, and gateway. `false`, and nothing changes: the mask has a hole in it, or a live machine keeps the address it has ([`Iface::keeps`]).

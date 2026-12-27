@@ -8,7 +8,7 @@ use ntest::{st, Tap};
 use sys::fs;
 use sys::Status;
 
-use crate::record::{fat_dir, file_size, holds, ram_dir, rec, room, say, write_rec, MAKE, REC, RW};
+use crate::record::{fat_dir, file_size, holds, ram_dir, rec, room, say, say_trees, write_rec, MAKE, REC, RW};
 
 pub fn run(t: &mut Tap) {
     ram(t);
@@ -51,6 +51,7 @@ fn fat(t: &mut Tap) {
     let (from, to) = (b"NAME1.TST\0", b"NAME2.TST\0");
     let Some(dir) = fat_dir() else {
         say(b"files: names: no FAT32 directory among the row's trees", &[]);
+        say_trees();
         t.check(b"names: a FAT32 file to keep open", false, -1);
         return;
     };

@@ -35,7 +35,7 @@ use core::fmt;
 /// the syscall surface). A status is only added, at `LAST + 1`, and so are a
 /// family's member and a fault kind, with the minor raised; a renumbering or a
 /// removal is not allowed.
-pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 8);
+pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 9);
 
 macro_rules! statuses {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, $text:literal; )*) => {
@@ -244,13 +244,14 @@ statuses! {
     /// and held back until the containment ends, which no retry hastens.
     Contained = 54, "held back while the system is contained";
     /// The two names of a rename or a link are on different volumes: the
-    /// caller copies instead. No kernel answers it yet, nor the four below.
+    /// caller copies instead. No kernel answers it yet, nor `FileTooLarge`, `LinkLoop` or `Unreachable`.
     CrossDevice = 55, "names on different volumes";
     /// The file would pass the largest size its volume or its limit takes.
     FileTooLarge = 56, "file too large";
     /// The path goes through more symbolic links than a lookup follows.
     LinkLoop = 57, "too many symbolic links";
-    /// The peer reset the connection. A peer that refuses one is `Refused`.
+    /// The peer reset the connection: a stream send answers it once the stack took the reset. A peer that refuses one is
+    /// `Refused`.
     PeerReset = 58, "connection reset by the peer";
     /// There is no route to the destination.
     Unreachable = 59, "no route to the destination";
@@ -265,6 +266,10 @@ statuses! {
     /// answers this to every lock for good: the program starts over with a new
     /// one. `CapStale` is a word that names a thread the process never had.
     NotRecoverable = 61, "the lock's state was left broken";
+    /// The peer of a stream stopped answering and the stack gave the connection up: its retransmissions, keep-alive or
+    /// window probes went unanswered. A stream send answers it; nothing more goes on that connection. Not `TimedOut`:
+    /// no wait of the caller ran out.
+    PeerLost = 62, "the peer stopped answering the connection";
 }
 
 impl Status {

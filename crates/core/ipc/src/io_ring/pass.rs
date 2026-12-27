@@ -257,7 +257,7 @@ pub(super) fn run_pass(
         // Parked entries first: they were submitted before anything now in
         // the SQ, and each already holds its completion slot.
         if parked.n != 0 {
-            completions += reap_parked(&view, parked, ops, owner_tid);
+            completions += reap_parked(&view, parked, bufs, ops, owner_tid);
         }
 
         // The CQ slots new entries may use: those the parked entries hold are
@@ -353,7 +353,7 @@ pub(super) fn run_pass(
                             set_child_waiter(ring_id as usize, owner_tid);
                             look_again = true;
                         }
-                        if matches!(on, ParkedOn::Block(..)) {
+                        if matches!(on, ParkedOn::Block { .. }) {
                             BLOCK_PARKED[ring_id as usize].store(true, Ordering::SeqCst);
                             blocks = true;
                         }
@@ -440,7 +440,7 @@ pub(super) fn run_pass(
         if look_again {
             // A flush or a child that ended between the entry's look and its hint above
             // found no hint to post by: look once more, after the hint.
-            completions += reap_parked(&view, parked, ops, owner_tid);
+            completions += reap_parked(&view, parked, bufs, ops, owner_tid);
         }
 
         // Advance SQ head
@@ -475,7 +475,7 @@ pub(super) fn run_pass(
                 }
                 // Posted by the flush path (`io_ring_flush_posted`) and the
                 // worker (`io_ring_worker_pass`).
-                ParkedOn::Flush(_) | ParkedOn::Block(..) | ParkedOn::Free => {}
+                ParkedOn::Flush(_) | ParkedOn::Block { .. } | ParkedOn::Free => {}
                 // With no worker only a later look completes it.
                 ParkedOn::Child(_) => words |= ops.handoff_kick.is_none(),
             }

@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "azos_fuzz_replay"
+version = "0.1.0"
+
+[[package]]
 name = "azos_mcp"
 version = "0.1.0"
 
@@ -10,5 +14,6 @@ version = "0.1.0"
 name = "azos_mcp_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_fuzz_replay",
  "azos_mcp",
 ]

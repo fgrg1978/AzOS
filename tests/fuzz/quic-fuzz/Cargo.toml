@@ -1,0 +1,29 @@
+[package]
+name = "azos_quic_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for QUIC datagrams at a listening endpoint (quinn-proto with userspace/lib/quic's crypto adaptor): long and short headers, version negotiation, Initial keys and header protection. Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The real sources, through the host-test crate's `fuzz_entry` module.
+azos_quic_tests = { path = "../../host/quic-tests" }
+
+[patch.crates-io]
+rustls-rustcrypto = { path = "../../../third_party/patches/rustls-rustcrypto" }
+
+[[bin]]
+name = "quic_datagram"
+path = "fuzz_targets/quic_datagram.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

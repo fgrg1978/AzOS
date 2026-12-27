@@ -717,7 +717,7 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
         esac
     done
     local key="$1"; shift
-    PAR_SEEN="${PAR_SEEN}${key}
+    PAR_SEEN+="${key}
 "
     if { [ "$CI_TIER" = fast ] && [ "$always" = 0 ] || [ "$CI_TIER" = rows ]; } && ! fast_keeps "$key"; then
         SKIP=$((SKIP + 1))
@@ -730,9 +730,9 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
     # then finds no kernel at all: ci_kb_defer deleted it).
     # A row of one ISA reads none of the other's (gate_rows.py --isa).
     if [ "$host" != 1 ] && [ -z "$PAR_JOB" ]; then
-        local isa; isa="$(ci_key_isa "$key")"
-        case "$isa" in arm|x86) ;; *) printf '%s\n' "${CI_SELF_RV:-}" | qgrep -qxF -- "$key" || ci_kflush rv ;; esac
-        case "$isa" in rv|x86) ;; *) printf '%s\n' "${CI_SELF_A64:-}" | qgrep -qxF -- "$key" || ci_kflush a64 ;; esac
+        ci_key_isa "$key"
+        case "$CI_KEY_ISA" in arm|x86) ;; *) ci_has_line "${CI_SELF_RV:-}" "$key" || ci_kflush rv ;; esac
+        case "$CI_KEY_ISA" in rv|x86) ;; *) ci_has_line "${CI_SELF_A64:-}" "$key" || ci_kflush a64 ;; esac
     fi
     # Inline: one job at a time, a serial row, or a `par` inside a job.
     if [ "$CI_JOBS" -le 1 ] || [ "$serial" = 1 ] || [ -n "$PAR_JOB" ]; then

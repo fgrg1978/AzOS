@@ -179,13 +179,7 @@ fn short_send(t: &mut Tap) {
     for (at, b) in big.iter_mut().enumerate() {
         *b = short_byte(at);
     }
-    let mut sent = 0usize;
-    let stop = loop {
-        match sys::net::send(&c, &big[sent..]) {
-            Ok(n) if n > 0 && sent + n < LEN => sent += n,
-            r => break r,
-        }
-    };
+    let (mut sent, stop) = crate::fill::until_full(LEN, |at| sys::net::send(&c, &big[at..]));
     t.check(b"tcp: a stream nobody reads takes part of a megabyte and then nothing", stop == Ok(0) && sent > 0, sent as isize);
     let (mut got, mut wrong) = (0usize, 0usize);
     let mut buf = [0u8; 2048];

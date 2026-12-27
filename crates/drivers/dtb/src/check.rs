@@ -50,7 +50,11 @@ const RESERVATION: usize = 16;
 const LAST_VERSION: u32 = 17;
 
 fn field(b: &[u8], i: usize) -> usize {
-    be32_at(b, 4 * i).unwrap_or(0) as usize
+    be32_at(b, i.saturating_mul(4)).unwrap_or(0) as usize
+}
+
+fn step(at: usize, n: usize, damage: Damage) -> Result<usize, Damage> {
+    at.checked_add(n).ok_or(damage)
 }
 
 /// `blob` checked whole. Bytes past its `totalsize` are not looked at.
@@ -90,8 +94,9 @@ pub fn check(blob: &[u8]) -> Result<Dtb<'_>, Damage> {
 /// Where the reservation list ends: past its zero entry.
 fn reservations_end(blob: &[u8], mut at: usize) -> Result<usize, Damage> {
     loop {
-        let entry = blob.get(at..at.checked_add(RESERVATION).ok_or(Damage::Reservations)?).ok_or(Damage::Reservations)?;
-        at += RESERVATION;
+        let end = step(at, RESERVATION, Damage::Reservations)?;
+        let entry = blob.get(at..end).ok_or(Damage::Reservations)?;
+        at = end;
         if entry.iter().all(|&b| b == 0) {
             return Ok(at);
         }
@@ -107,15 +112,16 @@ fn tokens(block: &[u8], strings: &[u8]) -> Result<(), Damage> {
     let (mut at, mut depth, mut rooted) = (0usize, 0usize, false);
     loop {
         let tok = word(at)?;
-        at += 4;
+        at = step(at, 4, Damage::Token)?;
         match tok {
             FDT_BEGIN_NODE => {
                 if rooted && depth == 0 {
                     return Err(Damage::Nesting);
                 }
                 let len = block.get(at..).and_then(|rest| rest.iter().position(|&b| b == 0)).ok_or(Damage::Token)?;
-                at = at.checked_add(align4_checked(len + 1).ok_or(Damage::Token)?).ok_or(Damage::Token)?;
-                depth += 1;
+                let name_len = len.checked_add(1).and_then(align4_checked).ok_or(Damage::Token)?;
+                at = step(at, name_len, Damage::Token)?;
+                depth = step(depth, 1, Damage::Depth)?;
                 rooted = true;
                 if depth > fdt::MAX_DEPTH {
                     return Err(Damage::Depth);
@@ -126,15 +132,15 @@ fn tokens(block: &[u8], strings: &[u8]) -> Result<(), Damage> {
                 if depth == 0 {
                     return Err(Damage::Token);
                 }
-                let (len, name) = (word(at)? as usize, word(at + 4)? as usize);
-                at += 8;
+                let (len, name) = (word(at)? as usize, word(step(at, 4, Damage::Token)?)? as usize);
+                at = step(at, 8, Damage::Token)?;
                 if at.checked_add(len).is_none_or(|end| end > block.len()) {
                     return Err(Damage::Token);
                 }
                 if !strings.get(name..).is_some_and(|rest| rest.contains(&0)) {
                     return Err(Damage::Name);
                 }
-                at += align4_checked(len).ok_or(Damage::Token)?;
+                at = step(at, align4_checked(len).ok_or(Damage::Token)?, Damage::Token)?;
             }
             FDT_NOP => {}
             FDT_END if rooted && depth == 0 => return Ok(()),

@@ -12,7 +12,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 PIECE = (REPO / "tools/gate/ci/area/gate-rows.sh").read_text()
-FN = re.search(r"^ktest_tap_why\(\) \{.*?^\}\n", PIECE, re.S | re.M).group(0)
+FN = "".join(re.search(r"^%s\(\) \{.*?^\}\n" % n, PIECE, re.S | re.M).group(0)
+             for n in ("ktest_tap_failed", "ktest_tap_extras", "ktest_tap_why"))
 ROWS = (REPO / "tools/gate/rows/records.sh").read_text()
 
 
@@ -66,6 +67,37 @@ class TapWhy(unittest.TestCase):
     def test_both_ktest_rows_use_it(self):
         self.assertEqual(ROWS.count('why="$(ktest_tap_why "$log" "$plan" "$atleast" "$want")"'), 2)
         self.assertNotIn("no matching summary line", ROWS, "a second copy of the verdict in the rows")
+
+def extras(log, want):
+    with tempfile.NamedTemporaryFile("w", suffix=".log") as f:
+        f.write(log)
+        f.flush()
+        return subprocess.run(["bash", "-c", FN + 'ktest_tap_extras "$1" "$2"', "x", f.name, want],
+                              text=True, stdout=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"}).stdout
+
+
+class PlusExtras(unittest.TestCase):
+    def test_the_extra_red_tests_are_named(self):
+        self.assertEqual(extras(tap(failing("b", "c", "d")), "b"), "      red besides the + list: c d\n")
+        self.assertEqual(extras(tap(failing("b", "c") + ["not ok 3 - c # again"]), "b"), "      red besides the + list: c\n")
+
+    def test_none_is_said(self):
+        self.assertEqual(extras(tap(failing("b")), "b"), "      red besides the + list: none\n")
+        self.assertEqual(extras(tap(failing("b", "c")), "b c"), "      red besides the + list: none\n")
+
+    def test_a_name_inside_another_is_not_it(self):
+        log = tap(["ok 1 - a", "not ok 2 - b_long", "ok 3 - c", "ok 4 - d"])
+        self.assertEqual(extras(log, "b"), "      red besides the + list: b_long\n")
+        self.assertEqual(extras(tap(failing("b")), "b_long b"), "      red besides the + list: none\n")
+        self.assertEqual(extras(tap(failing("b", "c")), "b_c"), "      red besides the + list: b c\n")
+
+    def test_a_passing_plus_row_prints_them_and_an_exact_row_does_not_need_to(self):
+        line = '            ok; if [ -n "$atleast" ]; then ktest_tap_extras "$log" "$want"; fi\n'
+        self.assertEqual(ROWS.count(line), 2)
+        for fn in ("ktest_row", "x86_ktest_row"):
+            body = re.search(r"^    %s\(\) \{.*?^    \}\n" % fn, ROWS, re.S | re.M).group(0)
+            self.assertIn(line, body, fn)
+            self.assertIn('case "$want" in +*) atleast=1; want="${want#+}" ;; esac', body, fn)
 
 
 if __name__ == "__main__":

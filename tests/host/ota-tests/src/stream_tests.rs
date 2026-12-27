@@ -154,18 +154,16 @@ fn every_gate_judges_by_slot() {
 /// python3 or its `cryptography` package is missing. **Mutant** `recovery-role-unsigned`: red.
 #[test]
 fn signing_step_names_the_role() {
+    if !std::process::Command::new("python3").args(["-c", "import cryptography"]).output().is_ok_and(|o| o.status.success()) {
+        host_lacks_tool!("python3-cryptography");
+    }
     let img = image(300);
     let dir = std::env::temp_dir().join(format!("azos-sign-role-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("key.bin"), [0x42; 32]).unwrap();
     std::fs::write(dir.join("kern.bin"), &img).unwrap();
     let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/sign/sign_ota.py");
-    let runs = std::process::Command::new("python3").args(["-c", "import cryptography"]).output().is_ok_and(|o| o.status.success());
     for (role, slot, other) in [(None, SLOT_A, SLOT_R), (Some("--recovery"), SLOT_R, SLOT_A)] {
-        if !runs {
-            eprintln!("skipped: python3 + cryptography not available");
-            break;
-        }
         let out = std::process::Command::new("python3").arg(&tool).args(role)
             .args(["kern.bin", "--fw-version", "4", "--priv", "key.bin", "--out", "kern.sig"]).current_dir(&dir).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

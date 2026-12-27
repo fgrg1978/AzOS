@@ -51,7 +51,7 @@ fn run() -> Result<(), String> {
     let relay = Relay {
         local,
         rpcsrv: SocketAddr::new(own, cfg::RPC_UDP_PORT as u16),
-        quic: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), quic_port),
+        quic: UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), quic_port)).map_err(|e| format!("bind the QUIC port: {e}"))?,
         role,
         settings: Settings::default(),
     };

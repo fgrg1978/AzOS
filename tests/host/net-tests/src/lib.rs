@@ -304,6 +304,10 @@ mod tcp_handle;
 
 #[cfg(test)] mod tcp_heap_fit;
 
+#[cfg(test)] mod tcp_cut;
+
+#[cfg(test)] mod send_fill;
+
 #[cfg(test)]
 mod tcp_loopback;
 
@@ -505,6 +509,8 @@ fn same_index(a: i32, b: i32) -> bool {
 #[cfg(test)]
 mod tcp_sender;
 #[cfg(test)]
+mod tcp_loopback_loss;
+#[cfg(test)]
 mod tcp_throughput;
 
 #[cfg(test)]
@@ -665,6 +671,7 @@ mod tcp_rx {
     /// Caller holds NET_SERIAL across the reset and subsequent use of the stack.
     pub(crate) fn clean() {
         *super::raw::ON_SEND.lock().unwrap() = None;
+        super::ip::loopback_test::lose_every(0);
         tcp::reset_cookie_budget();
         wire::reset();
         // An established slot needs two closes. The first sends a FIN and enters FinWait1.

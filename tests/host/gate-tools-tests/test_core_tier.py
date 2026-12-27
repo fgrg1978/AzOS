@@ -34,7 +34,8 @@ def bash(script, *args, **env):
 
 
 class Selection(unittest.TestCase):
-    KEEPS = function("tools/gate/ci/area/gate-rows.sh", "fast_keeps")
+    KEEPS = "".join(function("tools/gate/ci/area/gate-rows.sh", n) for n in (
+        "row_table_load", "row_table_has", "fast_keeps", "fast_keeps_list", "fast_keeps_load"))
     LISTED = "a row (arm)\nb: 100% [x]* row\n"
 
     def keeps(self, key, tier="rows", **env):

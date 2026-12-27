@@ -147,7 +147,7 @@ pub(super) fn dispatch_entry(
         OP_SQPOLL_START => Step::StartSqpoll,
         OP_BLOCK_READ | OP_BLOCK_WRITE => {
             let parked_free = parked < PARKED_SLOTS as u32;
-            dispatch_block(sqe, data, ops, owner_tid, owner_priv, may_block, worker, parked_free, deadline, &admitted)
+            dispatch_block(sqe, data, bufs, ops, owner_tid, owner_priv, may_block, worker, parked_free, deadline, &admitted)
         }
         OP_NET_ACCEPT => match (ops.net_accept)(owner_tid, sqe.handle()) {
             Some(Ok(handle)) => Step::Accepted(handle),
@@ -230,10 +230,12 @@ fn sqe_shape_ok(sqe: &SqEntry) -> bool {
 }
 
 /// Does opcode `op` take [`SQE_F_FIXED`]: the ones that move bytes between a
-/// kernel object and a window of ring 3 memory, and whose `reg` is free.
+/// kernel object and a window of ring 3 memory. A block entry's `reg` is then
+/// the slot, not a part of its sector ([`SqEntry::block_sector`]).
 #[inline(always)]
 const fn takes_fixed(op: u16) -> bool {
-    azos_limits::IORING_REGBUFS && matches!(op, OP_NET_SEND | OP_NET_RECV | OP_FILE_READ | OP_FILE_WRITE)
+    azos_limits::IORING_REGBUFS
+        && matches!(op, OP_NET_SEND | OP_NET_RECV | OP_FILE_READ | OP_FILE_WRITE | OP_BLOCK_READ | OP_BLOCK_WRITE)
 }
 
 /// Does the ring's owner hold an endpoint of the kernel-hosted interface `key`
@@ -296,7 +298,9 @@ fn sqe_window<'p>(
 ///
 /// A partition is named by the `block` endpoint's badge, as a pin or a wheel
 /// is. The capability and containment come first; then the run must be whole
-/// sectors inside the data window. The first sector is [`SqEntry::block_sector`],
+/// sectors inside the data buffer, or, with [`SQE_F_FIXED`], inside the
+/// registered buffer, whose slot and pin the parked entry keeps so that a
+/// read's bytes land there only while the slot holds that pin. The first sector is [`SqEntry::block_sector`],
 /// relative to the partition: the op-table entry
 /// adds the partition's start and refuses a run past its end.
 ///
@@ -314,6 +318,7 @@ fn sqe_window<'p>(
 fn dispatch_block(
     sqe: &SqEntry,
     data: SharedWindow<'_>,
+    bufs: &RegBufSet,
     ops: &IoRingOps,
     owner_tid: u32,
     owner_priv: bool,
@@ -333,11 +338,14 @@ fn dispatch_block(
     if write && !owner_priv && (ops.write_contained)() {
         return Step::Done(Err(IO_ERR_CONTAINED));
     }
-    let offset = sqe.param1 as usize;
     let len = sqe.param2 as usize;
-    let whole = len != 0 && len % azos_devif::block::SECTOR_BYTES == 0;
-    let Some(win) = data.part(offset, len).filter(|_| whole) else {
+    // The completion answers the length as an `i32`; a registered buffer can be longer.
+    if len == 0 || len % azos_devif::block::SECTOR_BYTES != 0 || len > i32::MAX as usize {
         return Step::Done(Err(IO_ERR_INVALID_PARAM));
+    }
+    let win = match sqe_window(owner_tid, sqe, data, bufs, ops, !write) {
+        Ok(w) => w,
+        Err(e) => return Step::Done(Err(e)),
     };
     let sector = sqe.block_sector();
     if !cfg!(feature = "ioring-block-gate-skipped-canary") {
@@ -356,8 +364,10 @@ fn dispatch_block(
             (ops.block_start)(owner_tid, badge, write, sector, win, deadline)
         };
         match start {
-            // The window is at most the data buffer, which a `u16` holds.
-            BlockStart::Queued(token) => return Step::Park(ParkedOn::Block(token, offset as u16, len as u16, write), 0),
+            BlockStart::Queued(token) => {
+                let (pin, reg) = (entry_pin(sqe, bufs), sqe.reg);
+                return Step::Park(ParkedOn::Block { token, off: sqe.param1, len: sqe.param2, pin, reg, write }, 0);
+            }
             BlockStart::Refused(e) => return Step::Done(Err(e)),
             BlockStart::Full if worker => return Step::Held(if parked_free { Lacks::Layer } else { Lacks::Parked }),
             BlockStart::Full | BlockStart::Unqueueable | BlockStart::Dirty => {}

@@ -1265,14 +1265,14 @@ fn a_fixed_window_is_bounded_by_its_buffer() {
 }
 
 /// `SQE_F_FIXED` is refused on every opcode that does not move bytes to a
-/// window of ring 3 memory, before the entry is read: the block opcodes
-/// (their `reg` is half a sector number), a call (its window is the data
-/// buffer's), a timer, and an opcode no kernel knows.
+/// window of ring 3 memory, before the entry is read: a call (its window is
+/// the data buffer's), a timer, and an opcode no kernel knows; the block
+/// opcodes too in a build without registered buffers.
 #[test]
 fn the_fixed_flag_is_refused_where_reg_means_something_else() {
     let (_g, id, phys) = setup_unpriv();
-    for op in [OP_NOP, OP_CALL, OP_BLOCK_READ, OP_BLOCK_WRITE,
-               OP_TIMER, OP_FSYNC, OP_BUF_REGISTER, OP_BUF_UNREGISTER, 77] {
+    let blocks: &[u16] = if azos_limits::IORING_REGBUFS { &[] } else { &[OP_BLOCK_READ, OP_BLOCK_WRITE] };
+    for &op in [OP_NOP, OP_CALL, OP_TIMER, OP_FSYNC, OP_BUF_REGISTER, OP_BUF_UNREGISTER, 77].iter().chain(blocks) {
         // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
         let c = unsafe { submit_one_cqe(id, phys, SqEntry { flags: SQE_F_FIXED, ..sqe(op, 0, 0, 512, 0, 0) }) };
         assert_eq!(done(c), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "opcode {op}");
@@ -2758,3 +2758,6 @@ mod generation_tests;
 
 #[path = "tests/unread.rs"]
 mod unread_tests;
+
+#[path = "tests/fixed_block.rs"]
+mod fixed_block_tests;

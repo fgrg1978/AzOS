@@ -1,0 +1,26 @@
+[package]
+name = "azos_ntpd_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the NTP client's receive path (userspace/services/ntpd: server list, reply codec, server table, source selection). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The real sources, through the host-test crate's `fuzz_entry` module.
+azos_ntpd_tests = { path = "../../host/ntpd-tests" }
+
+[[bin]]
+name = "ntp_reply"
+path = "fuzz_targets/ntp_reply.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

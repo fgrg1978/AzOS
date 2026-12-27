@@ -23,7 +23,7 @@ unsafe fn push_all(id: u32, phys: usize, sqes: &[SqEntry]) -> i32 {
 ///
 /// `phys` is the physical address of a live ring page created by the
 /// calling test as ring `id`, and nothing else touches that ring meanwhile.
-unsafe fn push_all_unsettled(id: u32, phys: usize, sqes: &[SqEntry]) -> i32 {
+pub(super) unsafe fn push_all_unsettled(id: u32, phys: usize, sqes: &[SqEntry]) -> i32 {
     push_sqes(phys, sqes);
     io_ring_submit(id)
 }
@@ -50,7 +50,7 @@ unsafe fn push_sqes(phys: usize, sqes: &[SqEntry]) {
 ///
 /// `phys` is the physical address of a live ring page created by the
 /// calling test, and nothing else touches that ring meanwhile.
-unsafe fn drain(phys: usize) -> Vec<(u64, i32, u32)> {
+pub(super) unsafe fn drain(phys: usize) -> Vec<(u64, i32, u32)> {
     let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
     let mut head = (*ring).cq_head.load(Ordering::Acquire);
     let tail = (*ring).cq_tail.load(Ordering::Acquire);
@@ -407,20 +407,20 @@ fn with_no_worker_an_rt_file_entry_is_refused_not_run() {
 
 /// A block entry: `badge` 1, `len` bytes at the data-buffer offset `off`,
 /// partition-relative sector `sector`.
-fn blk(op: u16, off: u32, len: u32, sector: u16, flags: u16, ud: u64) -> SqEntry {
+pub(super) fn blk(op: u16, off: u32, len: u32, sector: u16, flags: u16, ud: u64) -> SqEntry {
     SqEntry { opcode: op, flags, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud }
 }
 
 /// A ring of a kernel owner (no capability stands in the way), with the
 /// test's block layer queueing.
-fn block_ring() -> (std::sync::MutexGuard<'static, ()>, u32, usize) {
+pub(super) fn block_ring() -> (std::sync::MutexGuard<'static, ()>, u32, usize) {
     let g = setup();
     io_ring_register_ops(&TEST_OPS);
     let (id, phys) = io_ring_create(OWNER as usize).unwrap();
     (g, id, phys)
 }
 
-fn slot_of(id: u32) -> usize {
+pub(super) fn slot_of(id: u32) -> usize {
     ring_slot(id)
 }
 

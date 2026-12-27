@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
 #[expect(dead_code, reason = "The host decodes selected ACPI tables without firmware discovery")]
 #[path = "../../../../arch/x86_64/src/firmware/acpi.rs"]
 mod acpi;

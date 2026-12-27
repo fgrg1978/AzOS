@@ -241,8 +241,7 @@ fn run_ssh(key: &Path, authorized: Vec<AuthKey>, extra: &[&str], remote: &[&str]
 macro_rules! need_openssh {
     () => {
         if !have("ssh") || !have("ssh-keygen") {
-            eprintln!("skipped: no OpenSSH client on this host");
-            return;
+            host_lacks_tool!("openssh-client");
         }
     };
 }

@@ -52,18 +52,27 @@ pub(crate) fn report(level: &str, exts: &[Ext]) {
 }
 
 /// What a CPU may offer and this kernel never turns on: named at every boot, so a present extension on the `[ISA]` line is not read as a
-/// protection held.
+/// protection held. `(its [`isa::PROTECTIONS`] row, if the kernel uses that row for nothing, what the line says)`: a CPU without such a row
+/// loses nothing, so it is not named as lacking.
 #[cfg(target_arch = "x86_64")]
-const NOT_USED: &[&str] = &["shadow stack in ring 0 (cet-shstk guards programs only)"];
+const NOT_USED: &[(Option<&str>, &str)] = &[(None, "shadow stack in ring 0 (cet-shstk guards programs only)")];
 #[cfg(target_arch = "riscv64")]
-const NOT_USED: &[&str] = &["zicfiss (shadow stack)", "zicfilp (landing pads)"];
+const NOT_USED: &[(Option<&str>, &str)] = &[(Some("zicfiss"), "zicfiss (shadow stack)"), (Some("zicfilp"), "zicfilp (landing pads)")];
 #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
-const NOT_USED: &[&str] = &[];
+const NOT_USED: &[(Option<&str>, &str)] = &[];
 
 fn say_not_used() {
-    for name in NOT_USED {
-        let _ = write!(Raw, "[SECURITY] NOT USED by the kernel: {}\n", name);
+    for (_, what) in NOT_USED {
+        let _ = write!(Raw, "[SECURITY] NOT USED by the kernel: {}\n", what);
     }
+}
+
+/// Runtime canary `canary=unused-protection-lacking`: a protection the kernel never turns on is named as lacking.
+fn never_on() -> u64 {
+    if canary!("unused-protection-lacking") {
+        return 0;
+    }
+    isa::protection_bits(NOT_USED.iter().filter_map(|(row, _)| *row))
 }
 
 /// `(extension, its record)`. RISC-V has none: `sstatus.SUM` is always on.
@@ -97,7 +106,7 @@ fn warn_lacking(exts: &[Ext]) {
     if super::security::LEVEL == 0 {
         return;
     }
-    let lacking = isa::lacking(exts);
+    let lacking = isa::lacking(exts) & !never_on();
     LACKING.store(lacking, Ordering::Release);
     for (i, name) in isa::PROTECTIONS.iter().enumerate() {
         if lacking >> i & 1 != 0 && !USER_ACCESS_GUARDS.iter().any(|(n, _)| n == name) {
@@ -118,6 +127,17 @@ fn record_lacking() {
         azos_records::kwarn!("[SECURITY] CPU gaps recorded: {} protection(s) lacking ({:#x}), {} core defect(s) open ({:#x})",
                              lacking.count_ones(), lacking, open.count_ones(), open);
         azos_decision::record_fallback(Guard::CpuGaps, azos_decision::Verdict::Refuse, [ISA_CODE, lacking, open]);
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn security_unused_protection_never_lacking() {
+        let unused = isa::protection_bits(NOT_USED.iter().filter_map(|(row, _)| *row));
+        if LACKING.load(Ordering::Acquire) & unused != 0 {
+            return Err("a protection the kernel never turns on is named as lacking");
+        }
+        Ok(())
     }
 }
 

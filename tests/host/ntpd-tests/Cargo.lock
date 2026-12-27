@@ -78,6 +78,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_fuzz_replay"
+version = "0.1.0"
+
+[[package]]
 name = "azos_hwbus_match"
 version = "0.1.0"
 
@@ -128,6 +132,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_devif",
+ "azos_fuzz_replay",
  "azos_limits",
  "azos_topology",
 ]

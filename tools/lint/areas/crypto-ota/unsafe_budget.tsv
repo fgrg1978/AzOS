@@ -10,7 +10,7 @@
 # the same commit (python3 tools/lint/unsafe_budget.py --update); a growth needs
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
-crates/core/crypto	12	2	0	0	0	9
+crates/core/crypto	12	2	0	0	0	7
 crates/core/crypto/crng	3	0	3	0	0	10
 crates/core/crypto/ecdh	0	0	0	0	1	0
 crates/core/seclog	0	0	0	0	1	0

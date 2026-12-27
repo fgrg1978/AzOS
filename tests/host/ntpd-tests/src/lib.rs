@@ -10,6 +10,8 @@ pub mod select;
 pub mod servers;
 #[path = "../../../../userspace/services/ntpd/src/pace.rs"]
 pub mod pace;
+pub mod fuzz_entry;
+
 
 #[cfg(test)]
 #[macro_use]

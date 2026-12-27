@@ -9,6 +9,11 @@ host_job mutant_row "nicq: groups outlive their holder canary" nicq-groups-outli
 host_job mutant_row "nicq: named groups ignored canary" nicq-groups-ignored
 } # gate rows
 
+# gate-slot: host_cfg_row 860
+gate_rows_mcp_json_mutants() {
+host_job mutant_row "mcp: a relayed float written as an int canary" mcp-float-written-as-int
+} # gate rows
+
 # gate-slot: aarch64_net_probe_row 10
 gate_rows_aarch64_net_probe_row() {
 # ── aarch64 networking (aarch64 parity program, network bring-up task) ──────
@@ -1144,6 +1149,11 @@ host_job host_canary_row "tcp: backlog ceiling canary" net-tests tcp-backlog-cei
 host_job host_canary_row "tcp: accept by port canary" net-tests tcp-accept-by-port-canary accept_ignores_outbound_connection
 host_job host_canary_row "tcp: accept without socket canary" net-tests tcp-accept-loses-canary full_share_keeps_connection_queued
 host_job host_canary_row "tcp: orphan connections canary" net-tests tcp-orphan-children-canary closed_listener_resets_its_children
+# A send on a cut stream says how it was cut (tcp/end.rs `mark`, socket.rs `cut_named`).
+host_job host_canary_row "tcp: cut by reset unnamed canary" net-tests tcp-end-unmarked-canary a_send_after_the_peers_reset_answers_peer_reset
+host_job host_canary_row "tcp: cut by silence unnamed canary" net-tests tcp-end-unmarked-canary a_send_after_the_retransmissions_ran_out_answers_peer_lost
+# The ring-3 stream filler counts a send that takes the last bytes (userspace ntfiles `fill.rs`).
+host_job host_canary_row "tcp: last send uncounted canary" net-tests fill-uncounted-canary a_send_that_takes_the_last_bytes_is_counted
 # A socket holds one port, and a closed one holds nothing (udp.rs `UdpHandle`, socket.rs `udp_bind_socket`, `holds_connection`).
 host_job host_canary_row "udp: stale handle canary" net-tests udp-handle-gen-canary closed_datagram_port_is_unreachable
 host_job host_canary_row "udp: second bind leak canary" net-tests udp-rebind-leak-canary second_bind_keeps_the_first
@@ -1240,6 +1250,8 @@ host_job mutant_row "label: reused four numbers canary" time-wait-kept-on-reuse
 host_job mutant_row "label: sender gone canary" localhost-sender-gone-clean
 host_job mutant_row "label: unlabelled send canary" socket-send-unlabelled
 host_job mutant_row "label: unlabelled ring send canary" ring-send-unlabelled
+host_job mutant_row "mcp: json nested without end canary" fuzz-mcp-array-depth-unbounded
+host_job mutant_row "http: a body past its length canary" fuzz-http-body-past-length
 } # gate rows
 
 # gate-slot: pid_max_dt_row 400

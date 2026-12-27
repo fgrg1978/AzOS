@@ -24,6 +24,7 @@ import nightly_mutants  # noqa: E402
 # Says which suite ran, on which tree and when; the guard fails on a mutated tree unless the source says it sleeps.
 CARGO = '''#!/usr/bin/env python3
 import os, pathlib, sys, time
+if "--no-run" in sys.argv: sys.exit(0)
 suite = pathlib.Path.cwd().name
 src = pathlib.Path("../../../crates/x/src/%s.rs" % suite).read_text()
 log = open(os.environ["STUB_LOG"], "a")

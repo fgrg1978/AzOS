@@ -84,7 +84,14 @@ seclog:seclog_export
 pkg:azpkg
 estop-ingress:estop_ingress
 crypto:keyset_record
+ext4:ext4_image
+tls:tls_bytes
+quic:quic_datagram
+sshd:ssh_client
+ntpd:ntp_reply
+mcp:mcp_message
 "
+
 
 die() { echo "fuzz.sh: $*" >&2; exit 2; }
 

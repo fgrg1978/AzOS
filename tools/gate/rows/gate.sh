@@ -628,9 +628,11 @@ host_job tools_test_row "gate: a failed build shows its error and its log" test_
 host_job tools_test_row "gate: the tiers run the accepted python interpreter" test_gate_tier_python.py
 host_job tools_test_row "gate: a missing host tool stops the gate before its first build" test_preflight.py
 host_job tools_test_row "gate: what a person reads on the screen and answers" test_screen_row.py
+host_job tools_test_row "gate: the package disk has its partition and its verdict" test_package_disk.py
 host_job tools_test_row "gate: a package removed over SSH, its disk and its verdict" test_package_over_ssh.py
 host_job tools_test_row "gate: whose stamps a PTP offset has" test_nicq_ptp_row.py
 host_job tools_test_row "gate: TPM rows, one saved state and the bus tap" test_tpm_rows.py
+host_job tools_test_row "gate: a failed disk recipe leaves no disk behind" test_half_made_disk.py
 host_job test_image_bindings_row "gate: test image bindings"
 } # gate rows
 
@@ -1203,6 +1205,9 @@ gate_rows_ktest_hardened_rv() {
         par "ktest hardened bad free halts ($isa)" ktest_row_hardened "ktest hardened bad free halts ($isa)" "$isa" "" \
             "mm_refused_free_halts" "canary=pmm-expect-halt" "$KTEST_HALT_RE"
     done
+    # QEMU's default riscv64 CPU has neither Zicfiss nor Zicfilp: the canary names them as lacking at Hardened, which they never are.
+    par "ktest unused protection lacking canary (rv)" ktest_row_hardened "ktest unused protection lacking canary (rv)" rv "" \
+        "security_unused_protection_never_lacking" "canary=unused-protection-lacking"
     # A policy set by hand below what Hardened starts with: the boot names it beside the ones the
     # cell relaxes, and leaves one record with their number. FW_MEM_VET changes nothing else on QEMU's memory map. The other ktest rows are the
     # other half of the test: General with nothing set by hand, no record.

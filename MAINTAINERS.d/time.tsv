@@ -15,3 +15,4 @@ Documentation/time.md	time
 tools/gate/rows/time.{sh,tsv,d/**}	time
 tools/lint/areas/time/**	time
 Documentation/design/time-grant.md	time
+tests/fuzz/{ntpd,ptpd}-fuzz/**	time

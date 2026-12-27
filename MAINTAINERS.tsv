@@ -224,7 +224,7 @@ crates/drivers/{api,kit,hwbus}/**	devhost
 crates/drivers/bus/src/hwbus*	devhost
 crates/core/hwbus-match/**	devhost
 crates/core/relobj/**	devhost
-kernel/src/{drv_supervisor,drv_supervisor/panic_ktest,az_ring0}.rs	devhost
+kernel/src/{drv_supervisor,drv_supervisor/panic_ktest,drv_supervisor/swap_lost,az_ring0}.rs	devhost
 kernel/src/boot/{devices,driver_records,hwbus,drv_contain}.rs	devhost
 userspace/lib/srv/**	devhost
 userspace/drivers/**	devhost
@@ -287,6 +287,7 @@ tests/host/ext4-tests/**	fs-ext4
 tools/image/make_ext4_fixture.py	fs-ext4
 tools/gate/rows/fs-ext4.{sh,tsv,d/**}	fs-ext4
 tools/lint/areas/fs-ext4/**	fs-ext4
+tests/fuzz/ext4-fuzz/**	fs-ext4
 crates/fs/src/fat32.rs	fs-fat
 crates/fs/src/fat32_check.rs	fs-fat
 crates/fs/src/fat32_replay.rs	fs-fat
@@ -320,11 +321,13 @@ tests/host/latch-proof/**	gate
 tools/gate/azos_sim/**	gate
 tests/host/regression-tests/**	gate
 tests/host/host_skip.rs	gate
+tests/host/host_tool.rs	gate
 tests/host/opt_level_cfg.rs	gate
 tools/gate/**	gate
 tools/gate/rows/gate.{sh,tsv,d/**}	gate
 tools/gate/ci/area/gate-{bench,console,core,ledger,rows}.sh	gate
 tools/lint/areas/gate/**	gate
+tests/host/.cargo/config.toml	gate
 userspace/services/audiod/**	hmi-audio
 tests/host/audiod-tests/**	hmi-audio
 tools/gate/rows/hmi-audio.{sh,tsv,d/**}	hmi-audio
@@ -445,6 +448,7 @@ userspace/lib/quic/**	net-secure
 userspace/services/sshd/**	net-secure
 tools/gate/rows/net-secure.{sh,tsv,d/**}	net-secure
 tools/lint/areas/net-secure/**	net-secure
+tests/fuzz/{tls,quic,sshd}-fuzz/**	net-secure
 kernel/src/tasks/Kconfig.ntp	net-stack
 crates/net/**	net-stack
 kernel/src/tasks/net_clients.rs	net-stack
@@ -471,6 +475,7 @@ tools/gate/rows/net-stack.{sh,tsv,d/**}	net-stack
 tools/gate/ci/area/net-stack.sh	net-stack
 tools/lint/areas/net-stack/**	net-stack
 tools/gate/dns_peer.py	net-stack
+tests/fuzz/mcp-fuzz/**	net-stack
 crates/core/{ota,pkg}/**	ota-pkg
 kernel/src/boot/{ota,pkg_boot,livepatch,config_auth}.rs	ota-pkg
 userspace/services/{pkgd,azpkg}/**	ota-pkg
@@ -611,6 +616,7 @@ Documentation/time.md	time
 tools/gate/rows/time.{sh,tsv,d/**}	time
 tools/lint/areas/time/**	time
 Documentation/design/time-grant.md	time
+tests/fuzz/{ntpd,ptpd}-fuzz/**	time
 userspace/services/compmgr/**	topology
 tests/host/compmgr-tests/**	topology
 userspace/services/pressd/**	topology

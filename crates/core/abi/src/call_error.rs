@@ -487,6 +487,8 @@ family! {
         Quota = Quota,
         /// The peer reset the connection (`PeerReset`).
         Reset = PeerReset,
+        /// The peer stopped answering and the connection was given up (`PeerLost`).
+        Lost = PeerLost,
         /// There is no route to the destination (`Unreachable`).
         Unreachable = Unreachable,
     }

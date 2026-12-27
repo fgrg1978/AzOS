@@ -73,6 +73,9 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_idl = { path = "../../../crates/core/idl" }
 
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
+
 [profile.release]
 overflow-checks = true
 

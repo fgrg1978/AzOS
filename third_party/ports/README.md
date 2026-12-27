@@ -25,6 +25,8 @@ none of which touches a source file:
 - fd-find: `[features]` (`use-jemalloc`, `completions`) and the optional
   `tikv-jemallocator` and `clap_complete` dependencies removed, which is
   `--no-default-features`;
+- ripgrep (`pcre2`) and fd-find (`completions`, `use-jemalloc`): the removed features are
+  declared in `[lints.rust] unexpected_cfgs`, so the code they guard stays off without a warning;
 - an empty `[workspace]` table, so cargo does not merge the package into the kernel workspace;
 - `Cargo.lock` is resolved with the latest releases, then lowered with
   `cargo update --precise` to the versions already in `third_party/vendor`
@@ -46,6 +48,8 @@ makes the program build there; `make ports` builds all of them for the three ISA
   `src/filesystem.rs` (`is_block_device` and the other three) answer `false` on every
   target that is neither unix nor redox, where upstream had only a windows arm;
   `one_file_system` is `false` where the flag does not exist (`src/main.rs`).
+  The `Path` and `CommandFactory` imports of `src/main.rs` carry the cfg of their only users
+  (`completions`, and `windows` for `Path`).
 - kibi: `src/azos.rs`, the terminal backend selected by `target_os = "azos"`
   (`src/lib.rs`, which also enables the `azos_ext` feature there), shaped like `wasi.rs`.
   The shell lends a foreground job a terminal of its own: a call capability on the

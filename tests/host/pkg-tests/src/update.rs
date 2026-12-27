@@ -639,8 +639,7 @@ fn made_by_the_tool(epoch: u32, fw: u32, ps: &Parts) -> Option<Vec<u8>> {
 fn the_bundle_the_tool_makes_is_the_bundle_the_installer_reads() {
     let ps = parts(11, 4, &owner());
     let Some(made) = made_by_the_tool(11, 4, &ps) else {
-        eprintln!("skipped: no python3 with `cryptography`");
-        return;
+        host_lacks_tool!("python3-cryptography")
     };
     assert_eq!(made, bundle(11, 4, 0, &ps, &owner()), "tools/sign/sign_ota.py and the suite disagree on the wire form");
     let mut r = rig();
@@ -655,8 +654,7 @@ fn the_bundle_the_tool_makes_is_the_bundle_the_installer_reads() {
 #[test]
 fn the_kernel_signature_the_tool_makes_is_the_one_the_device_reads() {
     let Some(py) = python() else {
-        eprintln!("skipped: no python3 with `cryptography`");
-        return;
+        host_lacks_tool!("python3-cryptography")
     };
     let dir = std::env::temp_dir().join("azos-update-tests-ksig");
     let _ = std::fs::remove_dir_all(&dir);
@@ -677,8 +675,7 @@ fn the_kernel_signature_the_tool_makes_is_the_one_the_device_reads() {
 #[test]
 fn the_tool_refuses_a_name_the_device_would_refuse() {
     let Some(py) = python() else {
-        eprintln!("skipped: no python3 with `cryptography`");
-        return;
+        host_lacks_tool!("python3-cryptography")
     };
     let dir = std::env::temp_dir().join("azos-update-tests-names");
     let _ = std::fs::remove_dir_all(&dir);

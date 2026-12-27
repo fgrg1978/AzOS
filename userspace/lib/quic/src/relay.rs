@@ -15,7 +15,8 @@ pub struct Relay {
     pub local: UdpSocket,
     /// The only address frames are accepted from and handed to: `rpcsrv`'s socket.
     pub rpcsrv: SocketAddr,
-    pub quic: SocketAddr,
+    /// The socket of the QUIC endpoint toward the peer.
+    pub quic: UdpSocket,
     pub role: Role,
     pub settings: Settings,
 }
@@ -30,7 +31,7 @@ pub fn own_ip(toward: SocketAddr) -> io::Result<IpAddr> {
 
 pub fn run(relay: Relay, stop: &AtomicBool, mut log: impl FnMut(&str)) -> io::Result<()> {
     let Relay { local, rpcsrv, quic, role, settings } = relay;
-    let (mut pump, sender) = Pump::bind(quic, role, settings)?;
+    let (mut pump, sender) = Pump::on(quic, role, settings)?;
     log(&format!("QUIC endpoint at {}", pump.local_addr()?));
     local.set_read_timeout(Some(Duration::from_millis(50)))?;
     let local = &local;
@@ -39,7 +40,7 @@ pub fn run(relay: Relay, stop: &AtomicBool, mut log: impl FnMut(&str)) -> io::Re
             let mut buf = [0u8; FRAME_MAX + 1];
             while !stop.load(Ordering::Relaxed) {
                 if let Ok((n, from)) = local.recv_from(&mut buf) {
-                    if from == rpcsrv && n <= FRAME_MAX {
+                    if (from == rpcsrv || cfg!(feature = "canary-relay-anyone")) && n <= FRAME_MAX {
                         // A refused frame is a lost datagram, which the engine resends.
                         let _ = sender.send(&buf[..n]);
                     }

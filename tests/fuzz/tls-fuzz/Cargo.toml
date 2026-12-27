@@ -1,0 +1,29 @@
+[package]
+name = "azos_tls_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the TLS entry points (userspace/lib/tls over rustls): the server handshake, the pinned client handshake and the HTTP response reader. Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The real sources, through the host-test crate's `fuzz_entry` module.
+azos_tls_tests = { path = "../../host/tls-tests" }
+
+[patch.crates-io]
+rustls-rustcrypto = { path = "../../../third_party/patches/rustls-rustcrypto" }
+
+[[bin]]
+name = "tls_bytes"
+path = "fuzz_targets/tls_bytes.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

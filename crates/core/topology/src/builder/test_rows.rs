@@ -201,11 +201,7 @@ const NTFILES_FAT_TREE: &[u8] = b"/fat/NTEST.D";
 #[cfg(feature = "ipc-endpoint-canary")]
 const NTFILES_CAPS: &[CapSpec<'static>] = &[
     scratch(b"/tmp/ntest.d"),
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::RW,
-        target: MaybeStr::from_bytes(NTFILES_FAT_TREE), transfer: false, actuator: false, ops: 0,
-    },
+    CapSpec::folder(NTFILES_FAT_TREE, DirRights::WORK),
     net_grant(b"connect>*:7340-7342+listen:7340-7341"),
 ];
 

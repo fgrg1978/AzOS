@@ -11,6 +11,7 @@ canary-rsa-keys = ["azos_quic/canary-rsa-keys"]
 canary-flat-space = ["azos_quic/canary-flat-space"]
 canary-nist = ["azos_quic/canary-nist"]
 canary-pq-groups = ["azos_quic/canary-pq-groups"]
+canary-relay-anyone = ["azos_quic/canary-relay-anyone"]
 
 # Run with:  cd tests/host/quic-tests && cargo test --release
 # Resolves crates.io through ../../../third_party/vendor (.cargo/config.toml): offline, locked.
@@ -31,6 +32,9 @@ rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, feature
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).
 [patch.crates-io]
 rustls-rustcrypto = { path = "../../../third_party/patches/rustls-rustcrypto" }
+
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
 
 [profile.release]
 overflow-checks = true

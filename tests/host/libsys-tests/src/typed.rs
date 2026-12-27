@@ -1739,6 +1739,25 @@ mod rings_ports_calls {
         assert_eq!(entry(&p, 1), (OP_CANCEL, 0, 3, 9, 0, 0, 0, 0xC1));
     }
 
+    /// A block entry in a registered buffer gives `reg` to the slot and spells its 48-bit sector in `addr` and `param3`, as
+    /// `SqEntry::block_sector` reads it back; a sector past `FIXED_BLOCK_SECTORS` queues nothing.
+    /// Canary: pack the sector as the data-buffer entry does (`reg` its bits 16..32) and the slot and sector assertions go red.
+    #[test]
+    fn fixed_block_entry_names_slot_and_48_bit_sector() {
+        use azos_abi::io_ring::{SqEntry, FIXED_BLOCK_SECTORS, SQE_F_FIXED};
+        use ring::OP_BLOCK_WRITE;
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        assert!(r.block_fixed(true, 2, 3, 4096, 8192, 0xBEEF_0007_1234, 0xB2));
+        assert!(!r.block_fixed(false, 2, 3, 0, 512, FIXED_BLOCK_SECTORS, 0xB3), "a sector past 48 bits was queued");
+        drop(r);
+        let (op, flags, p03, off, len, addr, reg, tag) = entry(&p, 0);
+        assert_eq!((op, flags, off, len, reg, tag), (OP_BLOCK_WRITE, SQE_F_FIXED, 4096, 8192, 3, 0xB2));
+        let e = SqEntry { flags, param0: p03 as u32, addr, reg, param3: (p03 >> 32) as u32, ..SqEntry::default() };
+        assert_eq!((e.param0, e.block_sector()), (2, 0xBEEF_0007_1234));
+        assert_eq!(entry(&p, 1).0, 0, "a refused entry reached the queue");
+    }
+
     /// Once the ring has its list, a builder queues a listed handle's place with `SQE_F_SLOT` and any other handle as it is, for the kernel to refuse. A refused restriction leaves the builders as they were.
     #[test]
     fn listed_handles_queue_their_place() {

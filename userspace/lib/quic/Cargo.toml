@@ -38,6 +38,8 @@ canary-pq-groups = ["azos_tls/canary-pq-groups"]
 # Canary of the same suite: every CRYPTO read claims the Initial space, so a fragment left across a space change is accepted;
 # the test that refuses it must fail. Never in a shipped build.
 canary-flat-space = []
+# Canary of the same suite: the relay takes a datagram from any socket, not only rpcsrv's. Never in a shipped build.
+canary-relay-anyone = []
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).

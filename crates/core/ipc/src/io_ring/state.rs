@@ -253,7 +253,7 @@ pub(super) fn vacate_resources(state: &mut IoRingState) -> Drain {
     }
     if let Some(ops) = ops_table() {
         for p in parked.e.iter() {
-            if let ParkedOn::Block(token, ..) = p.on {
+            if let ParkedOn::Block { token, .. } = p.on {
                 (ops.block_orphan)(token);
                 out.blocks = true;
             }

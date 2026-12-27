@@ -28,8 +28,8 @@ const T0: u64 = 10_000 + SYN_RETRY;
 /// Initial window in 1000-byte segments at an MSS of 1000: RFC 6928's min(10 * SMSS, max(2 * SMSS, 14600)) bytes.
 const IW: usize = 10;
 
-const SEG: usize = 1000;
-const WIN: u16 = 65535;
+pub(crate) const SEG: usize = 1000;
+pub(crate) const WIN: u16 = 65535;
 
 /// `TCP_SND_BUF_SIZE` = `TCP_BUF_SIZE` in `tcp.rs`. It bounds the flight twice: `send_data` never lets it pass, and `grow_cwnd` never lets `cwnd` pass it.
 const SEND_RING: usize = TCP_BUF_SIZE;
@@ -69,11 +69,11 @@ fn seg(
 }
 
 #[derive(Debug, Clone)]
-struct Out {
-    seq: u32,
+pub(crate) struct Out {
+    pub(crate) seq: u32,
     ack: u32,
     flags: u8,
-    payload: Vec<u8>,
+    pub(crate) payload: Vec<u8>,
 }
 
 fn sent() -> Vec<Out> {
@@ -93,7 +93,7 @@ fn sent() -> Vec<Out> {
         .collect()
 }
 
-fn data_sent() -> Vec<Out> {
+pub(crate) fn data_sent() -> Vec<Out> {
     sent().into_iter().filter(|o| !o.payload.is_empty()).collect()
 }
 
@@ -105,7 +105,7 @@ fn mss(v: u16) -> [u8; 4] {
 const SACK_PERM: [u8; 4] = [1, 1, 4, 2];
 
 /// Byte `i` is `i % 251`, so a byte resent from the wrong place in the ring cannot pass for the right one.
-fn pattern(off: usize, n: usize) -> Vec<u8> {
+pub(crate) fn pattern(off: usize, n: usize) -> Vec<u8> {
     (off..off + n).map(|i| (i % 251) as u8).collect()
 }
 
@@ -152,9 +152,9 @@ fn open_inner(
     (idx, ours, theirs)
 }
 
-struct Stream {
+pub(crate) struct Stream {
     idx: usize,
-    next: usize,
+    pub(crate) next: usize,
 }
 
 impl Stream {
@@ -179,7 +179,7 @@ impl Stream {
 }
 
 /// The peer's bare ACK: cumulative `ack`, `window`, and SACK `blocks` in the order given.
-fn peer_ack(port: u16, peer_port: u16, theirs: u32, ack: u32, window: u16, blocks: &[(u32, u32)]) {
+pub(crate) fn peer_ack(port: u16, peer_port: u16, theirs: u32, ack: u32, window: u16, blocks: &[(u32, u32)]) {
     let mut opts = Vec::new();
     if !blocks.is_empty() {
         opts.extend_from_slice(&[1, 1, 5, 2 + 8 * blocks.len() as u8]);
@@ -192,7 +192,7 @@ fn peer_ack(port: u16, peer_port: u16, theirs: u32, ack: u32, window: u16, block
 }
 
 /// Slow start until `n` 1000-byte segments are in flight. Returns (stream, SND.UNA, the peer's next sequence). The stream offset at SND.UNA is `stream.next - n * SEG`.
-fn in_flight(
+pub(crate) fn in_flight(
     port: u16, peer_port: u16, peer_isn: u32, mss_v: u16, sack: bool, n: usize,
 ) -> (Stream, u32, u32) {
     assert!(n >= 2);

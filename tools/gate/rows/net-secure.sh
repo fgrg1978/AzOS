@@ -24,6 +24,7 @@ host_job host_canary_row "quic: nist server canary" quic-tests canary-nist nist_
 host_job host_canary_row "quic: hybrid group canary" quic-tests canary-pq-groups hybrid_group_refused_both_ways
 host_job host_canary_row "quic: flat crypto space canary" quic-tests canary-flat-space each_read_names_its_space
 host_job host_canary_row "quic: flat crypto space adaptor canary" quic-tests canary-flat-space message_may_not_span_spaces
+host_job host_canary_row "quic: relay takes anyone canary" quic-tests canary-relay-anyone a_datagram_from_a_socket_that_is_not_rpcsrv_is_not_relayed
 } # gate rows
 
 # gate-slot: usb_limits_row 310

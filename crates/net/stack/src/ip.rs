@@ -231,12 +231,18 @@ impl HeldQueue {
         }
     }
 
+    /// `reserved`: free slots kept for other harts' first packet. An owner that holds nothing may take them.
     #[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never queues a held packet"))]
-    fn push(&mut self, owner: usize, packet: &[u8], mac: &[u8; 6], ip: &[u8; 4], label: u32) -> bool {
+    fn push(&mut self, owner: usize, packet: &[u8], mac: &[u8; 6], ip: &[u8; 4], label: u32, reserved: usize) -> bool {
         if packet.len() > ETH_MTU { return false; }
         // An owner's sequence starts over when empty and lasts at most one bounded drain.
         let order = self.slots.iter().filter(|s| s.owner == owner).map(|s| s.order)
             .max().map_or(0, |n| n + 1);
+        let free = self.slots.iter().filter(|s| s.owner == HELD_FREE).count();
+        #[cfg(not(feature = "loopback-hold-fair-canary"))]
+        if order != 0 && free <= reserved { return false; }
+        #[cfg(feature = "loopback-hold-fair-canary")]
+        let _ = (free, reserved);
         let Some(slot) = self.slots.iter_mut().find(|s| s.owner == HELD_FREE) else { return false };
         slot.owner = owner;
         slot.order = order;
@@ -256,9 +262,40 @@ impl HeldQueue {
         Some((slot.len, slot.mac, slot.ip, slot.label))
     }
 
-    fn clear(&mut self, owner: usize) {
-        self.slots.iter_mut().filter(|s| s.owner == owner).for_each(|s| s.owner = HELD_FREE);
+    fn clear(&mut self, owner: usize) -> usize {
+        let mut n = 0;
+        self.slots.iter_mut().filter(|s| s.owner == owner).for_each(|s| { s.owner = HELD_FREE; n += 1; });
+        n
     }
+
+    #[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never queues a held packet"))]
+    fn holds(&self, owner: usize) -> bool {
+        self.slots.iter().any(|s| s.owner == owner)
+    }
+}
+
+/// Loopback packets that never reached the stack: refused by a full hold, or left past a drain's budget.
+static LOOPBACK_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn loopback_drops() -> u64 { LOOPBACK_DROPS.load(Ordering::Relaxed) }
+
+/// Other harts in a delivery that hold nothing yet: each may need one slot for the segment its delivery answers with.
+#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never queues a held packet"))]
+fn loopback_reserved(q: &HeldQueue, hart: usize) -> usize {
+    LOOPBACK_ACTIVE.iter().enumerate()
+        .filter(|&(h, a)| h != hart && a.load(Ordering::Acquire) && !q.holds(h))
+        .count()
+}
+
+/// Hold `packet` for `hart`'s delivery in progress: 0, or [`SEND_FULL`] when it does not fit now.
+#[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never queues a held packet"))]
+fn loopback_hold(hart: usize, packet: &[u8], mac: &[u8; 6], ip: &[u8; 4], label: u32) -> i32 {
+    let mut q = LOOPBACK_HELD.lock();
+    let reserved = loopback_reserved(&q, hart);
+    if q.push(hart, packet, mac, ip, label, reserved) { return 0; }
+    drop(q);
+    LOOPBACK_DROPS.fetch_add(1, Ordering::Relaxed);
+    SEND_FULL
 }
 
 /// Taken one packet at a time, never across a delivery: a delivery sends, and a send may take it again.
@@ -274,25 +311,32 @@ fn loopback_drain(hart: usize, mut deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4]
         let Some((len, mac, ip, label)) = next else { return };
         deliver(&buf[..len], &mac, &ip, label);
     }
-    LOOPBACK_HELD.lock().clear(hart);
+    let left = LOOPBACK_HELD.lock().clear(hart);
+    LOOPBACK_DROPS.fetch_add(left as u64, Ordering::Relaxed);
 }
 
-/// One level deep per call stack: a packet sent from inside a delivery is held and handed up when the delivery returns, so the stack never grows. `false` when it cannot be held (the hold is full).
+/// One level deep per call stack: a packet sent from inside a delivery is held and handed up when the delivery returns, so the stack never grows.
+/// 0 once delivered or held, [`SEND_FULL`] when the hold has no room for it now, -1 on a hart the stack has no flag for.
 /// `label` is what the sender's data carries ([`Ingress::Loopback`]).
 /// Per hart, with preemption off. `loopback-guard-canary` restores the global flag and the drop; `loopback-preempt-probe` reschedules inside the window.
-fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4], label: u32) -> bool {
+fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4], label: u32) -> i32 {
+    #[cfg(all(not(target_os = "none"), test))]
+    if loopback_test::lost() {
+        LOOPBACK_DROPS.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
     #[cfg(not(feature = "loopback-guard-canary"))]
     let _pinned = loopback_pin();
     #[cfg(not(feature = "loopback-guard-canary"))]
     let hart = loopback_hart();
     #[cfg(feature = "loopback-guard-canary")]
     let hart = 0;
-    let Some(active) = LOOPBACK_ACTIVE.get(hart) else { return false };
+    let Some(active) = LOOPBACK_ACTIVE.get(hart) else { return -1 };
     if active.swap(true, Ordering::Acquire) {
         #[cfg(feature = "loopback-guard-canary")]
-        return false;
+        return -1;
         #[cfg(not(feature = "loopback-guard-canary"))]
-        return LOOPBACK_HELD.lock().push(hart, packet, our_mac, our_ip, label);
+        return loopback_hold(hart, packet, our_mac, our_ip, label);
     }
     deliver(packet, our_mac, our_ip, Ingress::Loopback { label });
     #[cfg(feature = "loopback-preempt-probe")]
@@ -303,7 +347,7 @@ fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4], label: u
     #[cfg(not(feature = "loopback-guard-canary"))]
     loopback_drain(hart, |p, mac, ip, label| deliver(p, mac, ip, Ingress::Loopback { label }));
     active.store(false, Ordering::Release);
-    true
+    0
 }
 
 /// Stands in for harts on the host: which one sends, and a delivery left open on one of them.
@@ -330,7 +374,25 @@ pub(crate) mod loopback_test {
     }
 
     pub(crate) fn hold(hart: usize, packet: &[u8]) -> bool {
-        LOOPBACK_HELD.lock().push(hart, packet, &[0; 6], &[0; 4], 0)
+        loopback_hold(hart, packet, &[0; 6], &[0; 4], 0) == 0
+    }
+
+    pub(crate) fn free_slots() -> usize {
+        LOOPBACK_HELD.lock().slots.iter().filter(|s| s.owner == HELD_FREE).count()
+    }
+
+    static LOSE_EVERY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static SEEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// From now on every `n`-th loopback packet is lost after its send said it left, as one past a drain's budget is. 0: none.
+    pub(crate) fn lose_every(n: usize) {
+        SEEN.store(0, Ordering::Relaxed);
+        LOSE_EVERY.store(n, Ordering::Relaxed);
+    }
+
+    pub(super) fn lost() -> bool {
+        let n = LOSE_EVERY.load(Ordering::Relaxed);
+        n != 0 && (SEEN.fetch_add(1, Ordering::Relaxed) + 1) % n == 0
     }
 
     pub(crate) fn drain(hart: usize, mut deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4])) {
@@ -429,7 +491,7 @@ fn send_flags(
     // With several interfaces, a datagram to another interface's address is delivered as arriving there.
     if let Some((lo_mac, lo_ip)) = loopback_endpoint(our_mac, our_ip, dst_ip) {
         // A TCP ACK over loopback is sent from inside the delivery of the segment it answers: `loopback_deliver` holds it.
-        return if loopback_deliver(&ip_payload[..total_len], &lo_mac, &lo_ip, label) { 0 } else { -1 };
+        return loopback_deliver(&ip_payload[..total_len], &lo_mac, &lo_ip, label);
     }
 
     // A joined group receives its own send (`IP_MULTICAST_LOOP` default 1). Other hosts are members too, so this still goes out.

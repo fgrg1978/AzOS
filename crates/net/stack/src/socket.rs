@@ -1355,13 +1355,25 @@ pub fn socket_send_with_yield<F: FnMut()>(u: impl Into<Use>, data: &[u8], yield_
     if let Err(e) = egress_still_admitted(u) { return e; }
     h.map_or(-1, |h| {
         tcp::label_sent(h, u.label);
-        h.send_data_with_yield(data, yield_fn)
+        cut_named(h, h.send_data_with_yield(data, yield_fn))
     })
 }
 
 fn send_stream(u: Use, h: tcp::TcpHandle, data: &[u8]) -> i32 {
     tcp::label_sent(h, u.label);
-    h.send_data(data)
+    cut_named(h, h.send_data(data))
+}
+
+/// A stream send's answer `n` on connection `h`: the bare refusal of a connection the stack cut says how, `PeerReset` for a
+/// reset it took and `PeerLost` for a peer that stopped answering.
+fn cut_named(h: tcp::TcpHandle, n: i32) -> i32 {
+    use azos_abi::error::Status;
+    if n != -1 { return n; }
+    match tcp::end::of(h) {
+        Some(tcp::end::End::Reset) => -(Status::PeerReset as i32),
+        Some(tcp::end::End::Lost) => -(Status::PeerLost as i32),
+        None => n,
+    }
 }
 
 pub fn socket_send(u: impl Into<Use>, data: &[u8]) -> i32 {

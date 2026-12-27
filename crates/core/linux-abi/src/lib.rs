@@ -164,6 +164,7 @@ pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status
         (N::Unreachable, EHOSTUNREACH),
         (N::TooDeep, EMFILE),
         (N::NotRecoverable, ENOTRECOVERABLE),
+        (N::PeerLost, ETIMEDOUT),
     ]
 };
 

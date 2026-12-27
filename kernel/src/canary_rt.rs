@@ -392,6 +392,8 @@ pub(crate) const NAMES: &[&str] = &[
     // The device tree is read as naming the other GIC version (gate rows `aarch64: GIC named wrong canary`).
     "gic-named-wrong",
     "cpu-gap-record-skip",
+    // Zicfiss and Zicfilp, which the kernel never turns on, are named as lacking at Hardened (gate row `ktest unused protection lacking canary (rv)`).
+    "unused-protection-lacking",
     "x86-isolate-leak",
     "x86-isolate-pcid",
     "x86-nmi-spoils-rbx",
@@ -447,6 +449,8 @@ pub(crate) const NAMES: &[&str] = &[
     "usb-contained-unsaid",
     // The kernel's last resort never ends a Domain of the pressure list (gate row `reclaim: aarch64 last resort canary`).
     "last-resort-skip",
+    // `start_net_poll`: no net-poll task without a NIC, so a connection to the node's own address has no timers (gate rows `net: poller without a NIC canary`).
+    "netpoll-needs-nic",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 

@@ -142,7 +142,11 @@ fn entropy_error(e: getrandom04::Error) -> io::Error {
 
 impl Pump {
     pub fn bind(local: SocketAddr, role: Role, settings: Settings) -> io::Result<(Pump, Sender)> {
-        let socket = UdpSocket::bind(local)?;
+        Self::on(UdpSocket::bind(local)?, role, settings)
+    }
+
+    /// The endpoint on a socket the caller already holds, so its port is never free between choosing and using it.
+    pub fn on(socket: UdpSocket, role: Role, settings: Settings) -> io::Result<(Pump, Sender)> {
         let transport = transport(&settings)?;
         let reset = Arc::new(ResetKey::random().map_err(entropy_error)?);
         let mut ep_cfg = EndpointConfig::new(reset);

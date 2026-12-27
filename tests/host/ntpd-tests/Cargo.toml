@@ -23,6 +23,9 @@ ntp-dhcp-majority-canary = []
 # select.rs: the least number of agreeing servers is ignored (`min_sources_is_honoured` goes red).
 ntpd-min-sources-ignored-canary = []
 
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
+
 [profile.release]
 overflow-checks = true
 

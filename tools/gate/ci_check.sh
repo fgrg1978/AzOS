@@ -122,6 +122,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/net-drivers.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-secure.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-stack.d/first_lease.sh" || exit 2
+. "$CI_GATE_SRC/rows/net-stack.d/loopback_loss.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-stack.sh" || exit 2
 . "$CI_GATE_SRC/rows/ota-pkg.sh" || exit 2
 . "$CI_GATE_SRC/rows/pci-virtio.sh" || exit 2
@@ -383,7 +384,7 @@ CI_T_LAST=$SECONDS
 CI_TIMING=""
 printf() {
     case "${1:-}" in
-        "  %-26s"*) CI_ROW_LABEL="${2%...}"; PAR_SEEN="${PAR_SEEN:-}${CI_ROW_LABEL}
+        "  %-26s"*) CI_ROW_LABEL="${2%...}"; PAR_SEEN+="${CI_ROW_LABEL}
 "
             # A kept row outside `par` is starting: a kernel a deferred kbuild
             # left pending is built before the row can read it (CI_TIER=rows;
@@ -1045,6 +1046,39 @@ host_cargo() {
     rm -f "$__f"
     return "$__rc"
 }
+# host_group_cargo <var> <group> <dir> <test filters...>: `cargo test --release -- <filters>` for the rows of one
+# group of options (the caller's KCONFIG_CONFIG and CARGO_TARGET_DIR), without a cargo start per row: the first row
+# of the group in this run builds the test binaries once (`--no-run`), every row then runs them with its own
+# filters. A build that failed gives every row of the group its output and status. Doc tests are not run.
+host_group_cargo() {
+    local __var="$1" __g="$2" __d="$PAR_DIR/host-groups/$2" __dir="$3" __f __b __rc=0 __out="" __bins __t=0
+    shift 3
+    mkdir -p "$PAR_DIR/host-groups"
+    if mkdir "$__d" 2>/dev/null; then
+        host_cargo __out "$__dir" test --release --no-run
+        __rc=$?
+        printf '%s\n' "$__out" >"$__d/build.log"
+        printf '%s\n' "$__out" | sed -n 's/^ *Executable .*(\(.*\))$/\1/p' >"$__d/bins"
+        [ "$__rc" != 0 ] || [ -s "$__d/bins" ] || { echo "host_group_cargo: no test binary in cargo's output" >>"$__d/build.log"; __rc=1; }
+        echo "$__rc" >"$__d/rc.new" && mv "$__d/rc.new" "$__d/rc"
+    fi
+    while [ ! -f "$__d/rc" ]; do
+        [ "$__t" -lt "${HOST_GROUP_WAIT:-7200}" ] || { printf -v "$__var" '%s' "host_group_cargo: the $__g build never ended"; return 1; }
+        sleep 1; __t=$((__t + 1))
+    done
+    __rc="$(cat "$__d/rc")"
+    if [ "$__rc" != 0 ]; then printf -v "$__var" '%s' "$(cat "$__d/build.log")"; return "$__rc"; fi
+    __bins="$(cat "$__d/bins")"
+    __f="$(mktemp "${GATE_PGROUP_DIR}/../host-group.XXXXXX")" || return 1
+    while IFS= read -r __b; do
+        case "$__b" in /*) ;; *) __b="$__dir/$__b" ;; esac
+        gate_pgroup_run "$__f" "$__dir" "$__b" "$@" || __rc=$?
+        __out="$__out$(cat "$__f")"$'\n'
+    done <<<"$__bins"
+    rm -f "$__f"
+    printf -v "$__var" '%s' "$__out"
+    return "$__rc"
+}
 
 # Run one host test crate.
 #
@@ -1075,12 +1109,23 @@ host_cargo() {
 # process group of its own that an interrupted gate kills whole.
 # ci_debug_dump <name> <text>: with GATE_DEBUG_DIR set, keep a failed row's whole cargo output.
 ci_debug_dump() { [ -n "${GATE_DEBUG_DIR:-}" ] && printf '%s\n' "$2" >"$GATE_DEBUG_DIR/$1.log"; return 0; }
+# ktest_tap_failed <log>: the names of the log's `not ok` tests, sorted, one a line.
+ktest_tap_failed() { sed -n 's/^not ok [0-9][0-9]* - \([A-Za-z0-9_]*\)\( #.*\)\{0,1\}$/\1/p' "$1" | grep . | sort; }
+# ktest_tap_extras <log> <expected not-ok names>: what a passing `+` row let pass, the red tests its list does not
+# name, said on one line whether there are any or none.
+ktest_tap_extras() {
+    local name extra=""
+    for name in $(ktest_tap_failed "$1" | uniq); do
+        case " $2 " in *" $name "*) ;; *) extra="$extra $name" ;; esac
+    done
+    echo "      red besides the + list:${extra:- none}"
+}
 # ktest_tap_why <log> <plan> <atleast: 1 or empty> <expected not-ok names>: why a ktest log whose plan is right fails,
 # or nothing. With atleast, the names must fail and others may; the run is still checked whole: no bail-out
 # but a named canary's panic, each test 1..plan reported once, and the summary line counting what failed.
 ktest_tap_why() {
     local log="$1" plan="$2" atleast="$3" want got name k
-    got="$(sed -n 's/^not ok [0-9][0-9]* - \([A-Za-z0-9_]*\)\( #.*\)\{0,1\}$/\1/p' "$log" | grep . | sort | tr '\n' ' ')"
+    got="$(ktest_tap_failed "$log" | tr '\n' ' ')"
     want="$(printf '%s\n' $4 | grep . | sort | tr '\n' ' ')"
     if [ -n "$atleast" ]; then
         for name in $want; do
@@ -1124,6 +1169,26 @@ host_skips_told() {
     echo "      $n tests did not run here (their option rows run them):"
     printf '%s\n' "$s" | sed -n '1,8s/^HOST SKIP /        /p'
 }
+# host_tool_skips <cargo output>: the `HOST SKIP <test>: lacks tool <tool>` lines of tests/host/host_tool.rs, one per test.
+host_tool_skips() { printf '%s\n' "$1" | grep -oE 'HOST SKIP [^ ]+: lacks tool [^ ]+' | sort -u; }
+# host_tool_told <label> <cargo output>: the row says which of its tests did not run for a missing host tool, and
+# records each in CI_TOOL_SKIP_LOG (row, test, tool) for the summary (ci_tool_skips_report).
+host_tool_told() {
+    local s
+    s="$(host_tool_skips "$2")"
+    [ -n "$s" ] || return 0
+    echo "      $(printf '%s\n' "$s" | grep -c .) tests did not run here, a host tool is missing:"
+    printf '%s\n' "$s" | sed -n '1,8s/^HOST SKIP /        /p'
+    [ -n "${CI_TOOL_SKIP_LOG:-}" ] || return 0
+    printf '%s\n' "$s" | awk -v row="$1" '{ sub(/^HOST SKIP /, ""); i = index($0, ": lacks tool ")
+        print row "\t" substr($0, 1, i - 1) "\t" substr($0, i + 13) }' >>"$CI_TOOL_SKIP_LOG"
+}
+# ci_tool_skips_report: the summary line of the host tests that did not run for a missing tool, by tool.
+ci_tool_skips_report() {
+    [ -s "${CI_TOOL_SKIP_LOG:-}" ] || return 0
+    echo "Host tests not run, a tool missing: $(grep -c . "$CI_TOOL_SKIP_LOG") ($(cut -f3 "$CI_TOOL_SKIP_LOG" | sort | uniq -c \
+        | awk '{ printf "%s%s %d", (NR > 1 ? ", " : ""), $2, $1 }'); rows: $CI_TOOL_SKIP_LOG)"
+}
 test_host() {
     local label="$1" crate="$2" out rc=0
     shift 2
@@ -1148,6 +1213,7 @@ test_host() {
        && ! echo "$out" | qgrep -qE "^warning: .*generated"; then
         ok
         host_skips_told "$out"
+        host_tool_told "$label" "$out"
     else
         bad
         # Every failed test by name (libtest's `---- <name> stdout ----`
@@ -1382,6 +1448,8 @@ rm -f "${CI_LOG_ABS:?}"/build-note* "${CI_LOG_ABS:?}"/build-*.log  # of the run 
 CI_ROWS_TSV="$CI_LOG_ABS/rows.tsv"
 CI_SKIP_LOG="$CI_LOG_ABS/skips.tsv"
 : >"$CI_SKIP_LOG"
+CI_TOOL_SKIP_LOG="$CI_LOG_ABS/tool_skips.tsv"
+: >"$CI_TOOL_SKIP_LOG"
 CI_LEDGER="$CI_LOG_ABS/ledger.tsv"
 : >"$CI_LEDGER"
 if ci_fast; then printf '# FAST\n' >"$CI_LEDGER"; fi
@@ -1792,19 +1860,43 @@ $1
     done
     return 0
 }
-# fast_keeps <key>: is the key a line of the tier's list? Asked for each of the gate's rows (about 6000), so it starts no process.
-fast_keeps() {
-    local list="${FAST_ROWS:-}"
-    [ "$CI_TIER" = rows ] && list="${CI_ROWS:-}"
-    case "$1" in ''|*$'\n'*) return 1 ;; esac
-    case $'\n'"$list"$'\n' in *$'\n'"$1"$'\n'*) return 0 ;; esac
+# row_table_load <prefix> <keys>: a table of row keys read once, for lookups that start no process and never expand
+# the whole list (bash 3.2 has no associative array): <prefix><n> holds the keys of n characters, one a line, each
+# with a newline before and after it.
+row_table_load() {
+    local p="$1" k v vars="${1}VARS" nl=$'\n'
+    for v in ${!vars:-}; do unset "$v"; done
+    printf -v "$vars" '%s' ""
+    while IFS= read -r k; do
+        [ -n "$k" ] || continue
+        v="$p${#k}"
+        [ -n "${!v+set}" ] || printf -v "$vars" '%s %s' "${!vars}" "$v"
+        printf -v "$v" '%s%s\n' "${!v:-$nl}" "$k"
+    done <<<"$2"
+}
+row_table_has() { # row_table_has <prefix> <key>
+    local bucket="$1${#2}"
+    case "$2" in ''|*$'\n'*) return 1 ;; esac
+    case "${!bucket:-}" in *$'\n'"$2"$'\n'*) return 0 ;; esac
     return 1
+}
+# fast_keeps <key>: is the key a line of the tier's list? Asked for each of the gate's rows (about 8000): the list is
+# read once per tier (row_table_load); a list changed after that is reported by fast_unseen.
+fast_keeps() {
+    [ "${FAST_KEEPS_TIER:-}" = "$CI_TIER" ] || fast_keeps_load
+    row_table_has FAST_KEEPS_L "$1"
+}
+fast_keeps_list() { if [ "$CI_TIER" = rows ]; then printf '%s' "${CI_ROWS:-}"; else printf '%s' "${FAST_ROWS:-}"; fi; }
+fast_keeps_load() {
+    FAST_KEEPS_FROM="$(fast_keeps_list)"
+    row_table_load FAST_KEEPS_L "$FAST_KEEPS_FROM"
+    FAST_KEEPS_TIER="$CI_TIER"
 }
 # ci_tier_skips <key>: under CI_TIER=rows, an unlisted build/host row prints
 # its skip line and the caller returns; elsewhere it never skips.
 ci_tier_skips() {
     [ "${CI_TIER:-full}" = rows ] || return 1
-    PAR_SEEN="${PAR_SEEN:-}${1}
+    PAR_SEEN+="${1}
 "
     fast_keeps "$1" && return 1
     SKIP=$((SKIP + 1))
@@ -1822,14 +1914,12 @@ companion_peer_required() {
 }
 PAR_SEEN="${PAR_SEEN:-}"   # keys of `par` calls and labels of printed rows
 fast_unseen() { # FAST_ROWS keys no `par` call used: a renamed row the list missed
-    local k list="$FAST_ROWS"
-    [ "$CI_TIER" = rows ] && list="$CI_ROWS"
-    printf '%s\n' "$list" | while IFS= read -r k; do
-        [ -n "$k" ] || continue
-        # A here-string, not `printf | grep -q`: under pipefail grep -q's
-        # early exit can fail the printf (EPIPE) and report a row that ran.
-        grep -qxF -- "$k" <<<"$PAR_SEEN" || echo "$k"
-    done
+    local list
+    list="$(fast_keeps_list)"
+    if [ "${FAST_KEEPS_TIER:-}" = "$CI_TIER" ] && [ "$list" != "$FAST_KEEPS_FROM" ]; then
+        echo "(the $CI_TIER list changed after fast_keeps read it: which rows ran is not the list's)"
+    fi
+    awk 'NR == FNR { seen[$0] = 1; next } $0 != "" && !($0 in seen)' <(printf '%s\n' "$PAR_SEEN") - <<<"$list"
 }
 # ── CI_TIER=rows: rows outside `par`, and kernels built only when read ──────
 #
@@ -1855,7 +1945,29 @@ ci_table_wanted() {
     case " ${CI_ROWS_TABLES:-} " in *" $1 "*) return 0 ;; esac
     return 1
 }
-ci_key_isa() { awk -F'\t' -v k="$1" '$2 == k {print $1; exit}' <<<"${CI_ROWS_ISA:-}"; }
+ci_key_isa() { # ci_key_isa <key>: CI_KEY_ISA, the key's ISA in CI_ROWS_ISA (read once), or empty
+    local isa
+    CI_KEY_ISA=""
+    case "$1" in *$'\t'*) return 0 ;; esac
+    [ "${CI_KEY_ISA_READ:-}" = 1 ] || ci_key_isa_load
+    for isa in $CI_KEY_ISAS; do
+        if row_table_has "CI_KEY_ISA_${isa}_L" "$1"; then CI_KEY_ISA="$isa"; return 0; fi
+    done
+}
+# ci_key_isa_load: one key table per ISA of CI_ROWS_ISA (`isa<TAB>key` lines), in the order the ISAs first appear.
+# An ISA that is not a plain word gets no table: its keys get no ISA, and par then flushes both kernels for them.
+ci_key_isa_load() {
+    local isa
+    CI_KEY_ISAS=""
+    for isa in $(cut -f1 <<<"${CI_ROWS_ISA:-}" | awk '!seen[$0]++'); do
+        case "$isa" in *[!a-z0-9_]*) continue ;; esac
+        CI_KEY_ISAS="$CI_KEY_ISAS $isa"
+        row_table_load "CI_KEY_ISA_${isa}_L" "$(awk -F'\t' -v i="$isa" '$1 == i && NF == 2 { print $2 }' <<<"$CI_ROWS_ISA")"
+    done
+    CI_KEY_ISA_READ=1
+}
+# ci_has_line <list> <key>: is the key a line of the list?
+ci_has_line() { case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) return 0 ;; esac; return 1; }
 ci_table_dropped() { # ci_table_dropped <table>: not made by this rows run
     if ci_fast; then return 0; fi
     rm -f "${1:?}"
@@ -1990,7 +2102,7 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
         esac
     done
     local key="$1"; shift
-    PAR_SEEN="${PAR_SEEN}${key}
+    PAR_SEEN+="${key}
 "
     if { [ "$CI_TIER" = fast ] && [ "$always" = 0 ] || [ "$CI_TIER" = rows ]; } && ! fast_keeps "$key"; then
         SKIP=$((SKIP + 1))
@@ -2003,9 +2115,9 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
     # then finds no kernel at all: ci_kb_defer deleted it).
     # A row of one ISA reads none of the other's (gate_rows.py --isa).
     if [ "$host" != 1 ] && [ -z "$PAR_JOB" ]; then
-        local isa; isa="$(ci_key_isa "$key")"
-        case "$isa" in arm|x86) ;; *) printf '%s\n' "${CI_SELF_RV:-}" | qgrep -qxF -- "$key" || ci_kflush rv ;; esac
-        case "$isa" in rv|x86) ;; *) printf '%s\n' "${CI_SELF_A64:-}" | qgrep -qxF -- "$key" || ci_kflush a64 ;; esac
+        ci_key_isa "$key"
+        case "$CI_KEY_ISA" in arm|x86) ;; *) ci_has_line "${CI_SELF_RV:-}" "$key" || ci_kflush rv ;; esac
+        case "$CI_KEY_ISA" in rv|x86) ;; *) ci_has_line "${CI_SELF_A64:-}" "$key" || ci_kflush a64 ;; esac
     fi
     # Inline: one job at a time, a serial row, or a `par` inside a job.
     if [ "$CI_JOBS" -le 1 ] || [ "$serial" = 1 ] || [ -n "$PAR_JOB" ]; then
@@ -4895,6 +5007,7 @@ gate_rows_nicq_need_wakeup_mutants "$@"
 gate_rows_tls_no_pin_canary "$@"
 gate_rows_nicq_need_wakeup_mutants_userspace "$@"
 gate_rows_records_stale_seq_canary "$@"
+gate_rows_mcp_json_mutants "$@"
 gate_rows_nicq_groups_mutants "$@"
 gate_rows_seclog_dropped_record_canary "$@"
 gate_rows_actuation_effect_permit_canary "$@"
@@ -5166,6 +5279,7 @@ gate_rows_sshd_command_user_canary "$@"
 gate_rows_keys_ssh_session_grant_canary "$@"
 gate_rows_keys_ssh_login_proof_canary "$@"
 gate_rows_keys_ssh_kex_witness_canary "$@"
+gate_rows_tcp_loopback_loss "$@"
 gate_rows_decisions_keyed_login_row_canary "$@"
 gate_rows_logind_credential_kept_canary "$@"
 gate_rows_sshd_sealed_refusals_canary "$@"
@@ -5889,6 +6003,7 @@ else
     # uncovered and the reason is written down instead of the assertion.
 
     gate_rows_network_dhcp_lease "$@"
+    gate_rows_netpoll_without_nic "$@"
     gate_rows_tcp_table_ram "$@"
 
     # Userspace: ELF load from FAT32, exec into ring 3, and the syscall ABI
@@ -10353,6 +10468,7 @@ gate_rows_core_tier_rows_ran "$@"
 echo ""
 ci_phase_report
 ci_console_report
+ci_tool_skips_report
 echo ""
 if [ "$SKIP" -gt 0 ]; then
     echo "[4/4] Results: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped (CI_TIER=${CI_TIER}${CI_FAST:+, FAST}; each is marked above); $CI_MACHINE"

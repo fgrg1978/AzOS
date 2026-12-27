@@ -9,8 +9,8 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use azos_libsys as sys;
 
-use crate::memory::{fill, holds, map, page, pages_used, tables_between, unmap};
-use crate::{st, Deadline, Tap};
+use crate::memory::{fill, holds, leaf_span, map, page, pages_used, unmap};
+use crate::{st, Deadline, Line, Tap};
 
 /// One create past the most this build allows: its limit counts the first thread.
 const MAX_THREADS: usize = azos_limits::GROUP_THREADS_MAX;
@@ -39,6 +39,32 @@ pub fn run(t: &mut Tap) {
 
 fn members() -> isize {
     sys::domain::own().map_or(-1, |o| o.members as isize)
+}
+
+/// The charge above `want` once it is back there, or the last one read at the deadline. Pages that come back late (a thread's exit
+/// still being finished) are said: how long it took and how many there were.
+fn charge_settle(want: isize) -> isize {
+    let d = Deadline::in_ms(5_000);
+    let (first, mut waited) = (pages_used() - want, 0);
+    loop {
+        let left = pages_used() - want;
+        if left == 0 || d.expired() {
+            if waited > 0 {
+                let mut l = Line::new();
+                l.put(b"[NTEST] note exhaust: charge late, ms, first, left ");
+                for (i, n) in [waited, first as i64, left as i64].into_iter().enumerate() {
+                    if i > 0 {
+                        l.put(b" ");
+                    }
+                    l.int(n);
+                }
+                l.end();
+            }
+            return left;
+        }
+        sys::sleep(1);
+        waited += 1;
+    }
 }
 
 /// The Domain's task count once it is back at `want`, or the last one read at the deadline.
@@ -200,11 +226,47 @@ fn room() -> usize {
     own.and_then(|o| Some(o.page_limit?.saturating_sub(o.pages_used) as usize)).unwrap_or(usize::MAX)
 }
 
-/// One pass over the legal good paths: an anonymous mapping (its last page in `at`), a region and its clone, a thread.
-fn cycle(i: u64, at: &mut usize) -> bool {
+/// The leaf tables a walk of mappings reached, by the lowest and the highest span it touched. Fresh addresses come next to the last
+/// ones (those given back wait), so every span between the two was touched.
+#[derive(Clone, Copy)]
+struct Reach {
+    lo: usize,
+    hi: usize,
+}
+
+impl Reach {
+    const NONE: Reach = Reach { lo: usize::MAX, hi: 0 };
+
+    fn touch(&mut self, at: usize, pages: usize) {
+        self.lo = self.lo.min(at / leaf_span());
+        self.hi = self.hi.max((at + pages * page() - 1) / leaf_span());
+    }
+
+    fn tables(self) -> isize {
+        if self.lo > self.hi { 0 } else { (self.hi - self.lo + 1) as isize }
+    }
+}
+
+/// Where a cycle's mappings went: the anonymous ones climb from the break, the regions go down from the mmap area's cursor, and
+/// neither reaches the other's tables.
+#[derive(Clone, Copy)]
+struct Walks {
+    anon: Reach,
+    region: Reach,
+}
+
+impl Walks {
+    /// Leaf tables these walks reach that `before` did not: an unmap keeps its table, so the soak stays charged for them.
+    fn tables_past(self, before: Walks) -> isize {
+        self.anon.tables() - before.anon.tables() + self.region.tables() - before.region.tables()
+    }
+}
+
+/// One pass over the legal good paths: an anonymous mapping, a region and its clone, a thread.
+fn cycle(i: u64, walks: &mut Walks) -> bool {
     let mut ok = match map(2) {
         Some(p) => {
-            *at = p + page();
+            walks.anon.touch(p, 2);
             fill(p, 2, i);
             holds(p, 2, i) && unmap(p, 2) == 0
         }
@@ -213,6 +275,7 @@ fn cycle(i: u64, at: &mut usize) -> bool {
     ok &= match sys::mem::create_mapped(1, sys::SHM_RW) {
         Ok((shm, p)) => {
             let p = p.as_ptr() as usize;
+            walks.region.touch(p, 1);
             fill(p, 1, !i);
             let copy = sys::mem::snapshot(&shm, sys::SHM_RO);
             let held = holds(p, 1, !i);
@@ -229,21 +292,22 @@ fn cycle(i: u64, at: &mut usize) -> bool {
 /// where they started. Kernel fault: anything a legal call keeps. Canaries `memobj-charge-stays-canary`,
 /// `budget-munmap-keeps-charge-canary` (need their kernel lines).
 fn soak(t: &mut Tap, objects: usize) {
-    let mut at = 0;
+    let mut walks = Walks { anon: Reach::NONE, region: Reach::NONE };
     // Before the first cycle: its thread may still be ending when the cycle returns.
     let first = members();
-    let warm = cycle(0, &mut at);
-    let from = at;
+    let warm = cycle(0, &mut walks);
+    let from = walks;
     let (pages0, members0) = (pages_used(), members_settle(first));
     let d = Deadline::in_ms(40_000);
     let (mut done, mut ok) = (0u64, warm);
     while done < SOAK_CYCLES && !d.expired() {
         done += 1;
-        ok &= cycle(done, &mut at);
+        ok &= cycle(done, &mut walks);
     }
     t.check(b"every legal call of the soak succeeds", ok, done as isize);
     let m = members_settle(members0);
-    let left = pages_used() - pages0 - tables_between(from, at);
+    let tables = walks.tables_past(from);
+    let left = charge_settle(pages0 + tables);
     t.check(b"after the soak the charge is what it was", left == 0, left);
     t.check(b"after the soak the Domain counts its tasks as before", m == members0, m - members0);
     let fit = objects.min(room());

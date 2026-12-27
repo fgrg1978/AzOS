@@ -15,6 +15,7 @@ use azos_libsys as sys;
 use ntest::{Tap, EXIT_NO_MODE};
 
 mod cut;
+mod fill;
 mod full;
 mod names;
 mod race;

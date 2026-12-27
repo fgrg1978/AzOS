@@ -1420,6 +1420,7 @@ host_job mutant_row "fs: a page dirtied after a drop is forgotten canary" dirty-
 host_job mutant_row "fs: a volume reports its twin's failure canary" write-back-failure-by-type
 host_job mutant_row "fs: the number of an open wraps canary" open-number-32-bits
 host_job mutant_row "fs: a flush answers for a page whose write failed canary" settle-trusts-the-other
+host_job mutant_row "ext4: a name past its block canary" fuzz-ext4-dirent-past-block
 host_job host_canary_row "fs: old bytes before the end come back canary" fs-tests cache-old-end-canary write_across_the_end_stays
 host_job host_canary_row "fs: an unlink keeps the chain canary" fs-tests fat-unlink-no-free-canary \
     crash_log_and_staged_ota_files_leave_by_their_fat_path

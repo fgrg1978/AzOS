@@ -27,3 +27,4 @@ tools/gate/rows/net-stack.{sh,tsv,d/**}	net-stack
 tools/gate/ci/area/net-stack.sh	net-stack
 tools/lint/areas/net-stack/**	net-stack
 tools/gate/dns_peer.py	net-stack
+tests/fuzz/mcp-fuzz/**	net-stack

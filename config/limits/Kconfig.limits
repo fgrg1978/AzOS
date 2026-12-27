@@ -1820,8 +1820,8 @@ config IORING_MAX_REGBUFS
       crates/core/ipc/src/io_ring.rs, RING_MAX_REGBUFS. An OP_BUF_REGISTER
       pins a range of a MemObj the ring's owner already maps and names it by
       slot; entries with SQE_F_FIXED (OP_NET_SEND, OP_NET_RECV, OP_FILE_READ,
-      OP_FILE_WRITE) then move bytes to or from it with no user range
-      validated or copied per operation. A slot takes NO MemObj table slot of
+      OP_FILE_WRITE, OP_BLOCK_READ, OP_BLOCK_WRITE) then move bytes to or
+      from it with no user range validated or copied per operation. A slot takes NO MemObj table slot of
       its own (MAX_MEMOBJS): it is a kernel reference to the object the task
       holds, and the frames it pins stay charged to that object's Domain. The
       pins are given back by OP_BUF_UNREGISTER, the ring's destruction or its

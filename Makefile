@@ -43,6 +43,10 @@ export KCONFIG_WARN_UNDEF := y
 # `python3 -m olddefconfig` and every `import kconfiglib` read third_party/kconfiglib.
 export PYTHONPATH := $(CURDIR)/third_party/kconfiglib$(if $(PYTHONPATH),:$(PYTHONPATH))
 
+# A recipe that fails removes the file target it changed, so the next make builds it again rather than taking a
+# half-made disk, image or table for up to date (tests/host/gate-tools-tests/test_half_made_disk.py).
+.DELETE_ON_ERROR:
+
 include mk/vars.mk
 include mk/lock.mk
 

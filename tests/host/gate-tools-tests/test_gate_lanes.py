@@ -22,6 +22,7 @@ import row_kernels  # noqa: E402
 TOOL = REPO / "tools/gate/gate_lanes.py"
 REAL = ("par", "par_run_row", "par_seg_open", "par_seg_close", "par_reap", "par_drain", "par_job_running", "par_job_done",
         "par_running", "par_ready", "ci_clone", "ok", "bad", "ci_fail_note", "skip_row", "ci_ledger", "fast_keeps",
+        "fast_keeps_list", "fast_keeps_load", "row_table_load", "row_table_has",
         "ci_tier_skips", "ci_row", "ci_row_open", "ci_row_end", "ci_time_row", "qgrep")
 
 HEAD = r'''
@@ -35,7 +36,7 @@ CI_LEDGER="$CI_LOG_DIR/ledger.tsv" CI_SKIP_LOG="$CI_LOG_DIR/skips.tsv" CI_TIMING
 MAIN_TIMING="$CI_TIMING" CI_T_LAST=$SECONDS CI_ROW_LABEL="" CI_CONSOLE_OUT="" PAR_SEEN=""
 PAR_N=0 PAR_HEAD=1 PAR_PID=() PAR_JOB="" PAR_READY=0 PAR_KEY="" PAR_HOLD=0 PAR_SEG=""
 printf() { case "$1" in "  %-26s"*) CI_ROW_LABEL="${2%...}" ;; esac; builtin printf "$@"; }
-ci_console_judge() { :; }; ci_console_drop() { :; }; ci_layer_skips() { return 1; }; ci_key_isa() { echo rv; }
+ci_console_judge() { :; }; ci_console_drop() { :; }; ci_layer_skips() { return 1; }; ci_key_isa() { CI_KEY_ISA=rv; }
 ci_kflush() { :; }; par_wait_needs() { :; }; par_qemu_count() { echo 0; }; qemu_wait() { :; }
 exec 7>&1
 while IFS= read -r k; do grep -qxF -- "$k" <<<"$CI_ROWS" && builtin printf '%s\trun\n' "$k"; done \

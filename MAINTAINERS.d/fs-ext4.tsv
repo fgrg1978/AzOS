@@ -8,3 +8,4 @@ tests/host/ext4-tests/**	fs-ext4
 tools/image/make_ext4_fixture.py	fs-ext4
 tools/gate/rows/fs-ext4.{sh,tsv,d/**}	fs-ext4
 tools/lint/areas/fs-ext4/**	fs-ext4
+tests/fuzz/ext4-fuzz/**	fs-ext4

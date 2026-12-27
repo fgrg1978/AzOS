@@ -288,13 +288,11 @@ fn tools_sigalg_py_writes_byte_for_byte_what_this_side_builds() {
         print(sigalg.rsig(s, b'kernel image bytes', 5).hex())\n\
         print(sigalg.rsig(s, b'kernel image bytes', 5, 'recovery').hex())\n\
         print(sigalg.dsig(s, s.sign(b'CAPS.TOM bytes')).hex())\n";
-    let out = match std::process::Command::new("python3").args(["-c", script]).arg(&root).output() {
-        Ok(o) if o.status.success() => o,
-        _ => {
-            eprintln!("skipped: python3 + cryptography not available");
-            return;
-        }
-    };
+    if !std::process::Command::new("python3").args(["-c", "import cryptography"]).output().is_ok_and(|o| o.status.success()) {
+        host_lacks_tool!("python3-cryptography");
+    }
+    let out = std::process::Command::new("python3").args(["-c", script]).arg(&root).output().expect("python3 runs");
+    assert!(out.status.success(), "sigalg.py: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8(out.stdout).unwrap();
     let mut lines = text.lines();
     let hex = |s: &str| (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<u8>>();

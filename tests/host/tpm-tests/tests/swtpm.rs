@@ -3,6 +3,10 @@
 //! Exercise the keystore and rollback policies against libtpms via swtpm's connected socket interface.
 #![cfg(unix)]
 
+#[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
+
 use azos_tpm::approval::{Approval, NO_EPOCH};
 use azos_tpm::policy::{self, Digest, Name};
 use azos_tpm::session::Ticket;
@@ -176,8 +180,7 @@ impl Swtpm {
             if e.kind() == std::io::ErrorKind::NotFound
                 && std::env::var("AZOS_SWTPM_SKIP_OK").as_deref() == Ok("1")
             {
-                eprintln!("SKIP: no swtpm");
-                return None;
+                host_lacks_tool!("swtpm", None);
             }
             panic!("swtpm is required for the policy tests: {e}");
         }

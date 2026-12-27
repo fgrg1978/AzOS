@@ -126,6 +126,15 @@ tcp-accept-by-port-canary = []
 # Canary (host suite `net-tests`): a closed listener leaves what nobody accepted
 # to the next listener on its port. Never in a real build.
 tcp-orphan-children-canary = []
+# Canary (host suite `net-tests`): a cut connection keeps no cause, so a send on it
+# answers the bare refusal. Never in a real build.
+tcp-end-unmarked-canary = []
+# Canaries (host suite `net-tests`, tcp_loopback_loss.rs): a refused resend counts as
+# sent; a refused ACK of data is not held again; one hart takes every slot of the
+# loopback hold. Never in a real build.
+tcp-resend-refused-canary = []
+tcp-ack-refused-canary = []
+loopback-hold-fair-canary = []
 # Canary (host suite `net-tests`): a closed UDP socket still reaches its table
 # entry, whoever bound it since. Never in a real build.
 udp-handle-gen-canary = []

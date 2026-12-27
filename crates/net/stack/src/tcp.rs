@@ -26,6 +26,11 @@ pub(crate) mod index;
 use index::{draw_index_key, IX_KEYED};
 #[path = "tcp/slot.rs"]
 mod slot;
+#[path = "tcp/end.rs"] pub mod end;
+#[path = "tcp/resend.rs"]
+mod resend;
+pub use resend::retransmits;
+use resend::{retransmit, RETRANSMITS};
 
 /// Slots the demux lookups examined since boot. Public because host tests `#[path]`-include this file.
 pub fn lookup_slot_touches() -> u64 { index::LOOKUP_SLOT_TOUCHES.load(core::sync::atomic::Ordering::Relaxed) }
@@ -936,12 +941,18 @@ struct AckOut {
     opts: Opts,
 }
 
-fn send_ack(mac: &[u8; 6], a: &AckOut) {
+fn send_ack(mac: &[u8; 6], a: &AckOut) -> i32 {
     let flags = TCP_ACK | a.opts.flags;
     #[cfg(feature = "qemu")]
     trace_tx(a.sp, &a.dst, a.dp, flags, a.seq, a.ack, &[]);
     send_segment_opts(mac, &a.src, &a.dst, a.sp, a.dp, flags, a.seq, a.ack, a.win,
-                      a.opts.get(), &[], 0);
+                      a.opts.get(), &[], 0)
+}
+
+/// [`send_ack`] of received data. One that did not leave is held again for the next poll pass, or the sender waits a whole RTO for it.
+fn send_data_ack(r: Ref, mac: &[u8; 6], a: &AckOut, now: u64) {
+    if send_ack(mac, a) == 0 || cfg!(feature = "tcp-ack-refused-canary") { return; }
+    if let Some(c) = TCP.lock().conn(r) { c.hold_ack(now, false, true); }
 }
 
 /// Options built under the lock and sent after it drops, plus ECE while a mark is owed (RFC 3168 §6.1.3).
@@ -2209,7 +2220,7 @@ fn process_inbound_payload(
         // ACK the free window. SACK names what is held past a hole.
         let a = c.take_ack(now);
         drop(t);
-        send_ack(mac, &a);
+        send_data_ack(r, mac, &a, now);
         ack_count(ACKS_NOW);
     } else if seq.wrapping_sub(expected_ack) < rcv_wnd {
         // Out of order, still inside the window.
@@ -2222,7 +2233,7 @@ fn process_inbound_payload(
         // Duplicate ACK at once (RFC 5681 §4.2). SACK names what arrived.
         let a = c.take_ack(now);
         drop(t);
-        send_ack(mac, &a);
+        send_data_ack(r, mac, &a, now);
         ack_count(ACKS_NOW);
     }
     // Outside the window: left unacknowledged. FinWait1/FinWait2 have no gate above this, so the peer's timer resends it.
@@ -2306,7 +2317,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool, remote: bool)
             if !acceptable {
                 return;
             }
-            c.state          = TcpState::Closed;
+            c.state          = end::mark(r.idx, c.gen, end::End::Reset);
             c.clear_send_queue();
             c.retx_count     = 0;
             c.was_accepted   = false;
@@ -2926,81 +2937,6 @@ fn grow_cwnd(c: &mut TcpConn, acked: u32, smss: u32) {
         ((smss as u64 * acked / c.cwnd.max(1) as u64) as u32).max(1)
     };
     c.cwnd = c.cwnd.saturating_add(inc).min(TCP_SND_BUF_SIZE as u32);
-}
-
-/// Resend what `process_ack` chose, one segment per lock hold, from the send ring, skipping SACKed bytes, never past the peer's window. `rtx_next` is how far this recovery has resent. A retransmission ends the RTT sample (Karn).
-fn retransmit(r: Ref, mac: &[u8; 6], ip: &IpAddr, resend: Resend) {
-    let max = match resend {
-        Resend::None       => return,
-        Resend::One { .. } => 1,
-        Resend::Window | Resend::SackEntry | Resend::Sack | Resend::SackLost => RECOVERY_RETX_BURST,
-    };
-    let mut buf = [0u8; TCP_MSS];
-    for i in 0..max {
-        let (seq, len, ack, rip, lp, rp, win, opts) = {
-            let mut t = TCP.lock();
-            let Some(c) = t.conn(r) else { return };
-            let from = if seq_lt(c.rtx_next, c.snd_una) { c.snd_una } else { c.rtx_next };
-            // `rescue`: NextSeg rule (4), which moves RescueRxt and not HighRxt.
-            let (s, mut len, rescue) = match resend {
-                Resend::None => return,
-                Resend::One { limit } => match next_hole(c, from, limit) {
-                    Some((s, len)) => (s, len, false),
-                    None => return,
-                },
-                Resend::Window => match next_hole(c, from, c.recover) {
-                    Some((s, len)) => (s, len, false),
-                    None => return,
-                },
-                // (4.3): the first segment presumed dropped, whatever `pipe` says. SND.UNA is never SACKed.
-                Resend::SackEntry if i == 0 => {
-                    if c.recovery != Recovery::Sack { return; }
-                    match next_hole(c, c.snd_una, c.seq) {
-                        Some((s, len)) => (s, len, false),
-                        None => return,
-                    }
-                }
-                // (C): SetPipe() again per segment. Each one moves HighRxt, and another ACK may have moved the scoreboard.
-                Resend::SackEntry | Resend::Sack | Resend::SackLost => {
-                    if c.recovery != Recovery::Sack { return; }
-                    let smss = c.smss();
-                    if c.cwnd.saturating_sub(sack_pipe(c, smss)) < smss { return; }
-                    match sack_next_seg(c, smss, resend != Resend::SackLost) {
-                        Some(seg) => seg,
-                        None => return,
-                    }
-                }
-            };
-            let wnd_end = c.snd_una.wrapping_add(c.remote_window);
-            if !seq_lt(s, wnd_end) {
-                return;
-            }
-            len = len.min(wnd_end.wrapping_sub(s) as usize);
-            // After a timeout, SND.UNA through this segment counts against the one-segment window as it reopens.
-            if resend == Resend::Window
-                && s.wrapping_sub(c.snd_una).saturating_add(len as u32) > c.cwnd
-            {
-                return;
-            }
-            c.tx_read(s.wrapping_sub(c.snd_una) as usize, &mut buf[..len]);
-            if rescue {
-                // Rule (4): RescueRxt = RecoveryPoint. HighRxt must not move.
-                c.rescue = c.recover;
-            } else {
-                // (C.2) HighRxt is the last byte of this segment. For (4.3) RescueRxt is too.
-                c.rtx_next = s.wrapping_add(len as u32);
-                if resend == Resend::SackEntry && i == 0 {
-                    c.rescue = c.rtx_next;
-                }
-            }
-            c.rtt_on = false;
-            let opts = c.seg_opts(azos_time::now(), false);
-            (s, len, c.ack, c.remote_ip, c.local_port, c.remote_port, c.advertise(), opts)
-        };
-        // Live window, as in `send_data`. Not-ECT: a retransmission is never marked (RFC 3168 §6.1.5).
-        send_segment_with_window(mac, ip, &rip, lp, rp, TCP_ACK | opts.flags, seq, ack,
-                                 &buf[..len], win, opts.get(), 0);
-    }
 }
 
 /// First unsacked run at or after `from` and before `limit`: its start, and at most one segment, stopping at the next SACKed range.
@@ -3716,7 +3652,7 @@ fn tcp_timers() {
                     // Checked before sending. The peer has had PERSIST_MAX_UNANSWERED chances. One more probe into silence buys nothing.
                     if c.remote_window != 0 || c.persist_time != persist_time { continue; }
                     if c.persist_probes >= PERSIST_MAX_UNANSWERED {
-                        c.state          = TcpState::Closed;
+                        c.state          = end::mark(idx, gen, end::End::Lost);
                         c.clear_send_queue();
                         c.persist_time   = 0;
                         c.persist_ticks  = 0;
@@ -3755,7 +3691,7 @@ fn tcp_timers() {
                 // An ACK since the look above can have emptied the flight or restarted the timer.
                 if c.flight() == 0 || now.saturating_sub(c.retx_time) < c.rto_ticks { continue; }
                 if c.retx_count >= RETX_MAX_ATTEMPTS {
-                    c.state = TcpState::Closed;
+                    c.state = end::mark(idx, gen, end::End::Lost);
                     c.clear_send_queue();
                     continue;
                 }
@@ -3797,9 +3733,12 @@ fn tcp_timers() {
             };
 
             // Live window, as in `send_data`. Not-ECT: a retransmission is never marked (RFC 3168 §6.1.5).
-            send_segment_with_window(&mac, &lip, &rip, lp, rp,
+            // Refused, the bytes stay in the ring and the next timeout, backed off, tries again.
+            if send_segment_with_window(&mac, &lip, &rip, lp, rp,
                          TCP_ACK | o.flags, retx_seq, ack_val, &retx_copy[..retx_len],
-                         our_win, o.get(), 0);
+                         our_win, o.get(), 0) == 0 {
+                RETRANSMITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
             continue;
         }
 
@@ -3824,7 +3763,7 @@ fn tcp_timers() {
                     let Some(c) = t.still(idx, gen, state) else { continue };
                     if c.flight() != 0 || now.saturating_sub(c.last_activity) < KEEPALIVE_INTERVAL_TICKS { continue; }
                     if c.keepalive_probes >= KEEPALIVE_MAX_PROBES {
-                        c.state = TcpState::Closed;
+                        c.state = end::mark(idx, gen, end::End::Lost);
                         c.clear_send_queue();
                         continue;
                     }

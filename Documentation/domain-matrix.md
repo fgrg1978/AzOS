@@ -723,10 +723,10 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `RV_ZICBOZ_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `RV_ZICBOZ_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_ZICFILP_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICFILP_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZICFILP_PROBE` | probe: the boot reports it; the kernel does not turn it on | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `RV_ZICFILP_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_ZICFISS_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `RV_ZICFISS_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_ZICFISS_PROBE` | probe: the boot reports it; the kernel does not turn it on | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `RV_ZICFISS_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_ZIHINTPAUSE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_ZIHINTPAUSE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |

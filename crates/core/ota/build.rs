@@ -32,7 +32,7 @@ fn main() {
     let bytes = fs::read(&key_path).unwrap_or_default();
     refuse_unfit_key_in_release(&manifest_dir, &bytes);
     if !bytes.is_empty() {
-        println!("cargo:warning=secure_boot: embedding prod pubkey from {}", key_path.display());
+        eprintln!("secure_boot: embedding prod pubkey from {}", key_path.display());
     }
 
     let mut out = fs::File::create(&dest).expect("write secure_boot_pubkey.rs");

@@ -439,7 +439,9 @@ impl Wake for Spin {
     }
 
     fn park(&self, word: &AtomicU32, seen: u32) {
+        let asleep = std::time::Instant::now();
         while word.load(Ordering::Acquire) == seen {
+            assert!(asleep.elapsed().as_secs() < 10, "nobody rang the caller");
             std::thread::yield_now();
         }
     }
@@ -480,6 +482,7 @@ fn the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back() {
         if answered {
             served += 1;
         } else {
+            assert!(!svc.is_finished(), "the caller ended after {served} answers");
             std::thread::yield_now();
         }
     }
