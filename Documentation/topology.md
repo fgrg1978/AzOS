@@ -67,7 +67,8 @@ the kernel image, joined at the start of the boot with the facts above (`azos_dt
 `/memory`, a CPU listed twice or no CPU in common stops the boot; a CPU only one of the trees has is not used; a MAC is taken
 only where the image's node has a `local-mac-address`. The firmware's `/chosen/bootargs` is not read, so the command line is
 the image's. `kaslr-seed` is taken and erased earlier, by the slide. It is the default above the General posture once a file is
-given; without one that posture boots on the firmware's tree and warns. With `DTB_FROM_FIRMWARE` the tree is the one handed over.
+given; without one a board boots on the firmware's tree and warns under Hardened, and refuses to boot from Separation on
+(`DTB_IMAGE_REQUIRED`; QEMU, which writes its tree from the command line, only warns). With `DTB_FROM_FIRMWARE` the tree is the one handed over.
 
 Either way the boot records (`MeasuredBoot`, marker `0x102`) the source and a SHA-256 of what the tree says of the hardware
 (`dt_image::identity`): every node and property but `/chosen`, `/memory`, `/reserved-memory`, the MAC addresses and the serial

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # tools/lint/doc_refs.py exceptions: file-glob<TAB>name-glob<TAB>reason
-*	USERSPACE_*	the symbols of config/Kconfig.userspace, which gen_userspace_kconfig.py writes and git ignores
 Documentation/design/prior-art/*	*	prior-art notes name the identifiers of other systems
 Documentation/debugging.md	CONFIG_*	Linux kernel option names, which the debugging notes compare with
 Documentation/building.md	CONFIG_*	Linux and U-Boot option names and placeholders in the build notes

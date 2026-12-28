@@ -15,6 +15,11 @@ pub mod turns;
 #[path = "../../../../userspace/services/mcpd/src/warrant.rs"]
 pub mod warrant;
 
+/// The host peer of the gate, `src/bin/service_peer.rs`.
+pub mod service_peer;
+#[cfg(test)]
+mod service_peer_tests;
+
 #[cfg(test)]
 mod world;
 

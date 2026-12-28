@@ -20,6 +20,10 @@ baseline edited by hand:
    (`fn f(&self, off: <int>) -> u8..u64`) and a write-shaped one
    (`fn g(&self, off: <int>, v: u8..u64)`) is a second access layer next to
    the kit's. A driver's own typed layer is built on `Mmio`, not beside it.
+   An interface of something else can hold two methods of that shape (a charge
+   by Domain key, a feature word by number). It is told apart by two facts,
+   and it takes both to pass: less than half of its methods are accesses, and
+   no read and write of it both name their first parameter as a location.
 3. Direct azos_arch_api::mmio calls in driver crates
    (tools/lint/mmio_direct.tsv, per file: the count): a driver goes through
    the kit's `Window`, so its chip logic is not tied to the kernel's map.
@@ -60,6 +64,9 @@ VAL = r"(?:u8|u16|u32|u64)"
 READ_FN = re.compile(r"\bfn\s+\w+\s*\(\s*&(?:mut\s+)?self\s*,\s*\w+\s*:\s*" + INT + r"\s*\)\s*->\s*" + VAL + r"\b")
 WRITE_FN = re.compile(r"\bfn\s+\w+\s*\(\s*&(?:mut\s+)?self\s*,\s*\w+\s*:\s*" + INT + r"\s*,\s*\w+\s*:\s*" + VAL
                       + r"\s*,?\s*\)\s*[;{]")
+# The first parameter of an access is a location by its name.
+LOCATION = re.compile(r"self\s*,\s*_?(?:off|offset|reg|register|addr|address|port|at|pa|va)\s*:")
+METHOD = re.compile(r"\bfn\s+\w+")
 TRAIT = re.compile(r"\btrait\s+(\w+)[^{;]*\{")
 FORMS = re.compile(r'"(?:ldr|str)[bh]? \{v:[wx]\}, \[\{a\}\]"')
 ALL_ASM = re.compile(r'"(?:ldr|str)[^"]*"')
@@ -79,15 +86,34 @@ def braced(src, open_at):
     return src[open_at + 1:]
 
 
+def signatures(body):
+    """`body` without what is inside its methods."""
+    out, depth = [], 0
+    for c in body:
+        if c == "}":
+            depth -= 1
+        if depth == 0:
+            out.append(c)
+        if c == "{":
+            depth += 1
+    return "".join(out)
+
+
+def is_access_layer(body):
+    """Does the trait of this body read and write by location?"""
+    methods = signatures(body)
+    reads = [m.group() for m in READ_FN.finditer(methods)]
+    writes = [m.group() for m in WRITE_FN.finditer(methods)]
+    if not reads or not writes:
+        return False
+    if any(map(LOCATION.search, reads)) and any(map(LOCATION.search, writes)):
+        return True
+    return 2 * (len(reads) + len(writes)) >= len(METHOD.findall(methods))
+
+
 def register_traits(src):
-    """The traits of `src` (comments and strings blanked) with a read-shaped
-    and a write-shaped method."""
-    out = []
-    for m in TRAIT.finditer(src):
-        body = braced(src, m.end() - 1)
-        if READ_FN.search(body) and WRITE_FN.search(body):
-            out.append(m.group(1))
-    return out
+    """The traits of `src` (comments and strings blanked) that are an access layer."""
+    return [m.group(1) for m in TRAIT.finditer(src) if is_access_layer(braced(src, m.end() - 1))]
 
 
 def scan(repo):
@@ -230,6 +256,19 @@ def self_test():
         errors, _ = check(tmp, {}, set(), {}, 1)
         if errors:
             return f"a trait without both accessor shapes was flagged: {errors}"
+        other = "    fn live(&self, key: u32) -> bool;\n    fn wake(&self, key: u32);\n    fn now(&self) -> u64;\n"
+        pair = "    fn held(&self, {0}: u32) -> u64;\n    fn give(&self, {0}: u32, n: u64) {{ if n > 0 {{ self.wake({0}) }} }}\n"
+        for name, methods, flagged in (
+            ("an interface with two methods of the shape", pair.format("key") + other, False),
+            ("a trait that is half accesses, whatever it calls them", pair.format("key") + other[:other.index("    fn now")], True),
+            ("offsets among many other methods", pair.format("off") + other * 3, True),
+            ("a read at an offset and a write of a numbered word", "    fn word(&self, off: u32) -> u32;\n"
+             "    fn set(&self, n: u32, v: u32);\n" + other, False),
+        ):
+            put(rel, "pub trait Host {\n" + methods + "}\n")
+            errors, _ = check(tmp, {}, set(), {}, 1)
+            if bool(errors) != flagged:
+                return f"{name}: {errors}"
         put("crates/drivers/kit/src/lib.rs", "pub trait PortIo {\n    fn inb(&self, port: u16) -> u8;\n"
             "    fn outb(&self, port: u16, v: u8);\n}\n")
         put("arch/x/src/io.rs", "pub trait Io {\n    fn in8(&self, p: u16) -> u8;\n    fn out8(&self, p: u16, v: u8);\n}\n")
@@ -262,7 +301,8 @@ def main():
         if why:
             print(f"mmio_accessors self-test FAILED: {why}")
             return 1
-        print("mmio_accessors self-test: ok (planted raw site, register trait and direct call flagged; counted "
+        print("mmio_accessors self-test: ok (planted raw site, register trait and direct call flagged; an interface "
+              "of something else is no register trait; counted "
               "ones pass; stale rows and a writeback form flagged; the kit and arch/ may define access traits)")
         return 0
     try:

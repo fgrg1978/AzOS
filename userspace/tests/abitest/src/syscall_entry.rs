@@ -175,11 +175,7 @@ fn sysabi_callee_ok(r: &SysAbiRec) -> bool {
     // The link register (riscv64 ra, aarch64 x30, x86_64 r12) carries the
     // return from the vDSO entry: that the probe came back at all shows the
     // kernel kept it, so its pattern is not compared.
-    #[cfg(target_arch = "x86_64")]
-    let link = 2;
-    #[cfg(not(target_arch = "x86_64"))]
-    let link = usize::MAX;
-    want.iter().zip(r.after.iter()).enumerate().all(|(k, (w, a))| k == link || w == a)
+    want.iter().zip(r.after.iter()).enumerate().all(|(k, (w, a))| k == Isa::LINK_SLOT || w == a)
 }
 
 /// Did every clobbered register come back zeroed (SYSCALL_LEAN_ENTRY) or as
@@ -263,9 +259,7 @@ pub(crate) fn check_missing_dispatch_arms() {
 
 /// Does this kernel refuse a native trap outside the vDSO (its flag)?
 fn vdso_only() -> bool {
-    // SAFETY: the data page is mapped read-only in every native task.
-    let flags = unsafe { core::ptr::read_volatile((sys::vdso_user_base() + azos_abi::vdso::VDSO_FLAGS_OFFSET) as *const u32) };
-    flags & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0
+    sys::vdso_flags() & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0
 }
 
 /// Call 10 through yield's vDSO entry: `Denied` with SYSCALL_VDSO_ONLY, runs

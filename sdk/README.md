@@ -48,8 +48,8 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
   startup block of `SYS_SPAWN_EX` gives `std::env::args`, the environment and the
   working directory. fds 0..2 are the block's handles, or the console.
   A program that also names `azos_libsys` holds a second copy of the runtime
-  crates: the entry gives the vDSO base to that copy too
-  (`crates/core/rt-core/src/program.rs`). Both copies use one startup role
+  crates; the kernel writes the vDSO base into each copy before it seals their
+  pages (`crates/core/abi/src/vdso.rs`). Both copies use one startup role
   state and one pipe table, including adopted pipe ends and lent-file cursors.
 - **Memory.** `std::alloc::System` is `azos_ualloc`'s engine (size classes,
   checksummed headers, quarantine, guard pages, randomized placement) over
@@ -57,7 +57,7 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
 - **Threads.** `SYS_THREAD_CREATE` on a stack the port maps with guard pages;
   `join` waits on the word the kernel clears at exit. `std`'s locks, condition
   variables, `Once` and the parker are futex based (`SYS_FUTEX_*`). Thread-local
-  storage is keyed (the image has no `PT_TLS`): the registry finds the running
+  storage is keyed (the image has no TLS segment): the registry finds the running
   thread's block from its stack pointer.
 - **Time.** `Instant` is the vDSO clock (no trap where ring 3 may read the
   counter); `sleep` is `SYS_SLEEP_UNTIL`. `SystemTime::now` is the real-time

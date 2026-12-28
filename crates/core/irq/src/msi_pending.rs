@@ -21,7 +21,6 @@ pub enum Point {
     Scanned,
 }
 
-/// How an accepted request reaches the hart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reach {
     /// The hart or the identity is unknown.
@@ -72,7 +71,6 @@ impl<const HARTS: usize, const WORDS: usize> MsiPending<HARTS, WORDS> {
         self.limit.load(Ordering::Acquire)
     }
 
-    /// Ask `hart` to enable `id`.
     pub fn request(&self, hart: u32, id: u32) -> Reach {
         self.set(hart, id, true, |_| {})
     }
@@ -82,12 +80,10 @@ impl<const HARTS: usize, const WORDS: usize> MsiPending<HARTS, WORDS> {
         self.set(hart, id, false, |_| {})
     }
 
-    /// [`request`](Self::request), calling `at` at each [`Point`].
     pub fn request_at(&self, hart: u32, id: u32, at: impl FnMut(Point)) -> Reach {
         self.set(hart, id, true, at)
     }
 
-    /// [`cancel`](Self::cancel), calling `at` at each [`Point`].
     pub fn cancel_at(&self, hart: u32, id: u32, at: impl FnMut(Point)) -> Reach {
         self.set(hart, id, false, at)
     }
@@ -144,7 +140,6 @@ impl<const HARTS: usize, const WORDS: usize> MsiPending<HARTS, WORDS> {
         self.hart_init_at(hart, enable, |_| {});
     }
 
-    /// [`hart_init`](Self::hart_init), calling `at` at each [`Point`].
     pub fn hart_init_at(&self, hart: u32, mut enable: impl FnMut(u32), mut at: impl FnMut(Point)) {
         let Some(words) = self.ids.get(hart as usize) else { return };
         self.up[hart as usize].store(true, Ordering::SeqCst);
@@ -166,7 +161,6 @@ impl<const HARTS: usize, const WORDS: usize> MsiPending<HARTS, WORDS> {
         self.drain_at(hart, set, |_| {});
     }
 
-    /// [`drain`](Self::drain), calling `at` at each [`Point`].
     #[inline]
     pub fn drain_at(&self, hart: u32, mut set: impl FnMut(u32, bool), mut at: impl FnMut(Point)) {
         let h = hart as usize;

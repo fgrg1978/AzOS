@@ -7,10 +7,8 @@
 
 #![no_std]
 
-// Every primitive selects its trap per ISA: an ISA with no branch stops here.
 #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("libsys: no syscall instruction for this ISA (riscv32, riscv64, aarch64, x86_64)");
-// The full API has a branch per 64-bit ISA: a new one stops here.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64", target_pointer_width = "32")))]
 compile_error!("libsys: the full API has no branch for this 64-bit ISA");
 
@@ -26,14 +24,13 @@ pub use checked::{invoke_args, invoke_desc_values, invoke_name, invoke_reads, in
 #[cfg(target_arch = "riscv32")]
 pub use rv32::*;
 #[cfg(target_arch = "riscv32")]
-use rv32::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies};
+use rv32::{syscall1, syscall3, syscall4, syscall5, syscall6, syscall_replies};
 #[cfg(not(target_arch = "riscv32"))]
 use azos_rt_core::{syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies};
 
 macro_rules! word64 {
     ($($item:item)*) => { $( #[cfg(not(target_arch = "riscv32"))] $item )* };
 }
-
 // The process entry the target spec names (`-e _azos_entry`). `std` programs take it from
 // stdrt (`--cfg azos_std`); here it reaches `_start` with the kernel's first two argument registers intact; before `_start`, `entry_init` takes the tagged seed slot in the third.
 #[cfg(all(target_arch = "riscv64", target_os = "azos", not(azos_std)))]
@@ -163,7 +160,6 @@ pub mod rand;
 
 /// `#[main]` and `#[test]`; import this crate as `azos` to write `#[azos::main]`.
 pub use azos_libsys_macros::{main, test};
-// The shm rings (`azos_rings::region`), at this crate's root.
 pub use azos_rings::region::*;
 
 use azos_abi::syscall_nr::CAP_INFO_LOOKUP;
@@ -189,7 +185,6 @@ pub const SENSOR_INSTANCE_GPIO_FLAGS: u64 = azos_devif::sensor::instance::FLAGS 
 pub const SENSOR_INSTANCE_CAMERA: u64 = azos_devif::sensor::instance::CAMERA as u64;
 pub const SENSOR_INSTANCE_POWER: u64 = azos_devif::sensor::instance::POWER as u64;
 
-/// The filter profiles of [`domain::filter`].
 pub use azos_abi::invoke::{PROFILE_MINIMAL, PROFILE_UNRESTRICTED};
 
 /// The vDSO page's address in this process, from its startup block; its system-call entries are `azos_abi::vdso::syscall_entry`.
@@ -316,8 +311,7 @@ pub fn vdso_rdtime_native() -> bool {
 }
 
 fn page_rdtime_native() -> bool {
-    // SAFETY: the page at the base is mapped (or zero-filled); both words are plain u32 reads.
-    unsafe { rdtime_is_native(vdso_read_u32(0), vdso_read_u32(12)) }
+    rdtime_is_native(vdso_word(0), vdso_flags())
 }
 
 /// The CPU capabilities ring 3 may use ([`hwcap`]`::HWCAP_*`), the AT_HWCAP analogue; 0 without a vDSO page
@@ -346,7 +340,6 @@ pub fn online_cpus(out: &mut [u64]) -> usize {
     azos_abi::vdso::online_mask(vdso_word, out)
 }
 
-/// The page's layout version (`azos_abi::vdso::VDSO_LAYOUT_VERSION`).
 pub fn vdso_layout_version() -> u32 {
     vdso_word(azos_abi::vdso::VDSO_LAYOUT_VERSION_OFFSET)
 }
@@ -365,6 +358,10 @@ pub fn page_size() -> usize {
 fn vdso_word(offset: usize) -> u32 {
     // SAFETY: the page at the base is mapped (or zero-filled); every caller passes a field offset of the layout, inside the page.
     unsafe { vdso_read_u32(offset) }
+}
+
+pub fn vdso_flags() -> u32 {
+    vdso_word(azos_abi::vdso::VDSO_FLAGS_OFFSET)
 }
 
 /// Does the running kernel serve this program's ABI (the same major, a minor at least ours)? Its page size was checked at start ([`page_size`]).
@@ -403,9 +400,8 @@ pub mod hwcap {
     };
 }
 
-/// Read the kernel version from the vDSO page.
 pub fn vdso_kernel_version() -> u32 {
-    unsafe { vdso_read_u32(4) } // kernel_version at byte offset 4
+    vdso_word(4)
 }
 
 /// Seqlock read of the u64 at `offset` in the vDSO page; 0 on bad magic.
@@ -458,13 +454,10 @@ pub fn vdso_task_map() -> Result<TaskPage, call_error::DomainError> {
         .ok_or(call_error::DomainError::from_word(-(azos_abi::error::Status::AbiVersion as isize)))
 }
 
-// Futex waits on ring words, and SPSC rings over shm.
-
 pub use azos_rt_core::futex;
 
 pub use pi_word::{futex_cmp_requeue_pi, futex_lock_pi, futex_requeue, futex_trylock_pi, futex_unlock_pi, futex_wait_requeue_pi};
 
-/// The answer of a call that answers 0 or a status.
 pub(crate) fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
     if r >= 0 {
         Ok(())
@@ -473,9 +466,6 @@ pub(crate) fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
     }
 }
 
-
-
-/// Kernel entries a ring side made, for the caller to report.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RingStats {
     /// `SYS_FUTEX_WAIT` calls (the side found the ring empty/full).
@@ -517,7 +507,6 @@ fn ring_wake(addr: usize, stats: &mut RingStats) {
     let _ = futex::wake(addr, 1);
 }
 
-/// [`ring_push`] on a full ring: sleep, retry, until the item moves.
 #[inline(never)]
 fn ring_push_blocked(r: &SpscRing, v: u64, stats: &mut RingStats) {
     loop {
@@ -542,7 +531,6 @@ pub fn ring_pop(r: &SpscRing, stats: &mut RingStats) -> u64 {
     }
 }
 
-/// [`ring_pop`] on an empty ring: sleep, retry, until an item comes.
 #[inline(never)]
 fn ring_pop_blocked(r: &SpscRing, stats: &mut RingStats) -> u64 {
     loop {
@@ -558,7 +546,6 @@ fn ring_pop_blocked(r: &SpscRing, stats: &mut RingStats) -> u64 {
     }
 }
 
-/// [`ring_push`] for a `W`-word slot ring ([`SpscSlots`]).
 pub fn slots_push<const W: usize>(r: &SpscSlots<W>, item: &[u64; W], stats: &mut RingStats) {
     match r.try_push(item) {
         RingStep::Done => {}
@@ -567,7 +554,6 @@ pub fn slots_push<const W: usize>(r: &SpscSlots<W>, item: &[u64; W], stats: &mut
     }
 }
 
-/// [`slots_push`] on a full ring.
 #[inline(never)]
 fn slots_push_blocked<const W: usize>(r: &SpscSlots<W>, item: &[u64; W], stats: &mut RingStats) {
     loop {
@@ -580,7 +566,6 @@ fn slots_push_blocked<const W: usize>(r: &SpscSlots<W>, item: &[u64; W], stats: 
     }
 }
 
-/// [`ring_pop`] for a `W`-word slot ring ([`SpscSlots`]).
 pub fn slots_pop<const W: usize>(r: &SpscSlots<W>, out: &mut [u64; W], stats: &mut RingStats) {
     match r.try_pop(out) {
         RingStep::Done => {}
@@ -589,7 +574,6 @@ pub fn slots_pop<const W: usize>(r: &SpscSlots<W>, out: &mut [u64; W], stats: &m
     }
 }
 
-/// [`slots_pop`] on an empty ring.
 #[inline(never)]
 fn slots_pop_blocked<const W: usize>(r: &SpscSlots<W>, out: &mut [u64; W], stats: &mut RingStats) {
     loop {
@@ -605,7 +589,6 @@ fn slots_pop_blocked<const W: usize>(r: &SpscSlots<W>, out: &mut [u64; W], stats
 // The kernel has two "denied" codes: a handler's authority check answers `NotOwner`, the seccomp
 // filter and the dispatch arms' capability checks `Refused`. Test `rc < 0` unless you know which.
 
-/// Refused by a handler-side authority check: `NotOwner`.
 pub const E_PERM_HANDLER: isize = azos_abi::error::Status::NotOwner.to_syscall_ret() as isize;
 
 /// Denied by the dispatcher (seccomp, or a capability check in the dispatch arm): `Refused`.
@@ -613,11 +596,9 @@ pub const E_PERM_DISPATCH: isize = azos_abi::error::Status::Refused.to_syscall_r
 
 /// `Invalid`: what this library answers before the trap (see [`has_nul`]), and the kernel to a malformed call.
 pub const E_INVAL: isize = azos_abi::error::Status::Invalid.to_syscall_ret() as isize;
-/// `BadHandle`: a handle or pipe end the caller does not hold.
 pub const E_BADF: isize = azos_abi::error::Status::BadHandle.to_syscall_ret() as isize;
 /// `Interrupted`: a wait ended by a stop request or a child's exit.
 pub const E_INTR: isize = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
-/// `BrokenPipe`: a write to a pipe with no reader left.
 pub const E_PIPE: isize = azos_abi::error::Status::BrokenPipe.to_syscall_ret() as isize;
 
 }
@@ -645,25 +626,19 @@ macro_rules! cstr {
 }
 
 word64! {
-/// Write a single character to the console.
 pub fn putchar(c: u8) {
     let _ = console_write(STDOUT, &[c]);
 }
 
-// Processes and threads.
-
-/// Terminate the current process with the given exit code.
 pub fn exit(code: i32) -> ! {
     unsafe { syscall1(SYS_EXIT, code as u64); }
     loop {}
 }
 
-/// Yield the CPU to the scheduler.
 pub fn yield_now() {
     unsafe { syscall0(SYS_YIELD); }
 }
 
-/// Sleep for `ms` milliseconds.
 pub fn sleep(ms: u64) {
     unsafe { syscall2(SYS_SLEEP_UNTIL, ms.saturating_mul(1_000_000), SLEEP_RELATIVE); }
 }
@@ -687,8 +662,6 @@ pub use azos_abi::sensor_sample::{sample_is_fresh_ns, SENSOR_SAMPLE_FLAG_SYNTHET
 /// The `a1` on which a `syscall-abi-canary` kernel flips a callee-saved bit on the trap exit.
 pub use azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1;
 
-// I/O and handles.
-
 /// Largest single transfer the kernel takes (the POSIX layers' `file_read_typed`); a short count is normal.
 pub use azos_abi::syscall_nr::{IO_MAX_BYTES, PATH_MAX_BYTES};
 
@@ -701,12 +674,10 @@ pub fn console_write(stream: u64, buf: &[u8]) -> Result<usize, call_error::IoErr
     moved(invoke_reads::<{ invoke_abi::LOG_CONSOLE_WRITE }>(console()?, buf, 0, 0).0)
 }
 
-/// The console handle, as the console's calls refuse without one.
 fn console() -> Result<HandleWord, call_error::IoError> {
     console_cap().map_err(|e| call_error::IoError::from_word(e.word()))
 }
 
-/// The bytes a console call moved.
 fn moved(r: isize) -> Result<usize, call_error::IoError> {
     match r {
         r if r >= 0 => Ok(r as usize),
@@ -734,7 +705,6 @@ pub unsafe fn set_thread_pointer(base: u64) -> Result<(), Status> {
     status_of(unsafe { invoke(invoke_abi::DOMAIN_SELF.to_word(), invoke_abi::DOMAIN_SET_THREAD_POINTER, [base, 0, 0, 0]) }.0)
 }
 
-/// Byte count [`taskinfo`] writes.
 pub use azos_abi::syscall_nr::TASKINFO_BYTES;
 
 /// Facts about the calling task: tid, priority, voluntary and preempted switch counts (switches,
@@ -760,7 +730,6 @@ pub fn uptime_ecall() -> u64 {
     }
 }
 
-/// Write a byte string to stdout.
 pub fn print(s: &[u8]) {
     let _ = console_write(STDOUT, s);
 }
@@ -781,8 +750,6 @@ pub fn println(s: &[u8]) {
     }
 }
 
-// Supervision and capability lookup.
-
 /// The component manager gives up the row whose task ran in the Domain `dead` names: the kernel
 /// releases the endpoints held for its restart and records it. `NotFound`, or the handle's refusal.
 pub fn sup_give_up(dead: CapRef<'_, targets::Domain>) -> Result<(), Status> {
@@ -795,10 +762,8 @@ pub(crate) fn cap_lookup_host(key: u16, badge: u32) -> isize {
     unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::ENDPOINT.raw() as u64, (key as u64) << 32 | badge as u64) }
 }
 
-/// The types of a handle.
 pub use azos_abi::cap::{ty, CapKind, CapType};
 
-/// The ops of every handle type, and the self handles.
 pub use azos_abi::invoke as invoke_abi;
 
 pub use azos_rt_core::invoke;
@@ -858,8 +823,6 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
     (ret, endpoint, [w0, w1, w2, w3], moved)
 }
 
-// Shared memory.
-
 pub use mem::{SHM_RO, SHM_RW};
 
 /// Map the kernel's introspection region `key` (`SHM_INSPECT_PUBLIC`, `_ADMIN` or a view) read-only, for the rest of the
@@ -884,14 +847,11 @@ pub fn shared_region(key: u32) -> Result<SharedMap<'static>, call_error::MemErro
     mem::map_whole(cap).map(|(_, map)| map)
 }
 
-/// [`shared_region`] as its address and size.
 pub fn map_region(key: u32) -> Result<(*const u8, usize), call_error::MemError> {
     let cap = caps::find::<targets::Shm>(key).map_err(|e| call_error::MemError::from_word(e.word()))?;
     let (region, base) = mem::map_kept(cap)?;
     Ok((base.as_ptr().cast_const(), region.pages * page_size()))
 }
-
-// The user shell's calls and the process startup.
 
 pub use azos_abi::ushell::{
     SpawnReq, Move, Role, RoleEntry, Shape, StartupBlock, STARTUP_ROLES, MOVE_F_OFFER, MOVE_KIND_ENDPOINT, MOVE_KIND_HANDLE,
@@ -908,9 +868,15 @@ pub struct StartupWord(usize);
 /// defaults. Whether there was a block. One this program cannot read ends it with `EXIT_STARTUP_REFUSED`. It also takes the page size
 /// ([`page_size`]), once the vDSO is where the block says.
 pub fn startup_init(a1: StartupWord) -> bool {
+    startup_init_with(a1, pipe::adopt_role)
+}
+
+/// [`startup_init`] of a program that is lent regions of its own: `adopt` is asked for every lent region which pipe end it is. A
+/// region that is `None` stays as it was lent, and its role is empty.
+pub fn startup_init_with(a1: StartupWord, adopt: impl FnMut(HandleWord, Role) -> Option<pipe::PipeEnd>) -> bool {
     page_size();
     // SAFETY: `a1` is the entry register the kernel passed; `_start` runs before any thread exists.
-    match unsafe { azos_rt_core::startup::init(a1.0, pipe::adopt_role) } {
+    match unsafe { azos_rt_core::startup::init(a1.0, adopt) } {
         Ok(taken) => taken,
         Err(code) => exit(i32::from(code)),
     }
@@ -927,10 +893,8 @@ pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> Result<usize, call_error
     moved(invoke_writes::<{ invoke_abi::LOG_CONSOLE_WAIT }>(console()?, buf, timeout_ns, 0).0)
 }
 
-/// The words of the power family's two interfaces.
 pub use azos_abi::power;
 
-/// The kernel tracer's operations, classes and event ids.
 pub use azos_abi::trace as trace_abi;
 
 /// The kernel tracer's control: the `LOG_TRACE_*` op `OP` with `arg` on the tracer's `Log` handle `cap`;
@@ -940,7 +904,6 @@ pub fn trace_ctl<const OP: u16>(cap: impl caps::Names<targets::Trace>, arg: u64)
     status_of(r).map(|()| r as usize)
 }
 
-/// The descriptor of the call family's descriptor form.
 pub use azos_abi::ipc_msg::{self as ipc_msg_abi, CapDesc, MsgDesc};
 
 pub use caps::CapInfo;
@@ -953,7 +916,6 @@ pub fn served_endpoint(name: &[u8]) -> Option<u64> {
     caps::info(ep).ok().map(|i| i.endpoint).filter(|&e| e != 0)
 }
 
-/// The flight, behavior, config and OTA families' operations and limits.
 pub use azos_abi::families;
 
 }

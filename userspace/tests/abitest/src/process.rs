@@ -28,7 +28,7 @@ pub(crate) fn check_process() {
     expect_eq(b"yield_now() returns", { sys::yield_now(); 0 }, 0);
 
     // No children to reap: -1 is the answer.
-    expect_err(b"wait() with no children -> -1 (correct, not a stub)", domain_wait(0, core::ptr::null_mut()));
+    expect_err(b"wait() with no children -> -1 (correct, not a stub)", domain_wait(0, &mut 0));
 }
 
 /// This Domain reads its own memory charge and limit, and a mapping it makes is in the charge.
@@ -41,14 +41,13 @@ fn check_own_info() {
     expect_true(b"own info: a member, pages in use and within its limit", before.members >= 1 && before.pages_used > 0 && fits);
     const PAGES: usize = 4;
     let len = PAGES * sys::page_size();
-    let Ok(mapping) = sys::mem::map_anon(len, sys::Prot::READ_WRITE) else {
+    let Ok(mapping) = sys::mem::pages(len, sys::Prot::READ_WRITE) else {
         expect_true(b"own info: map pages", false);
         return;
     };
     let grown = sys::domain::own().map_or(0, |o| o.pages_used);
     expect_true(b"own info: a mapping is charged", grown as usize >= before.pages_used as usize + PAGES);
-    // SAFETY: this mapping was never borrowed.
-    expect_true(b"own info: unmap pages", unsafe { sys::mem::unmap_anon(mapping, len) }.is_ok());
+    expect_true(b"own info: unmap pages", sys::mem::unmap_pages(mapping).is_ok());
 }
 
 /// `wait()` reaps a child that has finished.
@@ -71,14 +70,14 @@ pub(crate) fn check_wait_reaps_child() {
     let mut reaped = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        reaped = domain_wait(0, core::ptr::null_mut());
+        reaped = domain_wait(0, &mut 0);
         if reaped > 0 { break; }
         sys::sleep(1);
     }
     expect_eq(b"wait() returns the exited child TID", reaped, pid);
 
     // And a second reap must not invent a child.
-    expect_err(b"wait() does not repeat an already-reaped child", domain_wait(0, core::ptr::null_mut()));
+    expect_err(b"wait() does not repeat an already-reaped child", domain_wait(0, &mut 0));
 }
 
 /// A child that faults is killed ALONE, and its parent's wait says how it
@@ -97,7 +96,7 @@ pub(crate) fn check_fault_kills_only_the_child() {
         let mut reaped = -1isize;
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            reaped = domain_wait(0, &mut status as *mut i32);
+            reaped = domain_wait(0, &mut status);
             if reaped > 0 { break; }
             sys::sleep(1);
         }
@@ -152,20 +151,18 @@ const DUMP_WAIT_MS: u64 = 3_000;
 fn check_fault_address(child: u32) {
     // Mapped for the wait alone: the image's own pages count against the row's budget all through the run.
     let len = crashdump::MAX_BYTES.next_multiple_of(sys::page_size());
-    let Ok(room) = sys::mem::map_anon(len, sys::Prot::READ_WRITE) else {
+    let mut room = sys::mem::pages(len, sys::Prot::READ_WRITE);
+    let Some(buf) = room.as_mut().ok().and_then(sys::mem::Pages::slice) else {
         expect_true(b"fault: room for a dump", false);
         return;
     };
-    // SAFETY: a fresh private mapping of that many bytes, this function's alone until the unmap below.
-    let buf = unsafe { core::slice::from_raw_parts_mut(room.as_ptr(), len) };
     let mut deadline = Deadline::in_ms(DUMP_WAIT_MS);
     let mut at = dumped_address(child, buf);
     while at.is_none() && !deadline.expired() {
         sys::sleep(50);
         at = dumped_address(child, buf);
     }
-    // SAFETY: the mapping made above; `buf`, its one borrower, is not used past here.
-    let _ = unsafe { sys::mem::unmap_anon(room, len) };
+    drop(room);
     match at {
         Some(at) => report(b"fault: the parent reads the address the child faulted on", at == FAULT_REGS_AT, at as isize),
         None => outln(b"[ABITEST] fault: no dump of the child in /fat"),
@@ -218,7 +215,7 @@ fn touch_exit_reap(pages: usize) -> (isize, isize) {
     let mut got = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        got = domain_wait(pid as u32, &mut status as *mut i32);
+        got = domain_wait(pid as u32, &mut status);
         if got > 0 { break; }
         sys::sleep(1);
     }
@@ -288,7 +285,7 @@ fn storm_child(code: i32) -> (isize, isize, i32) {
     if pid > 0 {
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            got = domain_wait(pid as u32, &mut status as *mut i32);
+            got = domain_wait(pid as u32, &mut status);
             if got != STILL_RUNNING { break; }
             sys::sleep(1);
         }
@@ -429,7 +426,7 @@ pub(crate) fn check_unreaped_children_are_kept() {
     let mut left = n;
     while left > 0 && !deadline.expired() {
         let mut status: i32 = -12345;
-        let got = domain_wait(0, &mut status as *mut i32);
+        let got = domain_wait(0, &mut status);
         if got == STILL_RUNNING {
             sys::sleep(1);
             continue;
@@ -450,7 +447,7 @@ pub(crate) fn check_unreaped_children_are_kept() {
         let mut status: i32 = -1;
         let mut deadline = Deadline::in_ms(5_000);
         while !deadline.expired() {
-            if domain_wait(again as u32, &mut status as *mut i32) == again {
+            if domain_wait(again as u32, &mut status) == again {
                 again_reaped = status == 0;
                 break;
             }
@@ -628,7 +625,7 @@ pub(crate) fn check_wait_status_reports_the_exit_code() {
     let mut reaped = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        reaped = domain_wait(0, &mut status as *mut i32);
+        reaped = domain_wait(0, &mut status);
         if reaped > 0 { break; }
         sys::sleep(1);
     }
@@ -638,7 +635,7 @@ pub(crate) fn check_wait_status_reports_the_exit_code() {
     // A null pointer is the documented way to get `wait()`'s behaviour from
     // this number, and must not fault.
     expect_err(b"wait_status(null) with no children -> -1",
-               domain_wait(0, core::ptr::null_mut()));
+               domain_wait(0, &mut 0));
 }
 
 /// Issue live syscall `nr` raw, for arms whose libsys wrapper cannot pass the
@@ -732,7 +729,7 @@ pub(crate) fn check_spawn() {
         let mut got = -1isize;
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            got = domain_wait(child as u32, &mut status as *mut i32);
+            got = domain_wait(child as u32, &mut status);
             // `STILL_RUNNING` is not final; anything else is.
             if got != STILL_RUNNING { break; }
             sys::sleep(1);
@@ -855,12 +852,15 @@ pub(crate) fn check_child_reads_from_the_offset() {
 pub(crate) fn check_file_moved_by_ipc_outlives_its_sender() {
     use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
     use azos_abi::ushell::{Move, Role};
-    let Ok(ep) = sys::ipc::create_endpoint() else { return expect_true(b"file move: an endpoint of its own", false) };
-    let Ok(call) = sys::caps::derive(&ep, sys::CapPerms::WRITE.union(sys::CapPerms::TRANSFER), 1, 0) else {
+    // A child's row receives an endpoint by its name, so a right on one with no name reaches no child. The row's own slot: kept.
+    let Ok(ep) = sys::caps::lookup_endpoint(b"ntest", sys::CapPerms::RW, sys::CapPerms::NONE).map(sys::Cap::leak) else {
+        return expect_true(b"file move: the endpoint its child's row receives", false);
+    };
+    let Ok(call) = sys::caps::derive_taking_files(ep, sys::CapPerms::WRITE.union(sys::CapPerms::TRANSFER), 1, 0, &[]) else {
         return expect_true(b"file move: a call right to lend", false);
     };
     let pid = spawn_child_lent(&[b"file-back"], Move::endpoint(Role::Grant(0), call.raw() as u64, false));
-    expect_true(b"file move: a child with a call right", pid > 0);
+    report(b"file move: a child with a call right", pid > 0, pid);
     if pid <= 0 {
         return;
     }

@@ -42,7 +42,6 @@ pub enum Source<'a> {
     Lazy,
 }
 
-/// Source types [`unbind`] removes by key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
 pub enum Kind {
@@ -64,11 +63,7 @@ pub fn create_acking() -> Result<Cap<Port>, PortError> {
 #[inline(always)]
 fn create_with(flags: u64) -> Result<Cap<Port>, PortError> {
     let r = invoke_values::<DOMAIN_CREATE_PORT>(DOMAIN_SELF.to_word(), [0, flags, 0, 0]).0;
-    if r > 0 {
-        Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
-    } else {
-        Err(port_error(r))
-    }
+    super::caps::minted(r).ok_or_else(|| port_error(r))
 }
 
 /// Report `source` on `port` under `key` (`WRITE` on the port, `READ` on the source). `NotServer` if this task does not serve the endpoint, `Busy` if it reports elsewhere, `Cap(NoSpace)` if the source table is full.

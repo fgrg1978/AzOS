@@ -191,7 +191,7 @@ tests/host/{abi,idl,rings,bytepipe,config,names}-tests/**	core-abi
 Documentation/{abi,idl}.md	core-abi
 tests/fuzz/config-fuzz/**	core-abi
 tools/build/{syscall_defs,export_kernel_consts,gen_abi_tables}.py	core-abi
-tools/lint/abi_{snapshot,thaws}.*	core-abi
+tools/lint/abi_{scan,snapshot,thaws}.*	core-abi
 tools/lint/abi_{numbers,stride}_lint.py	core-abi
 tools/lint/service_*	core-abi
 tests/host/audit-tests/**	core-abi
@@ -499,12 +499,13 @@ tools/gate/rows/ota-pkg.{sh,tsv,d/**}	ota-pkg
 tools/gate/ci/area/ota-pkg.sh	ota-pkg
 tools/lint/areas/ota-pkg/**	ota-pkg
 kernel/src/boot/dma/hw/cost.rs	pci-virtio
+kernel/src/boot/dma/hw/ir/routes.rs	pci-virtio
 kernel/src/boot/dma/hw/ir.rs	pci-virtio
 crates/drivers/{virtio,virtio-pci,virtio-proto,virtio-rng}/**	pci-virtio
 crates/drivers/{pci,iommu,dma}/**	pci-virtio
 tests/host/{dma,iommu}-tests/**	pci-virtio
 crates/drivers/pci/**	pci-virtio
-kernel/src/boot/{pci,pci_errors,pci_msi,ahci}.rs	pci-virtio
+kernel/src/boot/{pci,pci_allow,pci_errors,pci_msi,ahci}.rs	pci-virtio
 crates/drivers/block/src/{nvme,ahci}_boot.rs	pci-virtio
 tests/host/pci-tests/**	pci-virtio
 tools/gate/rows/pci-virtio.{sh,tsv,d/**}	pci-virtio
@@ -514,7 +515,7 @@ crates/drivers/{dtb,soc,firmware,board}/**	platform
 crates/drivers/base/src/platform.rs	platform
 crates/drivers/{thermal,power}/**	platform
 crates/core/energy/**	platform
-kernel/src/boot/{board,soc,thermal,energy,fan,dt_tree,dt_ram,dt_source,dtb_placement,refusal_codes}.rs	platform
+kernel/src/boot/{board,soc,thermal,energy,fan,dt_tree,dt_ram,dt_source,dt_handoff,dtb_placement,refusal_codes}.rs	platform
 kernel/src/boot/suspend_ktests.rs	platform
 config/defconfigs/**	platform
 config/axes/Kconfig.hwclass	platform

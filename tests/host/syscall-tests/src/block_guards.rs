@@ -297,6 +297,19 @@ fn sectors_requires_a_ready_partition() {
     done();
 }
 
+/// What an installer asks is asked of its own endpoint: a partition's is `UNSUPPORTED`, whatever rights it has.
+///
+/// Canary `installer-any-partition-canary`: any endpoint is answered.
+#[test]
+fn a_partition_answers_no_installer() {
+    let _g = serial();
+    scene();
+    let held = || BlockServer(Caller { tid: azos_sched::current_task_tid(), badge: part(0), rights: CapPerms::RW, ep: 0 });
+    let codes = [held().used(0).code, held().blank(0).code, held().asked().code, held().installed().code, held().erase(0).code, held().ask(0).code];
+    assert_eq!(codes, [outcome::UNSUPPORTED; 6]);
+    done();
+}
+
 /// An entry goes to the disk its partition is on. A capability of a disk that is not there reaches no device.
 /// Mutation: pass `Disk::Boot` to `read_raw` in `block_io` (the boot disk is read in the place of the data disk).
 #[test]
@@ -324,6 +337,9 @@ fn an_entry_reaches_the_disk_of_its_partition() {
 }
 
 /// What each value of the choice `BLK_INSTALL_USED` lets an installer do to a disk with data, and what the person is asked.
+// covers: CONFIG_BLK_INSTALL_USED_SEPARATE test
+// covers: CONFIG_BLK_INSTALL_USED_ONE_YES test
+// covers: CONFIG_BLK_INSTALL_USED_NEVER test
 #[test]
 fn each_used_rule_counts() {
     use azos_devif::block::{ASKED_ERASED, ASKED_NOTHING, ASKED_OPEN, INSTALL_TARGET};

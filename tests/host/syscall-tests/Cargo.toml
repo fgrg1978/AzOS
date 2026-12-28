@@ -11,6 +11,7 @@ description = "Host-side tests for crates/core/syscall/src/handlers.rs. Excluded
 [features]
 ipc-endpoint-canary = ["azos_topology/ipc-endpoint-canary"]
 block-sectors-unopened-canary = []
+installer-any-partition-canary = []
 # The shared scheduler image loader names these canaries.
 mem-locked-canary = []
 relro-writable-canary = []
@@ -228,6 +229,8 @@ wait-needs-domain-cap-canary = []
 give-up-by-tid-canary = []
 # Gate canaries (syscall-tests `domain_cap`, `typed_ipc`): `DOMAIN_TRIM` is held to `READ`, does not clamp the pages, answers 0 with no listener, lets the unused words pass; a second observer takes the first's place.
 trim-needs-read-canary = []
+read-asks-no-right-canary = []
+stale-words-served-canary = []
 trim-no-clamp-canary = []
 trim-no-listener-ok-canary = []
 trim-unused-word-canary = []

@@ -4,4 +4,4 @@
 # and unsafe fns of unchecked crates with no unsafe block. Rows only go down:
 # python3 tools/lint/unsafe_rule.py --update
 # area	undoc	bare
-caps-syscall	45	0
+caps-syscall	30	0

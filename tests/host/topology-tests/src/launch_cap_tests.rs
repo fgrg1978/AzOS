@@ -208,6 +208,8 @@ fn ext4d_holds_its_partition_endpoint_and_region_and_nothing_else() {
 
 /// **The package volume is declared with Kconfig `PKG_VOLUME` and not without it, and the installer alone changes it.**
 /// A row with a write tree over `/pkg`, or beneath it, could put a program in a package's place.
+/// Mutant `pkg-volume-reversed`.
+// covers: CONFIG_PKG_VOLUME test
 #[test]
 fn package_volume_is_the_installers_alone() {
     use azos_topology::builder::{PKGD_ROW, PKG_MOUNT};
@@ -698,6 +700,8 @@ fn the_tool_image_holds_the_introspection_regions_after_the_task_view() {
 /// monitor (`sensor.9`) READ, and nothing else, starts at boot only with Kconfig
 /// `POWER_SERVICE_START`, with room for the shell's tool beside the service, and
 /// the shell may start it only off the console lockdown.
+/// Mutants `power-service-start-reversed`, `power-row-reversed`.
+// covers: CONFIG_POWER_SERVICE_START test
 #[test]
 fn the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it() {
     use azos_abi::cap::CapPerms;
@@ -819,6 +823,8 @@ fn the_family_tool_rows_hold_their_family_right_and_the_shell_may_launch_them() 
 /// **Canaries.** `sh-unshipped-launch-canary` keeps every grant;
 /// `sh-optin-launch-canary` counts TRACECTL, WHY, RG, FD and KIBI as
 /// carried whatever their options say.
+/// Mutant `install-row-reversed`.
+// covers: CONFIG_USERSPACE_INSTALL test
 #[test]
 fn the_shell_launches_only_the_images_the_volume_carries() {
     use azos_topology::builder::{sh_launch_kept, SH_LAUNCHES, SH_LAUNCHES_DROPPED};

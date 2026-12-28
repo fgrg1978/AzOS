@@ -5,7 +5,7 @@
 //! `wait4` status word. The only place a note becomes a Linux number.
 //! The native side never sees one.
 
-use crate::stop;
+use crate::{stop, Arch};
 use azos_abi::exit_note::{fault_class, BreachKind, ExitNote, FaultClass, FaultKind};
 
 const SIGILL: u32 = 4;
@@ -17,6 +17,12 @@ const SIGKILL: u32 = 9;
 const SIGSEGV: u32 = 11;
 const SIGSYS: u32 = 31;
 
+/// Linux gives a missed landing pad the ISA's own signal: SIGILL for an aarch64 BTI fault, SIGSEGV for the x86_64 and
+/// riscv64 control-flow checks. `native` is [`Arch::native`] of the target.
+pub const fn landing_pad_signal(native: Option<Arch>) -> u32 {
+    if matches!(native, Some(Arch::Aarch64)) { SIGILL } else { SIGSEGV }
+}
+
 /// Death signal for `note`. `None` on an exit alone: whatever else a word says, the task did not end by its own `exit`, and a
 /// parent must not read success. A note this layer does not name is told by its class, else as `SIGKILL`.
 pub const fn signal_of(note: ExitNote) -> Option<u32> {
@@ -24,8 +30,7 @@ pub const fn signal_of(note: ExitNote) -> Option<u32> {
         ExitNote::Exited(_) => return None,
         ExitNote::Stopped { forced, reason } => stop::signal_of(reason, forced),
         ExitNote::Faulted(FaultKind::Access | FaultKind::TagCheck | FaultKind::ShadowStack) => SIGSEGV,
-        // Linux gives a missed landing pad the ISA's own signal.
-        ExitNote::Faulted(FaultKind::LandingPad) => if cfg!(target_arch = "aarch64") { SIGILL } else { SIGSEGV },
+        ExitNote::Faulted(FaultKind::LandingPad) => landing_pad_signal(Arch::native()),
         ExitNote::Faulted(FaultKind::Arithmetic) => SIGFPE,
         ExitNote::Faulted(FaultKind::Instruction | FaultKind::PointerAuth) => SIGILL,
         ExitNote::Faulted(FaultKind::Debug) => SIGTRAP,

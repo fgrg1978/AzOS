@@ -22,3 +22,4 @@
 # feature<TAB>class<TAB>why
 wdt-sim	pending	
 wdt-kick-skip-canary	hot	the watchdog kick of the timer interrupt on hart 0
+rtc-alarm-wake-test	pending	kernel/src/boot/rtc.rs: mod alarm_ktest, a ktest that suspends the machine and so has a kernel of its own; a runtime name needs a ktest filter first

@@ -496,26 +496,42 @@ gate_rows_aarch64_granule_row() {
 # 16 KiB `.config` and NO `page-16k` feature must stop at the kernel's
 # `page size mismatch` assertion (anchored on that message, which only the
 # mismatch prints).
-aarch64_granule_row() { # aarch64_granule_row <16|64>
-    local g="$1" bytes=$(( $1 * 1024 )) shift_want label="aarch64 granule ${1} KiB"
+# With `ipctest` the same kernel runs the IPC program instead: message windows,
+# registered buffers and rings at this granule.
+ipctest_why() { # ipctest_why <log>: why this log is not a whole ipctest run without a failure
+    local n
+    if ! grep -aqF "[IPCTEST] all=1600 of 1600 OK" "$1"; then echo "phase A did not complete all 1600 calls"; return; fi
+    n="$(grep -acF "[IPCTEST]  FAIL  " "$1")"
+    if [ "$n" != 0 ]; then echo "$n check(s) failed: $(grep -aF "[IPCTEST]  FAIL  " "$1" | tr -d '\r' | sed -n 1p)"; return; fi
+    grep -aqF "[IPCTEST] ALL PASSED" "$1" || echo "ipctest did not reach its summary"
+}
+aarch64_granule_row() { # aarch64_granule_row <label> <16|64> <abitest|ipctest>
+    local label="$1" g="$2" prog="$3" bytes=$(( $2 * 1024 )) shift_want limit=120
     case "$g" in 16) shift_want=14 ;; 64) shift_want=16 ;; *) return ;; esac
     printf "  %-26s" "${label}..."
-    mkdir -p "$CI_LOG_DIR"
-    local cfg="$AARCH64_DIR/qemu-aarch64-${g}k.config" log="$CI_LOG_DIR/aarch64-granule-${g}k.log"
+    local cfg="$AARCH64_DIR/qemu-aarch64-${g}k.config" log="$ROW_DIR/boot.log" own=""
+    # The built-in topology has IPCTEST.ELF's rows and budget only where the program is on. Phase A's 1600 calls take
+    # longer than abitest under TCG on a busy host.
+    if [ "$prog" = ipctest ]; then
+        cfg="$AARCH64_DIR/qemu-aarch64-${g}k-ipctest.config" own="CONFIG_USERSPACE_IPCTEST=y" limit=300
+    fi
     local tdir="$AZOS_OUT/target/aarch64-${g}k" out feats
     rm -f "$log"
     cp "${REPO_ROOT}/config/defconfigs/${GATE_DEFC_A64}.config" "$cfg" \
-        && echo "CONFIG_AARCH64_PAGE_${g}K=y" >>"$cfg" \
+        && printf '%s\n' "CONFIG_AARCH64_PAGE_${g}K=y" "$own" >>"$cfg" \
         && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1
     if ! grep -q "^CONFIG_PAGE_SHIFT=${shift_want}$" "$cfg" 2>/dev/null; then
         bad; echo "      $cfg does not carry CONFIG_PAGE_SHIFT=${shift_want}"; return
+    fi
+    if [ -n "$own" ] && ! grep -qx "$own" "$cfg"; then
+        bad; echo "      $cfg does not carry $own"; return
     fi
     feats="$(python3 tools/build/kconfig_to_cargo.py "$cfg" | sed -n 's/.*--features \([^ ]*\).*/\1/p')"
     if ! printf '%s' ",$feats," | qgrep -q ",page-${g}k,"; then
         bad; echo "      tools/build/kconfig_to_cargo.py did not emit page-${g}k for $cfg (got: $feats)"; return
     fi
     if ! try_disk AARCH64_PAGE_SIZE="$bytes" "$AZOS_OUT/build/image_hashes_aarch64_${g}k.rs" \
-            "$AZOS_OUT/build/disk-aarch64-${g}k-abitest.img"; then
+            "$AZOS_OUT/build/disk-aarch64-${g}k-${prog}.img"; then
         bad; echo "      make AARCH64_PAGE_SIZE=$bytes failed"; return
     fi
     # No image of this granule maps read-only data executable or shares a
@@ -533,17 +549,17 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
        || printf '%s\n' "$out" | grep -E "^(error|warning)" | qgrep -vqE "$A64_KNOWN_NOISE"; then
         bad; printf '%s\n' "$out" | grep -E "^(error|warning)" | grep -vE "$A64_KNOWN_NOISE" | head -5; return
     fi
-    local a64_objcopy img="$CI_LOG_DIR/kernel-aarch64-${g}k.img" disk="$CI_LOG_DIR/disk-aarch64-${g}k-run.img"
+    local a64_objcopy img="$ROW_DIR/kernel.img" disk="$ROW_DIR/disk.img"
     a64_objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
     "$a64_objcopy" -O binary "$kelf" "$img" 2>/dev/null || { bad; echo "      objcopy failed"; return; }
-    row_disk "$AZOS_OUT/build/disk-aarch64-${g}k-abitest.img" "$disk" AARCH64_PAGE_SIZE="$bytes" || { bad; return; }
+    row_disk "$AZOS_OUT/build/disk-aarch64-${g}k-${prog}.img" "$disk" AARCH64_PAGE_SIZE="$bytes" || { bad; return; }
     par_ready
     "$QEMU_A64" --tcg -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
         -kernel "$img" -global virtio-mmio.force-legacy=false \
         -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     local pid=$! i=0
-    while [ "$i" -lt 120 ]; do
-        grep -aqE "ABITEST\] [0-9]+ check\(s\) run" "$log" 2>/dev/null && break
+    while [ "$i" -lt "$limit" ]; do
+        grep -aqE "(ABI|IPC)TEST\] [0-9]+ check\(s\) run" "$log" 2>/dev/null && break
         grep -aq "AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         i=$((i + 1)); sleep 1
@@ -563,15 +579,19 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     if ! grep -aqE "$RECOVERY_PROMPT_RE" "$log"; then
         bad; echo "      the shell prompt never appeared — log kept: $log"; return
     fi
-    fails="$(abitest_verdict "$log")"
+    if [ "$prog" = ipctest ]; then fails="$(ipctest_why "$log")"; else fails="$(abitest_verdict "$log")"; fi
     if [ -n "$fails" ]; then bad; echo "      $fails"; echo "      log kept: $log"; return; fi
+    if grep -aq "\[MM\] page-table root" "$log"; then
+        bad; echo "      a teardown found its root still live — log kept: $log"; return
+    fi
+    if [ "$prog" = ipctest ]; then
+        ok; echo "      $(grep -aE "\[IPCTEST\] [0-9]+ check" "$log" | tr -d '\r' | sed -n 1p) at ${g} KiB"
+        rm -f "${log:?}"; return
+    fi
     if ! grep -aq "\[ABITEST\] map granted ${pages} of ${pages} pages" "$log"; then
         bad; echo "      expected 'map granted ${pages} of ${pages} pages':"
         grep -a "map granted" "$log" | tr -d '\r' | sed 's|^|        |'
         echo "      log kept: $log"; return
-    fi
-    if grep -aq "\[MM\] page-table root" "$log"; then
-        bad; echo "      a teardown found its root still live — log kept: $log"; return
     fi
     # `aarch64 elf: .rodata not executable` at this granule: abitest's own
     # check ran and its `.rodata` call died (a skipped check prints no FAIL).
@@ -594,8 +614,10 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     echo "      $(grep -a "exec charged" "$log" | tr -d '\r' | sed -n 1p)"
     rm -f "$log"
 }
-par "aarch64 granule 16 KiB" aarch64_granule_row 16
-par "aarch64 granule 64 KiB" aarch64_granule_row 64
+par "aarch64 granule 16 KiB" aarch64_granule_row "aarch64 granule 16 KiB" 16 abitest
+par "aarch64 granule 64 KiB" aarch64_granule_row "aarch64 granule 64 KiB" 64 abitest
+par "ipctest, granule 16 KiB (arm)" aarch64_granule_row "ipctest, granule 16 KiB (arm)" 16 ipctest
+par "ipctest, granule 64 KiB (arm)" aarch64_granule_row "ipctest, granule 64 KiB (arm)" 64 ipctest
     # The riscv64 `mem: locked row, zero faults` twin: `mem-locked-smoke` gives
     # UHELLO.ELF a locked row; it must exit having resolved no page fault.
     # `mem-locked-canary` maps the user stack lazily, so the same boot reports
@@ -683,6 +705,7 @@ host_job host_value_row "mm: bad free halts (PMM_BAD_FREE_HALT=y)" mm-tests PMM_
 host_job host_value_row "vmm: refused teardown free (PMM_BAD_FREE_HALT=y)" syscall-tests PMM_BAD_FREE_HALT=y
 # The robot cell has the halt off: with PMM_BAD_FREE_END_DOMAIN alone the program at fault still ends.
 host_job host_value_row "mm: bad free ends the Domain (PMM_BAD_FREE_END_DOMAIN=y)" mm-tests PMM_BAD_FREE_END_DOMAIN=y
+# covers: CONFIG_PMM_BAD_FREE_END_DOMAIN red
 host_job host_value_row "mm: bad free level ignored canary" mm-tests PMM_BAD_FREE_END_DOMAIN=y \
     bad-free-level-ignored-canary bad_free_level_ends_domain
 host_job mutant_row "mm: refused free of a program halts canary" bad-free-program-halts
@@ -692,6 +715,8 @@ host_job mutant_row "vmm: refused module free names nobody canary" abort-names-n
 host_job host_feature_row "mm: refused free names owner" mm-tests page-owner refused_free_names_its_owner
 host_job host_value_row "mmap: freed addresses wait out a full space (MM_VA_EARLY_REUSE=n)" syscall-tests MM_VA_EARLY_REUSE=n
 host_job mutant_row "mmap: early reuse against the level canary" va-early-ignores-level
+host_job host_feature_row "mmap: warm rounds need no page table" syscall-tests "" warm_rounds_need_no_table
+host_job mutant_row "mmap: a full quarantine loses ranges canary" va-full-list-loses-ranges
 host_job mutant_row "shm: release keeps its address canary" shm-release-keeps-address
 host_job host_feature_row "mm: free keeps last owner" mm-tests page-owner free_keeps_last_owner
 host_job host_feature_row "mm: sites resolve" mm-tests page-owner sites_resolve_and_differ

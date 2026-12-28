@@ -4,7 +4,7 @@
 //! Calls go through the vDSO, so `SYSCALL_VDSO_ONLY` is covered either way. Fork's XSAVE image keeps the child's XMM0. `wait` writes through SMAP and breaks the COW stack page.
 //! The result page is `LOCKED_ARENA_VA`: fork neither shares nor copies it, and tearing the space down does not free it.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use azos_arch::PagePerms;
 use azos_mm::{addr, pmm, vmm};
@@ -284,16 +284,19 @@ fn user_task(touch: usize) {
     unsafe { azos_sched::sret_to_user(CODE_VA, STACK_TOP, word, 0) }
 }
 
+fn word(i: usize) -> &'static AtomicU64 {
+    let p = addr::phys_to_virt(RESULT_FRAME.load(Ordering::Acquire)) as *mut u64;
+    assert!(i < azos_arch::PAGE_SIZE / 8);
+    // SAFETY: the result frame is this test's until the machine stops, mapped in the kernel's RAM map.
+    unsafe { AtomicU64::from_ptr(p.add(i)) }
+}
+
 fn result(i: usize) -> u64 {
-    let p = addr::phys_to_virt(RESULT_FRAME.load(Ordering::Acquire)) as *const u64;
-    // SAFETY: the result frame is this test's, mapped in the kernel's RAM map.
-    unsafe { core::ptr::read_volatile(p.add(i)) }
+    word(i).load(Ordering::Acquire)
 }
 
 fn tell(i: usize, v: u64) {
-    let p = addr::phys_to_virt(RESULT_FRAME.load(Ordering::Acquire)) as *mut u64;
-    // SAFETY: as `result`; words 5 and 6 are the kernel's to write.
-    unsafe { core::ptr::write_volatile(p.add(i), v) }
+    word(i).store(v, Ordering::Release);
 }
 
 fn setup(start: usize, end: usize) -> Result<(), &'static str> {

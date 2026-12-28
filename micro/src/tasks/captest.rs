@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The ABI cases are `userspace/tests/captest/src/abi_cases.rs`, compiled against this kernel's `ecall`.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use azos_abi::call_error::word_of;
 use azos_abi::syscall_nr::{SYS_IPC_REPLY, SYS_SPAWN_EX};
 use azos_micro::kernel::{StartInfo, REGION_CONTIG, REGION_PHYS};
@@ -54,6 +56,12 @@ impl abi_cases::Env for Run {
     }
 }
 
+/// `nr` with every word zero, which names nothing: a call the kernel refuses.
+fn refused(nr: u64) -> isize {
+    // SAFETY: no address among the words.
+    unsafe { sys::syscall(nr, [0; 6]) }
+}
+
 pub extern "C" fn main(_region: usize, info: usize) -> ! {
     // SAFETY: the kernel wrote a `StartInfo` at `info`, in this task's region.
     let info = unsafe { &*(info as *const StartInfo) };
@@ -70,8 +78,7 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     // A number the ABI has not assigned answers `Unsupported`, as in the main kernel;
     // zero, the table's length and a number far past it are unassigned.
     for nr in [0x7fff, 0, 34] {
-        // SAFETY: no kernel serves these numbers.
-        let rc = unsafe { sys::syscall(nr, [0; 6]) };
+        let rc = refused(nr);
         check(b"micro: unassigned or absent syscall -> Unsupported", rc == -(azos_abi::error::Status::Unsupported as isize), rc);
     }
 
@@ -109,17 +116,13 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     }
     match contig {
         Some(r) => {
-            let p = r.base as *mut u32;
-            let words = (r.size as usize / 4).min(64);
-            let mut ok = true;
-            for i in 0..words {
-                // SAFETY: inside the block the `shm` capability maps, RW.
-                unsafe { core::ptr::write_volatile(p.add(i), 0xC0DE_0000 + i as u32) };
+            let words = (r.size / 4).min(64);
+            // SAFETY: the start of the block the `shm` capability maps, RW, for the task's life.
+            let block = unsafe { core::slice::from_raw_parts(r.base as *const AtomicU32, words) };
+            for (w, v) in block.iter().zip(0xC0DE_0000..) {
+                w.store(v, Ordering::SeqCst);
             }
-            for i in 0..words {
-                // SAFETY: as above.
-                ok &= unsafe { core::ptr::read_volatile(p.add(i)) } == 0xC0DE_0000 + i as u32;
-            }
+            let ok = block.iter().zip(0xC0DE_0000..).all(|(w, v)| w.load(Ordering::SeqCst) == v);
             check(b"micro: contiguous block holds a pattern", ok, words as isize);
         }
         None => check(b"micro: contiguous block holds a pattern", false, -1),
@@ -128,16 +131,17 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     // Spawn under the launch capabilities of the row, named by handle: one
     // task that works, one that is refused by the PMP. A row no capability
     // covers has no handle to name, and a spawn naming none is refused.
-    let launch = |name: &[u8]| word_of(sys::caps::launch(name).map(|l| l.raw()));
-    // SAFETY: a spawn with no request block takes a handle word.
-    let spawn = |launch: usize| unsafe { sys::syscall(SYS_SPAWN_EX, [launch, 0, 0, 0, 0, 0]) };
-    let rc = spawn(launch(b"SPAWNEE.ELF").max(0) as usize);
+    let spawn = |name: &[u8]| match sys::caps::launch(name) {
+        Ok(l) => word_of(sys::domain::spawn(l, name, None).map(|s| s.id)),
+        Err(e) => e.word(),
+    };
+    let rc = spawn(b"SPAWNEE.ELF");
     check(b"micro: spawn_ex(SPAWNEE.ELF) [launch granted]", rc > 0, rc);
-    let rc = spawn(launch(b"FAULTER.ELF").max(0) as usize);
+    let rc = spawn(b"FAULTER.ELF");
     check(b"micro: spawn_ex(FAULTER.ELF) [launch granted]", rc > 0, rc);
-    let rc = launch(b"ECHO.ELF");
+    let rc = word_of(sys::caps::launch(b"ECHO.ELF").map(|l| l.raw()));
     check(b"micro: launch(ECHO.ELF) [no launch grant] -> NotFound", rc == -(azos_abi::error::Status::NotFound as isize), rc);
-    let rc = spawn(0);
+    let rc = refused(SYS_SPAWN_EX);
     check(b"micro: spawn_ex(no handle) -> CapStale", rc == -(azos_abi::error::Status::CapStale as isize), rc);
     sys::sleep(50);
 

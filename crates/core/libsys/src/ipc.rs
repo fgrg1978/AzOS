@@ -56,11 +56,7 @@ fn request(handle: u64, endpoint: u64, words: Words, moved: u64) -> Request {
 #[inline(always)]
 pub fn create_endpoint() -> Result<Cap<Endpoint>, IpcError> {
     let r = invoke_values::<DOMAIN_CREATE_ENDPOINT>(DOMAIN_SELF.to_word(), [0; 4]).0;
-    if r > 0 {
-        Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
-    } else {
-        Err(ipc_error(r))
-    }
+    super::caps::minted(r).ok_or_else(|| ipc_error(r))
 }
 
 /// Serve `ep` beside the thread that serves it: this one's accepts take its calls too. How many serve it now.

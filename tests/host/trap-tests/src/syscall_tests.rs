@@ -142,7 +142,10 @@ fn unnamed_register_refuses_the_call() {
     enter::<_, false>(&mut g);
     let mut h = x86_call(SYS_IPC_REPLY_ACCEPT, [7, 1]);
     enter::<_, true>(&mut h);
-    assert_eq!((f.regs[10], g.regs[0], h.rax), (invalid, invalid, invalid));
+    // Canary `stale-words-served-canary`: this one runs.
+    let mut r = arm_call(SYS_CAP_REVOKE, [7, 1]);
+    enter::<_, false>(&mut r);
+    assert_eq!((f.regs[10], g.regs[0], h.rax, r.regs[0]), (invalid, invalid, invalid, invalid));
     assert!(with(|s| s.dispatches.is_empty()) && !saw("shortcut"), "{:?}", logged());
 
     let mut fast = x86_call(SYS_IPC_REPLY_ACCEPT, [7, 0]);

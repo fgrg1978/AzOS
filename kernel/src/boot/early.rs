@@ -105,7 +105,7 @@ fn kaslr_report() {
     if !kaslr::image_slid() {
         kprintln!("[KASLR] probe: no seed, the image runs at its link address");
     } else if azos_limits::KASLR_PRINT_SLIDE {
-        let base = unsafe { &crate::_text_start as *const u8 as usize };
+        let base = &raw const crate::_text_start as usize;
         kprintln!("[KASLR] image slid to {:#x}, {} bits, seed: {} {} dt {}", base, kaslr::slide_bits(),
                   kaslr::HW_SOURCE, seed(azos_arch_api::kaslr::SEED_HW), seed(azos_arch_api::kaslr::SEED_DT));
     } else {
@@ -352,7 +352,7 @@ pub(crate) unsafe fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot
     // half (aarch64).
     let kernel_end_pa = azos_mm::addr::virt_to_phys(kernel_end_aligned);
     // The image's frames: where the loader put it (on x86_64 anywhere in RAM).
-    let kernel_start_va = unsafe { &crate::_text_start as *const u8 as usize };
+    let kernel_start_va = &raw const crate::_text_start as usize;
     let kernel_start_pa = azos_mm::addr::virt_to_phys(kernel_start_va);
     kprintln!("[MM] Kernel end:  {:#x} (aligned: {:#x})", kernel_end, kernel_end_aligned);
     let (mem_start, mem_size) = match dt_map {

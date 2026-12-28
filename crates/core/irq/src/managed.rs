@@ -12,7 +12,6 @@ use azos_decision::Verdict;
 use azos_percpu::{AtomicCpuMask, CpuMask};
 use azos_sync::SpinLock;
 
-/// Vectors managed at once (Kconfig `IRQ_MANAGED_VECTORS`).
 pub const MAX_VECTORS: usize = azos_limits::IRQ_MANAGED_VECTORS;
 
 /// One queue's vector.
@@ -22,7 +21,6 @@ pub struct Vector {
     pub desc: u32,
     /// The device: its vectors fill in for each other's CPUs, which are the ones its DMA domain lets it signal.
     pub device: u32,
-    /// The CPU of the queue.
     pub home: u32,
     pub arg: u32,
     /// `point(arg, cpu)`: land on `cpu` from now on, or on none. `false` leaves the vector where it was. Called with interrupts off and

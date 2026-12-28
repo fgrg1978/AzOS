@@ -688,7 +688,7 @@ it with the mapping's exact permissions.
   anonymous mapping. Each page is a copy of the cache page taken at the first
   touch, so stores never reach the cache or the file.
 * **Lease.** A file mapping is made under a lease: a slot in the mapping
-  process's capability table derived from the `Cap<File>`, with one group per
+  process's capability table, beside those the program may fill, derived from the `Cap<File>`, with one group per
   (process, file) that lists the cache objects the process maps shared through
   it (`file_lease.rs`). Revoking the file capability sweeps the slot and ends
   the group. For a shared mapping the sweep revokes the holders of the group's

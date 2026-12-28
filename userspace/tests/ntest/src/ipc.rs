@@ -18,8 +18,8 @@ use azos_libsys as sys;
 use sys::targets::{Domain, Endpoint, Shm};
 use sys::{Cap, CapPerms, CapRef, HandleWord, Move, Role};
 
-use crate::memory::{fill, holds, pages_used};
-use crate::{now_ns, reap, spawn, st, Tap};
+use crate::memory::{fill, holds, pages_used, Region};
+use crate::{now_ns, reap, spawn, st, Tap, STACK};
 
 const HELLO: u64 = 0x6e74_0001;
 const CALL: u64 = 0x6e74_0002;
@@ -338,7 +338,7 @@ fn delegated(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
 }
 
 /// A region a child made, wrote and shared, mapped here at the address given; the child has ended.
-fn region_of_the_dead(meet: CapRef<'_, Endpoint>) -> Result<(Cap<Shm>, usize), isize> {
+fn region_of_the_dead(meet: CapRef<'_, Endpoint>) -> Result<Region, isize> {
     let (task, b) = start_child(b"creator", meet)?;
     let mut m = MsgDesc::default();
     let Some(h) = accept_from(b, CALL, &mut m) else {
@@ -346,7 +346,7 @@ fn region_of_the_dead(meet: CapRef<'_, Endpoint>) -> Result<(Cap<Shm>, usize), i
         return Err(st(sys::Status::TimedOut));
     };
     let shm = (m.n_caps == 1).then(|| m.caps[0].handle as HandleWord).and_then(Cap::<Shm>::from_raw).ok_or(sys::E_INVAL);
-    let mapped = shm.and_then(|s| sys::mem::map(&s).map(|p| (s, p.as_ptr() as usize)).map_err(|e| e.word()));
+    let mapped = shm.and_then(Region::first_page);
     let _ = sys::ipc::reply_msg(h, &mut desc([ANSWER, 0, 0, 0]));
     let died = reap(&task, WAIT_MS).is_some();
     crate::end(task);
@@ -364,27 +364,24 @@ fn borrowed() -> isize {
 /// unable to make an endpoint or map a page. Mutant `memobj-payer-end-unsettled`.
 fn creator_dies(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
     let (own, lent) = (pages_used(), borrowed());
-    let (shm, at) = match region_of_the_dead(meet) {
-        Ok(x) => x,
+    let region = match region_of_the_dead(meet) {
+        Ok(r) => r,
         Err(e) => return t.check(b"a region whose creator dies: mapped", false, e),
     };
-    t.check(b"a region reads the same once its creator died", holds(at, 1, RING_TAG), at as isize);
+    t.check(b"a region reads the same once its creator died", holds(region.words(), RING_TAG), region.base() as isize);
     let took = borrowed() - lent;
     // One page, its header, and at most two tables for the mapping, which are this process's own.
     let grew = pages_used() - own;
     t.check(b"it counts as borrowed and not as this process's own", took >= sys::page_size() as isize && grew <= 2, took);
-    let freed = sys::mem::release(shm).is_ok();
+    let freed = region.release() == 0;
     t.check(b"until it releases the region", freed && borrowed() == lent, borrowed() - lent);
 
-    let held: [Option<Cap<Shm>>; 10] = core::array::from_fn(|_| region_of_the_dead(meet).ok().map(|(shm, _)| shm));
+    let held: [Option<Region>; 10] = core::array::from_fn(|_| region_of_the_dead(meet).ok());
     let all = held.iter().flatten().count();
-    let page = sys::mem::map_anon(sys::page_size(), sys::Prot::READ_WRITE);
+    let page = sys::mem::pages(sys::page_size(), sys::Prot::READ_WRITE);
     let works = sys::ipc::create_endpoint().is_ok() && page.is_ok();
-    if let Ok(p) = page {
-        // SAFETY: the page mapped just above; nothing else names it.
-        let _ = unsafe { sys::mem::unmap_anon(p, sys::page_size()) };
-    }
-    let back = held.into_iter().flatten().fold(true, |ok, shm| sys::mem::release(shm).is_ok() && ok);
+    drop(page);
+    let back = held.into_iter().flatten().fold(true, |ok, r| r.release() == 0 && ok);
     t.check(b"ten creators die and this process goes on", all == 10 && works && back && borrowed() == lent, all as isize);
 }
 
@@ -480,10 +477,6 @@ static GO: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
 static DELEGATE_RC: AtomicU64 = AtomicU64::new(u64::MAX);
 
-#[repr(C, align(16))]
-struct Stack([u8; 4096]);
-static mut STACK: Stack = Stack([0; 4096]);
-
 extern "C" fn delegate(_z: u64, _stack: u64, h: u64) -> ! {
     while GO.load(Ordering::Acquire) == 0 {
         let _ = sys::futex::wait(&GO, 0, WAIT_MS * 1_000_000);
@@ -498,9 +491,7 @@ fn serve_delegate() -> ! {
     let _ep = hello();
     let mut m = MsgDesc::default();
     let h = take(&mut m, 0);
-    let top = core::ptr::addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
-    // SAFETY: the one thread of this process that runs on STACK, whose top is 16-byte aligned.
-    let Ok(thread) = (unsafe { sys::thread::create_with_tls(delegate, top, h, core::ptr::null_mut(), 0) }) else { sys::exit(EXIT_NO_CALL) };
+    let Ok(thread) = sys::thread::start(delegate, &STACK, h) else { sys::exit(EXIT_NO_CALL) };
     let handed = word(&sys::ipc::reply_delegate(h, thread.as_ref()));
     let mine = answer(h, [WRONG, 0, 0, 0]);
     GO.store(1, Ordering::Release);
@@ -516,9 +507,9 @@ fn serve_delegate() -> ! {
 
 /// Shares a written region with the parent and exits once the parent has it mapped.
 fn create_and_die() -> ! {
-    let Ok((shm, at)) = sys::mem::create_mapped(1, sys::SHM_RW) else { sys::exit(EXIT_NO_CALL) };
-    fill(at.as_ptr() as usize, 1, RING_TAG);
-    let r = sys::ipc::call_sharing(meeting_point(), [CALL, 0, 0, 0], shm.as_ref());
+    let Some(region) = Region::create(1) else { sys::exit(EXIT_NO_CALL) };
+    fill(region.words(), RING_TAG);
+    let r = sys::ipc::call_sharing(meeting_point(), [CALL, 0, 0, 0], region.cap().as_ref());
     sys::exit(if r.is_ok() { 0 } else { EXIT_NO_CALL })
 }
 

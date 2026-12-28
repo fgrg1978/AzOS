@@ -583,7 +583,14 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ("ABICHILD.ELF", Lang::Rust, &[
         src!("userspace/tests/abichild/src/main.rs"),
         src!("userspace/tests/abichild/src/linux_fork_probe.rs"),
+        src!("userspace/tests/abichild/src/riscv64.rs"),
+        src!("userspace/tests/abichild/src/riscv64_linux_fork.rs"),
+        src!("userspace/tests/abichild/src/aarch64.rs"),
+        src!("userspace/tests/abichild/src/aarch64_linux_fork.rs"),
+        src!("userspace/tests/abichild/src/x86_64.rs"),
+        src!("userspace/tests/abichild/src/x86_64_linux_fork.rs"),
         src!("userspace/tests/abichild/src/shared.rs"),
+        src!("userspace/tests/abichild/src/riscv64_vregs.rs"),
         src!("userspace/tests/abichild/src/linux_fork_notes.rs"),
         src!("userspace/tests/abichild/src/notes.rs"),
     ]),
@@ -623,6 +630,9 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/tests/captest/src/filemap.rs"),
         src!("userspace/tests/captest/src/no_network.rs"),
         src!("userspace/tests/captest/src/verdict.rs"),
+        src!("userspace/tests/captest/src/riscv64.rs"),
+        src!("userspace/tests/captest/src/aarch64.rs"),
+        src!("userspace/tests/captest/src/x86_64.rs"),
     ]),
     ("LATBENCH.ELF", Lang::Rust, &[src!("userspace/bench/latbench/src/main.rs")]),
     ("ABITEST.ELF", Lang::Rust, &[
@@ -630,7 +640,11 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/tests/abitest/src/caps.rs"),
         src!("userspace/tests/abitest/src/file.rs"),
         src!("userspace/tests/abitest/src/fpu.rs"),
-        src!("userspace/tests/abitest/src/fregs.rs"),
+        src!("userspace/tests/abitest/src/riscv64.rs"),
+        src!("userspace/tests/abitest/src/riscv64_fregs.rs"),
+        src!("userspace/tests/abitest/src/riscv64_vector.rs"),
+        src!("userspace/tests/abitest/src/aarch64.rs"),
+        src!("userspace/tests/abitest/src/x86_64.rs"),
         src!("userspace/tests/abitest/src/io.rs"),
         src!("userspace/tests/abitest/src/lent_wait.rs"),
         src!("userspace/tests/abitest/src/memory.rs"),
@@ -646,6 +660,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         // Pulled in with `#[path]` from `abichild`: the process-tree
         // helpers and the child spawner.
         src!("userspace/tests/abichild/src/shared.rs"),
+        src!("userspace/tests/abichild/src/riscv64_vregs.rs"),
         src!("userspace/tests/abichild/src/linux_fork_notes.rs"),
         src!("userspace/tests/abichild/src/notes.rs"),
     ]),
@@ -954,6 +969,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
 /// Modules a binary declares that its image does not compile.
 pub(super) const MODULES_NOT_IN_THE_IMAGE: &[(&str, &str, &str)] = &[
     ("VSBENCH.ELF", "abi_linux", "`#[cfg(feature = \"linux\")]`; the image is the azos build"),
+    ("VSBENCH.ELF", "cgroup", "a module of `abi_linux`"),
     #[cfg(not(feature = "az-modules"))]
     ("INADRV.ELF", "az", "`#[cfg(feature = \"az\")]`: the host of INA219.AZ, built only with Kconfig AZ_MODULES"),
 ];

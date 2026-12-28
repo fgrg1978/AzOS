@@ -141,6 +141,7 @@ fn prepare_child(pin: i8) -> Result<azos_sched::spawn::SpawnPrepared, &'static s
         azos_sched::spawn::ElfImage::Bytes(&loadable_image()),
         azos_sched::filter::SyscallFilter::disabled(),
         "HELD.ELF", None, mem, azos_abi::personality::PersonalityId::NATIVE, false, pin, false,
+        azos_sched::row_gate::Seat::Own,
     ).map_err(|_| "the image was not prepared")
 }
 

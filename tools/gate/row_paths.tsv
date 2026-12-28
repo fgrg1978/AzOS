@@ -37,10 +37,7 @@ aarch64_flight_recorder_row	$CI_LOG_DIR/kernel-aarch64-flight-recorder.img	1
 aarch64_frame_canary_group	$CI_LOG_DIR/aarch64-frame-canary.log	1
 aarch64_frame_canary_group	$CI_LOG_DIR/disk-aarch64-frame-canary.img	1
 aarch64_frame_canary_group	$CI_LOG_DIR/kernel-aarch64-frame-canary.img	1
-aarch64_granule_row	$AZOS_OUT/build/disk-aarch64-${g}k-abitest.img	1
-aarch64_granule_row	$CI_LOG_DIR/aarch64-granule-${g}k.log	1
-aarch64_granule_row	$CI_LOG_DIR/disk-aarch64-${g}k-run.img	1
-aarch64_granule_row	$CI_LOG_DIR/kernel-aarch64-${g}k.img	1
+aarch64_granule_row	$AZOS_OUT/build/disk-aarch64-${g}k-${prog}.img	1
 aarch64_ipctest_row	$AZOS_OUT/build/disk-aarch64-ipctest.img	1
 aarch64_net_probe_row	$CI_LOG_DIR/kernel-aarch64-netprobe.img	1
 aarch64_ntest_row	$AZOS_OUT/build/disk-aarch64-ntest.img	1

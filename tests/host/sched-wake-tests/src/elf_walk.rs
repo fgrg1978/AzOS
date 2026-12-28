@@ -592,6 +592,7 @@ fn shadow_stack_mark_is_x86s() {
 }
 
 /// A note that is there and does not read says nothing the loader may act on.
+// covers: CONFIG_ELF_REFUSE_BAD_PROPERTIES test
 #[test]
 fn damaged_properties_refused() {
     let m = EM_AARCH64;

@@ -101,13 +101,11 @@ pub fn resolve(tid: u32, id: u64) -> Option<u64> {
 pub enum Subject {
     /// A task id: its Domain is the task's.
     Task(u32),
-    /// A Domain key.
     Domain(u32),
     /// Something of no Domain (a device, a CPU, a row): never exported.
     None,
 }
 
-/// The subject of a record of rule `rule` ([`crate::RuleInfo::subject`]).
 pub fn subject_of(rule: u8, subject: u32) -> Subject {
     match crate::RULES.get(rule as usize).map(|r| r.subject) {
         Some("tid" | "task") => Subject::Task(subject),

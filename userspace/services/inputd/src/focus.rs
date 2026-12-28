@@ -3,10 +3,7 @@
 //! Who holds the focus, which events reach the holder, and what the Secure
 //! Attention Key does.
 //!
-//! Pure given a [`Host`]: the drivers' event stream, the holder's ring, the
-//! warrant, the console. `tests/host/inputd-tests` pulls this file in with
-//! `#[path]` and drives it through the generated client stub over a loopback.
-//! The wire form under test is the one a client sends and receives.
+//! Pure given a [`Host`]: `tests/host/inputd-tests` drives it through the generated client stub.
 //!
 //! Focus is a warrant. The holder was lent the live generation's warrant
 //! ([`azos_devif::input::warrant_badge`]) and that generation's ring. A grant
@@ -35,12 +32,9 @@
 //! The Secure Attention Key is Ctrl+Alt+Delete (either Ctrl, either Alt).
 //! The Delete that completes the chord, its repeats, and its release are
 //! swallowed. The chord is counted on the trusted-path page and the holder
-//! loses focus, so the keyboard is the console's again. Drivers have already
-//! set the word back on the chord, and the terminal saw it: the login prompt
-//! is the console's trusted path. The modifiers that led up to the chord
-//! were already delivered. They are not events the server can tell belong
-//! to a chord. The closed ring tells the old holder to drop what it built
-//! from them.
+//! loses focus, so the keyboard is the console's again. The modifiers before it
+//! were already delivered: the closed ring tells the old holder to drop what it
+//! built from them.
 //!
 //! The chord also chooses who may hold focus next. Focus authority is the
 //! call right on `endpoint.input` (what `take_focus` needs). Every program
@@ -73,11 +67,8 @@
 //! told with releases, and by its ring's own count for the keys this server
 //! does not track.
 //!
-//! Every focus move and every refusal is a [`Record`] (newest kept over
-//! oldest, and written to the console), in the shape of the kernel's
-//! `Rule::Focus` (`from`, `to`, `reason`). A ring-3 server cannot write the
-//! kernel's journal. `CapDerive` and `CapRevoke` there already show the
-//! warrant being minted and revoked.
+//! Every focus move and every refusal is a [`Record`], in the shape of the kernel's `Rule::Focus` (`from`, `to`, `reason`):
+//! a ring-3 server cannot write the kernel's journal.
 
 use azos_abi::cap::CapPerms;
 use azos_devif::input::{self, FocusLease, Input, Status, TrustedLease};
@@ -236,7 +227,6 @@ pub struct Service<H: Host> {
     /// [`Service::attach`] ran: the reserve is kept.
     reserving: bool,
     grants: u32,
-    /// Bit `i` of [`HELD`] is down.
     held: u16,
     /// A chord's Delete is down: its repeats and its release are swallowed.
     swallowing: bool,

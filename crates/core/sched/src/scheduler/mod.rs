@@ -456,12 +456,7 @@ const EMPTY_CPU: PerCpuSched = PerCpuSched {
 #[inline]
 unsafe fn set_current_task(cpu: usize, next_idx: usize, prev_gone: bool) {
     let filter = if next_idx < MAX_TASKS {
-        if azos_limits::PERSONALITY_LINUX {
-            // Filter address, or 0 when traps are foreign. One load instead of the address arithmetic.
-            FILTER_WORD[next_idx].load(Ordering::Relaxed)
-        } else {
-            core::ptr::addr_of!(TASKS[next_idx].syscall_filter) as usize
-        }
+        table::switched_filter(next_idx, &FILTER_WORD[next_idx])
     } else {
         0
     };

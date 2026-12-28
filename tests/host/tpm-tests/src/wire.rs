@@ -259,6 +259,10 @@ fn floors_need_loader_binding() {
 /// to a new loader or kernel is not missing.
 /// **Mutants** `tpm-missing-unsaid`, `tpm-floor-loss-unsaid`, `tpm-loss-policy-ignored`, `tpm-anchor-loss-unsaid`,
 /// `tpm-anchor-update-refused`, `tpm-anchor-fixed-dropped`, `tpm-anchor-refusal-unasked`, `tpm-no-seed-is-loss`, `tpm-floor-read-once`: red.
+/// **Mutants** `tpm-floor-halt-ignored`, `tpm-floor-volume-unrecorded`: red.
+// covers: CONFIG_OTA_FLOOR_UNREADABLE_HALT test
+// covers: CONFIG_OTA_FLOOR_UNREADABLE_REFUSE test
+// covers: CONFIG_OTA_FLOOR_UNREADABLE_VOLUME test
 #[test]
 fn lost_floors_reach_the_policy() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
@@ -461,6 +465,8 @@ fn stage_pcr_is_read_back() {
 }
 
 /// The release check sees the log only when it replayed, and its strictness is the Kconfig option.
+/// **Mutant** `tpm-release-never-strict`: red.
+// covers: CONFIG_KEYSTORE_TPM_BOOT_CODE test
 #[test]
 fn release_checks_replayed_boot_code() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
@@ -475,6 +481,8 @@ fn release_checks_replayed_boot_code() {
     assert!(release.contains("&ap, source, boot_code, strict)"), "the check is not passed to Release::verify");
 }
 
+/// **Mutant** `tpm-every-bus-trusted`: red.
+// covers: CONFIG_TPM_BUS_TRUSTED test
 #[test]
 fn entropy_credit_follows_the_tpm() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
@@ -487,7 +495,8 @@ fn entropy_credit_follows_the_tpm() {
     assert!(entropy.find("tpm::init()").unwrap() < used, "the credit is read before a TPM is found");
     assert!(!entropy.contains("let credit = crate::boot::tpm::CREDIT"));
     let bus = &tpm[tpm.find("fn bus(&self) -> azos_tpm::Bus").expect("Iface does not forward the bus")..];
-    assert!(bus[..bus.find("\n    }\n").unwrap()].contains("Iface::Crb(c) => c.bus()"));
+    assert!(bus[..bus.find("\n    }\n").unwrap()].contains("Iface::Other(t) => t.bus()"));
+    assert!(tpm.contains("type Other = azos_tpm::crb::Crb<Mmio, KClock>;"), "the bus x86_64 answers for is not the CRB's");
 }
 
 #[test]

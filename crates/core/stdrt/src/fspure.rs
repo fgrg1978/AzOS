@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Path, open-flag, and stat arithmetic on bytes. No call and no allocation, so host tests can build this file.
 
-
 /// Bytes the kernel reads for a path, NUL included.
 pub const PATH_MAX: usize = azos_abi::syscall_nr::PATH_MAX_BYTES;
 

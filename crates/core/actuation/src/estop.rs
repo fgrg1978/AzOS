@@ -99,7 +99,6 @@ pub fn test_lift_unfinished() {
 pub const RELEASE_CAUSE_UNFINISHED: u64 = 8;
 /// The kind of a release past a held source that is no longer evaluated.
 pub const UNFINISHED_PAST_DEAD: u8 = 3;
-/// The kind of a relaxation.
 pub const UNFINISHED_RELAX: u8 = 4;
 
 /// Refused before the key, the device and the signature, so the reason is always this one; the first refusal of each kind
@@ -1553,7 +1552,6 @@ pub fn safe_mode_enter() {
     SAFE_MODE.store(true, Ordering::Release);
 }
 
-/// Is this boot in safe mode?
 pub fn safe_mode_active() -> bool {
     SAFE_MODE.load(Ordering::Acquire)
 }

@@ -40,7 +40,7 @@ fn rt_mask(topo: &azos_topology::Topology<'static>, num_cpus: usize) -> u64 {
 
 fn guest_capacity_mib(topo: &azos_topology::Topology<'static>) -> Result<u64, azos_topology::AdmissionError> {
     let free = azos_topology::units_for(azos_mm::pmm::free_pages() as u64, azos_arch_api::PAGE_SIZE as u64);
-    azos_hv::admit::guest_capacity_mib(topo, free, azos_topology::boot_admission::kernel_reserve_pages(), &|t| {
+    azos_hv::admit::guest_capacity_mib(topo, free, super::reserve_pages(topo), &|t| {
         t.name.as_bytes() == azos_topology::builder::TASK_VMMD_IMAGE
     })
 }

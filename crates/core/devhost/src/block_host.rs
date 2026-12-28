@@ -66,7 +66,8 @@ pub struct BlockServer(pub Caller);
 impl BlockServer {
     /// The gate of the installer's ops.
     fn installer<T: Default + azos_idl::Wire>(&self, class: CapPerms) -> Result<(), Out<T>> {
-        if !install::ON || self.0.badge != INSTALL_TARGET {
+        // Canary `installer-any-partition-canary`: a partition's endpoint answers what an installer asks.
+        if (!install::ON || self.0.badge != INSTALL_TARGET) && !cfg!(feature = "installer-any-partition-canary") {
             return Err(Out::err(outcome::UNSUPPORTED));
         }
         self.0.gate::<T>(class)
@@ -76,14 +77,13 @@ impl BlockServer {
         if let Err(o) = self.installer(CapPerms::WRITE) {
             return o;
         }
-        let Some(show) = SHOW.get() else { return Out::err(outcome::UNSUPPORTED) };
         let disk = match install::ask(name, erase, self.0.tid) {
             Ok(b) => b,
             Err(Why::Busy) => return Out::err(outcome::BUSY),
             Err(Why::Used) => return Out::err(outcome::REFUSED),
             Err(_) => return Out::err(outcome::NO_RESOURCE),
         };
-        match show(&disk) {
+        match SHOW.get().map_or(Err(outcome::UNSUPPORTED), |show| show(&disk)) {
             Ok(()) => Out::ok(()),
             Err(code) => {
                 install::answer(disk.question, false, 0);

@@ -23,7 +23,7 @@ struct Found {
 }
 
 /// A scanout the CPU draws into directly: the device shows what is written.
-#[cfg(any(feature = "ramfb", feature = "x86-efi", feature = "x86-limine", not(target_arch = "x86_64")))]
+#[cfg(any(feature = "ramfb", feature = "x86-efi", feature = "x86-limine", feature = "fw-device-tree"))]
 fn direct(source: &'static str, info: FbInfo, over: WindowKind) -> Option<Found> {
     Some(Found { source, info, over, ram: None })
 }
@@ -86,7 +86,7 @@ fn discover() -> Option<Found> {
             WindowKind::Registers,
         );
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(feature = "fw-device-tree")]
     {
         if let Some(n) = crate::boot::dt_tree::tree().and_then(azos_dtb::dtb_simple_framebuffer) {
             let Some(format) = PixelFormat::from_dt(&n.format) else {

@@ -94,6 +94,16 @@ pub(crate) fn install_static_routes() {
     }
 }
 
+/// Number the NICs that came up after the stack did, and give each its interface.
+#[cfg(feature = "pci")]
+pub(super) fn join_late_nics() {
+    use azos_drv_net::net_queue;
+    net_queue::name_pci_stations(&super::network::fallback_station);
+    for nic in net_queue::count()..net_queue::select() {
+        azos_net::net_nic_added(nic);
+    }
+}
+
 /// True when a NIC is up: virtio-mmio, virtio-pci, or Intel.
 #[inline(always)]
 pub(crate) fn install_net() -> bool {

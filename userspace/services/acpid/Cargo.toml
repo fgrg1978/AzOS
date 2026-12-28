@@ -11,6 +11,7 @@ azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_devif = { path = "../../../crates/core/devif" }
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["window"] }
 azos_aml = { path = "../../lib/aml" }
 azos_srv = { path = "../../lib/srv", features = ["libsys"] }
 azos_ualloc = { path = "../../lib/ualloc" }

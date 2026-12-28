@@ -4,8 +4,9 @@
 //! An impl exists only where the machine has the hardware. With `fake`, every access is logged so a test can check the register sequence.
 
 #![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
 
-pub const API_LEVEL: u16 = 4;
+pub const API_LEVEL: u16 = 5;
 
 #[cfg(feature = "fake")]
 extern crate alloc;

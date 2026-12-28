@@ -182,21 +182,23 @@ pub unsafe fn restrict_dram_window(
     let device = attr_idx(MAIR_IDX_DEVICE) | BLOCK_BASE | UXN | PXN;
     let holes = || crate::mmu::boot_window_holes(G, base_pa, &is_ram);
     unsafe {
+        // The walker reads the table meanwhile: one load or store of a whole entry.
+        let live_entry = |table: *mut PageTable, i: usize| AtomicU64::from_ptr(&raw mut (*table).0[i]);
         for i in 0..ENTRIES {
             let pa = base_pa + (i as u64) * PAGE_SIZE;
             if !is_ram(pa, pa + PAGE_SIZE) {
-                core::ptr::write_volatile(&raw mut (*id.l3).0[i], 0);
-                core::ptr::write_volatile(&raw mut (*alias.l3).0[i], 0);
+                live_entry(id.l3, i).store(0, Ordering::Relaxed);
+                live_entry(alias.l3, i).store(0, Ordering::Relaxed);
             }
         }
         for (i, _) in holes() {
-            core::ptr::write_volatile(&raw mut (*id.l2).0[i], 0);
-            core::ptr::write_volatile(&raw mut (*alias.l2).0[i], 0);
+            live_entry(id.l2, i).store(0, Ordering::Relaxed);
+            live_entry(alias.l2, i).store(0, Ordering::Relaxed);
         }
         core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         sysregs::tlbi_vmalle1is();
         for (i, pa) in holes() {
-            core::ptr::write_volatile(&raw mut (*id.l2).0[i], pa | device);
+            live_entry(id.l2, i).store(pa | device, Ordering::Relaxed);
         }
         core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
     }
@@ -229,24 +231,26 @@ pub unsafe fn identity_map_device_block(
     use crate::mmu::BootBlock;
     let device = attr_idx(MAIR_IDX_DEVICE) | BLOCK_BASE | UXN | PXN;
     unsafe {
+        // The walker reads the table meanwhile: one load or store of a whole entry.
+        let live_entry = |table: *mut PageTable, i: usize| AtomicU64::from_ptr(&raw mut (*table).0[i]);
         let (table, index, block) = match crate::mmu::boot_device_block(G, base_pa, pa) {
             BootBlock::Covered => return true,
             BootBlock::OutOfRange => return false,
             BootBlock::Shared { index, block } => (l2, index, block),
             BootBlock::Own { root, index, block } => {
                 let link = spare_pa | TABLE_DESC;
-                let slot = &raw mut (*l1).0[root];
-                match core::ptr::read_volatile(slot) {
-                    0 => core::ptr::write_volatile(slot, link),
+                let slot = live_entry(l1, root);
+                match slot.load(Ordering::Relaxed) {
+                    0 => slot.store(link, Ordering::Relaxed),
                     v if v == link => {}
                     _ => return false,
                 }
                 (spare, index, block)
             }
         };
-        let entry = &raw mut (*table).0[index];
-        match core::ptr::read_volatile(entry) {
-            0 => core::ptr::write_volatile(entry, block | device),
+        let entry = live_entry(table, index);
+        match entry.load(Ordering::Relaxed) {
+            0 => entry.store(block | device, Ordering::Relaxed),
             v if v == block | device => {}
             _ => return false,
         }

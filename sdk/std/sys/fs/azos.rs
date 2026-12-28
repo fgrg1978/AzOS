@@ -15,7 +15,7 @@ use crate::path::{Path, PathBuf};
 pub use crate::sys::fs::common::Dir;
 use crate::sync::{Arc, Mutex};
 use crate::sys::time::SystemTime;
-use crate::sys::{map_status, unsupported, unsupported_err};
+use crate::sys::{map_status, os_string, unsupported, unsupported_err};
 
 fn bytes(p: &Path) -> &[u8] {
     p.as_os_str().as_encoded_bytes()
@@ -346,9 +346,7 @@ pub fn readdir(p: &Path) -> io::Result<ReadDir> {
         end = last || used == 0;
         for e in nfs::DirItems::new(&buf[..used]) {
             cookie = e.next;
-            // SAFETY: names are bytes of the volume's choosing; the encoding of an `OsString` here is bytes.
-            let name = unsafe { OsString::from_encoded_bytes_unchecked(e.name.to_vec()) };
-            entries.push((name, e.kind == nfs::NodeKind::Dir));
+            entries.push((os_string(e.name.to_vec()), e.kind == nfs::NodeKind::Dir));
         }
     }
     Ok(ReadDir { dir: Arc::new(p.to_path_buf()), entries: entries.into_iter() })
@@ -404,8 +402,7 @@ pub fn lstat(p: &Path) -> io::Result<FileAttr> {
 
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
     let abs = native(nfs::canonical(bytes(p), |abs| abs.to_vec()))?;
-    // SAFETY: bytes of the volume's names are a valid `OsString` on this platform.
-    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(abs) }))
+    Ok(PathBuf::from(os_string(abs)))
 }
 
 /// The contents; no modes to copy.

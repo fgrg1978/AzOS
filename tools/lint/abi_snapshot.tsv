@@ -847,8 +847,8 @@ cap	enum CapKind	repr(u8)
 cap	enum Refusal	repr(Rust)
 cap	enum Target	repr(Rust)
 cap	fn Cap::as_ref	pub const fn as_ref(&self)->CapRef<'_,T,R>
+cap	fn Cap::from_nonzero	pub const fn from_nonzero(w:NonZeroUsize)->Self
 cap	fn Cap::from_raw	pub const fn from_raw(w:HandleWord)->Option<Self>
-cap	fn Cap::from_raw_unchecked	pub const unsafe fn from_raw_unchecked(w:HandleWord)->Self
 cap	fn Cap::into_raw	pub fn into_raw(self)->HandleWord
 cap	fn Cap::leak	pub fn leak(self)->CapRef<'static,T,R>
 cap	fn Cap::limit	pub fn limit<N:Rights>(self)->Cap<T,N>where R:Has<N>,
@@ -875,8 +875,8 @@ cap	fn CapPerms::contains	pub const fn contains(self,other:Self)->bool
 cap	fn CapPerms::from_bits_truncate	pub const fn from_bits_truncate(raw:u8)->Self
 cap	fn CapPerms::intersection	pub const fn intersection(self,other:Self)->Self
 cap	fn CapPerms::union	pub const fn union(self,other:Self)->Self
+cap	fn CapRef::from_nonzero	pub const fn from_nonzero(w:NonZeroUsize)->Self
 cap	fn CapRef::from_raw	pub const fn from_raw(w:HandleWord)->Option<Self>
-cap	fn CapRef::from_raw_unchecked	pub const unsafe fn from_raw_unchecked(w:HandleWord)->Self
 cap	fn CapRef::raw	pub const fn raw(self)->HandleWord
 cap	fn CapType::class	pub const fn class(self)->u8
 cap	fn CapType::denial_code	pub const fn denial_code(self)->u8
@@ -2644,6 +2644,9 @@ libsys	field Offer.region	#0 Region
 libsys	field Own.members	#0 u32
 libsys	field Own.page_limit	#2 Option<u32>
 libsys	field Own.pages_used	#1 u32
+libsys	field Pages.base	#0 NonNull<u8>
+libsys	field Pages.bytes	#1 usize
+libsys	field Pages.open	#2 bool
 libsys	field PiCell.data	#1 crate::Lock<T>
 libsys	field PiCell.pi	#0 PiLock
 libsys	field PiCondvar.seq	#0 AtomicU32
@@ -2680,6 +2683,8 @@ libsys	field RingStats.waits	#0 u64
 libsys	field RingStats.wakes	#1 u64
 libsys	field Spawned.id	#1 u32
 libsys	field Spawned.task	#0 Option<Cap<Domain>>
+libsys	field Stack.frames	#0 [AtomicU8;N]
+libsys	field Stack.taken	#1 AtomicU32
 libsys	field Stop.flags	#2 u64
 libsys	field Stop.how	#0 u64
 libsys	field Stop.reason	#1 StopReason
@@ -2754,6 +2759,12 @@ libsys	fn NicRings::queue	pub fn queue(&self)->CapRef<'static,NicQueue>
 libsys	fn NicRings::rx	pub fn rx(&self)->SpscBytes<'_>
 libsys	fn NicRings::stamp	pub fn stamp(&self)->u8
 libsys	fn NicRings::tx	pub fn tx(&self)->&BytesProducer<'_>
+libsys	fn Pages::base	pub fn base(&self)->usize
+libsys	fn Pages::bytes	pub fn bytes(&self)->usize
+libsys	fn Pages::join	pub fn join(&mut self,next:Self)->Result<(),Self>
+libsys	fn Pages::shared	pub fn shared(&self)->Option<SharedMap<'_>>
+libsys	fn Pages::slice	pub fn slice(&mut self)->Option<&mut[u8]>
+libsys	fn Pages::split_off	pub fn split_off(&mut self,off:usize)->Option<Self>
 libsys	fn PiCell::new	pub const fn new(v:T)->Self
 libsys	fn PiCell::with	pub fn with<R>(&self,me:PiSelf,f:impl FnOnce(&mut T)->R)->Result<R,PiLost>
 libsys	fn PiCondvar::broadcast	pub fn broadcast(&self,lock:&PiLock)->Result<(),Status>
@@ -2802,6 +2813,7 @@ libsys	fn Ring::unregister	pub fn unregister(&self,slot:u16,tag:u64)->bool
 libsys	fn Ring::wait_child	pub fn wait_child(&self,child:CapRef<'_,Domain,impl Has<Read>>,tag:u64)->bool
 libsys	fn Ring::wait_word	pub fn wait_word(&self,shm:CapRef<'_,Shm>,off:u32,seen:u32,tag:u64)->bool
 libsys	fn Ring::write	pub fn write(&self,file:CapRef<'_,File>,place:u16,src:Buf,tag:u64)->bool
+libsys	fn Stack::is_free	pub fn is_free(&self)->bool
 libsys	fn Stack::new	pub const fn new()->Self
 libsys	fn Stop::force	pub const fn force(reason:StopReason)->Self
 libsys	fn Stop::new	pub const fn new(forced:bool,reason:StopReason)->Self
@@ -2908,7 +2920,7 @@ libsys	fn irq	pub fn irq(line:u32)->Result<CapRef<'static,Irq>,DeviceError>
 libsys	fn irq_ack	pub fn irq_ack(line:CapRef<'_,Irq>)->Result<Ack,DeviceError>
 libsys	fn irq_bind	pub fn irq_bind(line:CapRef<'_,Irq>,port:CapRef<'_,Port>,key:u64,cpu:Option<u32>)->Result<Option<Cap<Irq>>,DeviceError>
 libsys	fn irq_unbind	pub fn irq_unbind(line:CapRef<'_,Irq>,port:CapRef<'_,Port>)->Result<(),DeviceError>
-libsys	fn join	pub fn join(ep:CapRef<'_,Endpoint>)->Result<usize,IpcError> | pub fn join(port:impl Names<NetDatagram>,group:[u8;4])->Result<(),NetError>
+libsys	fn join	pub fn join(ep:CapRef<'_,Endpoint>)->Result<usize,IpcError> | pub fn join(port:impl Names<NetDatagram>,group:[u8;4])->Result<(),NetError> | pub fn join<const N:usize>(stack:&Stack<N>,timeout_ns:u64)->bool
 libsys	fn kernel_serves	pub fn kernel_serves(kernel:azos_abi::version::Version)->bool
 libsys	fn keys_device_answer	pub fn keys_device_answer(ep:azos_abi::cap::HandleWord,user:&[u8],credential:&mut[u64;keys::BLOCK_WORDS],claim:u64,yes:bool)->Result<(),u32>
 libsys	fn keys_kex_cookie	pub fn keys_kex_cookie(ep:azos_abi::cap::HandleWord)->Result<[u8;keys::COOKIE_BYTES],u32>
@@ -2936,6 +2948,7 @@ libsys	fn map	pub fn map(shm:impl Names<Shm>)->Result<NonNull<u8>,MemError>
 libsys	fn map_anon	pub fn map_anon(len:usize,prot:Prot)->Result<NonNull<u8>,MemError>
 libsys	fn map_anon_at	pub fn map_anon_at(at:NonNull<u8>,len:usize,prot:Prot,flags:MapFlags)->Result<NonNull<u8>,MemError>
 libsys	fn map_anon_with	pub fn map_anon_with(len:usize,prot:Prot,flags:MapFlags)->Result<NonNull<u8>,MemError>
+libsys	fn map_file	pub fn map_file(file:impl Names<File>,off:u64,bytes:usize,prot:Prot)->Result<Pages,MemError>
 libsys	fn map_guarded	pub fn map_guarded(len:usize,prot:Prot)->Result<NonNull<u8>,MemError>
 libsys	fn map_region	pub fn map_region(key:u32)->Result<(*const u8,usize),call_error::MemError>
 libsys	fn map_whole	pub fn map_whole(shm:CapRef<'static,Shm>)->Result<(Region,SharedMap<'static>),MemError>
@@ -2972,12 +2985,15 @@ libsys	fn own	pub fn own()->Result<Own,DomainError>
 libsys	fn own_dir	pub fn own_dir()->Result<CapRef<'static,Dir>,FsError>
 libsys	fn page_clock_offsets	pub fn page_clock_offsets(magic:u32,words:&ClockWords,rate:&ClockRateWords)->ClockOffsets
 libsys	fn page_size	pub fn page_size()->usize
+libsys	fn pages	pub fn pages(bytes:usize,prot:Prot)->Result<Pages,MemError>
+libsys	fn pass	pub fn pass(ring:CapRef<'_,IoRing>)->Result<u32,RingError>
 libsys	fn pledge	pub fn pledge(mask:u32)->Result<u32,DomainError>
 libsys	fn poll	pub fn poll(port:CapRef<'_,Port>)->Result<Option<Event>,PortError>
 libsys	fn pressure_level	pub fn pressure_level(ev:&Event)->Option<u8>
 libsys	fn print	pub fn print(s:&[u8])
 libsys	fn println	pub fn println(s:&[u8])
 libsys	fn protect	pub unsafe fn protect(at:NonNull<u8>,len:usize,prot:Prot)->Result<(),MemError>
+libsys	fn protect_pages	pub fn protect_pages(pages:&mut Pages,off:usize,len:usize,prot:Prot)->Result<(),MemError>
 libsys	fn putchar	pub fn putchar(c:u8)
 libsys	fn qos	pub fn qos(level:Qos)->Result<(),SchedError>
 libsys	fn rdtime_is_native	pub const fn rdtime_is_native(magic:u32,flags:u32)->bool
@@ -3030,9 +3046,11 @@ libsys	fn slots_push	pub fn slots_push<const W:usize>(r:&SpscSlots<W>,item:&[u64
 libsys	fn snapshot	pub fn snapshot(src:&Cap<Shm>,perms:u64)->Result<Cap<Shm>,MemError>
 libsys	fn spawn	pub fn spawn(launch:CapRef<'_,Launch>,path:&[u8],req:Option<&mut[u8]>)->Result<Spawned,SpawnError>
 libsys	fn spawn_unheld	pub fn spawn_unheld(launch:CapRef<'_,Launch>,path:&[u8],req:Option<&mut[u8]>)->Result<TaskId,SpawnError>
+libsys	fn start	pub fn start<const N:usize>(entry:ThreadEntry,stack:&'static Stack<N>,arg:u64)->Result<Cap<Thread>,ThreadError>
 libsys	fn started	pub fn started(text:u64)->Result<bool,Status>
 libsys	fn startup_dir	pub fn startup_dir()->Option<CapRef<'static,Dir>>
 libsys	fn startup_init	pub fn startup_init(a1:StartupWord)->bool
+libsys	fn startup_init_with	pub fn startup_init_with(a1:StartupWord,adopt:impl FnMut(HandleWord,Role)->Option<pipe::PipeEnd>)->bool
 libsys	fn stat	pub fn stat(file:CapRef<'_,File,impl Rights>)->Result<Stat,IoError>
 libsys	fn stat_at	pub fn stat_at(dir:CapRef<'_,Dir>,name:&[u8])->Result<Stat,FsError>
 libsys	fn statfs_at	pub fn statfs_at(dir:CapRef<'_,Dir>,name:&[u8],out:&mut[u8])->Result<(),FsError>
@@ -3058,6 +3076,7 @@ libsys	fn unbind	pub fn unbind(port:CapRef<'_,Port>,kind:Kind,key:u64)->Result<(
 libsys	fn unlink_at	pub fn unlink_at(dir:CapRef<'_,Dir>,name:&[u8])->Result<(),FsError>
 libsys	fn unmap_anon	pub unsafe fn unmap_anon(at:NonNull<u8>,len:usize)->Result<(),MemError>
 libsys	fn unmap_guarded	pub unsafe fn unmap_guarded(at:NonNull<u8>,len:usize)->Result<(),MemError>
+libsys	fn unmap_pages	pub fn unmap_pages(pages:Pages)->Result<(),MemError>
 libsys	fn unobserve	pub fn unobserve(port:CapRef<'_,Port>,domain:CapRef<'_,Domain>,key:u64)->Result<(),PortError>
 libsys	fn uptime	pub fn uptime()->u64
 libsys	fn uptime_ecall	pub fn uptime_ecall()->u64
@@ -3066,6 +3085,7 @@ libsys	fn value	pub fn value<T>(r:azos_idl::Result<Out<T>>)->Result<T,u32>
 libsys	fn vdso_abi_version	pub fn vdso_abi_version()->azos_abi::version::Version
 libsys	fn vdso_clock_offsets	pub fn vdso_clock_offsets()->ClockOffsets
 libsys	fn vdso_counter_hz	pub fn vdso_counter_hz()->u64
+libsys	fn vdso_flags	pub fn vdso_flags()->u32
 libsys	fn vdso_hwcap	pub fn vdso_hwcap()->u64
 libsys	fn vdso_hwcap2	pub fn vdso_hwcap2()->u64
 libsys	fn vdso_kernel_version	pub fn vdso_kernel_version()->u32
@@ -3111,6 +3131,7 @@ libsys	struct Mapped	repr(Rust) fields=2
 libsys	struct NicRings	repr(Rust) fields=10
 libsys	struct Offer	repr(Rust) fields=2
 libsys	struct Own	repr(Rust) fields=3
+libsys	struct Pages	repr(Rust) fields=3
 libsys	struct Parked	repr(Rust) tuple()
 libsys	struct PiCell	repr(C) fields=2
 libsys	struct PiCondvar	repr(Rust) fields=2
@@ -3124,7 +3145,7 @@ libsys	struct Ring	repr(Rust) fields=15
 libsys	struct RingStats	repr(Rust) fields=3
 libsys	struct Scratch	repr(Rust) tuple(Mapped)
 libsys	struct Spawned	repr(Rust) fields=2
-libsys	struct Stack	repr(C,align(16)) tuple([u8;N])
+libsys	struct Stack	repr(C,align(16)) fields=2
 libsys	struct StartupWord	repr(transparent) tuple(usize)
 libsys	struct Stop	repr(Rust) fields=3
 libsys	struct TaskId	repr(Rust) tuple(u32)
@@ -5407,10 +5428,11 @@ kconfig	DRV_VIRTIO_RNG_FEED_S	int
 kconfig	DRV_VIRTIO_RNG_PLACEMENT_KERNEL	bool
 kconfig	DRV_VIRTIO_RNG_PLACEMENT_RING3	bool
 kconfig	DRV_VIRTIO_SND	bool
-kconfig	DTB_FIRMWARE_TRUST_TOLD	int
+kconfig	DTB_FIRMWARE_TRUST_TOLD	bool
 kconfig	DTB_FROM_FIRMWARE	bool
 kconfig	DTB_FROM_IMAGE	bool
 kconfig	DTB_IMAGE_FILE	string
+kconfig	DTB_IMAGE_REQUIRED	bool
 kconfig	DWMAC_RX_DESCS	int
 kconfig	DWMAC_TX_DESCS	int
 kconfig	E1000E_EXT_DESC	bool
@@ -5660,6 +5682,7 @@ kconfig	IOMMU_IOVA_ALLOC	bool
 kconfig	IOMMU_LAZY_BATCH	int
 kconfig	IOMMU_LAZY_FLUSH_MS	int
 kconfig	IOMMU_LAZY_INVALIDATION	bool
+kconfig	IOMMU_MSI_HELD_ONLY	bool
 kconfig	IOMMU_RISCV	bool
 kconfig	IOMMU_SMMUV3	bool
 kconfig	IOMMU_STORAGE_TRANSLATE	bool
@@ -6434,6 +6457,7 @@ kconfig	SECURITY_WEAKER_DEVICE_FAIL_CLOSED	bool
 kconfig	SECURITY_WEAKER_DMA_MASTER_NEEDS_IOMMU	bool
 kconfig	SECURITY_WEAKER_DRIVER_RESTART_PER_BOOT	bool
 kconfig	SECURITY_WEAKER_DTB_FROM_IMAGE	bool
+kconfig	SECURITY_WEAKER_DTB_IMAGE_REQUIRED	bool
 kconfig	SECURITY_WEAKER_EFFECT_IRREVERSIBLE_DURABLE	bool
 kconfig	SECURITY_WEAKER_ELF_REFUSE_BAD_PROPERTIES	bool
 kconfig	SECURITY_WEAKER_ELF_REFUSE_EXEC_HEADERS	bool
@@ -6447,6 +6471,7 @@ kconfig	SECURITY_WEAKER_FS_PKG_DIR_RESERVED	bool
 kconfig	SECURITY_WEAKER_FW_MEM_VET	bool
 kconfig	SECURITY_WEAKER_HWBUS_AUTOBIND_TOPOLOGY	bool
 kconfig	SECURITY_WEAKER_IOMMU_IOVA_ALLOC	bool
+kconfig	SECURITY_WEAKER_IOMMU_MSI_HELD_ONLY	bool
 kconfig	SECURITY_WEAKER_IORING_BLOCK_OWN_DEADLINE	bool
 kconfig	SECURITY_WEAKER_IRQ_INTX_SHARE	bool
 kconfig	SECURITY_WEAKER_KASLR_KSTACK	bool
@@ -6846,7 +6871,6 @@ kconfig	USERSPACE_FD	bool
 kconfig	USERSPACE_KIBI	bool
 kconfig	USERSPACE_PWD	bool
 kconfig	USERSPACE_RG	bool
-kconfig	USERSPACE_SDKTEST	bool
 kconfig	USERSPACE_TRUE	bool
 kconfig	USERSPACE_UUTILS	bool
 kconfig	USER_ALLOC_BLOCK_KB	int

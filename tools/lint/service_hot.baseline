@@ -65,7 +65,7 @@ syscall	crates/core/sync/src/pi_heap.rs	dyn	1
 syscall	crates/core/sync/src/qspinlock.rs	call	1
 syscall	crates/core/sync/src/qspinlock.rs	fnptr	2
 syscall	crates/core/sync/src/waitgraph.rs	dyn	7
-syscall	crates/core/syscall/src/handlers.rs	call	1
+syscall	crates/core/syscall/src/denial_record.rs	call	1
 syscall	crates/core/syscall/src/link_key.rs	call	1
 syscall	crates/core/syscall/src/link_key.rs	fnptr	1
 syscall	crates/core/syscall/src/linux.rs	dyn	2
@@ -95,10 +95,10 @@ trap	crates/core/sync/src/qspinlock.rs	call	1
 trap	crates/core/sync/src/qspinlock.rs	fnptr	2
 trap	crates/core/sync/src/waitgraph.rs	dyn	7
 trap	crates/core/syscall/src/clock.rs	dyn	1
+trap	crates/core/syscall/src/denial_record.rs	call	1
 trap	crates/core/syscall/src/entropy.rs	fnptr	1
 trap	crates/core/syscall/src/file_map.rs	dyn	3
 trap	crates/core/syscall/src/file_ops.rs	dyn	2
-trap	crates/core/syscall/src/handlers.rs	call	1
 trap	crates/core/syscall/src/handlers.rs	dyn	1
 trap	crates/core/syscall/src/image_cache.rs	dyn	1
 trap	crates/core/syscall/src/link_key.rs	call	1

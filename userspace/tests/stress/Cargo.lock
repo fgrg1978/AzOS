@@ -133,7 +133,6 @@ dependencies = [
  "azos_inspect_lib",
  "azos_libsys",
  "azos_limits_core",
- "azos_rt_core",
 ]
 
 [[package]]

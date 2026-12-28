@@ -5,6 +5,7 @@
 //! A name is NUL-terminated and relative, and `.` names the directory.
 //! A missing NUL is `Invalid` before the call. An absolute name or a `..` that climbs out is `Invalid`.
 
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use azos_abi::call_error::{FsError, IoError, TableError};
@@ -30,10 +31,9 @@ static ROOT: AtomicUsize = AtomicUsize::new(0);
 /// Looked up once and held for the task's life. `NotFound` if the row grants none; this is the widest directory.
 #[inline(always)]
 pub fn root() -> Result<CapRef<'static, Dir>, FsError> {
-    let h = ROOT.load(Ordering::Relaxed);
-    if h != 0 {
-        // SAFETY: a word the lookup below minted for a `Dir`, never closed.
-        return Ok(unsafe { Cap::<Dir>::from_raw_unchecked(h) }.leak());
+    // A word the lookup below minted for a `Dir`, never closed.
+    if let Some(h) = NonZeroUsize::new(ROOT.load(Ordering::Relaxed)) {
+        return Ok(CapRef::from_nonzero(h));
     }
     let root = pick_root(startup_dir(), || {
         let found: Result<Cap<Dir>, TableError> = caps::lookup(ROOT_DIR_RESOURCE);
@@ -146,12 +146,7 @@ pub fn beneath_root(path: &[u8]) -> Result<(CapRef<'static, Dir>, &[u8]), FsErro
 #[inline(always)]
 pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
     let r = invoke_name::<NODE_OPENAT>(dir.raw(), name, flags.bits(), 0).0;
-    if r > 0 {
-        // SAFETY: `NODE_OPENAT` answers the word of the `Cap<File>` it minted.
-        Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
-    } else {
-        Err(fs_error(r))
-    }
+    caps::minted(r).ok_or_else(|| fs_error(r))
 }
 
 /// Mint a `Cap<Dir>` for the strict subdirectory `name` of `dir` (`NODE_SUBDIR`), with `rights` classes `dir` has, or classes of
@@ -167,7 +162,6 @@ pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: DirRights) -> Result<Ca
     }
 }
 
-/// The directory the spawner lent as `Role::Dir`, or `None` if it lent none.
 #[inline]
 pub fn startup_dir() -> Option<CapRef<'static, Dir>> {
     azos_rt_core::startup::cap(azos_abi::ushell::Role::Dir).ok()
@@ -299,7 +293,6 @@ pub fn read_dir(dir: CapRef<'_, Dir>, name: &[u8], cookie: u64, buf: &mut [u8]) 
     Ok(DirRead { used: (rep[0] as usize).min(buf.len()), end: rep[1] != 0 })
 }
 
-/// List directory `name` beneath `dir` from its first entry, `N` bytes of records at a time.
 #[inline(always)]
 pub fn list<'d, const N: usize>(dir: CapRef<'d, Dir>, name: &'d [u8]) -> Result<Listing<'d, N>, FsError> {
     const { assert!(N >= DIR_BUF_MIN, "a listing buffer holds any one entry") };
@@ -308,7 +301,6 @@ pub fn list<'d, const N: usize>(dir: CapRef<'d, Dir>, name: &'d [u8]) -> Result<
     Ok(Listing { dir, name, cookie: 0, at: 0, got, buf })
 }
 
-/// The entries of one directory ([`list`]).
 pub struct Listing<'d, const N: usize> {
     dir: CapRef<'d, Dir>,
     name: &'d [u8],

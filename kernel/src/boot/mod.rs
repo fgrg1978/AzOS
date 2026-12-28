@@ -192,6 +192,8 @@ pub(crate) mod pci;
 #[cfg(feature = "pci")]
 mod pci_msi;
 #[cfg(feature = "pci")]
+mod pci_allow;
+#[cfg(feature = "pci")]
 pub(crate) mod pci_errors;
 pub(crate) mod dma;
 pub(crate) use dma::*;

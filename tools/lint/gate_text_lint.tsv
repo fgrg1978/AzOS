@@ -29,3 +29,4 @@ PKGHELLO.ELF	name	the program of that package
 PKGPLUS.ELF	name	the second program of that package
 ROWPROBE.ELF	name	the program the row adds to the topology
 behavior-mlp	name	the model mk/images.mk builds
+[service-peer] 	tests/host/mcpd-tests/src/bin/service_peer.rs	the peer of the agent bridge and the gateway, on the host

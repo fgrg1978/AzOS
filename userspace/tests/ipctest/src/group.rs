@@ -6,6 +6,7 @@
 
 use super::*;
 use core::sync::atomic::{AtomicIsize, AtomicUsize};
+use sys::thread::Stack;
 
 static V_EP: AtomicUsize = AtomicUsize::new(0);
 /// The copy of `V_EP` that names the serve class. Open until the phase ends: the group lasts while the process holds one.
@@ -16,10 +17,9 @@ static V_JOIN: AtomicIsize = AtomicIsize::new(0);
 static V_TAKEN: AtomicU32 = AtomicU32::new(0);
 /// What each caller heard in each round: the thread that served it, plus [`V_TOGETHER`]; or [`V_DIED`].
 static V_HEARD: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }; 2] }; 2];
-/// Cleared by the kernel as each thread ends.
-static V_ALIVE: [AtomicU32; 4] = [const { AtomicU32::new(1) }; 4];
+/// 16 KiB each with the word of [`Stack`]: two servers, two callers.
+static V_STACKS: [Stack<{ 16 * 1024 - 16 }>; 4] = [const { Stack::new() }; 4];
 
-const V_STACK: usize = 16 * 1024;
 const V_FOUNDER: u64 = 1;
 const V_JOINER: u64 = 2;
 const V_TOGETHER: u32 = 0x100;
@@ -106,21 +106,15 @@ extern "C" fn v_client(_: u64, _: u64, me: u64) -> ! {
     sys::thread_exit(0)
 }
 
-fn v_thread(stacks: usize, n: usize, entry: sys::ThreadEntry, arg: u64) -> bool {
+fn v_thread(n: usize, entry: sys::ThreadEntry, arg: u64) -> bool {
     // Dropping the handle leaves the thread running.
-    // SAFETY: stack `n` of the mapping is this thread's alone, and `phase` unmaps it only after the thread cleared its word, a static.
-    unsafe { sys::thread::create_with_tls(entry, stacks + (n + 1) * V_STACK, arg, V_ALIVE[n].as_ptr(), 0) }.is_ok()
+    sys::thread::start(entry, &V_STACKS[n], arg).is_ok()
 }
 
 pub fn phase() {
     sys::println(b"[IPCTEST] V: two threads serve one endpoint");
-    let Ok(stacks) = sys::mem::map_anon(4 * V_STACK, sys::mem::Prot::READ_WRITE) else {
-        expect_true(b"V/memory for the threads", false, -1);
-        return;
-    };
-    let base = stacks.as_ptr() as usize;
     let mut threads = 2;
-    if !v_thread(base, 0, v_server, V_FOUNDER) || !v_thread(base, 1, v_server, V_JOINER) {
+    if !v_thread(0, v_server, V_FOUNDER) || !v_thread(1, v_server, V_JOINER) {
         expect_true(b"V/two server threads", false, -1);
         return;
     }
@@ -132,7 +126,7 @@ pub fn phase() {
     } else {
         expect_eq(b"V/two tasks serve", joined, 2);
         threads = 4;
-        if !v_thread(base, 2, v_client, 0) || !v_thread(base, 3, v_client, 1) {
+        if !v_thread(2, v_client, 0) || !v_thread(3, v_client, 1) {
             expect_true(b"V/two client threads", false, -1);
             return;
         }
@@ -158,12 +152,8 @@ pub fn phase() {
         }
     }
     let _ = ask(V_END);
-    let ended = v_until(|| V_ALIVE[..threads].iter().all(|t| t.load(Ordering::Acquire) == 0));
+    let ended = v_until(|| V_STACKS.iter().all(Stack::is_free));
     expect_true(b"V/every thread ended", ended, threads as isize);
-    if ended {
-        // SAFETY: all the threads on these stacks have ended.
-        let _ = unsafe { sys::mem::unmap_anon(stacks, 4 * V_STACK) };
-    }
     for h in [&V_SERVE, &V_EP] {
         let _ = sys::caps::close(h.load(Ordering::Acquire));
     }

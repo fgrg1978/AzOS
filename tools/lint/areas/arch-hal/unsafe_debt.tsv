@@ -6,12 +6,12 @@
 # path	sites
 arch/api/src/aging.rs	4
 arch/api/src/contract.rs	3
-arch/api/src/kaslr.rs	25
+arch/api/src/kaslr.rs	5
 arch/api/src/lazy_fp.rs	21
 arch/api/src/qos.rs	5
 arch/api/src/spin.rs	2
 arch/api/src/tlb_gen.rs	2
-kernel/src/boot/early.rs	13
+kernel/src/boot/early.rs	8
 kernel/src/boot/isa.rs	4
 kernel/src/boot/spin_patch.rs	1
 kernel/src/entry/kstack_overflow.rs	2

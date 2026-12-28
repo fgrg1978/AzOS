@@ -93,6 +93,8 @@ pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, az
         azos_records::kwarn!("[TOPO] isolcpus names CPUs past NR_CPUS {}: {:#x} isolate nothing", azos_limits::NR_CPUS, absent);
     }
     declare_endpoints();
+    #[cfg(feature = "pci")]
+    super::pci_allow::judge_rows();
     // The topology's static routes, now that the interfaces they name exist.
     #[cfg(feature = "net")]
     super::net::install_static_routes();
@@ -494,6 +496,13 @@ fn check_boot_volume(t: &azos_topology::Topology<'_>) -> Result<(), azos_topolog
     }
 }
 
+/// What the memory admission of `topo` keeps apart: the kernel's own reserve and, with Kconfig `DRIVER_SWAP`, a live update's successor.
+pub(crate) fn reserve_pages(topo: &azos_topology::Topology<'_>) -> u64 {
+    use azos_topology::boot_admission as ba;
+    let update = if cfg!(feature = "driver-swap") { ba::live_update_pages(topo, azos_topology::RING3_DEFAULT_PAGES) } else { 0 };
+    ba::kernel_reserve_pages() + update
+}
+
 /// Who [`admit`] answers to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -609,7 +618,7 @@ fn admit(
             return Err(SignedRefusal::Admission(AdmissionError::Memory(e)));
         }
     }
-    let reserve = ba::kernel_reserve_pages();
+    let reserve = reserve_pages(topo);
     let free = azos_topology::units_for(azos_mm::pmm::free_pages() as u64, page);
     let headroom = match topo.memory_admission(free, reserve, azos_topology::RING3_DEFAULT_PAGES, &may_fork) {
         Ok(m) => {

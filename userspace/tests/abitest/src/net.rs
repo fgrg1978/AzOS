@@ -354,7 +354,8 @@ pub(crate) fn check_udp_client_server() {
         while !resend.expired() {
             got = sys::call_error::word_of(sys::net::recv_from(c as azos_abi::cap::HandleWord, &mut buf, Some(&mut from)));
             if got > 0 { break; }
-            sys::yield_now();
+            // The server runs one priority below: a yield would not let it in.
+            sys::sleep(1);
         }
         if got > 0 { break; }
     }

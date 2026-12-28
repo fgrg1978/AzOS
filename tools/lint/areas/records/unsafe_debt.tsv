@@ -12,7 +12,7 @@ crates/core/trace/src/lib.rs	27
 kernel/src/boot/inspect.rs	2
 kernel/src/boot/inspect_views.rs	4
 kernel/src/boot/klog_region.rs	2
-kernel/src/ktest.rs	42
+kernel/src/ktest.rs	41
 kernel/src/ktest/mm_late.rs	17
 userspace/lib/audit/src/lib.rs	1
 userspace/services/tracectl/src/main.rs	1

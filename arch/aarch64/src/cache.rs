@@ -18,16 +18,6 @@ fn line_size_bytes() -> usize {
     4usize << ((ctr >> 16) & 0xf)
 }
 
-/// `dsb sy`, not `ish`: a non-coherent DMA master sits outside the inner-shareable domain. Not `nomem`: accesses must not move across it.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn dsb_sy() {
-    // SAFETY: a barrier.
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-}
-
 /// Clean to the point of coherency before a non-coherent DMA read.
 ///
 /// # Safety
@@ -47,7 +37,7 @@ pub unsafe fn dcache_clean(va: usize, len: usize) {
         }
         p += line;
     }
-    dsb_sy();
+    crate::sysregs::dsb_sy();
 }
 
 /// Clean and invalidate so the next read comes from RAM.
@@ -69,7 +59,7 @@ pub unsafe fn dcache_clean_and_invalidate(va: usize, len: usize) {
         }
         p += line;
     }
-    dsb_sy();
+    crate::sysregs::dsb_sy();
 }
 
 /// Invalidate the I-cache of every PE in the Inner Shareable domain (`IC IALLUIS`) after writing instructions.

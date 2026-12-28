@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+#[cfg(not(target_arch = "riscv32"))]
+use core::num::NonZeroUsize;
+
 use azos_abi::call_error::{is_error_word, TableError};
 use azos_abi::cap::{
     rights::{Has, Rights},
@@ -65,6 +68,13 @@ impl Handle for HandleWord {
     fn give(self) -> HandleWord {
         self
     }
+}
+
+/// The handle a call that mints a `T` answered with, `None` for an answer that is no word.
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+pub(crate) fn minted<T: CapTarget>(r: isize) -> Option<Cap<T>> {
+    NonZeroUsize::new(r.max(0) as HandleWord).map(Cap::from_nonzero)
 }
 
 /// The caller's `T` handle on `resource`, as a view: the table keeps the slot, so nothing closes it.
@@ -285,7 +295,6 @@ pub fn describe(handle: HandleWord) -> Result<CapInfo, TableError> {
     Ok(CapInfo { ty: (ret & 0xFF) as u8, rights, dir, badge: badge as u32, expiry_ns: expiry, endpoint })
 }
 
-/// The answer of [`info`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapInfo {
     /// The raw `CapType` (`azos_abi::cap::ty`).

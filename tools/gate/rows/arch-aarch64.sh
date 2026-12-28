@@ -1115,6 +1115,7 @@ par "aarch64: reference auditor off" audref_row aarch64 off
 
 # gate-slot: aarch64_pkg_outdated_and_upgrade 10
 gate_rows_aarch64_pkg_outdated_and_upgrade() {
+    # covers: cmd:azpkg good
     par "aarch64: azpkg outdated and upgrade" pkgup_row aarch64 upgrade
 } # gate rows
 

@@ -42,6 +42,7 @@ lat-trace = ["azos_arch_riscv64/lat-trace", "azos_arch_aarch64/lat-trace", "azos
 riscv-fp-clean-canary = ["azos_arch_riscv64/riscv-fp-clean-canary"]
 rvv-scrub-canary = ["azos_arch_riscv64/rvv-scrub-canary"]
 rv-guest-exit-canary = ["azos_arch_riscv64/rv-guest-exit-canary"]
+a64-guest-exit-canary = ["azos_arch_aarch64/a64-guest-exit-canary"]
 irq-nomem-canary = ["azos_arch_riscv64/irq-nomem-canary", "azos_arch_aarch64/irq-nomem-canary", "azos_arch_x86_64?/irq-nomem-canary"]
 # VM-exit BHB canary: the SVM/VMX exit stubs skip the branch-history clear (x86_64 only).
 x86-bhb-vmexit-canary = ["azos_arch_x86_64?/x86-bhb-vmexit-canary"]

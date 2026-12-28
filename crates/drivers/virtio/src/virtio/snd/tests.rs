@@ -8,7 +8,7 @@
 use super::*;
 use super::super::VIRTQ_DESC_F_NEXT;
 use super::super::{VirtqAvail, VirtqDesc, VirtqUsed, VirtqUsedElem};
-use std::sync::atomic::AtomicBool as StdBool;
+use std::sync::atomic::{AtomicBool as StdBool, AtomicU16};
 use std::sync::{Arc, Mutex as StdMutex};
 
 /// The statics (`OPEN_STREAMS`, the MSI token) are shared by every test of the module.
@@ -41,7 +41,7 @@ impl Q {
     }
     fn avail_idx(&self) -> u16 {
         // SAFETY: leaked rings.
-        unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*self.avail).idx)) }
+        unsafe { AtomicU16::from_ptr(core::ptr::addr_of!((*self.avail).idx).cast_mut()) }.load(Ordering::Acquire)
     }
     fn head_at(&self, n: u16) -> usize {
         // SAFETY: leaked rings.
@@ -72,11 +72,10 @@ impl Q {
     fn push_used(&self, id: u32, len: u32) {
         // SAFETY: leaked rings.
         unsafe {
-            let u = core::ptr::addr_of_mut!((*self.used).idx);
-            let at = core::ptr::read_volatile(u);
+            let idx = AtomicU16::from_ptr(core::ptr::addr_of_mut!((*self.used).idx));
+            let at = idx.load(Ordering::Relaxed);
             core::ptr::addr_of_mut!((*self.used).ring[(at % self.num) as usize]).write_unaligned(VirtqUsedElem { id, len });
-            core::sync::atomic::fence(Ordering::Release);
-            core::ptr::write_volatile(u, at.wrapping_add(1));
+            idx.store(at.wrapping_add(1), Ordering::Release);
         }
     }
 }

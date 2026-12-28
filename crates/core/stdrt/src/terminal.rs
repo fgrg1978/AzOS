@@ -2,15 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A job's terminal: the `Terminal` interface (`userspace/lib/term`) on the
 //! call capability the shell passed as fd 0 (`SYS_SPAWN_EX`, `MOVE_KIND_ENDPOINT`).
-//! Written by hand for the same reason as [`crate::entropy`]: the generated client
-//! needs the IDL proc-macro, which cannot sit in the std build graph.
-//! `tests/host/stdrt-tests` runs these functions against the generated dispatcher
-//! and pins the ids and the wire form.
+//! Written by hand for the same reason as [`crate::entropy`]: the generated client needs the IDL proc-macro, which cannot
+//! sit in the std build graph. `tests/host/stdrt-tests` pins the ids and the wire form against the generated dispatcher.
 //!
-//! The server answers only while this job has focus, and only these five ops
-//! (size, mode, echo, the next event, the rest of a line). Input arrives as a
-//! line (cooked, the default), raw bytes, or end of input. [`Reader`] turns that
-//! into the byte stream `std::io::stdin` reads.
+//! The server answers only while this job has focus. [`Reader`] turns its events into the bytes `std::io::stdin` reads.
 
 use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 
@@ -30,8 +25,7 @@ pub const KIND_BYTES: u8 = 2;
 pub const KIND_EOF: u8 = 4;
 /// Payload bytes of one event or chunk, `azos_term::CHUNK_BYTES`.
 pub const CHUNK_BYTES: usize = 48;
-/// Longest the server waits in one job's `read_event`, `azos_term::JOB_WAIT_MAX_MS`.
-/// A read asks for this and loops.
+/// Longest the server waits in one `read_event`, `azos_term::JOB_WAIT_MAX_MS`; a read loops.
 pub const JOB_WAIT_MS: u32 = 50;
 /// Longest line, `azos_term::LINE_MAX`.
 pub const LINE_MAX: usize = 255;
@@ -41,8 +35,7 @@ const CHUNK_VALID: u64 = 1 << 16;
 /// Endpoint call. Request in `*msg`, reply written over it.
 pub type Call<'a> = &'a mut dyn FnMut(&mut MsgDesc) -> Result<(), azos_abi::error::Status>;
 
-/// One call: header `op`, then `args`. Reply words after the status, or `None`
-/// when the call failed or the server refused it (no focus, or a revoked badge).
+/// Reply words after the status, or `None` when the call failed or the server refused it (no focus, or a revoked badge).
 fn call(c: Call<'_>, op: u64, args: &[u64]) -> Option<MsgDesc> {
     let mut m = MsgDesc { version: MSG_VERSION, n_words: 1 + args.len() as u8, ..MsgDesc::default() };
     m.words[0] = (TERMINAL_ID as u64) << 32 | LEVEL << 16 | op;
@@ -67,7 +60,6 @@ pub fn set_echo(c: Call<'_>, on: bool) -> bool {
     call(c, OP_SET_ECHO, &[on as u64]).is_some()
 }
 
-/// Outcome of one [`Reader::read`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
     /// Bytes written into the buffer.
@@ -99,9 +91,7 @@ impl Reader {
         n
     }
 
-    /// Fill `out` from what was typed: leftover bytes first, else the next event
-    /// within `wait_ms`. A line arrives whole, its chunks included, plus the newline
-    /// the terminal consumed. Raw bytes arrive as typed.
+    /// Fill `out` from what was typed: leftover bytes first, else the next event within `wait_ms`, its newline included.
     pub fn read(&mut self, c: Call<'_>, out: &mut [u8], wait_ms: u32) -> Read {
         if out.is_empty() {
             return Read::Bytes(0);

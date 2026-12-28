@@ -282,6 +282,30 @@ gate_rows_ktest_two_ram_nodes() {
     }
     par "ktest two RAM nodes (rv)" two_ram_nodes_row "ktest two RAM nodes (rv)" rv 0x80000000
     par "ktest two RAM nodes (arm)" two_ram_nodes_row "ktest two RAM nodes (arm)" arm 0x40000000
+    # Kconfig DTB_IMAGE_REQUIRED on a kernel that carries no tree: said, and nothing starts.
+    fw_tree_refused_row() { # fw_tree_refused_row <label>
+        local cfg log pid i=0 said='[DTB] FAILED: this security posture does not boot on the firmware'
+        printf "  %-26s" "${1}..."
+        mkdir -p "$CI_LOG_DIR"
+        cfg="$(gate_config_plus rv dtb-required CONFIG_DTB_IMAGE_REQUIRED=y)" || { bad; echo "      could not ask for the image's tree"; return; }
+        local -x KCONFIG_CONFIG="$cfg"
+        kbuild qemu || { bad; echo "      riscv64 did not build"; return; }
+        log="$CI_LOG_DIR/dtb-required.log"; rm -f "${log:?}"
+        cp "$KERNEL" "$ROW_DIR/dtb-required.elf"
+        par_ready
+        qemu_wait
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$ROW_DIR/dtb-required.elf" </dev/null >"$log" 2>&1 &
+        pid=$!
+        while [ "$i" -lt 120 ] && kill -0 "$pid" 2>/dev/null; do
+            grep -aqF "$said" "$log" && { sleep 3; break; }
+            grep -aqE 'Starting scheduler on boot CPU|KERNEL PANIC' "$log" && break
+            i=$((i + 1)); sleep 0.5
+        done
+        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        if grep -aqF "$said" "$log" && ! grep -aqE 'Starting scheduler on boot CPU|KERNEL PANIC' "$log"; then ok; rm -f "${log:?}"
+        else bad; echo "      the boot went on, or stopped for something else; log kept: $log"; fi
+    }
+    par "riscv64: firmware tree refused" fw_tree_refused_row "riscv64: firmware tree refused"
     # OpenSBI marks its own RAM no-map; the canary leaves it mapped.
     par "ktest device tree RAM canary (rv)" ktest_row "ktest device tree RAM canary (rv)" rv "" "mm_fdt_ram_map" "canary=fdt-ram-map-skip"
 } # gate rows
@@ -298,6 +322,8 @@ host_job mutant_row "dtb: no-map of the firmware lost canary" dt-image-no-map-lo
 host_job mutant_row "dtb: name of an ACPI TPM lost canary" dt-image-tpm-name-lost
 host_job mutant_row "dtb: boot facts in the digest canary" dt-identity-boot-facts
 host_job mutant_row "topology: device tree source ignored canary" topo-dtb-source-ignored
+host_job host_group_row "topology: required tree of the image" topology-tests required_image_tree_refuses_firmware
+host_job mutant_row "topology: firmware tree boots anyway canary" firmware-tree-boots-anyway
 } # gate rows
 
 # gate-slot: host_cfg_row 687
@@ -841,7 +867,7 @@ gate_rows_energy_row() {
 # gate-slot: energy_en_name_model_refuse_util 10
 gate_rows_energy_en_name_model_refuse_util() {
         par_row energy_row "energy: $en_name model/refuse/util" "$en_isa" "qemu,energy-smoke" PASS
-        par_row energy_row "energy: $en_name model canary" "$en_isa" "qemu,energy-model-canary" model
+        par_row energy_row "energy: $en_name model canary" "$en_isa" "qemu,energy-smoke,energy-model-canary" model
         par_row energy_row "energy: $en_name validate canary" "$en_isa" "qemu,energy-validate-canary" refuse
         par_row energy_row "energy: $en_name dispatch canary" "$en_isa" "qemu,energy-util-canary" util
         par_row energy_row "energy: $en_name switch-out canary" "$en_isa" "qemu,energy-switchout-canary" util

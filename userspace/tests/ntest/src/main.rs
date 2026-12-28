@@ -13,6 +13,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 
 use azos_libsys as sys;
 use ntest::*;
+use sys::thread::Stack;
 
 mod caps;
 mod dirs;
@@ -22,11 +23,24 @@ mod ipc;
 mod memory;
 mod sched;
 
-#[no_mangle]
-pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
-    sys::startup_init(a1);
+/// The second thread of a check that needs one. 16 KiB with the stack's own word.
+static STACK: Stack<{ 16 * 1024 - 16 }> = Stack::new();
+
+/// Until the thread on `stack` ended, at most `ms`.
+fn join<const N: usize>(stack: &Stack<N>, ms: u64) -> bool {
+    let d = Deadline::in_ms(ms);
+    while !sys::thread::join(stack, 10_000_000) {
+        if d.expired() {
+            return false;
+        }
+    }
+    true
+}
+
+#[sys::main]
+fn main() -> i32 {
     if let Some(arg) = sys::arg(1) {
-        sys::exit(run_mode(arg));
+        return run_mode(arg);
     }
     let mut t = Tap::new(b"");
     Line::new().end_with(b"[NTEST] start");
@@ -44,7 +58,7 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
         t.area = area;
         run(&mut t);
     }
-    sys::exit(t.done())
+    t.done()
 }
 
 /// `<area>-<mode>`: the area's `child` runs the mode and exits; it returns only for a mode it does not have.

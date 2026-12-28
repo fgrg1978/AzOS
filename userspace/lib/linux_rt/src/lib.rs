@@ -3,12 +3,9 @@
 //! Linux personality for one process, running in ring 3. The kernel has no
 //! Linux system-call numbers.
 //!
-//! The process address space also holds this runtime, mapped at spawn
-//! (`azos_sched::foreign`). Each Linux trap is reflected to [`Runtime::dispatch`]
-//! with the thread's registers in a [`ForeignFrame`] (`azos_abi::foreign`).
-//! The runtime answers what it owns and turns the rest into native calls
-//! through [`Native`], writes the result into the frame, and the wrapping
-//! image (`userspace/services/lxrt`) resumes the program.
+//! The process address space also holds this runtime, mapped at spawn (`azos_sched::foreign`). Each Linux trap is reflected to
+//! [`Runtime::dispatch`] with the thread's registers in a [`ForeignFrame`] (`azos_abi::foreign`), and the wrapping image
+//! (`userspace/services/lxrt`) resumes the program.
 //!
 //! # What the runtime keeps
 //!
@@ -23,11 +20,8 @@
 //!
 //! # What it asks of the kernel
 //!
-//! Only calls a native process already has. Every [`Native`] call is an
-//! ordinary system call, filtered by the row's image profile and checked
-//! against the task's capability tables. A Linux image has the authority its
-//! row gives it. This crate adds none. A program that jumps in gets no more
-//! than the image has.
+//! Only calls a native process already has, filtered by the row's image profile and checked against the task's capability
+//! tables. This crate adds no authority: a program that jumps in gets no more than the image has.
 //!
 //! # Signals
 //!
@@ -193,9 +187,7 @@ pub const EXEC_STRINGS: usize = azos_limits::SPAWN_ARGS_MAX;
 pub const EXEC_MOVES: usize = azos_limits::SPAWN_MOVES_MAX;
 pub type ExecMoves = lx::startup::MoveList<EXEC_MOVES>;
 
-/// Descriptors per process (Kconfig `LINUX_FDS`).
 pub const FDS: usize = azos_limits::LINUX_FDS;
-/// Open directories per process (Kconfig `LINUX_DIRS`).
 pub const DIRS: usize = azos_limits::LINUX_DIRS;
 const _: () = assert!(DIRS <= u8::MAX as usize, "FdEnt::dir holds a directory index");
 /// Longest path kept for an open directory or an open file (Kconfig `LINUX_KEPT_PATH_MAX`).
@@ -278,12 +270,10 @@ pub trait Native: NativeIds {
     fn now_ns(&self) -> u64;
     /// Now on a native clock (`libsys::clock_now`, from the vDSO, no system call).
     fn clock_ns(&self, id: ClockId) -> Result<u64, ClockError>;
-    /// Write to the console (the console handle's `WRITE` op). Bytes written.
     fn console_write(&self, buf: &[u8]) -> i64;
     /// Open `path` (NUL-terminated, absolute) with the native flags, under
     /// the task's root `Cap<Dir>` (`NODE_OPENAT`). Returns a `Cap<File>` handle.
     fn file_open(&self, path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64;
-    /// Read through a `Cap<File>` handle.
     fn handle_read(&self, h: HandleWord, buf: &mut [u8]) -> i64;
     /// Write through a `Cap<File>` handle.
     fn handle_write(&self, h: HandleWord, buf: &[u8]) -> i64;
@@ -318,7 +308,6 @@ pub trait Native: NativeIds {
     fn mmap(&self, addr: u64, len: u64, prot: azos_abi::mem::Prot, flags: azos_abi::mem::MapFlags) -> i64;
     /// `SYS_MO_UNMAP`.
     fn munmap(&self, addr: u64, len: u64) -> i64;
-    /// Sleep until the monotonic clock reads `deadline_ns` (`SYS_SLEEP_UNTIL`).
     fn sleep_until_ns(&self, deadline_ns: u64);
     /// `SYS_FOREIGN_FORK`: 0 in the child, the child's id in the parent. The
     /// child receives the parent's open descriptions at the same handles (the
@@ -350,7 +339,6 @@ pub trait Native: NativeIds {
     /// (`FUTEX_PI_FOREIGN`). Takes the word at `addr`. `timeout_ns` is
     /// relative, `WAIT_FOREVER` means none, and `try_only` does not block.
     fn futex_lock_pi(&self, addr: u64, timeout_ns: u64, try_only: bool) -> i64;
-    /// Release the PI word at `addr`.
     fn futex_unlock_pi(&self, addr: u64) -> i64;
     /// `FUTEX_OP_PI_NAME`: the calling thread's name in foreign PI words.
     fn pi_name(&self, name: u32) -> i64;
@@ -2455,7 +2443,6 @@ fn without_nul(zp: &[u8]) -> &[u8] {
     &zp[..zp.len() - 1]
 }
 
-/// A kept path with a NUL after it.
 fn kept_nul(path: &[u8]) -> [u8; KEEP_PATH_MAX + 1] {
     let mut z = [0u8; KEEP_PATH_MAX + 1];
     z[..path.len()].copy_from_slice(path);

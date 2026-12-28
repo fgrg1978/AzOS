@@ -249,6 +249,8 @@ fn a_typed_call_is_followed_through_its_module() {
     let (calls, ops) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
     assert_eq!(calls, set(&[nr::SYS_SLEEP_UNTIL, nr::SYS_INVOKE]));
     assert_eq!(ops, [azos_abi::invoke::DOMAIN_PLEDGE].into_iter().collect());
+    // The drop of what a call hands back, through a function of its module. Mutant `drop-helper-unfollowed`.
+    assert!(closure(&libsys_fns(), "mem::Pages::drop").contains("SYS_MO_UNMAP"));
     let src = "fn g() { let _ = sys::domain::spawn(b\"X\\0\", None); }";
     let (calls, _) = derive_files("TYPED.ELF", Lang::Rust, &[("typed.rs", src)]);
     assert_eq!(calls, set(&[nr::SYS_SPAWN_EX, nr::SYS_CAP_CLOSE]));
@@ -532,7 +534,11 @@ fn discover_module_tree(entry_rel: &str) -> BTreeSet<String> {
             }
             let child = match path_attr_before(&code, at) {
                 Some(p) => normalize(dir.join(p)),
-                None => normalize(dir.join(format!("{name}.rs"))),
+                None => {
+                    // The modules of `x.rs`, unless it is a crate root, are in `x/`.
+                    let below = normalize(dir.join(std::path::Path::new(&rel).file_stem().unwrap()).join(format!("{name}.rs")));
+                    if repo_root().join(&below).is_file() { below } else { normalize(dir.join(format!("{name}.rs"))) }
+                }
             };
             let child_rel = child.to_string_lossy().into_owned();
             if !visited.contains(&child_rel) {

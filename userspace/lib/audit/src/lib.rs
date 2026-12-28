@@ -18,13 +18,11 @@ pub use azos_seclog::{
 pub const CONTRACT_VERSION: u32 = 1;
 pub const CONTRACT_MINOR: u32 = 0;
 
-/// The record format whose major the security ring descriptor names.
 pub const FORMAT: Version = azos_seclog::VERSION_OF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
     NoRing,
-    /// The ring major differs from [`FORMAT`]; the refusal names both versions.
     Format(FormatError),
 }
 
@@ -48,8 +46,7 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// Open at the oldest record; the ring major must match [`FORMAT`].
-    /// Both earlier and later ring majors are refused.
+    /// Open at the oldest record. Any ring major but [`FORMAT`]'s is refused.
     pub fn open(region: &Region) -> Result<Reader, OpenError> {
         let ring = region.ring_of(SOURCE_SECURITY).ok_or(OpenError::NoRing)?;
         let have = Version::new(ring.format() as u16, 0);

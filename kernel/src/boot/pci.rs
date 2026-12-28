@@ -137,6 +137,13 @@ impl ConfigSpace for RunningConfig {
     }
 }
 
+/// Lend the whole configuration space to a probe after the bring-up. Before any task runs: until it is back, nobody else has one.
+pub(super) fn with_config(f: impl FnOnce(&mut KernelConfigSpace)) {
+    let mut cfg = core::mem::replace(&mut *CONFIG.lock(), KernelConfigSpace::absent());
+    f(&mut cfg);
+    *CONFIG.lock() = cfg;
+}
+
 /// One stop at a time: two resets of a function would each save what the other cleared.
 static STOPPING: azos_sync::kmutex::Mutex<()> = azos_sync::kmutex::Mutex::new(());
 
@@ -602,7 +609,6 @@ compile_error!("boot::pci::bring_up: no MSI route for this target_arch");
 
 /// PCI storage probes must run before block device initialization.
 #[inline(always)]
-#[cfg_attr(not(feature = "nvme"), expect(unused_variables, reason = "only NVMe discovery uses the CPU count to size its queues"))]
 pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_crypto::measure::DmaCounts) {
     use crate::boot::pci::KernelConfigSpace;
 
@@ -871,6 +877,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
     boot::pci_errors::watch(&mut cfg, &funcs[..pci_n], boot_route);
     boot::hwbus::open_pci_to_ring3(&mut cfg, &funcs[..pci_n], &mut window, dma_mask);
     *CONFIG.lock() = cfg;
+    boot::pci_allow::keep(&funcs[..pci_n], window, dma_mask, num_cpus);
 }
 
 /// What this start left out for want of an IOMMU.
@@ -1071,19 +1078,7 @@ fn master_gate<C: azos_pci::ConfigSpace>(cfg: &mut C, funcs: &[Option<azos_pci::
 use azos_drv_bus::hwbus::{Device, ProbeError};
 use boot::hwbus::PciFn;
 
-/// One-vector MSI route for the boot hart. Its vectors come from the interrupt domain of the machine, not from a table of drivers.
-#[cfg(target_arch = "riscv64")]
-pub(super) fn boot_route(f: &azos_pci::FunctionInfo) -> azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute {
-    azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32, f.bdf.requester_id(), crate::boot_hooks::identity_unrouted)
-}
-#[cfg(target_arch = "aarch64")]
-pub(super) fn boot_route(f: &azos_pci::FunctionInfo) -> crate::entry::aarch64::ext::its_route::ItsRoute {
-    crate::entry::aarch64::ext::its_route::ItsRoute::new(f.bdf)
-}
-#[cfg(target_arch = "x86_64")]
-pub(super) fn boot_route(f: &azos_pci::FunctionInfo) -> crate::entry::x86_64::ext::apic_route::ApicMsiRoute {
-    crate::entry::x86_64::ext::apic_route::ApicMsiRoute::new(boot::percpu::BOOT_CPU as u32, f.bdf.requester_id())
-}
+pub(super) use crate::entry::this::boot_route;
 
 /// Queue `q` to CPU `q`. Secondaries enable their IMSIC file or local APIC as they come up. The ITS prepares every vector on the boot CPU, and each
 /// moves once its CPU has a collection.

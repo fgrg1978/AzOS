@@ -46,6 +46,23 @@ fn no_row_counts_nothing() {
     assert_eq!(row_live(0), 0);
 }
 
+/// A live update runs its successor beside the one instance a row has, and never a second one. Its place takes nothing from the row's
+/// `instances`: the next spawn and the next fork child are refused as before. Mutants `swap-seat-missing`, `swap-seat-for-all`.
+#[test]
+fn successor_sits_beside_one_instance() {
+    const ROW: u16 = 14;
+    assert!(row_claim(ROW, 1), "the old server");
+    assert!(!row_claim(ROW, 1), "another program of the row");
+    assert!(row_claim_seat(ROW, 1, Seat::Successor), "the swap is refused");
+    assert_eq!((row_live(ROW), row_cap(ROW)), (2, 1), "the row allows more than it declares");
+    assert!(!row_claim_seat(ROW, 1, Seat::Successor), "a second swap before the old server is gone");
+    assert!(!row_claim(ROW, 1) && !row_claim_for_fork(ROW));
+    row_release(ROW);
+    assert_eq!(row_live(ROW), 1);
+    assert!(!row_claim(ROW, 1), "the successor is the row's instance now");
+    row_release(ROW);
+}
+
 /// An exec re-pins: the reservation's single hart, else none.
 ///
 /// **Canary.** `exec-pin-kept-canary`: hart 0 always.

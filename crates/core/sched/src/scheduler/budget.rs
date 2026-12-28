@@ -580,7 +580,7 @@ pub fn note_mm_quota_refusal() {
 }
 
 /// A fork child counts as one instance. The claim is a compare-exchange, so two harts cannot both take the last one. Rows are stored as index + 1.
-pub use crate::row_gate::{row_claim, row_done, row_end, row_live, row_note_start, row_release, row_since, row_started};
+pub use crate::row_gate::{row_claim, row_claim_seat, row_done, row_end, row_live, row_note_start, row_release, row_since, row_started};
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub use crate::row_gate::{row_cap, row_claim_for_fork};
 
@@ -992,7 +992,7 @@ pub fn current_syscall_verdict(num: u64) -> crate::filter::FilterVerdict {
     table::with_current_filter(|filter| {
         let Some(f) = filter else {
             // A Linux task's word is 0, and so is a foreign-mode thread's. `Linux` tells those from the other 0-word cases out of line.
-            return if azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN {
+            return if table::PERSONALITY {
                 crate::filter::FilterVerdict::Personality
             } else {
                 crate::filter::FilterVerdict::Allow

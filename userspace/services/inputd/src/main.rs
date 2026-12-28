@@ -15,8 +15,7 @@
 //! wake on the region, from the interrupt arm) and rings the port. With no
 //! holder the keyboard is the console's: drivers type into it, and the
 //! terminal drains the first ring. A holder makes the drivers give the console
-//! nothing. This program writes the focus word, never reads console bytes,
-//! never claims console input, and does not touch the first ring.
+//! nothing. This program writes the focus word and never reads console bytes.
 
 #![no_std]
 #![no_main]

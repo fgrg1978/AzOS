@@ -137,7 +137,6 @@ fn cache() -> Option<*mut TCache> {
     Some(fresh)
 }
 
-/// Run `f` on the calling thread's cache.
 fn with_cache<R>(f: impl FnOnce(&mut TCache) -> R) -> Option<R> {
     let c = cache()?;
     // SAFETY: only this thread holds the pointer, and it lives until `cache_exit` runs at thread exit.

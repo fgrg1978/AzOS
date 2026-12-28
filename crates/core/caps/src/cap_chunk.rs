@@ -3,26 +3,40 @@
 //! The slots of a capability table, in chunks of `CAP_CHUNK_SLOTS`. The first is part of the table. The others are made, and charged
 //! to the table's Domain, when no slot of the ones it has is free, and leave with the Domain. A slot never moves.
 //!
+//! A table has more slots than its program may fill: the leases of file mappings have [`LEASES`] beside them, wherever in the table.
+//!
 //! A chunk is published with Release and read with Acquire, so a reader without the lock finds it zeroed. It is unlinked under the
 //! table's lock and freed after a grace period: whoever reads another Domain's table without its lock does it in a read section
 //! ([`read_section`]). A running task reads its own table without one, because its Domain, and so the chunks, live while it runs.
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use super::{CapSlotCell, CapTable, CapType, CaveatBlock, WarrantCell, MAX_CAPS_PER_TASK, SLOT_EXT};
+use super::{ty, CapHandle, CapSlotCell, CapTable, CapType, CaveatBlock, WarrantCell, MAX_CAPS_PER_TASK, SLOT_EXT};
 use crate::cap_store::{kmem_charge_atomic, kmem_discharge, KMEM_CAP_TABLE};
+
+/// Leases of file mappings a table takes without a slot of its program's: as many as a Domain may have, if a handle can name them.
+const LEASES: usize = {
+    let named = (1usize << CapHandle::SLOT_BITS) - MAX_CAPS_PER_TASK;
+    if azos_limits::FILE_LEASE_DOMAIN_GROUPS < named { azos_limits::FILE_LEASE_DOMAIN_GROUPS } else { named }
+};
+
+/// Slots of a table at its full size.
+pub const TABLE_SLOTS: usize = MAX_CAPS_PER_TASK + LEASES;
 
 /// Slots of a chunk. Without `RCU_QSBR` nothing says when a reader has left, and the table is one chunk.
 pub(crate) const SLOTS: usize = {
     let asked = azos_limits::CAP_CHUNK_SLOTS.next_power_of_two();
-    if azos_limits::RCU_QSBR && asked < MAX_CAPS_PER_TASK { asked } else { MAX_CAPS_PER_TASK }
+    if azos_limits::RCU_QSBR && asked < TABLE_SLOTS { asked } else { TABLE_SLOTS }
 };
 
 /// Chunks a table can have beside its first.
-pub(crate) const FAR: usize = MAX_CAPS_PER_TASK.div_ceil(SLOTS) - 1;
+pub(crate) const FAR: usize = TABLE_SLOTS.div_ceil(SLOTS) - 1;
 
-/// Caveat blocks of a chunk: one per eight slots, at least one.
-pub(super) const BLOCKS: usize = if SLOTS / 8 == 0 { 1 } else { SLOTS / 8 };
+/// Caveat blocks of a chunk: one per eight slots its program can fill, at least one. A lease has no caveats.
+pub(super) const BLOCKS: usize = {
+    let filled = if SLOTS < MAX_CAPS_PER_TASK { SLOTS } else { MAX_CAPS_PER_TASK };
+    if filled / 8 == 0 { 1 } else { filled / 8 }
+};
 const _: () = assert!(BLOCKS <= 255, "a block index is 8 bits of the meta word");
 
 const EXTS: usize = if SLOT_EXT { SLOTS } else { 0 };
@@ -297,7 +311,7 @@ impl CapTable {
     pub(super) fn cell(&self, i: usize) -> Option<&CapSlotCell> {
         if FAR == 0 || i < SLOTS {
             azos_limits::nospec::get(&self.first.slots, i)
-        } else if i < MAX_CAPS_PER_TASK {
+        } else if i < TABLE_SLOTS {
             self.chunk(i / SLOTS)?.slots.get(within(i))
         } else {
             None
@@ -343,13 +357,13 @@ impl CapTable {
     /// Slots of the chunks the table has.
     #[inline(always)]
     fn slots_made(&self) -> usize {
-        ((1 + self.far_made.load(Ordering::Relaxed) as usize) * SLOTS).min(MAX_CAPS_PER_TASK)
+        ((1 + self.far_made.load(Ordering::Relaxed) as usize) * SLOTS).min(TABLE_SLOTS)
     }
 
     /// The slots a search must look at end here: one past the highest slot ever granted.
     #[inline(always)]
     pub(super) fn live_len(&self) -> usize {
-        (self.used.load(Ordering::Acquire) as usize).min(MAX_CAPS_PER_TASK)
+        (self.used.load(Ordering::Acquire) as usize).min(TABLE_SLOTS)
     }
 
     /// The slots a search must look at, a run per chunk with the index of its first.
@@ -431,11 +445,46 @@ impl CapTable {
         }
     }
 
+    /// The slot that holds `word` was filled, or is free again.
+    pub(super) fn note_occupied(&self, word: u64, filled: bool) {
+        let n = if CapSlotCell::w_ty_is(word, ty::FILE_MAP) { &self.leased } else { &self.own };
+        let was = n.load(Ordering::Relaxed);
+        n.store(if filled { was.saturating_add(1) } else { was.saturating_sub(1) }, Ordering::Relaxed);
+    }
+
+    /// Slots its program may still fill: the leases past [`LEASES`] are in the others.
+    fn own_room(&self) -> usize {
+        let past = usize::from(self.leased.load(Ordering::Relaxed)).saturating_sub(LEASES);
+        MAX_CAPS_PER_TASK.saturating_sub(usize::from(self.own.load(Ordering::Relaxed)) + past)
+    }
+
+    /// The slots a grant looks at when `leased` of the table's are leases. A program with none has `MAX_CAPS_PER_TASK` to go round in.
+    fn window(leased: usize) -> usize {
+        MAX_CAPS_PER_TASK + leased.min(LEASES)
+    }
+
+    /// [`place`](Self::place) for a lease.
+    pub(super) fn place_lease(&self) -> Option<Place> {
+        let leased = usize::from(self.leased.load(Ordering::Relaxed));
+        let at = if leased < LEASES || self.own_room() != 0 { self.place_in(Self::window(leased + 1), false, &[]) } else { None };
+        if at.is_none() {
+            self.note_no_slot();
+        }
+        at
+    }
+
     /// A slot for one more capability, with a block of its chunk when it has `caveats`. The free slots of the chunks the table has are
     /// taken in turn, from the last one granted on, so a freed slot is granted again as late as they allow; only then does the table
     /// grow. `taken` are places other capabilities of the same transfer have. The caller holds the table's lock until it has granted.
     pub(crate) fn place(&self, caveats: bool, taken: &[Place]) -> Option<Place> {
-        let made = self.slots_made();
+        if self.own_room() <= taken.len() {
+            return None;
+        }
+        self.place_in(Self::window(self.leased.load(Ordering::Relaxed).into()), caveats, taken)
+    }
+
+    fn place_in(&self, window: usize, caveats: bool, taken: &[Place]) -> Option<Place> {
+        let made = self.slots_made().min(window);
         let from = (self.free_from.load(Ordering::Relaxed) as usize).min(made);
         let mut spent = usize::MAX;
         let mut fits = |i: usize| {
@@ -462,12 +511,13 @@ impl CapTable {
         if let Some(p) = (from..made).chain(0..from).find_map(&mut fits) {
             return Some(p);
         }
-        loop {
+        while self.slots_made() < window {
             let base = self.grow()?;
-            if let Some(p) = (base..self.slots_made()).find_map(&mut fits) {
+            if let Some(p) = (base..self.slots_made().min(window)).find_map(&mut fits) {
                 return Some(p);
             }
         }
+        None
     }
 
     /// The vacant caveat block, index + 1, a capability in slot `i` can take.
@@ -475,12 +525,14 @@ impl CapTable {
         self.chunk_of(i).caveats.iter().zip(1u8..).find_map(|(c, b)| c.vacant().then_some(b))
     }
 
-    /// Slots a grant could take, the ones of chunks not made yet included. A slot at the top generation waits for the sweep.
+    /// Slots a program's grant could take, the ones of chunks not made yet included. A slot at the top generation waits for the sweep.
     // `inline`: a kernel where nothing calls it carries no copy of it.
     #[inline]
     pub fn free_slots(&self) -> usize {
-        let made = self.slots_made();
-        (0..made).filter(|&i| super::slot_word::grantable(self.word(i))).count() + (MAX_CAPS_PER_TASK - made)
+        let window = Self::window(self.leased.load(Ordering::Relaxed).into());
+        let made = self.slots_made().min(window);
+        let free = (0..made).filter(|&i| super::slot_word::grantable(self.word(i))).count() + (window - made);
+        free.min(self.own_room())
     }
 
     /// Capabilities `pred(kind, resource)` accepts, void ones included: as many as `delete_where` would delete.

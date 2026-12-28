@@ -2,26 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Thread registry, and the keyed thread-local storage `std` uses.
 //!
-//! Keyed, not segment-based. The image has no `PT_TLS`, so the thread pointer holds no
-//! segment. The running thread's block is found from its stack pointer, in a registry
-//! of stack ranges: one range per live thread `crate::thread` started, and the range
-//! of the main stack. A stack pointer outside every range belongs to a thread this
-//! layer did not start: it has no block and no cache.
-//! One registry per process, at most [`MAX_THREADS`] entries.
+//! Keyed, not segment-based: the image has no TLS segment. The running thread's block is found from its stack pointer, in a
+//! registry of stack ranges, one per live thread `crate::thread` started and one of the main stack. A stack pointer outside
+//! every range belongs to a thread this layer did not start: it has no block and no cache.
 //!
-//! A thread this layer started or adopted also carries the address of its own cell in
-//! its thread pointer ([`Registry::tp_of`]), and [`Registry::key_get_tp`] answers from
-//! that in constant time. The thread pointer is a shortcut: a value that is not one of
-//! this registry's cells is not believed, and the stack pointer decides.
+//! The thread pointer is a shortcut ([`Registry::tp_of`]): [`Registry::key_get_tp`] answers from it in constant time, and a
+//! value that is not one of this registry's cells is not believed.
 //!
-//! A key carries a generation. The value handed out is `generation << 8 | (index + 1)`,
-//! and that generation moves when the key is destroyed. A stored value keeps the
-//! generation it was set under, so a leftover is never visible to the key that reuses
-//! the index: no stale `get`, and the new key's destructor does not run on the old
-//! value. Destroying a key does not run destructors for values still held under it (POSIX).
-//!
-//! Nothing here traps. The stack pointer is a parameter and the block allocator is
-//! passed in, so `tests/host/stdrt-tests` drives this on the host.
+//! A key carries a generation (`generation << 8 | (index + 1)`), which moves when the key is destroyed. A stored value keeps
+//! the one it was set under, so a leftover is never visible to the key that reuses the index, nor given to its destructor.
+//! Destroying a key does not run destructors for values still held under it (POSIX).
 
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
@@ -41,7 +31,6 @@ pub const KEYS_MAX: usize = 128;
 /// recreating itself. This is the POSIX bound.
 pub const DTOR_ROUNDS: usize = 4;
 
-/// Destructor for one key's value.
 pub type Dtor = unsafe extern "C" fn(*mut u8);
 
 /// One thread's values. Each slot holds a pointer and the generation of the key

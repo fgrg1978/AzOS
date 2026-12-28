@@ -26,3 +26,4 @@ call-wait-always-timed-canary	host-shared	crates/core/devif/src/call_slot.rs (a 
 sensor-drop-canary	host-shared	crates/drivers/base/src/sensors.rs (Producer::publish): drivers-tests builds the same source with this feature
 sup-canary	pending	
 sup-window-smoke	pending	
+block-sectors-unopened-canary	host-shared	crates/core/devhost/src/block_host.rs: block_io, also built by tests/host/syscall-tests with this feature

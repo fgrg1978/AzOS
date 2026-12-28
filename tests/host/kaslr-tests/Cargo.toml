@@ -16,3 +16,7 @@ azos_limits = { path = "../../../crates/core/limits" }
 # arch/riscv/src/mmu.rs (pulled in by path) uses bitflags, arch-x86_64/src/mmu.rs azos_limits,
 # as tests/host/arch-tests does.
 bitflags = "2"
+
+[features]
+# kernel/src/boot/dt_handoff.rs tests it; the tests run with it off.
+fw-device-tree = []

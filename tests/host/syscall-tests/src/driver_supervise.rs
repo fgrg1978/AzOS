@@ -767,7 +767,7 @@ fn swap_asks_names_before_join() {
 fn successor_joins_before_start() {
     let swap = kernel_body("\nfn swap(");
     ordered(swap, &["let mut hook = |tid: u32| {", "sup_swap_begin(slot, tid)", "join_domain(tid, old, &limit, nap)",
-        "endpoint_handover_begin_all(old, tid)", "spawn_path_hooked(e.image(), &mut hook)", "|| refused.is_some() {", "give_up(refused",
+        "endpoint_handover_begin_all(old, tid)", "spawn_path_hooked(e.image(), Seat::Successor, &mut hook)", "|| refused.is_some() {", "give_up(refused",
         "sup_swap_flip(", "task_stop(old, true,"]);
 }
 

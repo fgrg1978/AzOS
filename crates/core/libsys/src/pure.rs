@@ -100,9 +100,7 @@ pub fn name_beneath<'p>(at: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
 
 // The ring over shared memory is `azos_rings::region` (the kernel produces into it too, so its layout is shared by both sides). `lib.rs` re-exports it, so every `azos_libsys::SpscRing` path resolves.
 
-/// The console's output stream, as its `WRITE` op takes it.
 pub const STDOUT: u64 = 1;
-/// The console's diagnostic stream.
 pub const STDERR: u64 = 2;
 
 /// Where a role the spawner lent leads, for reading and writing it.

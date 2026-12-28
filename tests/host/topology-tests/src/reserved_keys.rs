@@ -202,3 +202,11 @@ fn tree_source_is_the_boots() {
     assert_eq!(check_tree(b"format = \"1.4\"\n", Some(Firmware)), Ok(()), "the file does not say");
     assert_eq!(SignedRefusal::DeviceTree.code() >> 28, 14);
 }
+
+/// Where the image must describe the board, only its own tree boots (Kconfig `DTB_IMAGE_REQUIRED`).
+/// Mutant `firmware-tree-boots-anyway`.
+#[test]
+fn required_image_tree_refuses_firmware() {
+    use azos_topology::parser::DtbSource::{Firmware, Image};
+    assert_eq!([Image, Firmware].map(|s| (s.boots(true), s.boots(false))), [(true, true), (false, true)]);
+}

@@ -6,7 +6,6 @@ use crate::effect_gate::Standing;
 
 /// What the scheduler says of its task table. Every answer may be old by the time it is used.
 pub trait Tasks {
-    /// The slot that holds `tid`.
     fn slot(&self, tid: u32) -> Option<usize>;
     /// The leader of the process of the task in `slot`, `tid` when it is alone.
     fn leader(&self, slot: usize, tid: u32) -> u32;

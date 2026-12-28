@@ -158,7 +158,13 @@ pub fn setup_sized(entries: u32) -> Result<Ring<'static>, RingError> {
 /// Entries a pass could not reach (the completion queue filled, a linked entry waits) stay queued and nobody comes back to them: after [`Ring::pop`], enter again while [`Ring::room`] is less than the queue's entries.
 #[inline(always)]
 pub fn enter(ring: &Ring) -> Result<u32, RingError> {
-    let r = unsafe { syscall3(SYS_RING_ENTER, ring.cap.raw() as u64, 0, 0) };
+    pass(ring.cap())
+}
+
+/// [`enter`] by the handle alone, for a thread that runs passes and never looks at the ring.
+#[inline(always)]
+pub fn pass(ring: CapRef<'_, IoRing>) -> Result<u32, RingError> {
+    let r = unsafe { syscall3(SYS_RING_ENTER, ring.raw() as u64, 0, 0) };
     if r >= 0 {
         Ok(r as u32)
     } else {
@@ -349,19 +355,16 @@ impl Ring<'_> {
         self.view()?.cells::<AtomicU32>(addr.checked_sub(self.va)?, 1)?.first()
     }
 
-    /// The `u64` at byte `off` of the page.
     #[inline(always)]
     fn word64(&self, off: usize) -> Option<&AtomicU64> {
         self.words(off, 1)?.first()
     }
 
-    /// `n` words from byte `off` of the page.
     #[inline(always)]
     fn words(&self, off: usize, n: usize) -> Option<&[AtomicU64]> {
         self.view()?.cells::<AtomicU64>(off, n)
     }
 
-    /// The words of the data buffer from its byte `at`.
     #[inline(always)]
     fn data_words(&self, at: usize, n: usize) -> Option<&[AtomicU64]> {
         self.words(self.data.checked_sub(self.va)?.checked_add(at)?, n)
@@ -569,7 +572,6 @@ impl Ring<'_> {
         (0, low, high)
     }
 
-    /// An entry that names a capability.
     #[inline(always)]
     fn push_cap(&self, opcode: u16, flags: u16, cap: HandleWord, p: [u32; 2], reg: u16, tag: u64) -> bool {
         let (listed, low, high) = self.named(cap);

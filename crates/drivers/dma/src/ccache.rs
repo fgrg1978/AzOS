@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Line flushes for a SiFive composable cache (`sifive,ccache0`), for cores with no Zicbom (the U74).
-//! `Flush64` writes one physical line back and drops it. There is no clean-only operation, so both
-//! halves of [`crate::cache`] use this walk; a flush where a clean would do costs only a refill.
-//! The register write and its fences are the kernel's, so this walk is what a host test records.
+//! `Flush64` writes one physical line back and drops it, for both halves of [`crate::cache`]. The register write
+//! and its fences are the kernel's.
 //! The offset and the 64-byte line come from the DT binding and `sifive_ccache.c`, which is not in
 //! the pinned checkout; confirm both against the TRM.
 

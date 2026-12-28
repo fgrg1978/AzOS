@@ -65,6 +65,12 @@ host_job mutant_row "iommu: kernel driver told the interrupt file canary" kernel
 # Two installers of one device: one is refused (dma-tests tests/install_race.rs).
 host_job mutant_row "dma: device installed twice canary" dma-install-twice
 host_job mutant_row "dma: installer that looks first canary" dma-install-scan-first
+# Kconfig IOMMU_MSI_HELD_ONLY: a unit that makes no window, and the drivers that poll for it.
+host_job mutant_row "iommu: message of a device nothing holds canary" unheld-message-told
+host_job mutant_row "iommu: message refused inside a window canary" unheld-refusal-everywhere
+host_job mutant_row "iommu: unheld messages below their level canary" msi-held-level
+host_job mutant_row "pci: messages left armed for a polled driver canary" refused-message-armed
+host_job mutant_row "pci: refused message passed over canary" refused-message-skipped
 host_job mutant_row "iommu: message refused once the rings are mapped canary" kernel-message-rings-first
 host_job mutant_row "iommu: no window left, raw message canary" window-refusal-raw
 host_job mutant_row "iommu: message for some member of a group canary" kernel-message-any-member
@@ -114,6 +120,12 @@ host_job mutant_row "pci: disk left out not counted canary" left-out-disk-uncoun
 host_job mutant_row "pci: disk left out not said canary" left-out-disks-unsaid
 host_job mutant_row "pci: left out, console silent canary" left-out-console-silent
 host_job mutant_row "pci: left out, screen silent canary" left-out-screen-silent
+host_job mutant_row "pci: device allowance on a function in use canary" device-allow-in-use
+host_job mutant_row "pci: device allowance for any reason canary" device-allow-any-reason
+host_job mutant_row "pci: device allowance on the topology's disk canary" device-allow-topology-disk
+host_job mutant_row "pci: device allowance never judged canary" device-allow-unjudged
+host_job mutant_row "pci: device allowance left open canary" device-allow-left-open
+host_job mutant_row "iommu: unconfinable for any reason canary" iommu-unconfinable-any-why
 host_job host_canary_row "virtio-pci: given-up device loses its bus master canary" pci-tests master-left-on-canary \
     give_up_turns_the_master_off_and_waits_for_the_reset
 # A virtqueue takes its rings only checked, and a used id the device returns twice, from the middle of a chain or past

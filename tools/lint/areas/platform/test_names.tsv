@@ -38,5 +38,8 @@ tests/host/soc-tests/src/reset_tests.rs	5
 tests/host/soc-tests/src/vf2_clock_tests.rs	9
 tests/host/soc-tests/src/wire.rs	17
 tests/host/thermal-tests/src/fan.rs	16
-tests/host/thermal-tests/src/lib.rs	144
+tests/host/thermal-tests/src/k1_opp.rs	27
+tests/host/thermal-tests/src/k1_tsensor.rs	8
+tests/host/thermal-tests/src/lib.rs	88
+tests/host/thermal-tests/src/rpi.rs	21
 tests/host/thermal-tests/src/x86_pc.rs	26

@@ -4,31 +4,30 @@
 //! goes, the same count on a second fill, and a soak of legal calls after which the Domain's charge, its tasks and
 //! its room for handles are what they were. The limits are found, never assumed: Kconfig sizes them.
 
-use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use azos_libsys as sys;
+use sys::thread::Stack;
 
-use crate::memory::{fill, holds, leaf_span, map, page, pages_used, unmap};
-use crate::{st, Deadline, Line, Tap};
+use crate::memory::{fill, holds, map, pages_used, unmap, words, Region};
+use crate::{join, st, Deadline, Line, Tap};
 
 /// One create past the most this build allows: its limit counts the first thread.
 const MAX_THREADS: usize = azos_limits::GROUP_THREADS_MAX;
-/// A parked thread makes two calls and holds no buffer.
-const STACK: usize = 4096;
+/// A parked thread makes two calls and holds no buffer. 4 KiB with the word of [`Stack`].
+const STACK: usize = 4096 - 16;
 /// Past the most memory objects any build allows (Kconfig `MAX_MEMOBJS` ends at 4096).
 const MAX_OBJECTS: usize = 4096;
 const SOAK_CYCLES: u64 = 200;
+/// Addresses given back wait before they serve again. After this many cycles as many ranges wait as ever will: a cycle takes the
+/// addresses an earlier one left, whose page tables are there, and the charge of a cycle is what it gives back.
+const WARM_CYCLES: u64 = azos_limits::MM_VA_QUARANTINE_RANGES as u64;
 
 static GO: [AtomicU32; MAX_THREADS] = [const { AtomicU32::new(0) }; MAX_THREADS];
-static CTID: [AtomicU32; MAX_THREADS] = [const { AtomicU32::new(0) }; MAX_THREADS];
-
-#[repr(C, align(16))]
-struct Stack([u8; STACK]);
 
 /// Part of the image, which the row's page budget covers whatever the thread limit is: a mapped stack would meet the
 /// budget first.
-static mut STACKS: [Stack; MAX_THREADS] = [const { Stack([0; STACK]) }; MAX_THREADS];
+static STACKS: [Stack<STACK>; MAX_THREADS] = [const { Stack::new() }; MAX_THREADS];
 static OBJECTS: [AtomicUsize; MAX_OBJECTS] = [const { AtomicUsize::new(0) }; MAX_OBJECTS];
 
 pub fn run(t: &mut Tap) {
@@ -41,41 +40,24 @@ fn members() -> isize {
     sys::domain::own().map_or(-1, |o| o.members as isize)
 }
 
-/// The lowest charge over 100 ms: a thread leaves the Domain's count before its last page is back.
-fn charge_rest() -> isize {
-    let d = Deadline::in_ms(100);
-    let mut low = pages_used();
-    while !d.expired() {
-        sys::sleep(1);
-        low = low.min(pages_used());
-    }
-    low
+/// The pages this Domain is charged, and the bytes of them the kernel keeps for it (tables among them).
+fn charge() -> (isize, i64) {
+    let kernel = sys::domain::memory().ok().and_then(|m| m.get(azos_abi::invoke::MEMORY_KERNEL));
+    (pages_used(), kernel.map_or(-1, |b| b.used as i64))
 }
 
-/// The charge above `want` once it is back there, or the last one read at the deadline. Pages that come back late (a thread's exit
-/// still being finished) are said: how long it took and how many there were.
-fn charge_settle(want: isize) -> isize {
-    let d = Deadline::in_ms(5_000);
-    let (first, mut waited) = (pages_used() - want, 0);
-    loop {
-        let left = pages_used() - want;
-        if left == 0 || d.expired() {
-            if waited > 0 {
-                let mut l = Line::new();
-                l.put(b"[NTEST] note exhaust: charge late, ms, first, left ");
-                for (i, n) in [waited, first as i64, left as i64].into_iter().enumerate() {
-                    if i > 0 {
-                        l.put(b" ");
-                    }
-                    l.int(n);
-                }
-                l.end();
-            }
-            return left;
-        }
-        sys::sleep(1);
-        waited += 1;
+/// What the charge was, is, and is 100 ms later: a table is in both numbers, a page of the program in the first alone.
+fn charge_differs(before: (isize, i64), after: (isize, i64)) {
+    sys::sleep(100);
+    let mut l = Line::new();
+    l.put(b"[NTEST] note exhaust: pages, kernel bytes: before, after, 100 ms later");
+    for (pages, kernel) in [before, after, charge()] {
+        l.put(b" ");
+        l.int(pages as i64);
+        l.put(b" ");
+        l.int(kernel);
     }
+    l.end();
 }
 
 /// The Domain's task count once it is back at `want`, or the last one read at the deadline.
@@ -101,33 +83,14 @@ extern "C" fn parked(_: u64, _: u64, slot: u64) -> ! {
 /// Start a parked thread in `slot`: 0, or the refusal's word. Its handle closes at once; the thread runs on.
 fn start(slot: usize) -> isize {
     GO[slot].store(0, Ordering::Release);
-    CTID[slot].store(u32::MAX, Ordering::Release);
-    let top = addr_of_mut!(STACKS) as usize + (slot + 1) * STACK;
-    // SAFETY: the slot's stack is free until `stop` saw its word cleared; the word is a static.
-    match unsafe { sys::thread::create_with_tls(parked, top, slot as u64, CTID[slot].as_ptr(), 0) } {
-        Ok(_) => 0,
-        Err(e) => {
-            CTID[slot].store(0, Ordering::Release);
-            e.word()
-        }
-    }
+    sys::thread::start(parked, &STACKS[slot], slot as u64).map_or_else(|e| e.word(), |_| 0)
 }
 
-/// Let the thread in `slot` exit and wait for its cleared word.
+/// Let the thread in `slot` exit and wait for its end.
 fn stop(slot: usize) -> bool {
     GO[slot].store(1, Ordering::Release);
     let _ = sys::futex::wake(&GO[slot], 1);
-    let d = Deadline::in_ms(5_000);
-    loop {
-        let v = CTID[slot].load(Ordering::Acquire);
-        if v == 0 {
-            return true;
-        }
-        if d.expired() {
-            return false;
-        }
-        let _ = sys::futex::wait(&CTID[slot], v, 10_000_000);
-    }
+    join(&STACKS[slot], 5_000)
 }
 
 fn stop_all(n: usize) -> bool {
@@ -153,8 +116,9 @@ fn fill_threads() -> (usize, isize) {
 fn threads(t: &mut Tap) {
     let again = st(sys::Status::Again);
     let first = members();
+    let crooked = core::ptr::from_ref(&STACKS[0]) as usize + STACK - 8;
     // SAFETY: a stack that is no multiple of 16 is refused before a thread is made.
-    let crooked = unsafe { sys::thread::create_with_tls(parked, addr_of_mut!(STACKS) as usize + STACK - 8, 0, core::ptr::null_mut(), 0) };
+    let crooked = unsafe { sys::thread::create_with_tls(parked, crooked, 0, core::ptr::null_mut(), 0) };
     let word = crooked.map_or_else(|e| e.word(), |_| 0);
     t.check(b"a thread on a crooked stack is Invalid", word == st(sys::Status::Invalid), word);
     let (n, why) = fill_threads();
@@ -237,90 +201,50 @@ fn room() -> usize {
     own.and_then(|o| Some(o.page_limit?.saturating_sub(o.pages_used) as usize)).unwrap_or(usize::MAX)
 }
 
-/// The leaf tables a walk of mappings reached, by the lowest and the highest span it touched. Fresh addresses come next to the last
-/// ones (those given back wait), so every span between the two was touched.
-#[derive(Clone, Copy)]
-struct Reach {
-    lo: usize,
-    hi: usize,
-}
-
-impl Reach {
-    const NONE: Reach = Reach { lo: usize::MAX, hi: 0 };
-
-    fn touch(&mut self, at: usize, pages: usize) {
-        self.lo = self.lo.min(at / leaf_span());
-        self.hi = self.hi.max((at + pages * page() - 1) / leaf_span());
-    }
-
-    fn tables(self) -> isize {
-        if self.lo > self.hi { 0 } else { (self.hi - self.lo + 1) as isize }
-    }
-}
-
-/// Where a cycle's mappings went: the anonymous ones climb from the break, the regions go down from the mmap area's cursor, and
-/// neither reaches the other's tables.
-#[derive(Clone, Copy)]
-struct Walks {
-    anon: Reach,
-    region: Reach,
-}
-
-impl Walks {
-    /// Leaf tables these walks reach that `before` did not: an unmap keeps its table, so the soak stays charged for them.
-    fn tables_past(self, before: Walks) -> isize {
-        self.anon.tables() - before.anon.tables() + self.region.tables() - before.region.tables()
-    }
-}
-
 /// One pass over the legal good paths: an anonymous mapping, a region and its clone, a thread.
-fn cycle(i: u64, walks: &mut Walks) -> bool {
+fn cycle(i: u64) -> bool {
     let mut ok = match map(2) {
         Some(p) => {
-            walks.anon.touch(p, 2);
-            fill(p, 2, i);
-            holds(p, 2, i) && unmap(p, 2) == 0
+            fill(words(&p), i);
+            holds(words(&p), i) && unmap(p) == 0
         }
         None => false,
     };
-    ok &= match sys::mem::create_mapped(1, sys::SHM_RW) {
-        Ok((shm, p)) => {
-            let p = p.as_ptr() as usize;
-            walks.region.touch(p, 1);
-            fill(p, 1, !i);
-            let copy = sys::mem::snapshot(&shm, sys::SHM_RO);
-            let held = holds(p, 1, !i);
+    ok &= match Region::create(1) {
+        Some(r) => {
+            fill(r.words(), !i);
+            let copy = sys::mem::snapshot(r.cap(), sys::SHM_RO);
+            let held = holds(r.words(), !i);
             let copied = copy.is_ok_and(|c| sys::mem::release(c).is_ok());
-            held && copied && sys::mem::release(shm).is_ok()
+            held && copied && r.release() == 0
         }
-        Err(_) => false,
+        None => false,
     };
     ok && start(0) == 0 && stop(0)
 }
 
-/// `SOAK_CYCLES` cycles (fewer if the clock runs out: a slow machine is no failure), after one to warm the tables:
-/// the charge, but for the tables of the addresses the soak climbed over, the task count and the room for objects end
-/// where they started. Kernel fault: anything a legal call keeps. Canaries `memobj-charge-stays-canary`,
-/// `budget-munmap-keeps-charge-canary` (need their kernel lines).
+/// `SOAK_CYCLES` cycles (fewer if the clock runs out: a slow machine is no failure), after `WARM_CYCLES`: the charge, the task
+/// count and the room for objects end where they started. Kernel fault: anything a legal call keeps. Canaries
+/// `memobj-charge-stays-canary`, `budget-munmap-keeps-charge-canary` (need their kernel lines).
 fn soak(t: &mut Tap, objects: usize) {
-    let mut walks = Walks { anon: Reach::NONE, region: Reach::NONE };
     // Before the first cycle: its thread may still be ending when the cycle returns.
     let first = members();
-    let warm = cycle(0, &mut walks);
-    let from = walks;
-    // The thread first: until it has ended its page is still charged, and the soak would seem to give one back too many.
+    let mut ok = (0..WARM_CYCLES).fold(true, |ok, i| cycle(i) && ok);
     let members0 = members_settle(first);
-    let pages0 = charge_rest();
+    let before = charge();
     let d = Deadline::in_ms(40_000);
-    let (mut done, mut ok) = (0u64, warm);
+    let mut done = 0u64;
     while done < SOAK_CYCLES && !d.expired() {
         done += 1;
-        ok &= cycle(done, &mut walks);
+        ok &= cycle(done);
     }
     t.check(b"every legal call of the soak succeeds", ok, done as isize);
     let m = members_settle(members0);
-    let tables = walks.tables_past(from);
-    let left = charge_settle(pages0 + tables);
+    let after = charge();
+    let left = after.0 - before.0;
+    if left != 0 {
+        charge_differs(before, after);
+    }
     t.check(b"after the soak the charge is what it was", left == 0, left);
     t.check(b"after the soak the Domain counts its tasks as before", m == members0, m - members0);
     let fit = objects.min(room());

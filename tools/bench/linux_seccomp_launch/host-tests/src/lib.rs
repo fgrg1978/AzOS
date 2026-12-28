@@ -177,6 +177,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     const ABI_LINUX: &str = include_str!("../../../../../userspace/bench/vsbench/src/abi_linux.rs");
+    /// The one module `abi_linux.rs` declares: it calls numbers, and defines none.
+    const ABI_LINUX_CGROUP: &str = include_str!("../../../../../userspace/bench/vsbench/src/abi_linux/cgroup.rs");
     const MAIN_RS: &str = include_str!("../../../../../userspace/bench/vsbench/src/main.rs");
     const BENCH_CORE: &str = include_str!("../../../../../userspace/bench/vsbench/src/bench_core.rs");
     /// Scanned, not merely allowed: one constant and no syscalls is a checked fact.
@@ -283,7 +285,9 @@ mod tests {
     #[test]
     fn the_allow_list_is_exactly_what_vsbench_linux_issues_including_the_launchers_execve() {
         let consts = source_consts(ABI_LINUX);
-        let used = call_site_names(ABI_LINUX);
+        assert!(source_consts(ABI_LINUX_CGROUP).is_empty(), "a number outside abi_linux.rs");
+        let mut used = call_site_names(ABI_LINUX);
+        used.extend(call_site_names(ABI_LINUX_CGROUP));
 
         // Every constant is called, and every call names a constant.
         let const_names: BTreeSet<String> = consts.keys().cloned().collect();
@@ -319,7 +323,8 @@ mod tests {
         assert_eq!(ABI_LINUX.matches("\"ecall\"").count(), asm_sites, "an ecall outside the helpers");
         assert_eq!(ABI_LINUX.matches("in(\"a7\")").count(), asm_sites, "an a7 load outside the helpers");
         // `bench_core.rs` mentions `ecall` in comments. `"svc #0"` / `in("x8")` are the aarch64 twin of `"ecall"` / `in("a7")`. `rdtime()` reads `cntvct_el0`, not a trap.
-        let scanned = [("main.rs", MAIN_RS), ("bench_core.rs", BENCH_CORE), ("ipc_proto.rs", IPC_PROTO)];
+        let scanned = [("main.rs", MAIN_RS), ("bench_core.rs", BENCH_CORE), ("ipc_proto.rs", IPC_PROTO),
+            ("abi_linux/cgroup.rs", ABI_LINUX_CGROUP)];
         for (file, src) in scanned.into_iter().chain(LANE_MODULES) {
             assert!(!src.contains("\"ecall\""), "{file} issues an ecall of its own");
             assert!(!src.contains("\"a7\""), "{file} loads a7");
@@ -327,11 +332,11 @@ mod tests {
             assert!(!src.contains("in(\"x8\")"), "{file} loads x8");
         }
         // These are the only modules the Linux build compiles. `ipc_proto` is the shared constant; the server loop is in vssrv.
-        let declared: BTreeSet<&str> = MAIN_RS
-            .lines()
-            .map(str::trim)
-            .filter_map(|l| l.strip_prefix("mod ")?.strip_suffix(';'))
-            .collect();
+        let modules = |src: &'static str| -> BTreeSet<&'static str> {
+            src.lines().map(str::trim).filter_map(|l| l.strip_prefix("mod ")?.strip_suffix(';')).collect()
+        };
+        assert_eq!(modules(ABI_LINUX), ["cgroup"].into(), "abi_linux.rs declares a module this test does not scan");
+        let declared = modules(MAIN_RS);
         let mut expected: BTreeSet<&str> = ["bench_core", "abi_linux", "abi_azos", "ipc_proto"].into();
         expected.extend(LANE_MODULES.iter().map(|(f, _)| f.trim_end_matches(".rs")));
         assert_eq!(declared, expected, "main.rs declares a module this test does not scan, or scans one it does not declare");

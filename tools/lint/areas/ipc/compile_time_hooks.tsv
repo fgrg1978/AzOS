@@ -27,3 +27,4 @@ portwait-timer-canary	pending
 thread-objects-canary	pending	
 wait-by-tid-canary	host-shared	tests/host/syscall-tests builds crates/core/syscall with the same feature (DOMAIN_WAIT by task id)
 ipc-desc-no-lend-canary	hot	crates/core/syscall/src/ipc_v2.rs: descriptor call priority lend; runtime check on each descriptor call
+borrowed-ring-runs-canary	host-shared	crates/core/ipc/src/io_ring/claim.rs: the owner check of an enter, also built by tests/host/ipc-tests and the syscall-tests ipc shim with this feature

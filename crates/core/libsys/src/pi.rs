@@ -104,7 +104,6 @@ pub struct PiCell<T> {
     data: crate::Lock<T>,
 }
 
-/// Why [`PiCell::with`] did not run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PiLost {
     /// A thread ended in the middle of a change. The cell is closed for good.
@@ -120,7 +119,6 @@ impl<T> PiCell<T> {
         PiCell { pi: PiLock::new(), data: crate::Lock::new(v) }
     }
 
-    /// Run `f` on the value as thread `me`.
     pub fn with<R>(&self, me: PiSelf, f: impl FnOnce(&mut T) -> R) -> Result<R, PiLost> {
         match self.pi.lock(me) {
             Ok(()) => {}

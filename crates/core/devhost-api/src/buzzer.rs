@@ -41,7 +41,6 @@ impl<P: Pwm, L: HostLock<Played<P>>> BuzzerHost<P, L> {
         &self.state
     }
 
-    /// Run `f` on the buzzer under the host's lock.
     pub fn with<R>(&self, f: impl FnOnce(&mut Played<P>) -> R) -> R {
         self.state.with(f)
     }

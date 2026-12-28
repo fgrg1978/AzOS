@@ -85,7 +85,6 @@ pub fn join(port: impl Names<NetDatagram>, group: [u8; 4]) -> Result<(), NetErro
     done(invoke_values::<NET_MCAST_JOIN>(port.name(), [u32::from_be_bytes(group) as u64, 0, 0, 0]).0)
 }
 
-/// Leave a group joined with [`join`].
 pub fn leave(port: impl Names<NetDatagram>, group: [u8; 4]) -> Result<(), NetError> {
     done(invoke_values::<NET_MCAST_LEAVE>(port.name(), [u32::from_be_bytes(group) as u64, 0, 0, 0]).0)
 }

@@ -52,7 +52,7 @@
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
-use azos_caps::cap::{CapError, CapExt, RowEntry, Warrant, MAX_CAPS_PER_TASK};
+use azos_caps::cap::{CapError, CapExt, RowEntry, Warrant, TABLE_SLOTS};
 use azos_caps::cap_store::ForkAt;
 use azos_ipc::cap_seed::{self, SeedOutcome};
 use core::sync::atomic::Ordering;
@@ -126,7 +126,7 @@ pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
                 ncand += 1;
             }
         }
-        if next >= MAX_CAPS_PER_TASK {
+        if next >= TABLE_SLOTS {
             break;
         }
         from = next;

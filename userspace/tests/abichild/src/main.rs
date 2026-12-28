@@ -23,14 +23,22 @@ mod shared;
 use shared::*;
 
 mod linux_fork_probe;
+mod riscv64;
+mod riscv64_linux_fork;
+mod aarch64;
+mod aarch64_linux_fork;
+mod x86_64;
+mod x86_64_linux_fork;
+
+/// What a probe asks of the ISA it runs on: each ISA's two files above answer with the same names.
+pub(crate) enum Isa {}
 
 /// Exit code when the orphan saw `want` adopt it.
 const ORPHAN_ADOPTED: i32 = 0x5A;
 /// Exit code when that did not happen before the deadline.
 const ORPHAN_NOT_ADOPTED: i32 = 0x5B;
-#[no_mangle]
-pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
-    sys::startup_init(a1);
+#[sys::main]
+fn main() -> ! {
     let mode = sys::arg(1).unwrap_or(b"");
     let arg = |i: usize| sys::arg(i).unwrap_or(b"");
     let num = |i: usize| parse_dec(arg(i)).unwrap_or(0);
@@ -40,7 +48,7 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
         b"fault-udf" => fault_udf(),
         b"fault-regs" => fault_regs(),
         b"fault-null" => {
-            unsafe { core::ptr::write_volatile(0x10 as *mut u32, 1) };
+            store(0x10 as *mut u8);
             sys::exit(0)
         }
         b"stack" => use_stack(arg(2)),
@@ -73,18 +81,15 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
         }
         b"thread-refused" => thread_refused(),
         b"store-code" => {
-            unsafe { core::ptr::write_volatile(store_code as fn() as usize as *mut u8, 0x00) };
-            sys::exit(0x77)
+            store_and_exit(store_code as fn() as usize as *mut u8)
         }
         b"store-rodata" => {
             let ro = core::hint::black_box(&RO_WORD as *const u64 as usize);
-            unsafe { core::ptr::write_volatile(ro as *mut u8, 0x00) };
-            sys::exit(0x77)
+            store_and_exit(ro as *mut u8)
         }
         b"store-relro" => {
             let at = core::hint::black_box(&RELRO_WORD as *const u64 as usize);
-            unsafe { core::ptr::write_volatile(at as *mut u64, 0) };
-            sys::exit(0x77)
+            store_and_exit(at as *mut u8)
         }
         b"read-into-code" => read_into_code(),
         b"call-rodata" => call_rodata(),
@@ -224,16 +229,8 @@ fn ioport(which: &[u8]) -> ! {
             if sys::device::ioport_close(io).is_err() {
                 sys::exit(5);
             }
-            // Range is closed. Bare `in`: the `IoPorts` went with the close.
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                core::arch::asm!("in al, dx", in("dx") FREE, out("al") _, options(nomem, nostack));
-            }
-            // No port space on this arch. The open above already refused; abitest only asks on x86_64.
-            #[cfg(not(target_arch = "x86_64"))]
-            sys::exit(99);
-            #[allow(unreachable_code, reason = "Only the x86_64 port probe reaches the exit status for a port access that returned")]
-            sys::exit(3)
+            // The `IoPorts` went with the close.
+            bare_in(FREE)
         }
         b"granted" | b"stray" => {
             let Ok(io) = sys::device::ioport_open(FREE, 1) else { sys::exit(4) };
@@ -242,16 +239,7 @@ fn ioport(which: &[u8]) -> ! {
             sys::exit(if which == b"granted" { 0 } else { 3 })
         }
         b"closed" => {
-            // Never opened. Bare `in`: an `IoPorts` exists only for an open range.
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                core::arch::asm!("in al, dx", in("dx") FREE, out("al") _, options(nomem, nostack));
-            }
-            // No port space on this arch, so nothing to probe. abitest only asks on x86_64.
-            #[cfg(not(target_arch = "x86_64"))]
-            sys::exit(99);
-            #[allow(unreachable_code, reason = "Only the x86_64 port probe reaches the exit status for a port access that returned")]
-            sys::exit(3)
+            bare_in(FREE)
         }
         b"dma-page" => sys::exit(match sys::device::ioport_open(0x80, 1) {
             Ok(_) => 0,
@@ -260,6 +248,23 @@ fn ioport(which: &[u8]) -> ! {
         }),
         _ => sys::exit(99),
     }
+}
+
+/// `in` with no [`IoPorts`](sys::device::IoPorts): the range is not open. Exits 3 when it answered.
+fn bare_in(port: u16) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    let code = {
+        // SAFETY: reads a port no device answers at; the kernel should end this process here.
+        unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") _, options(nomem, nostack)) };
+        3
+    };
+    // No port space on this arch, so nothing to probe. abitest only asks on x86_64.
+    #[cfg(not(target_arch = "x86_64"))]
+    let code = {
+        let _ = port;
+        99
+    };
+    sys::exit(code)
 }
 
 /// Uses `left` bytes of stack or a little more, a frame at a time: no page is stepped over.
@@ -313,14 +318,7 @@ fn fault_regs() -> ! {
 }
 
 fn fault_udf() -> ! {
-    unsafe {
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("udf #0");
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("unimp");
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("ud2");
-    }
+    Isa::undefined();
     sys::exit(0)
 }
 
@@ -328,11 +326,11 @@ fn fault_udf() -> ! {
 /// A bss `static` would be mapped at load and charged to the row budget. The parent measures these maps.
 fn touch(pages: usize, code: i32) -> ! {
     for _ in 0..pages {
-        let a = map_word(sys::page_size() as u64, sys::Prot::READ_WRITE);
-        if a <= 0 {
-            break;
+        let Ok(mut page) = sys::mem::pages(sys::page_size(), sys::Prot::READ_WRITE) else { break };
+        if let Some(bytes) = page.slice() {
+            core::hint::black_box(bytes)[0] = 1;
         }
-        unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+        core::mem::forget(page);
     }
     sys::exit(code)
 }
@@ -347,32 +345,24 @@ fn spawn_thread(entry: sys::ThreadEntry, i: usize) {
     }
 }
 
-/// The clear word of the one thread [`thread_refused`] has at a time.
-static ONE: AtomicU32 = AtomicU32::new(0);
-
-#[repr(C, align(16))]
-struct OneStack([u8; 4096]);
-static mut ONE_STACK: OneStack = OneStack([0; 4096]);
+/// Of the one thread [`thread_refused`] has at a time: 4 KiB with the word of [`Stack`](sys::thread::Stack).
+static ONE: sys::thread::Stack<{ 4096 - 16 }> = sys::thread::Stack::new();
 
 extern "C" fn t_exit(_z: u64, _stack: u64, _arg: u64) -> ! {
     sys::thread_exit(0)
 }
 
 fn start_one() -> Result<sys::Cap<sys::targets::Thread>, azos_abi::call_error::ThreadError> {
-    ONE.store(u32::MAX, AO::Release);
-    let top = core::ptr::addr_of_mut!(ONE_STACK) as usize + core::mem::size_of::<OneStack>();
-    // SAFETY: one thread at a time runs on ONE_STACK: the last one ended when `one_ended` saw its word, a static, cleared.
-    unsafe { sys::thread::create_with_tls(t_exit, top, 0, ONE.as_ptr(), 0) }
+    sys::thread::start(t_exit, &ONE, 0)
 }
 
 /// Until the kernel cleared the word: the thread has ended, one that never ran a user instruction too.
 fn one_ended() -> bool {
     let mut deadline = Deadline::in_ms(5_000);
-    while ONE.load(AO::Acquire) != 0 {
+    while !sys::thread::join(&ONE, 100_000_000) {
         if deadline.expired() {
             return false;
         }
-        let _ = sys::futex::wait(&ONE, u32::MAX, 100_000_000);
     }
     true
 }
@@ -408,7 +398,7 @@ extern "C" fn t_spin(_z: u64, _stack: u64, _arg: u64) -> ! {
 
 /// NULL store, right away. The fault should kill the whole process.
 extern "C" fn t_null_store(_z: u64, _stack: u64, _arg: u64) -> ! {
-    unsafe { core::ptr::write_volatile(0x8 as *mut u32, 1) };
+    store(0x8 as *mut u8);
     sys::thread_exit(0)
 }
 
@@ -503,12 +493,7 @@ fn exit_with_bits(n: usize) -> ! {
 
 /// Call a `ret` that lives in `.rodata`. Read-only data is never executable, so the process dies on the first fetch.
 fn call_rodata() -> ! {
-    #[cfg(target_arch = "riscv64")]
-    static RET: [u32; 1] = [0x0000_8067]; // jalr x0, 0(ra)
-    #[cfg(target_arch = "aarch64")]
-    static RET: [u32; 1] = [0xd65f_03c0]; // ret
-    #[cfg(target_arch = "x86_64")]
-    static RET: [u32; 1] = [0x0000_00c3]; // ret (one byte, c3)
+    static RET: [u32; 1] = [Isa::RET];
     let ro = core::hint::black_box(RET.as_ptr() as usize);
     // SAFETY: the point of the mode; on a correct kernel the call faults at
     // its first fetch and never returns.
@@ -520,28 +505,13 @@ fn call_rodata() -> ! {
 /// Branch to an instruction of this program that is no landing pad. Where the kernel maps marked text guarded the process dies;
 /// elsewhere it goes on and exits.
 fn jump_off_pad() -> ! {
-    // arch-only: riscv64's landing pads (Zicfilp) are not switched on for programs.
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: the target is the next instruction.
-    unsafe {
-        core::arch::asm!("adr {t}, 2f", "br {t}", "2:", "nop", t = out(reg) _, options(nostack))
-    };
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: as above.
-    unsafe {
-        core::arch::asm!("lea {t}, [rip + 2f]", "jmp {t}", "2:", "nop", t = out(reg) _, options(nostack))
-    };
+    Isa::branch_off_pad();
     sys::exit(0x66)
 }
 
 /// Return to an address the call did not leave. With a shadow stack the process dies; elsewhere it goes on and exits.
 fn smash_return() -> ! {
-    // arch-only: a shadow stack is x86_64's (CET); the others sign the address or have none.
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: `call 3f` pushes one word, which the block replaces with the address of `4:` and returns through.
-    unsafe {
-        core::arch::asm!("call 3f", "ud2", "3:", "lea {t}, [rip + 4f]", "mov [rsp], {t}", "ret", "4:", t = out(reg) _)
-    };
+    Isa::return_elsewhere();
     sys::exit(0x66)
 }
 
@@ -555,18 +525,22 @@ fn mmap_store(prot: sys::Prot) -> ! {
 }
 
 fn store_and_exit(at: *mut u8) -> ! {
+    store(at);
+    sys::exit(0x77)
+}
+
+/// Every store of this program that must fault.
+fn store(at: *mut u8) {
     // SAFETY: the kernel ends this process at the store, or the check that ran it fails.
     unsafe { core::ptr::write_volatile(at, 1) };
-    sys::exit(0x77)
 }
 
 /// Two GiB of addresses reserved and given back, in an address space of half a GiB: every round has to get some of them again.
 fn mmap_loop() -> ! {
     const LEN: usize = 32 << 20;
     for _ in 0..64 {
-        let Ok(at) = sys::mem::map_anon(LEN, sys::Prot::NONE) else { sys::exit(2) };
-        // SAFETY: mapped just above with no access; nothing points into it.
-        if unsafe { sys::mem::unmap_anon(at, LEN) }.is_err() {
+        let Ok(range) = sys::mem::pages(LEN, sys::Prot::NONE) else { sys::exit(2) };
+        if sys::mem::unmap_pages(range).is_err() {
             sys::exit(3);
         }
     }
@@ -575,12 +549,12 @@ fn mmap_loop() -> ! {
 
 /// Store through a pointer to an unmapped page, with a new page mapped since. It should fault, not reach the new page.
 fn mmap_stale() -> ! {
-    let Ok(stale) = sys::mem::map_anon(4096, sys::Prot::READ_WRITE) else { sys::exit(2) };
-    // SAFETY: the page is this function's own; the store below is the fault the test is about.
-    if unsafe { sys::mem::unmap_anon(stale, 4096) }.is_err() || sys::mem::map_anon(4096, sys::Prot::READ_WRITE).is_err() {
+    let Ok(page) = sys::mem::pages(4096, sys::Prot::READ_WRITE) else { sys::exit(2) };
+    let stale = page.base() as *mut u8;
+    if sys::mem::unmap_pages(page).is_err() || sys::mem::map_anon(4096, sys::Prot::READ_WRITE).is_err() {
         sys::exit(3);
     }
-    store_and_exit(stale.as_ptr())
+    store_and_exit(stale)
 }
 
 /// Reply "pong" to the first datagram on `ip`:`port`. The sender is whoever wrote it.

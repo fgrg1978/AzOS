@@ -13,4 +13,5 @@ acpid-region-unbounded-canary = []
 azos_aml = { path = "../../../userspace/lib/aml" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }
+azos_drvkit = { path = "../../../crates/drivers/kit" }
 azos_idl = { path = "../../../crates/core/idl" }

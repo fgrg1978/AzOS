@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Heading step of the filter. Free of drivers, so the host tests include it by path.
 
 use azos_flight_math::trig::FULL_CIRCLE_CDEG;
 

@@ -5,7 +5,7 @@
 use super::*;
 use crate::cap::targets::File;
 use crate::cap::CapHandle;
-use crate::cap::{caveat, Caveat, Caveats, CapError, CapExt, Warrant};
+use crate::cap::{caveat, Caveat, Caveats, CapError, CapExt, Warrant, MAX_CAPS_PER_TASK};
 use crate::cap_store::{CapXfer, RevokeError};
 use std::sync::mpsc;
 
@@ -330,4 +330,58 @@ fn revoke_waits_for_slow_hook() {
     assert!(first.join().unwrap().is_ok());
     cap_store::__clear_lease_hook_for_tests();
     assert!(second.is_ok(), "a hook that finishes within the wait is confirmed, not Busy");
+}
+
+/// As many capabilities of its own as `t`'s table still takes.
+fn fill_own(t: &Task) -> usize {
+    std::iter::from_fn(|| cap_store::grant::<Port>(t.tid, CapPerms::RW, 1)).take(crate::cap::TABLE_SLOTS + 1).count()
+}
+
+/// A program that holds every capability it may still maps files, and the leases in the slots past its own are in the tree like any
+/// other: the close of the file capability leaves them under its parent, and the revoke of that one reaches each.
+/// Mutants `lease-in-own-slots`, `lease-window-short`, `lease-slots-unswept`.
+#[test]
+fn full_table_takes_leases() {
+    let _g = wguard();
+    let (a, b) = (wtask(44), wtask(45));
+    arm();
+    let fa = file(a.tid, 5);
+    let fb = child_file(&a, &b, fa, 6);
+    assert_eq!(fill_own(&b) + 1, MAX_CAPS_PER_TASK);
+    let room = azos_limits::FILE_LEASE_DOMAIN_GROUPS as u32;
+    let leases: Vec<_> = (0..room).map(|g| cap_store::derive_lease(b.tid, fb, g).expect("a lease beside a full table").0).collect();
+    assert!(leases.iter().any(|l| l.slot() as usize >= MAX_CAPS_PER_TASK), "none is past the program's slots");
+    assert_eq!(cap_store::derive_lease(b.tid, fb, room), Err(CapError::NoSpace));
+    assert_eq!(fill_own(&b), 0, "the leases gave the program no slot");
+
+    cap_store::with_table(b.tid, |t| t.delete(Cap::<File>::from_raw(fb)));
+    crate::cap::sweep_owed();
+    cap_store::sweep();
+    assert!(leased().is_empty() && leases.iter().all(|&l| held(b.tid, l)), "a close ends no mapping");
+    cap_store::revoke_confirmed(a.tid, fa).expect("confirmed");
+    let mut ended = leased();
+    ended.sort_unstable();
+    let key = cap_store::domain_key_of(b.tid);
+    assert_eq!(ended, (0..room).map(|g| (g, key)).collect::<Vec<_>>());
+    assert!(!leases.iter().any(|&l| held(b.tid, l)));
+    cap_store::__clear_lease_hook_for_tests();
+}
+
+/// Leases take nothing from what a program may hold, before it fills its table or after they are gone. One past their room is in a
+/// slot of the program's until it goes. Mutants `lease-counted-as-own`, `lease-end-uncounted`, `lease-past-room-free`.
+#[test]
+fn leases_leave_own_slots() {
+    let _g = wguard();
+    let t = wtask(44);
+    let f = file(t.tid, 5);
+    let room = azos_limits::FILE_LEASE_DOMAIN_GROUPS as u32;
+    let mut leases: Vec<_> = (0..=room).map(|g| cap_store::derive_lease(t.tid, f, g).expect("a lease").0).collect();
+    let free = || cap_store::with_table(t.tid, |tb| tb.free_slots()).unwrap();
+    assert_eq!(free(), MAX_CAPS_PER_TASK - 2, "the file, and the lease past the room");
+    assert_eq!(fill_own(&t), MAX_CAPS_PER_TASK - 2);
+    cap_store::close_lease(t.tid, leases.pop().unwrap());
+    assert_eq!((fill_own(&t), free()), (1, 0));
+    leases.into_iter().for_each(|l| cap_store::close_lease(t.tid, l));
+    assert_eq!((fill_own(&t), free()), (0, 0), "a slot a lease left is no slot of the program's");
+    assert!(cap_store::derive_lease(t.tid, f, 7).is_ok(), "the room of the leases is free again");
 }

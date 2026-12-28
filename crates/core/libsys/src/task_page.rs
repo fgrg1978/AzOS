@@ -16,7 +16,6 @@ pub struct TaskPage {
     base: *const u8,
 }
 
-/// The thread's own counters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VdsoTaskCounters {
     pub owner_tid: u32,
@@ -33,7 +32,6 @@ pub struct VdsoTaskCounters {
     /// System calls the thread has entered, as of the last timer interrupt; 0 from a kernel that does not serve
     /// minor 3 of the page or counts no entries.
     pub syscalls: u64,
-    /// [`TaskPage::domain_label`].
     pub domain_label: u64,
 }
 

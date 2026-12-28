@@ -615,6 +615,7 @@ gate_rows_release_usb_stick_desktop_x86_64() {
 # read. Refused: nothing mounts and it is not asked about again. Not answered: nothing mounts and the next prompt asks
 # again. Each canary types the other answer.
 release_usb_row() { # release_usb_row <label> <x86|arm> <read|refused|waiting> <what is typed: yes|no|(nothing)> <PASS|FAIL>
+    # The console asks the login service with Login.allow_usb and Login.refuse_usb.
     local dir="$ROW_DIR/release-usb-$2-$3-$5" stick want="$3" typed="$4" script forbid="volume mounted at|stick says hello"
     local asked=1 shells=1 nl=$'\n'   # the preset's first user typed one passphrase and got one shell
     local -a markers
@@ -646,22 +647,28 @@ release_usb_row() { # release_usb_row <label> <x86|arm> <read|refused|waiting> <
         ushell_row "$1" "$2" - "$5" "$script" 300 "${markers[@]}"
     rm -rf "${dir:?}"
 }
+# covers: Login.allow_usb good
 par -s "release: a USB stick read (desktop x86_64)" release_usb_row \
     "release: a USB stick read (desktop x86_64)" x86 read yes PASS
+# covers: Login.allow_usb red
 par -s "release: a USB stick read (desktop x86_64) canary" release_usb_row \
     "release: a USB stick read (desktop x86_64) canary" x86 read no FAIL
+# covers: Login.refuse_usb good
 par -s "release: a USB stick refused (desktop x86_64)" release_usb_row \
     "release: a USB stick refused (desktop x86_64)" x86 refused no PASS
+# covers: Login.refuse_usb red
 par -s "release: a USB stick refused (desktop x86_64) canary" release_usb_row \
     "release: a USB stick refused (desktop x86_64) canary" x86 refused yes FAIL
 par -s "release: a USB stick not answered (desktop x86_64)" release_usb_row \
     "release: a USB stick not answered (desktop x86_64)" x86 waiting "" PASS
 par -s "release: a USB stick not answered (desktop x86_64) canary" release_usb_row \
     "release: a USB stick not answered (desktop x86_64) canary" x86 waiting yes FAIL
+# covers: Login.allow_usb good
 par -s "release: a USB stick read (desktop aarch64)" release_usb_row \
     "release: a USB stick read (desktop aarch64)" arm read yes PASS
 par -s "release: a USB stick read (desktop aarch64) canary" release_usb_row \
     "release: a USB stick read (desktop aarch64) canary" arm read no FAIL
+# covers: Login.refuse_usb good
 par -s "release: a USB stick refused (desktop aarch64)" release_usb_row \
     "release: a USB stick refused (desktop aarch64)" arm refused no PASS
 par -s "release: a USB stick refused (desktop aarch64) canary" release_usb_row \

@@ -54,6 +54,7 @@ LEVELS = ("GENERAL", "HARDENED", "SEPARATION_STATIC", "CONFIDENTIAL")
 /// A machine with a CPU source and nothing else seeds at every level, and what comes from outside counts below
 /// Confidential only, asked for by hand or not.
 /// **Mutants** `entropy-outside-every-level`, `entropy-outside-tree-by-hand`, `entropy-cpu-uncredited`: red.
+// covers: CONFIG_ENTROPY_OUTSIDE_CREDIT test
 #[test]
 fn credit_follows_the_level() {
     resolver(&(LEVELS.to_owned() + r#"
@@ -87,6 +88,8 @@ const ENTROPY: &str = include_str!("../../../../kernel/src/boot/entropy.rs");
 
 /// A Hardened build with no credited source keeps its network and still refuses its images without a seed: the kernel does not
 /// compile, whichever of the two options makes it wait.
+/// **Mutant** `sysimage-place-any-level`: red.
+// covers: CONFIG_SYSIMAGE_PLACE_REQUIRE test
 #[test]
 fn waiting_build_needs_a_source() {
     resolver(&(LEVELS.to_owned() + r#"
@@ -246,6 +249,7 @@ fn held_console_waits_for_yes() {
 /// With a framebuffer the console of a held start is on the screen unless the build says otherwise, and the console of every boot
 /// stays off. The code that opens it is on that screen, whatever the keyboard. **Mutants** `held-screen-default-off`,
 /// `held-screen-everywhere`, `held-screen-code-elsewhere`: red.
+// covers: CONFIG_ENTROPY_HOLD_SCREEN test
 #[test]
 fn held_screen_is_a_choice() {
     resolver(&(LEVELS.to_owned() + r#"

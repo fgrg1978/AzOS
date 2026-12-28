@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The namespace behind the `Acpi` interface. A device's index is its node's number, which does not change while the service runs.
 
-use crate::events::{wake_event, Events, Registers};
+use crate::events::{wake_event, Events};
 use crate::firmware::{Firmware, Hardware};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -10,6 +10,7 @@ use azos_aml::{eisa_name, Error, Id, Kind, Limits, Namespace, Object, Seg};
 use azos_devif::acpi::{self, Device, Held, Notice, Piece, ARGS, HELD, PIECE_BYTES, PIECE_WORDS};
 use azos_devif::outcome::{BAD_ARGUMENT, DENIED, FAULT, NOT_READY, NO_RESOURCE};
 use azos_devif::{Acpi, Out};
+use azos_drvkit::PortIo;
 
 /// Each level of AML takes native stack: `build.rs` asks for 4 KiB of it a level.
 pub const LIMITS: Limits = Limits { depth: 64, ..Limits::SERVICE };
@@ -52,10 +53,10 @@ struct Kept {
     pieces: Vec<Piece>,
 }
 
-pub struct Service<'a, H, R> {
+pub struct Service<'a, H, P> {
     ns: Namespace<'a>,
     pub fw: Firmware<H>,
-    events: Option<Events<R>>,
+    events: Option<Events<P>>,
     devices: Vec<Known>,
     kept: VecDeque<Kept>,
     last_result: u32,
@@ -74,7 +75,7 @@ pub struct Started {
     pub failed: u32,
 }
 
-impl<'a, H: Hardware, R: Registers> Service<'a, H, R> {
+impl<'a, H: Hardware, P: PortIo> Service<'a, H, P> {
     /// Load `tables`, the DSDT first, and start the devices. `Err` when the DSDT is refused: the SSDTs only add to it.
     pub fn start(tables: impl Iterator<Item = &'a [u8]>, fw: Firmware<H>) -> Result<(Self, Started), Error> {
         let mut s = Service {
@@ -227,11 +228,11 @@ impl<'a, H: Hardware, R: Registers> Service<'a, H, R> {
         }
     }
 
-    /// `half` status registers, then as many enable registers, through `regs`. How many events have a method.
-    pub fn take_events(&mut self, regs: R, half: u16) -> usize {
+    /// `half` status registers from port `first`, then as many enable registers. How many events have a method.
+    pub fn take_events(&mut self, io: P, first: u16, half: u16) -> usize {
         let nodes: Vec<Id> = self.devices.iter().map(|d| d.node).collect();
         let wakes: Vec<u64> = nodes.into_iter().filter_map(|n| self.value(n, b"_PRW")).filter_map(|p| wake_event(&p)).collect();
-        let e = Events::new(regs, half, &self.ns, &wakes);
+        let e = Events::new(io, first, half, &self.ns, &wakes);
         let n = e.count();
         self.events = Some(e);
         n
@@ -291,7 +292,7 @@ impl<'a, H: Hardware, R: Registers> Service<'a, H, R> {
     }
 }
 
-impl<H: Hardware, R: Registers> Acpi for Service<'_, H, R> {
+impl<H: Hardware, P: PortIo> Acpi for Service<'_, H, P> {
     fn next(&mut self, after: u32, hid: u64) -> Out<Device> {
         let wanted = |d: &&Known| d.node.number() > after && (hid == 0 || d.hid == hid || d.cids.contains(&hid));
         let Some(d) = self.devices.iter().find(wanted) else { return Out::err(NO_RESOURCE) };

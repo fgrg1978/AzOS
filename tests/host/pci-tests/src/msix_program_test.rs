@@ -373,3 +373,22 @@ fn arming_lets_one_entry_through() {
     assert_eq!(bar.read32(0x1000 + 16 * 4 + 12), 0, "past the table is not ours");
     assert!(!arm_msix(&mut bus, &bar, bdf, &m, 4, 0xfee0_0000, 0x43));
 }
+
+/// A kernel driver's messages: all of them or none let through, so a driver told `false` can poll with nothing armed.
+///
+/// Mutants `refused-message-armed`, `refused-message-skipped`.
+#[test]
+fn refused_message_arms_nothing() {
+    let m = msix_info(4, 0x1000, 0x2000);
+    let of = |refused: Option<u16>, n| {
+        let bar = FakeBar::new();
+        let told = program_msix_entries(&bar, &m, n, |v| (Some(v) != refused).then_some((0x2800_0000 + 0x1000 * u64::from(v), 70 + u32::from(v))));
+        (told, [0, 1, 2, 3].map(|i| [0, 8, 12].map(|o| bar.read32(0x1000 + 16 * i + o))))
+    };
+    assert_eq!(of(None, 3), (true, [[0x2800_0000, 70, 0], [0x2800_1000, 71, 0], [0x2800_2000, 72, 0], [0; 3]]));
+    let (told, entries) = of(Some(2), 4);
+    assert!(!told);
+    assert_eq!(entries.map(|e| e[2]), [1, 1, 0, 0], "what was let through is held again, the rest is untouched");
+    assert_eq!(entries[2..], [[0; 3]; 2]);
+    assert!(!of(None, 5).0, "past the table");
+}

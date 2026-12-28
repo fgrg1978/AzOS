@@ -442,7 +442,7 @@ pub const SYS_SPAWN_EX: u64 = 5;
 /// one, as many multi-thread processes exist as it allows, the task pool is full,
 /// or the process is ending), `TableFull` (no slot for the handle: the
 /// thread is not started), `-1` for a caller with no user address space
-/// or a zero stack.
+/// or a zero stack. After an error the kernel does not touch `a3`'s word.
 ///
 /// Foundational case 1 (authority: a new schedulable context in the caller's domain).
 pub const SYS_THREAD_CREATE: u64 = 6;

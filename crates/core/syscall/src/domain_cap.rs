@@ -300,6 +300,8 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
         return Status::Unsupported.to_syscall_ret();
     }
     let need = match c.op {
+        // Canary `read-asks-no-right-canary`: any handle of the child describes its memory.
+        DOMAIN_MEMORY if cfg!(feature = "read-asks-no-right-canary") => CapPerms::NONE,
         DOMAIN_INFO | DOMAIN_MEMORY => CapPerms::READ,
         DOMAIN_NARROW => CapPerms::WRITE,
         DOMAIN_TRIM if cfg!(feature = "trim-needs-read-canary") => CapPerms::READ,

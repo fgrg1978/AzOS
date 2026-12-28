@@ -469,6 +469,7 @@ pub(crate) mod tests {
     /// A machine told to ask for its address does so when CONFIG.INI is silent, and not when somebody gave it one or said no.
     ///
     /// Mutant `dhcp-over-chosen-address`.
+    // covers: CONFIG_NET_DHCP_DEFAULT test
     #[test]
     fn unsaid_dhcp_follows_the_build() {
         use azos_config::*;

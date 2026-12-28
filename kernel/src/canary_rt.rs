@@ -48,6 +48,8 @@ pub(crate) const NAMES: &[&str] = &[
     "suspend-notice-skip",
     // `iommu_settle`: a function whose driver gave up stays as the boot placed it; `fail_closed` reads DEVICE_FAIL_CLOSED as off (gate rows `... fail open canary`).
     "iommu-fail-open",
+    // `pci_allow`: every function counts as named by a signed allowance (gate row `topology: signed device allowance canary (arm)`).
+    "device-allow-any",
     "dma-unmap-frees",
     "chaos-inert",
     "chaos-leak",
@@ -164,6 +166,8 @@ pub(crate) const NAMES: &[&str] = &[
     "camera-encode-per-consumer",
     // `camera_capture_once`: the capture task commits a frame of zeros, so a reader does not get what the camera produced (gate row `frame reaches ring 3` and its canary).
     "frame-blank",
+    // `SensorServer::describe` leaves out a record's first value, so captest counts too few bytes (gate row `aarch64 frame canary`).
+    "sensor-describe-short",
     // The lease hook of a revoked file capability returns at once, so a shared file mapping outlives it (gate rows `file mapping: revoke ends it` and their canaries).
     "file-lease-revoke-skip",
     // The unmap of a revoked share of memory does nothing, so another process goes on reading it (gate rows `... lent memory revoke canary`).
@@ -308,8 +312,11 @@ pub(crate) const NAMES: &[&str] = &[
     "image-zeros-uncharged",
     // Every stack is taken whole at launch (ktest `fair_stack_waits_for_touches`).
     "stack-whole",
-    // Not a canary: a kernel task prints the frames the images of PKGD.ELF and COMPSRV.ELF hold at rest (rows `memory: programs at rest`).
+    // Not a canary: a kernel task prints the frames the images of PKGD.ELF and COMPSRV.ELF hold at rest, and what
+    // three services hold after 1,000 requests (rows `memory: programs at rest`).
     "image-rest-run",
+    // A service is charged a page for each of those requests and never gives it back (rows `memory: a page kept per request canary`).
+    "image-keeps-page",
     "ipc-no-senders-wipe",
     "port-no-vanish",
     "port-calls-none",
@@ -402,6 +409,8 @@ pub(crate) const NAMES: &[&str] = &[
     "cpu-gap-record-skip",
     // Zicfiss and Zicfilp, which the kernel never turns on, are named as lacking at Hardened (gate row `ktest unused protection lacking canary (rv)`).
     "unused-protection-lacking",
+    // The boot does not name them as never used (gate row `ktest unused protection untold canary (rv)`).
+    "unused-protection-untold",
     "x86-isolate-leak",
     "x86-isolate-pcid",
     "x86-nmi-spoils-rbx",

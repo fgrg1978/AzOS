@@ -8,6 +8,7 @@
 
 use super::*;
 use azos_abi::exit_note::code::FAULT_ACCESS;
+use core::ptr::NonNull;
 use sys::caps::Revoked;
 
 const PAGES: u64 = 4;
@@ -20,23 +21,35 @@ const ALONE: u32 = 50_000;
 /// A child told to count [`ALONE`] and end.
 const F_ALONE: u64 = 1 << 8;
 
-/// Word 0, or child `i`'s count, each in a page of its own.
-///
-/// # Safety
-/// `base` maps the region for as long as the reference lives, or the process may end by its use.
-unsafe fn word(base: usize, i: usize) -> &'static AtomicU32 {
-    // SAFETY: the caller's contract; page aligned.
-    unsafe { AtomicU32::from_ptr((base + i * sys::page_size()) as *mut u32) }
+/// The region of [`PAGES`] pages behind `shm`, with its one mapping here.
+struct Lent<C> {
+    shm: C,
+    base: NonNull<u8>,
+}
+
+impl<C> Lent<C> {
+    /// Word 0 and the count of each child, each in a page of its own.
+    fn words(&self) -> (&AtomicU32, [&AtomicU32; KIDS]) {
+        let page = sys::page_size();
+        // SAFETY: mapped until `shm` is given up, which takes this value. After a revoke a touch ends the process, which is
+        // what the parent looks for.
+        let map = unsafe { sys::SharedMap::from_mapping(self.base.as_ptr() as usize, PAGES as usize * page) };
+        let word = |i: usize| match map.and_then(|m| m.cells::<AtomicU32>(i * page, 1)) {
+            Some([word]) => word,
+            _ => bad(b"FAIL lent: a page is missing", &[(b"page", i as u64)]),
+        };
+        (word(0), core::array::from_fn(|i| word(1 + i)))
+    }
 }
 
 pub fn share(shm: Option<CapRef<'static, Shm>>, how: u64) -> ! {
     let Some(shm) = shm else { bad(b"FAIL lent: no region came", &[]) };
-    let base = match sys::mem::map(shm) {
-        Ok(at) => at.as_ptr() as usize,
+    let lent = match sys::mem::map(shm) {
+        Ok(base) => Lent { shm, base },
         Err(e) => bad(b"FAIL lent: no mapping", &[(b"rc", e.code() as u64)]),
     };
-    // SAFETY: a fault here is the end the parent looks for.
-    let (tell, count) = unsafe { (word(base, 0), word(base, 1 + (how & 0xff) as usize)) };
+    let (tell, counts) = lent.words();
+    let count = counts[(how & 0xff) as usize];
     let mut n = 0u32;
     loop {
         match tell.load(Ordering::SeqCst) {
@@ -58,23 +71,21 @@ pub fn share(shm: Option<CapRef<'static, Shm>>, how: u64) -> ! {
 
 // covers: SYS_CAP_REVOKE good race
 pub fn round(seeds: &mut Rng, _ms: u64) -> bool {
-    let Ok((mut shm, base)) = sys::mem::create_mapped(PAGES, sys::SHM_RW) else {
+    let Ok(mut lent) = sys::mem::create_mapped(PAGES, sys::SHM_RW).map(|(shm, base)| Lent { shm, base }) else {
         say(b"FAIL lent: no region", &[]);
         return false;
     };
-    let base = base.as_ptr() as usize;
     let way = seeds.below(4);
     let flag = if way == 0 { F_ALONE } else { 0 };
-    let kids: [_; KIDS] = core::array::from_fn(|i| start_timed(b"share", i as u64 | flag, 0, Some(&shm)));
+    let kids: [_; KIDS] = core::array::from_fn(|i| start_timed(b"share", i as u64 | flag, 0, Some(&lent.shm)));
     if let Some(e) = kids.iter().find_map(|k| k.as_ref().err()) {
         say(b"FAIL lent: no child", &[(b"rc", e.code() as u64)]);
-        // SAFETY: the parent's own mapping.
-        unsafe { word(base, 0) }.store(END, Ordering::SeqCst);
+        lent.words().0.store(END, Ordering::SeqCst);
         return false;
     }
     if way == 0 {
         // The last handles are the children's.
-        let mut good = sys::mem::release(shm).is_ok();
+        let mut good = sys::mem::release(lent.shm).is_ok();
         for k in kids.iter().flatten() {
             good &= reap(k, PATIENCE_MS) == Some(GOOD);
         }
@@ -83,21 +94,20 @@ pub fn round(seeds: &mut Rng, _ms: u64) -> bool {
         }
         return good;
     }
-    // SAFETY: the parent's own mapping, kept until the release below.
-    let (tell, counts) = unsafe { (word(base, 0), [1, 2, 3].map(|i| word(base, i))) };
-    let running = until(PATIENCE_MS, || counts.iter().all(|c| c.load(Ordering::Acquire) > 100));
+    let running = until(PATIENCE_MS, || lent.words().1.iter().all(|c| c.load(Ordering::Acquire) > 100));
     sys::sleep(seeds.below(3));
     let (mut good, want) = if way == 1 {
-        tell.store(END, Ordering::SeqCst);
+        lent.words().0.store(END, Ordering::SeqCst);
         (running, GOOD)
     } else {
-        let mut said = sys::caps::revoke(&mut shm);
+        let mut said = sys::caps::revoke(&mut lent.shm);
         let done = until(PATIENCE_MS, || {
             if said == Ok(Revoked::Pending) {
-                said = sys::caps::revoke(&mut shm);
+                said = sys::caps::revoke(&mut lent.shm);
             }
             said != Ok(Revoked::Pending)
         }) && said == Ok(Revoked::Done);
+        let (tell, counts) = lent.words();
         let seen = counts.map(|c| c.load(Ordering::SeqCst));
         tell.store(REVOKED, Ordering::SeqCst);
         sys::sleep(5);
@@ -114,5 +124,5 @@ pub fn round(seeds: &mut Rng, _ms: u64) -> bool {
             good = false;
         }
     }
-    good & sys::mem::release(shm).is_ok()
+    good & sys::mem::release(lent.shm).is_ok()
 }

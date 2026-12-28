@@ -5,7 +5,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-/// An event delivered from a port.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct PortEvent {
     /// Opaque key from the event source.

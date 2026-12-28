@@ -213,7 +213,7 @@ config FS_SUBDIR_CAPS
       rename or removal of the folder wait for each other.
 
       Cost: kernel RAM for each folder held, charged to the Domain that
-      minted it (about 72 bytes and the path); one stat and one derive per
+      minted it (a small record and the path); one stat and one derive per
       mint; a type and range test on every slot write and clear, and for a
       minted tree's slot one count under the pool's lock; the same lock twice
       for each call that names something beneath such a handle; at a rename
@@ -235,7 +235,7 @@ config FS_SUBDIR_CAP_SLOTS
       that finds every one in use answers TableFull. The pool grows by 32
       as they are asked for.
 
-      Cost: 24 bytes for every 32, and the entries in use.
+      Cost: a table that grows with this number, and the entries in use.
 
 config FS_SUBDIR_CAPS_PER_DOMAIN
     int "Minted directory handles one Domain can hold at once"

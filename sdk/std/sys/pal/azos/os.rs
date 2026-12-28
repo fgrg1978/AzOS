@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel keeps no working directory and no PATH: the working directory is the one the spawner put in the startup block (kept by `azos_stdrt::fs`, which a program may change), and there is no search path.
 
-use super::unsupported;
+use super::{os_string, unsupported};
 use crate::ffi::{OsStr, OsString};
 use crate::marker::PhantomData;
 use crate::path::{self, PathBuf};
@@ -12,8 +12,7 @@ pub fn getcwd() -> io::Result<PathBuf> {
     let mut cwd = vec![0u8; azos_stdrt::fs::MAX_PATH];
     let n = azos_stdrt::fs::getcwd(&mut cwd).unwrap_or(0);
     cwd.truncate(n);
-    // SAFETY: bytes of the spawner's choosing are a valid OsString on this platform (the encoding is bytes).
-    Ok(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(cwd) }))
+    Ok(PathBuf::from(os_string(cwd)))
 }
 
 pub fn chdir(p: &path::Path) -> io::Result<()> {

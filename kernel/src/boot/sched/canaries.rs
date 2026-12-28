@@ -20,7 +20,7 @@ pub(in crate::boot) fn install_ipc_runtime() {
     }
     // Runtime canary: no resume point is left, or one is kept by a resume that did not use it.
     if !canary!("ipc-resume-off") {
-        azos_syscall::fastpath::set_resume_stub(crate::entry::ipc_resume_stub());
+        azos_syscall::fastpath::set_resume_stub(crate::entry::this::ipc_resume_stub());
     }
     if canary!("ipc-resume-stale") {
         azos_sched::scheduler::canary_ipc_resume_stale();
@@ -102,6 +102,9 @@ pub(in crate::boot) fn install_ipc_runtime() {
     }
     if canary!("console-answer-lost") {
         azos_syscall::ushell::canary_answer_lost();
+    }
+    if canary!("sensor-describe-short") {
+        azos_syscall::sensor_host::canary_describe_short();
     }
     if canary!("write-notice-skip") {
         azos_syscall::caps::canary_write_notice_skip();

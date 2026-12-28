@@ -118,12 +118,16 @@ window show -n 3"
         "[compsrv] trusted path: banner up" "gate@azos$ " "[compsrv] window 1 attached 96x64" "[compsrv] present 1: damage"
         "window: frame 3 drawn" "[compsrv] window 1 detached")
     # What the images of PKGD.ELF and COMPSRV.ELF hold in frames once both wait for work (kernel/src/smokes/image_rest.rs has
-    # the limits). The canary takes every zeroed page at launch, and both are over.
+    # the limits), and that three services hold no more after 1,000 requests each (rest_round.rs). One canary takes every
+    # zeroed page at launch, and both images are over; the other charges a service a page a request, and all three kept it.
     local rest_script="#wait \[IMAGE-REST\] done
 echo rest-ok" rest_forbid="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAGE-REST\] .* is not running"
     local -a rest_ok=('re:\[IMAGE-REST\] PKGD\.ELF holds [0-9]+ KiB, limit [0-9]+: ok' 're:\[IMAGE-REST\] COMPSRV\.ELF holds [0-9]+ KiB, limit [0-9]+: ok'
-        "[IMAGE-REST] done, at rest: yes")
+        're:\[IMAGE-REST\] PKGD\.ELF answered 1000 of 1000 requests: .*: ok' 're:\[IMAGE-REST\] COMPSRV\.ELF answered 1000 of 1000 requests: .*: ok'
+        're:\[IMAGE-REST\] INPUTD\.ELF answered 1000 of 1000 requests: .*: ok' "[IMAGE-REST] done, at rest: yes")
     local -a rest_over=('re:\[IMAGE-REST\] COMPSRV\.ELF holds [0-9]+ KiB, limit [0-9]+: OVER')
+    local -a rest_kept=('re:\[IMAGE-REST\] PKGD\.ELF answered 1000 of 1000 requests: .*: KEPT' 're:\[IMAGE-REST\] COMPSRV\.ELF answered 1000 of 1000 requests: .*: KEPT'
+        're:\[IMAGE-REST\] INPUTD\.ELF answered 1000 of 1000 requests: .*: KEPT')
     local cvg_ak="" cvg_xdef="$CI_LOG_DIR/ush-x86-desktop-native.defconfig"
     local cvg_alk="" cvg_xldef="$CI_LOG_DIR/ush-x86-desktop-login.defconfig"
     if ci_wants "compositor: session after the login (arm)"; then
@@ -140,7 +144,8 @@ echo rest-ok" rest_forbid="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAG
         ci_skip_rows "compositor: session after the login (arm)"
     fi
     if ci_wants "compositor: virtio-gpu, trusted path (arm)" "compositor: virtio-gpu canary, no device (arm)" \
-            "compositor: session with no login canary (arm)" "memory: programs at rest (arm)" "memory: programs at rest canary (arm)"; then
+            "compositor: session with no login canary (arm)" "memory: programs at rest (arm)" "memory: programs at rest canary (arm)" \
+            "memory: a page kept per request canary (arm)"; then
         cvg_ak="$(con_kernel arm compsrv qemu CONFIG_COMPOSITOR=y CONFIG_FB_GENERIC=y)"
     fi
     if [ -n "$cvg_ak" ]; then
@@ -156,12 +161,16 @@ echo rest-ok" rest_forbid="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAG
             par_row ushell_row "memory: programs at rest (arm)" arm qemu PASS "$rest_script" 300 "${rest_ok[@]}"
         USH_QEMU_EXTRA="$cvg_gpu -append canary=image-rest-run,image-zeros-eager" USH_KERNEL="$cvg_ak" USH_FORBID="$rest_forbid" \
             par_row ushell_row "memory: programs at rest canary (arm)" arm qemu PASS "$rest_script" 300 "${rest_over[@]}"
+        USH_QEMU_EXTRA="$cvg_gpu -append canary=image-rest-run,image-keeps-page" USH_KERNEL="$cvg_ak" USH_FORBID="$rest_forbid" \
+            par_row ushell_row "memory: a page kept per request canary (arm)" arm qemu PASS "$rest_script" 300 "${rest_kept[@]}"
     elif ci_wants "compositor: virtio-gpu, trusted path (arm)" "compositor: virtio-gpu canary, no device (arm)" \
-            "compositor: session with no login canary (arm)" "memory: programs at rest (arm)" "memory: programs at rest canary (arm)"; then
+            "compositor: session with no login canary (arm)" "memory: programs at rest (arm)" "memory: programs at rest canary (arm)" \
+            "memory: a page kept per request canary (arm)"; then
         printf "  %-26s" "compositor: virtio-gpu, trusted path (arm)..."; bad; echo "      the aarch64 compositor kernel did not build"
     else
         ci_skip_rows "compositor: virtio-gpu, trusted path (arm)" "compositor: virtio-gpu canary, no device (arm)" \
-            "compositor: session with no login canary (arm)" "memory: programs at rest (arm)" "memory: programs at rest canary (arm)"
+            "compositor: session with no login canary (arm)" "memory: programs at rest (arm)" "memory: programs at rest canary (arm)" \
+            "memory: a page kept per request canary (arm)"
     fi
     mkdir -p "$CI_LOG_DIR"
     { python3 "$REPO_ROOT/tools/build/gen_defconfigs.py" --print desktop-desktop-x86_64-dev+qemu+gui
@@ -199,4 +208,7 @@ echo rest-ok" rest_forbid="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAG
     USH_X86_DEFCONFIG="$cvg_xdef" USH_FORBID="$rest_forbid" \
         USH_QEMU_EXTRA="-m 1024M -global virtio-mmio.force-legacy=false $cvg_gpu -append canary=image-rest-run,image-zeros-eager" \
         par_row ushell_row "memory: programs at rest canary (x86)" x86 "" PASS "$rest_script" 300 "${rest_over[@]}"
+    USH_X86_DEFCONFIG="$cvg_xdef" USH_FORBID="$rest_forbid" \
+        USH_QEMU_EXTRA="-m 1024M -global virtio-mmio.force-legacy=false $cvg_gpu -append canary=image-rest-run,image-keeps-page" \
+        par_row ushell_row "memory: a page kept per request canary (x86)" x86 "" PASS "$rest_script" 300 "${rest_kept[@]}"
 } # gate rows

@@ -64,7 +64,7 @@ def covering(item, case, hits):
 
 def collect(root):
     syms, tags = covitems.kconfig(root)
-    items = covitems.user(root, syms) + covitems.native(root) + covitems.kernel(root, syms)
+    items = covitems.user(root, syms) + covitems.native(root, syms) + covitems.kernel(root, syms)
     later = covitems.later_rows(root, LATER)
     used = set()
     for i in items:
@@ -231,7 +231,7 @@ SNAP = "\n".join([
     "errors\tvariant Status::Invalid\t=2", "errors\tvariant Status::CapPerms\t=17", "errors\tvariant Status::PeerDied\t=38",
     "syscall\tconst SYS_ASK\tu64=1", "syscall\tconst SYS_CAP_TAKE\tu64=2", "syscall\tconst CAP_TYPED_SYSCALLS\t&[SYS_ASK]",
     "syscall\tconst SYSCALL_CASE\tt[SYS_ASK as usize]=CASE_BLOCK_WAKE;",
-    "invoke\tconst NODE_READ\tu16=op(CapKind::Node,CLASS_READ,1)",
+    "invoke\tconst NODE_READ\tu16=op(CapKind::Node,CLASS_READ,1)", "idl\tmethod Aml.eval\tx",
 ]) + "\n"
 TREE = {
     "tools/lint/abi_snapshot.tsv": SNAP,
@@ -275,9 +275,12 @@ def planted(tree=None, gate=None, rows=None):
         items = covitems.native(tmp)
         items += [covitems.Item("user", "cmd:cp", ["good@arm", "good@x86", "bad"], "-"),
                   covitems.Item("user", "cmd:mv", ["good@arm", "bad"], "-"),
-                  covitems.Item("user", "svc:logd", ["good@arm", "death"], "-", "LOGD.ELF")]
+                  covitems.Item("user", "svc:logd", ["good@arm", "death"], "-", "LOGD.ELF"),
+                  covitems.Item("kernel", "CONFIG_LATE_SEED", ["test", "red"], "-"),
+                  covitems.Item("user", "CONFIG_LATE_SEED", ["boot", "red"], "-")]
         ev = covchecks.Evidence(tmp, items, {}, rows or ROWS, gate_rows.isa_of, gate or GATE)
         ev.ring3()
+        ev.kernel_tests()
         ev.gate_rows()
         return empties(items, ev.hits), ev.findings, items, ev.hits
 
@@ -291,6 +294,9 @@ def self_test():
         if not ok:
             fails.append(what)
 
+    expect("an ISA whose call is documented Unsupported owes no good answer", covitems.unsupported_on(
+        "/// `Unsupported` on riscv64 and\n/// aarch64, whose ring 3 does it.\npub const X: u16 = 1;") == {"X": {"rv", "arm"}})
+    aml = ("native", "Aml.eval")
     empty, bad, items, hits = planted()
     expect("an item with no check at all is empty in every case",
            empty.get(("native", "NODE_READ")) == ["good@rv", "good@arm", "good@x86", "right", "red", "measure", "limit"])
@@ -309,6 +315,22 @@ def self_test():
                "good@arm" in cell and "bad" not in cell)
     expect("the shell's complaint about another command's file leaves a use good",
            "good@arm" not in shell("mv a b; cp gone c", "sh: gone: no such file").get(("user", "cmd:mv"), []))
+    # What rows share stands outside their functions, in a row file: the script, and the answers in a list over two lines.
+    shared = 'say="cp a b\nmv"\nsays=("done: (b)"\n    "mv: usage")\n'
+    by_name = GATE[:4] + ['ushell_row "sh: tools (arm)" arm qemu PASS "$say" 30 "${says[@]}"', ""] + GATE[6:]
+    cells = planted({"tools/gate/rows/a.sh": shared}, by_name)[0]
+    expect("a script and answers named by variables are read", cells.get(("user", "cmd:cp")) == ["good@x86", "bad"]
+           and cells.get(("user", "cmd:mv")) == ["good@arm"])
+    mixed = GATE[:4] + ['ushell_row "sh: tools (arm)" arm qemu PASS "$say', 'mv z" 30 "${says[@]}"'] + GATE[6:]
+    cells = planted({"tools/gate/rows/a.sh": shared}, mixed)[0]
+    expect("a script part variable, part typed is read", cells.get(("user", "cmd:cp")) == ["good@x86", "bad"]
+           and ("user", "cmd:mv") not in cells)
+    marked = GATE[:3] + ["# covers: SYS_ASK right"] + by_name[4:]
+    says = {"tools/gate/rows/a.sh": shared.replace("mv: usage", "SYS_ASK refused")}
+    expect("a mark reads the answers its shell row asks for", not planted(says, marked)[1])
+    expect("a mark whose item no answer names is refused", planted({"tools/gate/rows/a.sh": shared}, marked)[1])
+    twice = planted({"tools/gate/rows/a.sh": shared, "tools/gate/rows/b.sh": 'say="cp"\n'}, by_name)[0]
+    expect("a script two files name alike is nobody's", "good@arm" in twice.get(("user", "cmd:cp"), []))
     expect("a row's mark covers a service", ("user", "svc:logd") not in empty)
 
     def without(old, new=""):
@@ -331,8 +353,36 @@ def self_test():
     expect("a canary row alone does not boot the program", "good@arm" in planted(rows=ROWS[3:])[0][ask])
     expect("a canary that names no check proves nothing",
            "red" in planted(rows=ROWS[:3] + [fake_row("ntest: ask canary (arm)", 4, "aarch64_ntest_row", "1")] + ROWS[4:])[0][ask])
+    far = "// covers: CONFIG_LATE_SEED test\n" + "// covers: CONFIG_LATE_SEED test\n" * 6 + "#[test]\nfn all_answers() {}\n"
+    expect("each of many marks above one test is read", not planted({"tests/host/a/src/lib.rs": far})[1])
     expect("a host test alone does not cover a native call", not covering(
         items[0], "good@arm", [covchecks.Hit(ask, "good", "host", "arm", "x")]))
+
+    by_closure = TREE[src].replace("    let no = ", """    let aml = || AmlClient::new(e);
+    t.check(b"a method is run", aml().eval(1).is_ok(), 0);
+    let no = """)
+    expect("a call through a closure that makes the client is followed", empty[aml][:3] == ["good@rv", "good@arm", "good@x86"]
+           and planted({src: by_closure})[0][aml] == ["refused", "red"])
+    here = {"userspace/services/acpid/Cargo.toml": '[package]\nname = "acpid"\n[package.metadata.azos]\nimages = ["ACPID.ELF"]\n',
+            "userspace/services/acpid/src/main.rs": "fn serve() { AmlIdl::dispatch(s, q, r); }\n"}
+    expect("an interface of a program one ISA can have is asked there alone", good_isas(here) == ["good@x86"])
+    expect("an interface the kernel serves too is asked everywhere",
+           good_isas({**here, "kernel/src/a.rs": "hosted!(AmlIdl);\n"}) == ["good@rv", "good@arm", "good@x86"])
+
+    late, builds = ("kernel", "CONFIG_LATE_SEED"), {"body": 'try_build "CONFIG_LATE_$2=y"\n'}
+    expect("an option nothing selects is empty", empty[late] == ["test", "red"])
+    slow = {**fake_row("a slow source (arm)", 9, "wait_row", "SEED"), **builds}
+    expect("an option a row's function builds with is no test of it by itself", planted(rows=ROWS + [slow])[0][late] == ["test", "red"])
+    marked = GATE + ["# covers: CONFIG_LATE_SEED test", "row slow"]
+    expect("a mark may name what the row builds with", planted(gate=marked, rows=ROWS + [{**slow, "line": 10}])[0][late] == ["red"])
+    expect("a mark may not name what it does not", planted(gate=marked, rows=ROWS + [{**slow, "line": 10, "body": ""}])[1])
+    unseeded = {**fake_row("a slow source, late canary (arm)", len(GATE) + 2, "wait_row", "SEED"), **builds}
+    bitten = planted(gate=GATE + ["# covers: CONFIG_LATE_SEED red", "row slow"], rows=ROWS + [unseeded])[0]
+    expect("a canary row marked for an option counts in both its lists",
+           (bitten[late], bitten["user", "CONFIG_LATE_SEED"]) == (["test"], ["boot"]))
+    ktest = {"kernel/src/smokes/a.rs": 'azos_ktest::ktest! {\n    fn source_waits() { on(cfg!(feature = "x"), "CONFIG_LATE_SEED"); }\n}\n'}
+    expect("a canary that names several in-kernel tests turns the option of each red",
+           late not in planted(ktest, rows=ROWS + [fake_row("ktest wait canary (arm)", 9, "ktest_row", "arm", "", "+other source_waits")])[0])
 
     known = {i.key for i in items}
     expect("the baseline of today is clean", compare(empty, empty, known) == [])
@@ -357,6 +407,17 @@ def self_test():
         print("test_table self-test: NOT SO: " + f)
     print("test_table self-test: " + ("ok" if not fails else f"{len(fails)} failed"))
     return 1 if fails else 0
+
+
+def good_isas(tree):
+    """The ISAs `Aml.eval` is asked on, in the small tree with some files added and ACPID.ELF an x86_64 image."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for rel, text in {**TREE, **tree}.items():
+            os.makedirs(os.path.dirname(os.path.join(tmp, rel)), exist_ok=True)
+            with open(os.path.join(tmp, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+        items = covitems.native(tmp, {"USERSPACE_ACPID": ("Kconfig", set(), {"x86"})})
+        return [n for i in items if i.id == "Aml.eval" for n in i.needs if n.startswith("good")]
 
 
 def reads_nothing(tmp):

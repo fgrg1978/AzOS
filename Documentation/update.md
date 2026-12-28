@@ -54,7 +54,15 @@ on the medium the machine boots from, or stops and says that update keys could n
   with `RECOVERY_KERNEL=<file>` checks that signature against the update key the kernel embeds and writes both
   files. Any kernel signed for that role will do, such as one kept from an earlier release.
 
-Source: `tools/sign/recovery_slot.py`, `mk/kernel.mk` (`recovery-slot`).
+**A recovery medium.** After `make build` of an x86_64 configuration with `X86_BOOT_EFI`, `SECURE_BOOT_ENFORCED` and
+`BOOT_SLOTS`, `make recovery-medium` writes `$AZOS_OUT/build/recovery-medium.img`, an image for a USB stick: the EFI
+application, the recovery slot and no other, and a new `BOOTMETA` that names R. The slot has to hold the kernel the
+application carries, signed for recovery, because the kernel finds its slot by content; the slot the record names is
+asked first, so a kernel that is also a slot A still runs as recovery here. Its `/fat` is the stick's own volume:
+`ota status` shows the stick's record, and `ota install` and `ota recv` are refused, as wherever the application carries
+the kernel.
+
+Source: `tools/sign/recovery_slot.py`, `mk/kernel.mk` (`recovery-slot`, `recovery-medium`).
 
 **The boot record** (`BootMeta`) is INI text: `active_slot` (`a`, `b` or `r`),
 `boot_count`, the confirmed-boot counter `good`, `last_good`, per-slot firmware version, image size and CRC-32,
@@ -610,9 +618,12 @@ the image was built without it. The sequence:
 1. **Open.** `endpoint_swap_open(old)` lets every *named* endpoint the old server
    serves accept a `READ` grant for a successor from the signed topology without
    making it the server.
-2. **Create the successor** from the same signed row (`spawn_path_hooked`), its
-   endpoint grants seeded without claiming anything. Before its first
-   instruction it **joins the old server's Domain** (`join_domain`), so both
+2. **Create the successor** from the same signed row (`spawn_path_hooked`). It runs
+   beside the instance it replaces, one past the row's `instances`
+   (`row_gate::Seat::Successor`): the boot admission of a `DRIVER_SWAP` kernel keeps
+   its memory apart (`live_update_pages`), and until the old server is gone another
+   swap, spawn or fork of the row is refused. Its endpoint grants are seeded
+   without claiming anything. Before its first instruction it **joins the old server's Domain** (`join_domain`), so both
    have one capability table from then on, and the handle of whatever it makes on
    its way in stays good. Then **begin the handover**
    (`endpoint_handover_begin_all`): new calls queue and wait, nothing is
@@ -686,7 +697,7 @@ upgrading a package needs three things of a device:
 |------|---------------------|
 | The partition with the GUID `PKG_VOLUME_PARTITION`, holding an azvol volume | The disk `make build` makes, `PKG_VOLUME_MIB` large (`tools/image/mkazvol.py`, `tools/image/make_parted_disk.py --packages`). A disk that a board flashes does not have it: whoever lays that disk out adds it. Neither has the one that the system installer (`INSTALL.ELF`) writes, and it says so at the end: a partition of zeros does not mount, only `mkazvol.py` on the build host makes an empty volume, and the medium carries none for the installer to copy |
 | The `[volume.pkg]` row and the installer's write tree on `/pkg` | The built-in topology. A signed topology replaces it and carries both itself; `make build` and `make topo-volume` write them |
-| A signer | A `[signer.NAME]` section of the signed topology ([static-topology.md](design/static-topology.md)). The kernel and the installer admit packages against a signed topology only, so a device with none installs no package. A development build (`BUILD_TYPE_DEV`, TEST topology key) names the TEST key (`tools/keys/test_pub.bin`) as `[signer.test]` in its built-in topology, with no warrant. For QEMU, `make build` signs that topology with the TEST key and puts it on the system volume, so its disk installs packages the TEST key signed; `make topo-volume` does it to another image; every other build, a development one with a fleet's topology key included, refuses a topology that names that key, under any name. A build made without that file cannot tell the key: a release build then fails, and any other admits no signer |
+| A signer | A `[signer.NAME]` section of the signed topology ([static-topology.md](design/static-topology.md)). The kernel and the installer admit packages against a signed topology only, so a device with none installs no package. A development build (`BUILD_TYPE_DEV`, TEST topology key) names the TEST key (`test_pub.bin` of the build host's key directory, never in the repository) as `[signer.test]` in its built-in topology, with no warrant. For QEMU, `make build` signs that topology with the TEST key and puts it on the system volume, so its disk installs packages the TEST key signed; `make topo-volume` does it to another image; every other build, a development one with a fleet's topology key included, refuses a topology that names that key, under any name. A build made without that file cannot tell the key: a release build then fails, and any other admits no signer |
 
 Ten machines made from one disk have the same GUID and each opens its own: with a copy of the boot
 disk beside it, the boot disk's partition is the one ([storage.md](storage.md)). A machine that boots

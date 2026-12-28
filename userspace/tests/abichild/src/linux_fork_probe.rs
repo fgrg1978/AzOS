@@ -7,60 +7,13 @@
 
 use super::*;
 use azos_abi::cap::CapError;
-use azos_abi::syscall_nr::SYS_FOREIGN_FORK;
 use sys::call_error::PortError;
-
-#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
-compile_error!("abichild: a copy names a callee-saved register of riscv64, aarch64 and x86_64: a new ISA names its own here");
 
 const MARK: u64 = 0x5AFE_C0DE;
 
 /// [`azos_lx_sys::foreign_fork`] with [`MARK`] kept in a callee-saved register, and that register after the call.
 fn fork_keeping() -> (isize, u64) {
-    let pid: isize;
-    let kept: u64;
-    // SAFETY: the call takes no argument; both sides go on from here on a stack of their own.
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        azos_abi::syscall_asm!(riscv;
-            "jalr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_FOREIGN_FORK),
-            in("a7") SYS_FOREIGN_FORK,
-            inlateout("a0") 0isize => pid,
-            in("a1") 0u64, in("a2") 0u64, in("a3") 0u64, in("a4") 0u64, in("a5") 0u64,
-            inout("s11") MARK => kept,
-            lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
-            lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            out("ra") _,
-        );
-        #[cfg(target_arch = "aarch64")]
-        azos_abi::syscall_asm!(aarch64;
-            "blr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_FOREIGN_FORK),
-            in("x8") SYS_FOREIGN_FORK,
-            inlateout("x0") 0isize => pid,
-            in("x1") 0u64, in("x2") 0u64, in("x3") 0u64, in("x4") 0u64, in("x5") 0u64,
-            inout("x20") MARK => kept,
-            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
-            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            out("x30") _,
-        );
-        #[cfg(target_arch = "x86_64")]
-        azos_abi::syscall_asm!(x86_64;
-            "lea r12, [rip + 2f]",
-            "jmp {entry}",
-            "2:",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_FOREIGN_FORK),
-            inlateout("rax") SYS_FOREIGN_FORK as isize => pid,
-            in("rdi") 0u64, in("rsi") 0u64, in("rdx") 0u64,
-            in("r10") 0u64, in("r8") 0u64, in("r9") 0u64,
-            inout("r13") MARK => kept,
-            lateout("rcx") _,
-            lateout("r11") _,
-            out("r12") _,
-        );
-    }
+    let (pid, kept) = Isa::foreign_fork_keeping(MARK);
     (azos_lx_sys::fork_returned(pid), kept)
 }
 

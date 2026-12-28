@@ -91,7 +91,6 @@ impl crate::IrqChip for Plic {
         user_irq::release(line, || self.mask(line));
     }
 
-    /// A pending edge is kept while the line is masked.
     fn loses_masked_edge(&self, _line: u32) -> bool {
         false
     }

@@ -20,6 +20,7 @@ pub(crate) const USER_DS: u64 = gdt::USER_DS as u64;
 
 pub mod irq;
 pub(crate) mod resume;
+pub(crate) mod seam;
 pub(crate) mod smp;
 pub(crate) mod trap;
 

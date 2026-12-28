@@ -94,13 +94,8 @@ extern "C" fn sender(_: u64, _: u64, id: u64) -> ! {
     sys::thread_exit(0)
 }
 
-fn start(id: u64) -> bool {
-    let len = 4 * sys::page_size();
-    sys::mem::map_anon(len, sys::Prot::READ_WRITE).is_ok_and(|stack| {
-        // SAFETY: fresh pages this thread alone uses, never unmapped; no word to clear and no thread pointer.
-        unsafe { sys::thread::create_with_tls(sender, stack.as_ptr() as usize + len, id, core::ptr::null_mut(), 0) }.is_ok()
-    })
-}
+/// Of the senders, 16 KiB each with its own word.
+static STACKS: [sys::thread::Stack<{ 16 * 1024 - 16 }>; 2] = [const { sys::thread::Stack::new() }; 2];
 
 /// Two threads send on one connected stream at once, in parts of many sizes. The peer gets each sender's bytes whole and
 /// in its order, and nothing else. Kernel fault: two sends that share a stream without its lock (a byte lost, doubled or
@@ -122,7 +117,7 @@ fn two_senders(t: &mut Tap) {
         Err(e) => (s, false, e.word()),
     };
     STREAM.store(c.raw(), Ordering::Release);
-    let started = u32::from(start(0)) + u32::from(start(1));
+    let started = STACKS.iter().zip(0..).filter(|&(stack, id)| sys::thread::start(sender, stack, id).is_ok()).count() as u32;
     t.check(b"tcp: two sender threads start", started == 2, started as isize);
     let (mut got, mut wrong, mut recv_stop, mut recv_waited) = ([0u32; 2], 0isize, 0i64, 0u32);
     let mut buf = [0u8; 2048];
@@ -180,12 +175,11 @@ fn short_send(t: &mut Tap) {
             return;
         }
     };
-    let Ok(mem) = sys::mem::map_anon(LEN, sys::Prot::READ_WRITE) else {
+    let mut mem = sys::mem::pages(LEN, sys::Prot::READ_WRITE);
+    let Some(big) = mem.as_mut().ok().and_then(sys::mem::Pages::slice) else {
         t.check(b"tcp: a megabyte to send", false, -1);
         return;
     };
-    // SAFETY: a fresh mapping of LEN bytes that only this function names, until the unmap below.
-    let big = unsafe { core::slice::from_raw_parts_mut(mem.as_ptr(), LEN) };
     for (at, b) in big.iter_mut().enumerate() {
         *b = short_byte(at);
     }
@@ -210,8 +204,7 @@ fn short_send(t: &mut Tap) {
             Err(_) => break,
         }
     }
-    // SAFETY: this test mapped it, and no use of it is left.
-    let _ = unsafe { sys::mem::unmap_anon(mem, LEN) };
+    drop(mem);
     crate::record::say(b"tcp: short send: first stop, sent, got, wrong ", &[stop.map_or_else(|e| e.word() as i64, |n| n as i64), sent as i64, got as i64, wrong as i64]);
     t.check(b"tcp: once the peer reads, every byte arrives once and in order", got == LEN && sent == LEN && wrong == 0, got as isize);
 }

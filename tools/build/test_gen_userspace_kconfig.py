@@ -287,6 +287,17 @@ def main():
             return gen[i:gen.find("\nconfig ", i + 1)] if i >= 0 else ""
         check("depends on USE_ROBOT" in block("FLIGHT") and "depends on" not in block("CONFIG"),
               "image_depends: FLIGHT.ELF depends on USE_ROBOT, CONFIG.ELF of the same directory does not")
+        check("    bool\n    default USERSPACE_SDKTEST && FS_SUBDIR_CAPS\n    help" in block("SDKDIR")
+              and "FS_SUBDIR_CAPS" not in block("SDKTEST"),
+              "image_follows: SDKDIR.ELF has no prompt and follows SDKTEST with subdirectory caps, SDKTEST.ELF does not")
+        for subdir, want in (("y", "y"), ("n", None)):
+            shutil.copy(os.path.join(tmp, "config", "defconfigs", "generic-sbc-riscv64-dev+qemu+linux+gui.config"), cfg)
+            with open(cfg, "a") as f:
+                f.write("CONFIG_USERSPACE_SDKTEST=y\nCONFIG_FS_SUBDIR_CAPS=%s\n" % subdir)
+            rc, log = olddefconfig(tmp, cfg)
+            v = values(cfg)
+            check(rc == 0 and v.get("USERSPACE_SDKDIR") == want,
+                  "image_follows: SDKTEST=y FS_SUBDIR_CAPS=%s -> USERSPACE_SDKDIR %s" % (subdir, want or "n"))
         rc, log, v = defconfig(tmp, "generic-sbc-riscv64-dev+qemu+linux+gui", cfg)
         with open(cfg, "a") as f:
             f.write(r.stdout)

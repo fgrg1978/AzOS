@@ -9,7 +9,6 @@ description = "Ring-3 stress: memory, lent memory, process life, rings, calls an
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
-azos_rt_core = { path = "../../../crates/core/rt-core" }
 azos_inspect_lib = { path = "../../lib/inspect" }
 azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }
 

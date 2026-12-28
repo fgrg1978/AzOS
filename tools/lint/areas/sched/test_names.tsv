@@ -17,10 +17,12 @@ tests/host/percpu-tests/src/lib.rs	18
 tests/host/sched-policy-tests/src/balance.rs	17
 tests/host/sched-policy-tests/src/core_sched.rs	19
 tests/host/sched-policy-tests/src/cpu_power.rs	15
+tests/host/sched-policy-tests/src/deny_receipts.rs	13
 tests/host/sched-policy-tests/src/eevdf_tests.rs	17
 tests/host/sched-policy-tests/src/eevdf_tree_tests.rs	10
-tests/host/sched-policy-tests/src/lib.rs	86
+tests/host/sched-policy-tests/src/lib.rs	63
 tests/host/sched-policy-tests/src/nohz.rs	12
+tests/host/sched-policy-tests/src/refusal_receipts.rs	10
 tests/host/sched-policy-tests/src/row_gate_tests.rs	4
 tests/host/sched-policy-tests/src/rt_exactness.rs	10
 tests/host/sched-policy-tests/src/task_hooks_tests.rs	2

@@ -224,7 +224,7 @@ config IPC_LABELS_PER_THREAD
       read the data, and the boot says so. Only the General posture offers
       it.
 
-      Cost of n: 4 bytes per task slot; the first answer or receive of each
+      Cost of n: one cell per task slot; the first answer or receive of each
       kind of label in a program with several threads writes one word per
       thread. A send and a call look up their own thread only.
 

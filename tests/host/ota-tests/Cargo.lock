@@ -317,6 +317,7 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 name = "fs_test_drivers"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_drv_api",
  "fs_test_limits",
 ]

@@ -39,7 +39,6 @@ pub fn rta_response(fp: &[FpDecl], i: usize, dl: &[Interf], blocking: u64) -> Op
     rta_response_within(fp, i, dl, blocking, RTA_ROUNDS)
 }
 
-/// [`rta_response`] with at most `rounds` rounds of the walk.
 pub fn rta_response_within(fp: &[FpDecl], i: usize, dl: &[Interf], blocking: u64, rounds: u32) -> Option<u64> {
     let me = fp.get(i)?;
     let mut r = blocking.saturating_add(me.c);
@@ -424,7 +423,6 @@ pub const fn exempt_first(classes: bool, level: u32, best_rank: Option<u32>) -> 
 pub enum StopPick {
     /// No exempt loop is in play. The DL, RT, or fair pick follows.
     Pass,
-    /// The running exempt loop keeps the CPU.
     Keep,
     /// Dispatch the queued exempt loop, ahead of whatever is running.
     Take,
@@ -562,7 +560,6 @@ pub fn density_ppm(q: u64, t: u64, d: u64) -> Result<u32, Refusal> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct HartLoad {
-    /// Sum of every reservation's density on this hart.
     pub total_ppm: u32,
     /// Sum of the density of band-task reservations on this hart.
     pub band_ppm: u32,
@@ -578,7 +575,6 @@ pub fn fits(load: HartLoad, density: u32, band: bool, band_limit_ppm: u32) -> Re
     fits_cap(load, density, band, band_limit_ppm, DL_CAP_PPM)
 }
 
-/// [`fits`], with the total cap set to `cap_ppm`.
 #[inline]
 pub fn fits_cap(load: HartLoad, density: u32, band: bool, band_limit_ppm: u32, cap_ppm: u64) -> Result<(), Refusal> {
     let total = (load.total_ppm as u64) + (density as u64);
@@ -601,7 +597,6 @@ pub fn headroom(load: HartLoad, band: bool, band_limit_ppm: u32) -> u32 {
     headroom_cap(load, band, band_limit_ppm, DL_CAP_PPM)
 }
 
-/// [`headroom`], with the total cap set to `cap_ppm`.
 #[inline]
 pub fn headroom_cap(load: HartLoad, band: bool, band_limit_ppm: u32, cap_ppm: u64) -> u32 {
     let mut room = cap_ppm.saturating_sub(load.total_ppm as u64);

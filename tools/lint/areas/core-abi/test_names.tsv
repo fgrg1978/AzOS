@@ -10,7 +10,8 @@ crates/core/azos-config/src/lib.rs	6
 crates/core/idl-macros/src/tests.rs	14
 crates/core/idl/tests/roundtrip.rs	17
 crates/core/wcet-macro/src/lib.rs	1
-tests/host/abi-tests/src/lib.rs	67
+tests/host/abi-tests/src/exit_note.rs	3
+tests/host/abi-tests/src/lib.rs	64
 tests/host/audit-tests/src/audref.rs	5
 tests/host/audit-tests/src/lib.rs	7
 tests/host/bytepipe-tests/src/lib.rs	1

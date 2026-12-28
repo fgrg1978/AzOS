@@ -220,6 +220,8 @@ mod zero_run;
 mod stack_demand;
 #[cfg(feature = "canary-runtime")]
 mod image_rest;
+#[cfg(feature = "canary-runtime")]
+mod rest_round;
 #[cfg(feature = "ktest")]
 pub(crate) mod copyout_kernel_ctx;
 // The kernel's call to an endpoint a task serves, and its refusal under a spinlock.

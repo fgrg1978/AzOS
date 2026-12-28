@@ -38,7 +38,6 @@
 use azos_rings::{Log, Writer};
 use azos_sync::critical_section;
 
-/// A value and the time it was published.
 #[derive(Clone, Copy)]
 pub struct Stamped<T: Copy> {
     pub val: T,
@@ -59,7 +58,6 @@ pub struct Snapshot<T: Copy> {
     pub timestamp: u64,
 }
 
-/// The channel's only writer. Not `Clone`.
 pub struct Publisher<'a, T: Copy>(Writer<'a, Stamped<T>, 1>);
 
 impl<T: Copy> Publisher<'_, T> {

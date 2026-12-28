@@ -5,6 +5,8 @@
 //!
 //! Canary: the kernel feature `riscv-fp-clean-canary` (a switch takes the registers for unchanged and does not save them).
 
+#![cfg(target_arch = "riscv64")]
+
 use crate::*;
 use core::sync::atomic::{AtomicU64, Ordering as AO};
 
@@ -101,7 +103,6 @@ pub(crate) fn check_float_state() {
     let mut made = 0;
     for k in 0..THREADS {
         SEEN[k].store(u64::MAX, AO::Release);
-        T_CTID[k].store(u32::MAX, AO::Release);
         made += isize::from(t_start(worker, k, k as u64) > 0);
     }
     expect_eq(b"fpr: start three threads that use f0-f31", made, THREADS as isize);

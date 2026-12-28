@@ -7,7 +7,7 @@ use crate::own_erase::{self, Own};
 use crate::queue::{Bound, ReqQueue};
 pub use crate::registry::Life;
 use crate::registry::{self, Disk, DATA_DISKS};
-use azos_devif::block::{BlockRequest, OWNER_KERNEL};
+use azos_devif::block::OWNER_KERNEL;
 use azos_drv_api::block::{BlockError, HwQueue};
 use azos_drv_api::block::DiskName;
 use azos_drv_api::partition::{parse, GuidText, PartError, Scheme, Table, SECTOR};
@@ -396,8 +396,7 @@ pub fn device_gone(dev: Bound) {
 pub fn flush_all() -> bool {
     let disks: [_; DATA_DISKS] = core::array::from_fn(|n| enter(n, |_| true));
     disks.iter().flatten().for_each(|d| d.hw.last_call());
-    // SAFETY: a flush has no buffer.
-    let asked = disks.map(|d| d.map(|d| (unsafe { d.q.submit(d.hw, &BlockRequest::flush(OWNER_KERNEL), core::ptr::null_mut()) }, d)));
+    let asked = disks.map(|d| d.map(|d| (d.q.start_flush(d.hw, OWNER_KERNEL), d)));
     asked.into_iter().flatten().fold(true, |ok, (t, d)| {
         let r = t.map_err(BlockError::from).and_then(|t| d.q.wait(d.hw, t).result());
         ok & matches!(r, Ok(()) | Err(BlockError::Unsupported))

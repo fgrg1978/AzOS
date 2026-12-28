@@ -12,7 +12,6 @@ use azos_sync::SpinLock;
 use azos_usb::class::msc::{look, state_code, Fail, Identity, IoStatus, Look, Msc, State, Take, UNITS};
 use azos_usb::class::{Controllers, DeviceFacts, UsbClass};
 use azos_usb::hw::{Clock, Memory};
-use azos_devif::block::BlockRequest;
 use azos_devif::Out;
 
 use azos_drv_block::queue::{Claim, Failure, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, Outcome, ReqQueue, Ticket, HW_TAGS_MAX};
@@ -257,8 +256,7 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
         if !(self.ready() && self.on(|m, unit| self.serves(m, unit))) {
             return None;
         }
-        // SAFETY: a flush has no buffer.
-        Some(unsafe { self.rq.submit(self, &BlockRequest::flush(owner), core::ptr::null_mut()) })
+        Some(self.rq.start_flush(self, owner))
     }
 
     pub fn flushed(&self, t: Ticket) -> Result<(), Failure> {

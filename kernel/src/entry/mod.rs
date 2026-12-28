@@ -8,6 +8,16 @@ pub mod kstack_overflow;
 pub mod riscv64;
 pub mod x86_64;
 
+/// This build's port: the same items under the same names on every ISA, for shared code that needs an ISA's answer.
+#[cfg(target_arch = "riscv64")]
+pub(crate) use riscv64::seam as this;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use aarch64::seam as this;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86_64::seam as this;
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("entry: no port for this ISA");
+
 /// One saved-context slot per possible CPU, kept for good. `None` when the heap cannot hold them: then no resume entry
 /// is set and no state that loses the context is entered.
 pub(crate) fn resume_slots<T>(empty: impl Fn() -> T) -> Option<&'static mut [T]> {
@@ -15,18 +25,6 @@ pub(crate) fn resume_slots<T>(empty: impl Fn() -> T) -> Option<&'static mut [T]>
     v.try_reserve_exact(crate::MAX_HARTS).ok()?;
     v.extend((0..crate::MAX_HARTS).map(|_| empty()));
     Some(alloc::boxed::Box::leak(v.into_boxed_slice()))
-}
-
-pub(crate) fn ipc_resume_stub() -> usize {
-    #[cfg(target_arch = "riscv64")]
-    let pc = riscv64::ipc_resume_stub();
-    #[cfg(target_arch = "aarch64")]
-    let pc = aarch64::trap::ipc_resume_stub();
-    #[cfg(target_arch = "x86_64")]
-    let pc = x86_64::trap::ipc_resume_stub();
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
-    compile_error!("entry::ipc_resume_stub: no resume stub for this ISA");
-    pc
 }
 
 /// The one line a kernel stack overflow prints before its report, on every ISA: the report runs on a stack of its own that may

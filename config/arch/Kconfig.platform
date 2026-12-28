@@ -174,6 +174,19 @@ endchoice
 config DTB_FIRMWARE_TRUST_TOLD
     def_bool DTB_FROM_FIRMWARE && !SECURITY_GENERAL
 
+config DTB_IMAGE_REQUIRED
+    bool "Refuse to boot on the firmware's device tree"
+    depends on FW_DEVICE_TREE
+    # QEMU writes its tree from its command line: no file describes it.
+    default y if !BOARD_QEMU && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+    default n
+    help
+      y: a kernel that carries no tree of its board (DTB_FROM_FIRMWARE) stops
+      the boot, says why and records the refusal. The default of a board from
+      the Separation posture on: give DTB_IMAGE_FILE.
+      n: it runs on the firmware's tree. Above the General posture the boot
+      warns, and the record of the tree says whose it was.
+
 config FW_DEVICE_TREE
     # cargo-feature: fw-device-tree
     def_bool !ARCH_X86_64

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Order writes a device will read (a ring, a descriptor, a command block) before the MMIO doorbell.
-//! `fence(Release)` is `fence rw,w` on riscv64 and `dmb ish` on aarch64. It orders
-//! memory against memory as other harts see it, not a memory write before a device write.
-//! There is no `o` bit, and the inner-shareable domain stops short of the device,
-//! so the doorbell can be seen while the ring is still stale.
+//! `fence(Release)` is not enough: it orders memory as other harts see it, not a memory write before a device
+//! write, so the doorbell can be seen while the ring is still stale.
 //! riscv64 uses `fence w,o` and aarch64 `dmb oshst` (Linux `writel`).
 //! x86_64 needs no instruction: stores retire in order, and an uncached
 //! register write does not pass an earlier write-back store.
@@ -23,9 +21,8 @@ pub fn io_wmb() {
 /// A descriptor's body stays before the word that publishes it (ownership, cycle, or valid bit).
 /// [`io_wmb`] is the doorbell barrier. This one is not.
 /// On riscv64, `fence w,w` orders the two stores to descriptor memory.
-/// On aarch64 both are `dmb oshst`. `fence(Release)` is `dmb ish` and stops at the inner-shareable domain.
-/// A device observes from the outer one. x86_64 retires stores in order.
-/// The compiler is still kept from moving them.
+/// On aarch64 both are `dmb oshst`: `fence(Release)` is `dmb ish` and stops at the inner-shareable domain, a device observes from the
+/// outer one. x86_64 retires stores in order.
 #[inline(always)]
 pub fn dma_wmb() {
     #[cfg(not(any(target_os = "none", target_os = "azos")))]

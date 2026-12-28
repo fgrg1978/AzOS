@@ -243,7 +243,7 @@ thread_local! {
 fn kernel_domain(w: &'static Watched, dev: u32) -> IoDomain<4> {
     UNIT.set(Some(w));
     w.unit.lock().unwrap().attach(dev, DomainMode::Block).unwrap();
-    IoDomain::new(dev, Flavour::Riscv, FMT, w, TestMem::leak(), true).unwrap().with_doorbells(bell_of_thread)
+    IoDomain::new(dev, Flavour::Riscv, FMT, w, TestMem::leak(), true).unwrap().with_doorbells(bell_of_thread, false)
 }
 
 /// Every write a device can make in the window, and what it raises.
@@ -303,11 +303,34 @@ fn lost_window_stops_the_enable() {
 fn no_window_left_no_message() {
     let w = Watched::leak();
     let refused = |_: u32| Err(IommuError::NoMemory);
-    let mut d = kernel_domain(w, DEV).with_doorbells(refused);
+    let mut d = kernel_domain(w, DEV).with_doorbells(refused, false);
     assert_eq!(d.message((FILE[0], 70)), Err(DmaError::Iommu));
-    assert_eq!(w.group().with_doorbells(bell_of_thread).message((FILE[0], 70)), Err(DmaError::Iommu), "whose of the group");
-    let mut bare = kernel_domain(w, DEV).with_doorbells(|_| Ok(None));
+    assert_eq!(w.group().with_doorbells(bell_of_thread, false).message((FILE[0], 70)), Err(DmaError::Iommu), "whose of the group");
+    let mut bare = kernel_domain(w, DEV).with_doorbells(|_| Ok(None), false);
     assert_eq!(bare.message((FILE[0], 70)), Ok((FILE[0], 70)), "a unit that makes none");
+}
+
+/// A unit that makes no windows under a level that holds every device: the message is refused, no page of an interrupt file is
+/// mapped, and the domain still serves a driver that polls. Where the unit makes them nothing changes.
+///
+/// Mutants `unheld-message-told`, `unheld-refusal-everywhere`.
+#[test]
+fn unheld_device_gets_no_message() {
+    let w = Watched::leak();
+    UNIT.set(Some(w));
+    let tables = TestMem::leak();
+    let open = |page| tables.count() != 0 && walk(tables, FMT, page).is_some();
+    let mut d: IoDomain<4> = IoDomain::new(DEV, Flavour::Riscv, FMT, w, tables, true).unwrap().with_doorbells(|_| Ok(None), true);
+    let ring = d.map(0x8000_0000, 0x1000, Direction::Bidirectional).unwrap();
+    assert_eq!([d.message((FILE[0], 70)), d.message((FILE[0], 70))], [Err(DmaError::Iommu); 2]);
+    assert_eq!(d.enable(), Ok(()));
+    assert_eq!((open(FILE[0]), open(ring.0)), (false, true), "the rings and nothing else");
+    assert_eq!(d.message((FILE[0], 70)), Err(DmaError::Iommu), "nor once it runs");
+
+    let mut held = kernel_domain(w, DEV + 1).with_doorbells(bell_of_thread, true);
+    assert_ne!(held.message((FILE[0], 70)).unwrap().0, FILE[0]);
+    held.enable().unwrap();
+    assert_eq!(reachable(w, DEV + 1), [(70, FILE[0])]);
 }
 
 /// Canaries `doorbell-not-attached` and `doorbell-before-attach`: the pages of the window are those of the interrupt files, so a

@@ -303,6 +303,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
     let lend = flags & azos_abi::ushell::SPAWN_F_DOMAIN_LEND != 0;
     let rc = crate::spawn::spawn_path_ex(
         image_path,
+        azos_sched::row_gate::Seat::Own,
         &mut |image: &str, digest: &[u8; 32]| {
             // The launch grant the caller named is checked against the
             // image the BYTES are, not the path typed.

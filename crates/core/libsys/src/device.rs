@@ -15,32 +15,27 @@ use azos_abi::invoke::{
     DEVICE_CONFIG_BYTES, DEVICE_WINDOW_CONFIG,
     PORT_BIND, QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_FILTER, QUEUE_NICQ_KICK,
 };
-use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, PORT_BIND_F_REMOVE, PORT_SRC_IRQ, PORT_SRC_MSI, SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG, SYS_CAP_INFO, SYS_MO_MAP};
+use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, PORT_BIND_F_REMOVE, PORT_SRC_IRQ, PORT_SRC_MSI, SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG, SYS_CAP_INFO};
 use azos_rings::region::{BytesProducer, Publish, SharedMap, SpscBytes};
 
-use super::{invoke, invoke_values, syscall2, syscall4};
+use super::{invoke, invoke_values, syscall4};
 
-/// A hardware-bus device this task holds.
 #[derive(Debug)]
 pub struct Device {
     cap: CapRef<'static, Mmio>,
 }
 
 impl Device {
-    /// The capability.
     #[inline(always)]
     pub fn cap(&self) -> CapRef<'static, Mmio> {
         self.cap
     }
 }
 
-/// Where the data of a [`dma_map`] moves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
 pub enum DmaDir {
-    /// The device reads the memory.
     ToDevice = azos_abi::invoke::DMA_TO_DEVICE,
-    /// The device writes the memory.
     FromDevice = azos_abi::invoke::DMA_FROM_DEVICE,
     Bidirectional = azos_abi::invoke::DMA_BIDIRECTIONAL,
 }
@@ -62,7 +57,6 @@ impl DmaMapping<'_> {
         self.bus
     }
 
-    /// Its length in bytes.
     #[inline(always)]
     pub fn len(&self) -> u64 {
         self.len
@@ -92,6 +86,18 @@ pub enum Ack {
     Held,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[path = "device/x86_64.rs"]
+mod port_io;
+/// No port space: `ioport_open` fails with NoDevice, so no `IoPorts` exists to call these on.
+#[cfg(not(target_arch = "x86_64"))]
+mod port_io {
+    pub(super) fn read(_port: u16, _bytes: u8) -> Option<u32> {
+        None
+    }
+    pub(super) fn write(_port: u16, _bytes: u8, _v: u32) {}
+}
+
 /// Ports opened for the calling threads. `in`/`out` run in ring 3 and #GP outside an open range, which ends the task.
 /// Drop closes the capability and so the range in every thread of this task.
 #[derive(Debug)]
@@ -102,13 +108,11 @@ pub struct IoPorts {
 }
 
 impl IoPorts {
-    /// The capability that grants the range.
     #[inline(always)]
     pub fn grant(&self) -> CapRef<'_, targets::IoPorts> {
         self.cap.as_ref()
     }
 
-    /// The first and last port of the range.
     #[inline(always)]
     pub fn bounds(&self) -> (u16, u16) {
         (self.first, self.last)
@@ -117,33 +121,13 @@ impl IoPorts {
     /// `in al, dx`: one byte from `port`. A port outside every open range faults in hardware, not in this function.
     #[inline]
     pub fn inb(&self, port: u16) -> u8 {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let v: u8;
-            // SAFETY: a port read; the kernel opened the range (or the CPU
-            // refuses the port with #GP, the task's fault).
-            unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags)) };
-            v
-        }
-        // No port space: `ioport_open` fails with NoDevice, so no `IoPorts` exists to call this on.
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = port;
-            0xFF
-        }
+        port_io::read(port, 1).map_or(0xFF, |v| v as u8)
     }
 
     /// `out dx, al`: a byte to `port`. As [`inb`](Self::inb).
     #[inline]
     pub fn outb(&self, port: u16, v: u8) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: a port write; as `inb`.
-        unsafe {
-            core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags))
-        };
-        // No port space: as `inb`.
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (port, v);
+        port_io::write(port, 1, u32::from(v));
     }
 
     /// One `in` of 1, 2 or 4 `bytes` from `port`; `None` when they are not all in this range, or for another size.
@@ -151,21 +135,7 @@ impl IoPorts {
         if !self.holds(port, bytes) {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            let v: u32;
-            // SAFETY: a port read of a range the kernel opened.
-            unsafe {
-                match bytes {
-                    1 => return Some(u32::from(self.inb(port))),
-                    2 => core::arch::asm!("in ax, dx", "movzx eax, ax", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags)),
-                    _ => core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags)),
-                }
-            }
-            Some(v)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        None
+        port_io::read(port, bytes)
     }
 
     /// One `out` of the low `bytes` of `v`. `false` as [`read`](Self::read) answers `None`.
@@ -173,17 +143,7 @@ impl IoPorts {
         if !self.holds(port, bytes) {
             return false;
         }
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: a port write to a range the kernel opened.
-        unsafe {
-            match bytes {
-                1 => self.outb(port, v as u8),
-                2 => core::arch::asm!("out dx, ax", in("dx") port, in("ax") v as u16, options(nomem, nostack, preserves_flags)),
-                _ => core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags)),
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = v;
+        port_io::write(port, bytes, v);
         true
     }
 
@@ -211,7 +171,6 @@ pub struct NicRings {
 }
 
 impl NicRings {
-    /// The queue's capability, for [`nicq_kick`].
     #[inline(always)]
     pub fn queue(&self) -> CapRef<'static, NicQueue> {
         self.queue
@@ -235,13 +194,11 @@ impl NicRings {
         self.tx.push_parts(acq_ns, head, body)
     }
 
-    /// The interface's MAC.
     #[inline(always)]
     pub fn mac(&self) -> [u8; 6] {
         self.mac
     }
 
-    /// The longest frame a slot carries.
     #[inline(always)]
     pub fn frame_max(&self) -> usize {
         self.frame_max
@@ -425,7 +382,7 @@ pub fn ioport_enable(ports: CapRef<'_, targets::IoPorts>) -> Result<(), DeviceEr
 /// Give the ports up now and report the result. Dropping them does the same without a result.
 #[inline(always)]
 pub fn ioport_close(ports: IoPorts) -> Result<(), DeviceError> {
-    done(unsafe { super::syscall1(azos_abi::syscall_nr::SYS_CAP_CLOSE, ports.cap.into_raw() as u64) })
+    super::caps::close(ports.cap).map_err(|e| device_error(e.word()))
 }
 
 /// Take `queue` off the kernel stack onto two rings of `slots` slots: one the kernel fills, one it drains.
@@ -522,13 +479,9 @@ pub fn nicq_kick(queue: CapRef<'_, NicQueue>) -> Result<u32, DeviceError> {
 
 #[inline(always)]
 fn map(region: &Cap<Shm>) -> Result<usize, DeviceError> {
-    match unsafe { syscall2(SYS_MO_MAP, region.raw() as u64, 0) } {
-        r if r > 0 => Ok(r as usize),
-        r => Err(device_error(r)),
-    }
+    super::mem::map(region).map(|at| at.as_ptr() as usize).map_err(|e| device_error(e.word()))
 }
 
-/// The word of the `T` grant on `resource` in this task's table.
 #[inline(always)]
 fn lookup_word<T: CapTarget>(resource: u32) -> Result<azos_abi::cap::HandleWord, DeviceError> {
     match unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, T::TYPE.raw() as u64, resource as u64) } {

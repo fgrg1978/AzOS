@@ -40,7 +40,6 @@ impl Trust {
         true
     }
 
-    /// The count of chords seen.
     pub fn chords(&self) -> u32 {
         self.seen
     }

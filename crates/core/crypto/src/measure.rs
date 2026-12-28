@@ -96,7 +96,6 @@ pub fn pcr_after(extended: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
 /// The TCG separator event (`EV_SEPARATOR`): what closes a PCR once its measurements are in.
 pub const SEPARATOR: [u8; 4] = [0; 4];
 
-/// The PCR at `value` after its separator.
 pub fn pcr_closed(value: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
     pcr_extended(value, &sha256(&SEPARATOR))
 }

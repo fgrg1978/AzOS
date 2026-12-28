@@ -30,8 +30,7 @@
 //! file = "ACMEV130.PKG"              # next to the index, [A-Za-z0-9._-]{1,32}
 //! ```
 //!
-//! The index does not install. An entry applies only under the same signer,
-//! so one signer cannot raise another's floor or push an upgrade onto it.
+//! An entry applies only under the same signer, so one signer cannot raise another's floor or push an upgrade onto it.
 //!
 //! A [`Version`] is one to four dot-separated decimals (each at most 65535, no
 //! leading zero). A missing component is 0. Other text (`1.0-rc1`) is unordered:

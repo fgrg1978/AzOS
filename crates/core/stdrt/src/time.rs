@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The vDSO clock, the absolute sleep, and the yield. Where ring 3 can read the
-//! hardware counter, a clock read is not a syscall.
-//!
-//! The kernel serves four clocks (`azos_abi::time::ClockId`): the monotonic one,
-//! and three that are that clock plus an offset the vDSO page publishes
-//! (`REAL`, `TAI`, `BOOT`; [`clock_now`]). None of those reads is a syscall.
+//! The vDSO clock, the absolute sleep, and the yield. No clock read is a syscall where ring 3 can read the hardware counter.
 
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("stdrt time: no counter read for this ISA: a new ISA names its `counter` here");
@@ -23,7 +18,6 @@ pub(crate) fn page_u32(off: usize) -> u32 {
     unsafe { core::ptr::read_volatile((user_base() + off) as *const u32) }
 }
 
-/// The layout version the page carries.
 pub(crate) fn vdso_layout_version() -> u32 {
     page_u32(VDSO_LAYOUT_VERSION_OFFSET)
 }
@@ -129,14 +123,12 @@ fn clock_offsets() -> ClockOffsets {
 
 /// Nanoseconds on clock `id`. No trap beyond what [`now_ns`] already does; on a page of another layout major,
 /// `MONO` is the call and the other clocks are `Unsupported`.
-/// `REAL`, `TAI`, and `BOOT` are `MONO` plus the published offset, zero until a
-/// time source sets it. A reserved id is `Unsupported`.
+/// The others are `MONO` plus the published offset, zero until a time source sets it. A reserved id is `Unsupported`.
 pub fn clock_now(id: ClockId) -> Result<u64, ClockError> {
     crate::pure::clock_now_checked(id, page_u32(VDSO_LAYOUT_VERSION_OFFSET), page_now_ns, ns_trap, clock_offsets)
 }
 
-/// Nanoseconds since the Unix epoch: monotonic time plus an offset a time source set.
-/// Until that offset is set, this is 1970 plus the uptime. `std::time::SystemTime::now` reads this.
+/// Nanoseconds since the Unix epoch; until a time source sets the offset, 1970 plus the uptime.
 pub fn real_now_ns() -> u64 {
     clock_now(ClockId::REAL).unwrap_or(0)
 }

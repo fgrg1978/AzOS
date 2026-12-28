@@ -84,4 +84,5 @@ x86_floor_lost_row	dir	the preset's cell is built and its volume read in the gat
 x86_floor_seed_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_update_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_product_floors_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_recovery_medium_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_tpm_approval_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one

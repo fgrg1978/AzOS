@@ -19,7 +19,6 @@ macro_rules! numbers {
                 }
             }
         )*
-        /// Every enum of this module, by name.
         pub const FAMILIES: &[(&str, &[(&str, u64)])] = &[$((stringify!($name), $name::ALL),)*];
     };
 }
@@ -43,7 +42,6 @@ numbers! {
     /// `cap-revoke` third number.
     Revoked {
         Asked = 0,
-        /// It descends from the warrant that was.
         Descendant = 1,
         /// The delete could not forward its children: they went too.
         ForwardFull = 2,
@@ -86,7 +84,6 @@ numbers! {
         Erased = 21,
         /// They said yes, and the disk is not blank.
         EraseFailed = 22,
-        /// The task that asked ended first.
         AskerEnded = 23,
         /// At boot, about no disk: what this build does with a used one is weaker than its security level's default.
         WeakerRule = 24,
@@ -108,7 +105,6 @@ numbers! {
         SystemImage = 7,
         /// A program image that cannot be read at boot.
         ProgramImage = 8,
-        /// The partition the loader booted from.
         BootPartition = 9,
         /// The kernel's own page-table protection, read back.
         PageTables = 0x4D4D_0001,
@@ -146,7 +142,6 @@ numbers! {
         TableFull = 10,
         /// A binding slot's incarnation wrapped (a place).
         SlotWrapped = 11,
-        /// The line has no descriptor.
         NoDescriptor = 12,
         /// The line's capabilities are being revoked.
         Sweeping = 13,
@@ -154,7 +149,6 @@ numbers! {
         SharingRefused = 14,
         /// The sharer answered without a delivery and lost its place.
         FalseClaim = 15,
-        /// No shared-line binding slot remains.
         SharerSlotsFull = 16,
         /// The line's CPU is offline. A refusal: the bind asks again. A denial: the controller would not move the line off it.
         CpuGone = 17,
@@ -202,11 +196,9 @@ numbers! {
     PinSite {
         /// A map by a process already admitted.
         Map = 1,
-        /// A change to a real-time class or priority.
         ClassChange = 3,
         /// An exec that locks its Domain.
         DomainLock = 4,
-        /// `MEMOBJ_RESTORE`.
         Restore = 5,
     }
     /// `swappable-ring` `site`.
@@ -268,9 +260,7 @@ numbers! {
         /// Too many wrong codes, no code in time, or too soon after a refusal.
         ConfirmRefused = 12,
         FirstAtBoot = 13,
-        /// No trusted screen can show a code.
         CannotAsk = 14,
-        /// A signed row names the device.
         NamedByRow = 15,
         /// Let in from an accepted keyboard.
         Vouched = 16,
@@ -315,7 +305,6 @@ numbers! {
         Admitted = 0,
         WrongSecret = 1,
         LockedOut = 2,
-        /// The method is not allowed on this transport.
         NotAllowed = 3,
         /// Nothing to verify with: no root, or no link key.
         NoSecretToVerify = 4,
@@ -382,7 +371,6 @@ numbers! {
         Unbound = 5,
         /// An `execve` into a native row.
         NotLinuxRow = 6,
-        /// The image has no topology row.
         NoRow = 7,
         /// Its package is below the security floor the signed index names, whatever grant the caller holds.
         BelowSecFloor = 8,
@@ -416,7 +404,6 @@ numbers! {
     }
     /// `exec-grant` `site`.
     ExecSite {
-        /// `SYS_SPAWN_EX`.
         SpawnEx = 0,
         /// The Linux `execve`.
         Execve = 1,
@@ -430,7 +417,6 @@ numbers! {
         Budget = 1,
         NoHeap = 2,
         RingFull = 3,
-        /// Too many registers or runs.
         TooMany = 4,
     }
 }

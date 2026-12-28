@@ -3,6 +3,7 @@
 //! Address-space permissions, views and map growth.
 
 use crate::*;
+use core::sync::atomic::{AtomicU8, Ordering as AO};
 
 /// Map far more than any budget allows, and report what was granted.
 ///
@@ -25,9 +26,7 @@ pub(crate) fn report_map_growth() {
     const ASK_BYTES: usize = 1024 * 1024;
     let pages = ASK_BYTES / sys::page_size();
     let mut granted = 0usize;
-    while granted < pages
-        && map_word(sys::page_size() as u64, sys::Prot::READ_WRITE) > 0
-    {
+    while granted < pages && sys::mem::map_anon(sys::page_size(), sys::Prot::READ_WRITE).is_ok() {
         granted += 1;
     }
     out(b"[ABITEST] map granted ");
@@ -146,12 +145,7 @@ pub(crate) fn check_rodata_not_executable() {
 /// `user-bti-unguarded-canary`: the bit is published and the child exits 0x66.
 pub(crate) fn check_landing_pads() {
     use azos_abi::exit_note::{ExitNote, FaultKind};
-    #[cfg(target_arch = "aarch64")]
-    let checked = sys::vdso_hwcap() & sys::hwcap::HWCAP_A64_BTI != 0;
-    #[cfg(target_arch = "x86_64")]
-    let checked = sys::vdso_hwcap() & sys::hwcap::HWCAP_X86_CET_IBT != 0;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let checked = false;
+    let checked = Isa::landing_pads();
     let pid = spawn_child(&[b"off-pad"]);
     let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
     out(if checked { b"[ABITEST] cfi: guarded text, child status=" } else { b"[ABITEST] cfi: no guarded text, child status=" });
@@ -166,10 +160,7 @@ pub(crate) fn check_landing_pads() {
 /// (`HWCAP_X86_CET_SHSTK`), and exits 0x66 elsewhere.
 fn check_shadow_stack() {
     use azos_abi::exit_note::{ExitNote, FaultKind};
-    #[cfg(target_arch = "x86_64")]
-    let kept = sys::vdso_hwcap() & sys::hwcap::HWCAP_X86_CET_SHSTK != 0;
-    #[cfg(not(target_arch = "x86_64"))]
-    let kept = false;
+    let kept = Isa::shadow_stack();
     let pid = spawn_child(&[b"smash"]);
     let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
     let want = if kept { ExitNote::Faulted(FaultKind::ShadowStack).code() } else { 0x66 };
@@ -189,13 +180,14 @@ pub(crate) fn check_relro_sealed() {
     let word = core::hint::black_box(&RELRO_WORD as *const u64 as usize);
     let Some(page) = core::ptr::NonNull::new((word & !(bytes - 1)) as *mut u8) else { return };
     let denied = Err(MemError::Denied);
-    // SAFETY: RELRO is sealed against a change of access.
-    expect_true(b"relro: mprotect to read-write is refused", unsafe { sys::mem::protect(page, bytes, sys::Prot::READ_WRITE) } == denied);
-    // SAFETY: RELRO is sealed against the release of its pages.
-    expect_true(b"relro: PROT_NONE is refused", unsafe { sys::mem::protect(page, bytes, sys::Prot::NONE) } == denied);
-    // SAFETY: the RELRO page is sealed against unmapping.
-    expect_true(b"relro: munmap is refused", unsafe { sys::mem::unmap_anon(page, bytes) } == denied);
-    expect_true(b"relro: the word is still there", unsafe { core::ptr::read_volatile(word as *const u64) } == RELRO_WORD);
+    // SAFETY: RELRO is sealed: no access changes and no page goes.
+    let (opened, dropped, unmapped) = unsafe {
+        (sys::mem::protect(page, bytes, sys::Prot::READ_WRITE), sys::mem::protect(page, bytes, sys::Prot::NONE), sys::mem::unmap_anon(page, bytes))
+    };
+    expect_true(b"relro: mprotect to read-write is refused", opened == denied);
+    expect_true(b"relro: PROT_NONE is refused", dropped == denied);
+    expect_true(b"relro: munmap is refused", unmapped == denied);
+    expect_true(b"relro: the word is still there", *core::hint::black_box(&RELRO_WORD) == RELRO_WORD);
     let pid = spawn_child(&[b"store-relro"]);
     let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
     out(b"[ABITEST] relro: the store child status=");
@@ -214,8 +206,7 @@ pub(crate) fn check_vdso_word_sealed(startup: Option<&azos_abi::ushell::StartupB
     let refused = unsafe { sys::mem::protect(page, bytes, sys::Prot::READ_WRITE) } == Err(azos_abi::call_error::MemError::Denied);
     expect_true(b"vdso: the page of the base refuses mprotect", refused);
     let placed = startup.map_or(azos_abi::vdso::VDSO_USER_BASE, |block| block.vdso_base as usize);
-    // SAFETY: the word of this program.
-    expect_true(b"vdso: the base is the kernel's", unsafe { core::ptr::read_volatile(word as *const usize) } == placed);
+    expect_true(b"vdso: the base is the kernel's", sys::vdso_user_base() == placed);
 }
 
 /// Where six spawns of the same native image land: the image, the stack, the mmap area and the vDSO, each asked of six
@@ -273,15 +264,19 @@ pub(crate) fn check_address_reuse() {
     expect_eq(b"reuse: a store to an unmapped page faults (fault segv)", run(b"mmap-stale"), azos_abi::exit_note::code::FAULT_ACCESS as isize);
 }
 
+fn first_byte(pages: &sys::mem::Pages) -> Option<&AtomicU8> {
+    pages.shared()?.cells(0, 1)?.first()
+}
+
 /// `mmap`'s `prot` is honoured (security): a store to a
 /// `PROT_READ` mapping faults (`Faulted(Access)`) and a `read()` into it is
 /// refused; a `PROT_READ | PROT_WRITE` mapping takes stores; `0` maps
 /// nothing (a store faults). Canary `mmap-prot-canary`: every mapping is
 /// read-write again and these checks fail.
 pub(crate) fn check_mmap_prot() {
-    let ro = map_word(4096, sys::Prot::READ);
-    expect_true(b"mprot: mmap(PROT_READ)", ro > 0);
-    if ro <= 0 { return; }
+    let ro = sys::mem::pages(4096, sys::Prot::READ);
+    expect_true(b"mprot: mmap(PROT_READ)", ro.is_ok());
+    let Ok(ro) = ro else { return };
     // The store faults in a child that maps the same protection, as the
     // fault ends the process that makes it.
     let store = |mode: &[u8]| {
@@ -289,24 +284,23 @@ pub(crate) fn check_mmap_prot() {
         if pid > 0 { reap_by_tid(pid).1 } else { -1 }
     };
     expect_eq(b"mprot: a store to PROT_READ memory faults (fault segv)", store(b"mmap-ro") as isize, azos_abi::exit_note::code::FAULT_ACCESS as isize);
-    expect_eq(b"mprot: PROT_READ memory reads zero", unsafe { core::ptr::read_volatile(ro as *const u8) } as isize, 0);
+    expect_eq(b"mprot: PROT_READ memory reads zero", first_byte(&ro).map_or(-1, |c| c.load(AO::Relaxed) as isize), 0);
     let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let r = if f >= 0 {
-        read_at_word(f as azos_abi::cap::HandleWord, 0, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
+        // SAFETY: readable bytes that no one else names; the kernel, not this program, is asked to store there.
+        read_at_word(f as azos_abi::cap::HandleWord, 0, unsafe { core::slice::from_raw_parts_mut(ro.base() as *mut u8, 4) })
     } else { 0 };
     if f >= 0 { let _ = sys::caps::close(f as azos_abi::cap::HandleWord); }
     expect_true(b"mprot: a read() into PROT_READ memory is refused", f >= 0 && r < 0);
-    let rw = map_word(4096, sys::Prot::READ_WRITE);
-    let ok = rw > 0 && unsafe {
-        core::ptr::write_volatile(rw as *mut u8, 9);
-        core::ptr::read_volatile(rw as *const u8) == 9
-    };
-    expect_true(b"mprot: PROT_READ|PROT_WRITE memory takes stores", ok);
-    let none = map_word(4096, sys::Prot::NONE);
-    expect_true(b"mprot: mmap(PROT_NONE) reserves", none > 0);
-    if none > 0 {
+    let rw = sys::mem::pages(4096, sys::Prot::READ_WRITE);
+    let stored = rw.as_ref().ok().and_then(first_byte).map(|c| {
+        c.store(9, AO::Relaxed);
+        core::hint::black_box(c).load(AO::Relaxed)
+    });
+    expect_true(b"mprot: PROT_READ|PROT_WRITE memory takes stores", stored == Some(9));
+    let none = sys::mem::pages(4096, sys::Prot::NONE);
+    expect_true(b"mprot: mmap(PROT_NONE) reserves", none.is_ok());
+    if none.is_ok() {
         expect_eq(b"mprot: a store to PROT_NONE memory faults (fault segv)", store(b"mmap-none") as isize, azos_abi::exit_note::code::FAULT_ACCESS as isize);
     }
-    // Not unmapped: the row stays one call short of a quarter of the
-    // filter's room (`seccomp-tests`); the pages go with the task.
 }

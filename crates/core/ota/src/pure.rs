@@ -1998,9 +1998,7 @@ pub const DELTA_HEAD_LEN: usize = 80;
 pub const DELTA_COPY_LEN: usize = 9;
 /// Bytes of an INSERT op before its data: tag, length.
 pub const DELTA_INSERT_LEN: usize = 5;
-/// The COPY op tag.
 pub const DELTA_OP_COPY: u8 = 1;
-/// The INSERT op tag.
 pub const DELTA_OP_INSERT: u8 = 2;
 
 /// Why a delta was refused. The first check that failed.

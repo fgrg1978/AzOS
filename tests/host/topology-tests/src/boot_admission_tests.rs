@@ -409,3 +409,17 @@ fn row_needs_cpu_it_names() {
     }
     assert!(matches!(deadline_step(&t, 4, LevelOrder::Edf, &[]).outcome, DeadlineOutcome::Admitted(_)));
 }
+
+/// A live update holds one more instance of the component manager, at the most it may grow to. A topology without it holds nothing.
+/// Mutants `swap-pages-at-base`, `swap-pages-uncounted`.
+#[test]
+fn live_update_is_counted_whole() {
+    use azos_topology::boot_admission::live_update_pages;
+    let t = topo("[task.COMPMGR.ELF]\nmem_pages = 30\nmem_pages_max = 50\ncaps = []\n[task.B.ELF]\nmem_pages = 90\ncaps = []\n".into());
+    assert_eq!(live_update_pages(&t, 7), 50);
+    let t = topo("[task.COMPMGR.ELF]\ncaps = []\n".into());
+    assert_eq!(live_update_pages(&t, 7), 7, "a row that declares nothing runs under the default");
+    assert_eq!(live_update_pages(&topo("[task.B.ELF]\ncaps = []\n".into()), 7), 0);
+    let admit = include_str!("../../../../kernel/src/boot/topology.rs");
+    assert!(admit.contains("ba::kernel_reserve_pages() + update\n") && admit.contains("    let reserve = reserve_pages(topo);\n"));
+}

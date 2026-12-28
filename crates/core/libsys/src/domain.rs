@@ -154,7 +154,7 @@ fn spawn_with_domain(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut [
     #[cfg(not(feature = "spawned-task-is-tid-canary"))]
     let task = super::spawn::domain_cap(req).and_then(Cap::from_raw);
     #[cfg(feature = "spawned-task-is-tid-canary")]
-    let task = Some(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) });
+    let task = super::caps::minted(r);
     Ok(Spawned { task, id: r as u32 })
 }
 
@@ -179,7 +179,6 @@ impl Stop {
         Self { how: KILL_FORCE, reason, flags: 0 }
     }
 
-    /// [`force`](Self::force) or [`request`](Self::request).
     #[inline(always)]
     pub const fn new(forced: bool, reason: StopReason) -> Self {
         if forced { Self::force(reason) } else { Self::request(reason) }
@@ -307,10 +306,8 @@ pub fn next_child_exit(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError>
     Ok((TaskId(r as u32), ExitNote::from_code(rep[0] as u32 as i32)))
 }
 
-/// This Domain's own numbers ([`own`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Own {
-    /// Its live tasks.
     pub members: u32,
     /// Pages charged to it, of the running kernel's size.
     pub pages_used: u32,

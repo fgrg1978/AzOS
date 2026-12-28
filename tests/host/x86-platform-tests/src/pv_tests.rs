@@ -29,6 +29,7 @@ fn close(got: Option<u64>, hz: u64) -> bool {
     got.is_some_and(|g| !moved(hz, g))
 }
 
+// covers: CONFIG_X86_PV_CLOCK test
 #[test]
 fn kvm_rate_within_one_ppm() {
     for hz in [1_000_000_000, 999_999_999, 2_400_000_000, 3_187_201_000, 5_700_000_000, 800_000_000] {
@@ -123,6 +124,7 @@ fn hypervisors_by_their_leaves() {
 
 /// The host takes a virtual CPU off and puts it back, as KVM does (`record_steal_time`): it swaps the byte out and flushes what it says.
 /// **Canary** `pv-tlb-skip-without-flag-canary`: the stale entry survives.
+// covers: CONFIG_X86_PV_TLB_FLUSH test
 #[test]
 fn preempted_cpu_flushed_on_entry() {
     let cpu = Steal::new();

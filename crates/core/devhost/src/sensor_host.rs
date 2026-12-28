@@ -12,13 +12,21 @@ use azos_devif::{outcome, Out};
 use azos_drv_base::instances::Lease;
 use azos_drv_base::sensors::{self, ReadError, Sensor, Stream};
 use azos_mm::vdso::{SlotUpdate, VDSO_SENSOR_DATA_MAX};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::caller::Caller;
 
 /// An io_ring pass serves a published stream, or a chip whose read does not sleep. Unregistered is refused without a read.
 pub(crate) fn ring_served(badge: u32) -> bool {
     sensors::get(badge).is_none_or(|s| !s.may_sleep())
+}
+
+/// Runtime canary `sensor-describe-short` (set by the kernel at boot): a description starts at a record's second value. Read only in a `canary-runtime` build.
+static DESCRIBE_SHORT: AtomicBool = AtomicBool::new(false);
+
+/// Arm the runtime canary `sensor-describe-short`.
+pub fn canary_describe_short() {
+    DESCRIBE_SHORT.store(true, Ordering::Relaxed);
 }
 
 pub struct SensorServer(pub Caller);
@@ -51,8 +59,9 @@ impl azos_devif::Sensor for SensorServer {
         if let Err(o) = self.0.gate::<Channel>(CapPerms::READ) {
             return o;
         }
+        let index = index as usize + usize::from(cfg!(feature = "canary-runtime") && DESCRIBE_SHORT.load(Ordering::Relaxed));
         match self.sensor() {
-            Ok(s) => s.channels().get(index as usize).map_or(Out::err(outcome::UNSUPPORTED), |c| Out::ok(c.describe())),
+            Ok(s) => s.channels().get(index).map_or(Out::err(outcome::UNSUPPORTED), |c| Out::ok(c.describe())),
             Err(code) => Out::err(code),
         }
     }

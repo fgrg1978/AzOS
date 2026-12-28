@@ -1520,18 +1520,19 @@ where
 
         // One vector for every queue, when the function has MSI-X and the route can target it.
         let msix = info.msix.filter(|m| m.table_size >= 1);
-        let irq = msix.is_some() && route.prepare(1);
+        let mut irq = msix.is_some() && route.prepare(1);
         if let (true, Some(m)) = (irq, msix) {
             let table_base = bar_base.get(m.table_bar as usize).copied().unwrap_or(0);
             if table_base == 0 {
                 return Err(InitError::Pci("msi-x table bar unmapped"));
             }
             let table = kernel_bar(table_base);
-            // The message is a DMA write: a translating domain has its say in it.
-            let (addr, data) = dma.message(route.target(0)).map_err(|_| InitError::Dma)?;
-            azos_pci::program_msix_entry(&table, &m, 0, addr, data, false);
-            let _ = Mmio::read32(&table, m.table_offset as usize);
-            azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
+            // The message is a DMA write: a translating domain has its say in it, and a refused one leaves the device polled.
+            irq = azos_pci::program_msix_entries(&table, &m, 1, |vec| dma.message(route.target(vec)).ok());
+            if irq {
+                let _ = Mmio::read32(&table, m.table_offset as usize);
+                azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
+            }
         }
 
         let (caps, n) = find_virtio_caps(cfg, info.bdf);

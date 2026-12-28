@@ -201,7 +201,7 @@ fn revoke_stops_at_its_budget() {
     let a = wtask(44);
     let r = root(&a, CapPerms::RW_DELEGATE, 5);
     let holders: Vec<_> = (45..49).map(wtask).collect();
-    let width = crate::cap::chunk::SLOTS;
+    let width = crate::cap::chunk::SLOTS.min(crate::cap::MAX_CAPS_PER_TASK);
     let copies: Vec<Vec<_>> = holders.iter().map(|t| (0..width).map(|_| dup(&a, t, r).unwrap()).collect()).collect();
     let left = || holders.iter().map(|t| cap_store::occupied(t.tid)).sum::<usize>();
     sweep_now();

@@ -48,20 +48,20 @@ mod verdict;
 // arch-only: what x86_64's `sysret` leaves in rcx and r11; the other two return their clobbered registers zeroed.
 #[cfg(target_arch = "x86_64")]
 mod sysret;
-// arch-only: the F and D registers of riscv64; aarch64 and x86_64 have `fpu`.
-#[cfg(target_arch = "riscv64")]
-mod fregs;
+// The F, D and V registers of riscv64; aarch64 and x86_64 have `fpu`.
+mod riscv64_fregs;
+mod riscv64_vector;
+mod riscv64;
+mod aarch64;
+mod x86_64;
 #[expect(dead_code, reason = "The dump reader shares the layout with the kernel writer")]
 #[path = "../../../../crates/core/recovery/src/crashdump.rs"]
 mod crashdump;
-// arch-only: the vector register file of riscv64 V.
-#[cfg(target_arch = "riscv64")]
-mod vector;
+
+/// What a check asks of the ISA it runs on: `riscv64.rs`, `aarch64.rs` and `x86_64.rs` answer with the same names.
+pub(crate) enum Isa {}
 
 use caps::*;
-// arch-only: riscv64 images use no FP registers
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use fpu::*;
 use file::*;
 use io::*;
 use memory::*;
@@ -116,11 +116,11 @@ struct LineBuf {
     len: usize,
 }
 
-static mut LINE: LineBuf = LineBuf { buf: [0; 256], len: 0 };
+static LINE: sys::Lock<LineBuf> = sys::Lock::new(LineBuf { buf: [0; 256], len: 0 });
 
 fn out(s: &[u8]) {
-    // Single-threaded: the threads some checks start print nothing.
-    let line = unsafe { &mut *core::ptr::addr_of_mut!(LINE) };
+    let mut held = LINE.lock();
+    let line = &mut *held;
     for &b in s {
         if line.len == line.buf.len() {
             sys::print(&line.buf[..line.len]);
@@ -196,13 +196,12 @@ const STILL_RUNNING: isize = -(sys::Status::TimedOut as isize);
 
 /// The domain's wait op as the kernel answers it, without blocking (the rows
 /// check its answers): `tid` 0 is any child, another a child by the handle its
-/// spawn gave (`shared::wait_child`); a null `status` does not read the note.
-fn domain_wait(tid: u32, status: *mut i32) -> isize {
+/// spawn gave (`shared::wait_child`). `status` changes only when a child was reaped.
+fn domain_wait(tid: u32, status: &mut i32) -> isize {
     let mut note = 0;
     let r = if tid == 0 { shared::wait_any(&mut note) } else { shared::wait_child(tid, &mut note) };
-    if r > 0 && !status.is_null() {
-        // SAFETY: the callers pass a local or null.
-        unsafe { *status = note };
+    if r > 0 {
+        *status = note;
     }
     r
 }
@@ -319,22 +318,8 @@ fn abitest_main(startup: usize) -> ! {
     check_orphans();
     // D6: the foreign-ABI family (trap reflect and resume), a child process.
     check_foreign_abi();
-    // aarch64 lazy FP. After the wait()/waitpid() checks: threads, no children.
-    #[cfg(target_arch = "aarch64")]
-    check_neon_state_is_per_task();
-    // x86_64: the same property for XMM0-XMM15 and MXCSR (the images are
-    // hard-float; the kernel saves the state on a switch,
-    // kernel/src/entry/x86_64/fp.rs).
-    // arch-only: x86_64's FP probe (XMM/MXCSR); aarch64 has its NEON twin, riscv64 images use no FP registers.
-    #[cfg(target_arch = "x86_64")]
-    check_sse_state_is_per_task();
-    // riscv64 V: the same property, and a new process's zero file; reaps its child by TID.
-    // arch-only: the vector register file of riscv64 V.
-    #[cfg(target_arch = "riscv64")]
-    vector::check_vector_state();
-    // arch-only: the F and D registers of riscv64.
-    #[cfg(target_arch = "riscv64")]
-    fregs::check_float_state();
+    // After the wait()/waitpid() checks: threads, and children reaped by TID.
+    Isa::check_register_files();
     check_udp_client_server();
     // After every check that reaps with `wait()`: the spawned child is reaped
     // by TID, and a notice left behind by a failure here must not be taken by
@@ -424,10 +409,4 @@ fn read_at_word(c: azos_abi::cap::HandleWord, at: u64, buf: &mut [u8]) -> isize 
 
 fn write_at_word(c: azos_abi::cap::HandleWord, at: u64, buf: &[u8]) -> isize {
     file_of(c).and_then(|f| sys::fs::write_at(f, at, buf).map(|n| n as isize).map_err(|e| e.word())).unwrap_or_else(|e| e)
-}
-
-/// `sys::mem::map_anon` as the word these checks compare: the address, or the
-/// negative status.
-fn map_word(len: u64, prot: sys::Prot) -> isize {
-    sys::mem::map_anon(len as usize, prot).map_or_else(|e| e.word(), |p| p.as_ptr() as isize)
 }

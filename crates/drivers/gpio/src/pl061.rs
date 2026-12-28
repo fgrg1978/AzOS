@@ -237,14 +237,13 @@ impl From<RegisterError> for Pl061Error {
 pub static PL061S: Arena<Pl061Chip, { azos_limits::GPIO_CONTROLLERS as usize }> =
     Arena::new([const { Pl061Chip::new() }; azos_limits::GPIO_CONTROLLERS as usize]);
 
-/// Check the block at `base`, mask its edges and publish it in its place. Lines keep the direction and level the firmware left.
+/// Bind `chip`, which no caller has yet, to the block at `base`, and mask its edges. A block that is no PL061 leaves it unbound. Lines keep the direction and level the firmware left.
 pub fn bring_up(chip: &Pl061Chip, base: usize) -> Result<(), Pl061Error> {
-    // SAFETY: `base` is the device's mapped window, handed by the caller's probe.
-    let r = Pl061::new(unsafe { azos_drvkit::Window::new(base) });
-    if !r.identify() {
-        return Err(Pl061Error::NotPl061);
-    }
-    r.edge_irq_init();
     chip.base.store(base, Ordering::Release);
+    let Some(r) = chip.regs().ok().filter(Pl061::identify) else {
+        chip.reset();
+        return Err(Pl061Error::NotPl061);
+    };
+    r.edge_irq_init();
     Ok(())
 }

@@ -140,7 +140,10 @@ A Domain's table starts with `CAP_CHUNK_SLOTS` slots. A grant takes the free
 slots of the table in turn, from the last one granted on; when none is free the
 table grows by a chunk of as many slots, up to `MAX_CAPS_PER_TASK`, which the
 slot field of a handle bounds at 65536. A slot never moves, so a handle outlives
-the growth.
+the growth. The kernel's leases of file mappings ([Leases](#the-warrant-tree))
+take none of those: a table has `FILE_LEASE_DOMAIN_GROUPS` slots more for them,
+so a program that holds all it may still maps files, and its mappings leave it
+every slot. A lease past that room is counted with the program's capabilities.
 
 | Part | Where | When |
 |---|---|---|
@@ -153,9 +156,9 @@ left is refused, and nothing is granted. A capability with caveats needs a block
 in the chunk of its slot. When the Domain ends its chunks go back, after a grace
 period: a reader of another Domain's table without its lock runs in a read
 section, and a task reading its own needs none, since its Domain lives. With
-`CAP_CHUNK_SLOTS` at `MAX_CAPS_PER_TASK`, which is the default where the boot
-caches are filled at boot, a table is whole when it is made and no grant asks
-for memory; so it is without `RCU_QSBR`.
+`CAP_CHUNK_SLOTS` at 1024, the default where the boot caches are filled at boot,
+a table of up to as many slots is whole when it is made and no grant asks for
+memory; so is any table without `RCU_QSBR`.
 
 Authority is in the capability. No table, index or task id gives any: what a
 call may do is what the slot its handle names says, and every kernel object a

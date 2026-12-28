@@ -573,9 +573,11 @@ azos_hv_gexit:                      // x0 = ESR_EL2, or -1 for a physical interr
     stp     x28, x29, [sp, #224]
     str     x30, [sp, #240]
     // No host path, a mispredicted one included, runs on a guest value.
+    .if {exit_clear}
     .irp reg, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30
     mov     \reg, xzr
     .endr
+    .endif
     mov     x2, sp
     mov     x1, xzr
     mov     sp, x1                          // no guest runs any more
@@ -773,6 +775,7 @@ azos_hv_state:
     far = const off::FAR,
     hpfar = const off::HPFAR,
     mmuoff = const MMUOFF_BYTES,
+    exit_clear = const !cfg!(feature = "a64-guest-exit-canary") as u8,
     bhb = const off::BHB,
     bhb_smc = const GUEST_EXIT_SMC_WA3.trailing_zeros(),
     bhb_insn = const GUEST_EXIT_CLRBHB.trailing_zeros(),

@@ -27,6 +27,11 @@ pub const SOURCECFG_SM_INACTIVE: u32 = 0;
 pub const SOURCECFG_SM_EDGE_RISE: u32 = 4;
 pub const SOURCECFG_SM_LEVEL_HIGH: u32 = 6;
 
+/// `sourcecfg.SM` of a line the device tree says triggers on its rising edge (`edge`) or while high.
+pub const fn trigger_mode(edge: bool) -> u32 {
+    if edge { SOURCECFG_SM_EDGE_RISE } else { SOURCECFG_SM_LEVEL_HIGH }
+}
+
 const TARGET_HART_IDX_SHIFT: u32 = 18;
 const TARGET_HART_IDX_MASK: u32 = 0x3fff;
 const TARGET_EIID_MASK: u32 = 0x7ff;

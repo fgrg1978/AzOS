@@ -506,6 +506,8 @@ idle = [ { name = "wfi", exit_latency_us = 1, target_residency_us = 1 } ]
     }
 
     /// The mode of a topology that names none is the configuration's. The gate runs this on a robot cell and on a desktop one.
+    // covers: CONFIG_ENERGY_MODE_BALANCED test
+    // covers: CONFIG_ENERGY_MODE_PERFORMANCE test
     #[test]
     fn unstated_mode_is_the_presets() {
         let want = if azos_limits::ENERGY_MODE_BALANCED { "balanced" } else { "performance" };
@@ -919,6 +921,8 @@ mod governor {
         assert_eq!(deadline_floor_opp(&d, PPM as u32), 3);
     }
 
+    // covers: CONFIG_ENERGY_WCET_UNSTATED_NONE test
+    // covers: CONFIG_ENERGY_WCET_UNSTATED_TOP test
     #[test]
     fn safety_floor_is_the_first_opp_at_the_wcet_reference() {
         assert_eq!(safety_floor_opp(&dom(0)), if azos_limits::ENERGY_WCET_UNSTATED_NONE { 0 } else { 3 }, "nobody stated it");

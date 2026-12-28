@@ -5,5 +5,5 @@
 # python3 tools/lint/unsafe_address.py --update
 # path	fns	structs
 userspace/bench/vsbench/src/abi_azos.rs	1	0
-userspace/bench/vsbench/src/abi_linux.rs	2	0
+userspace/bench/vsbench/src/abi_linux.rs	1	0
 userspace/bench/vsbench/src/ipc_proto.rs	1	0

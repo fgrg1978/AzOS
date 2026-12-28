@@ -11,7 +11,6 @@ use azos_rings::region::{RingStep, SharedMap, SharedWords, SpscRing, RING_HEAD, 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub struct Stream {
-    /// The focus page the ring sits on.
     page: SharedWords<'static, FOCUS_BYTES>,
     pub ring: SpscRing<'static>,
     resyncs: u32,

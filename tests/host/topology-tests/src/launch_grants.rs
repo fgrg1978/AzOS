@@ -258,6 +258,32 @@ fn only_abichild_is_lent() {
     assert_eq!(lent, if started { vec!["ABICHILD.ELF"] } else { vec![] });
 }
 
+/// **`abitest`'s child may be handed the endpoint `abitest` lends it.** A spawn hands a call right only into a row that `receives`
+/// the endpoint by name, so the name the program looks up is one its child's row lists, served by the `autorun` row above it;
+/// and the child's call carries a file, which only a right that takes files may.
+///
+/// Mutants: `abichild-receives-nothing`, `abitest-lends-a-nameless-endpoint`, `abitest-right-takes-no-file`.
+#[test]
+fn abichild_receives_what_abitest_lends() {
+    let src = include_str!("../../../../userspace/tests/abitest/src/process.rs");
+    let check = &src[src.find("fn check_file_moved_by_ipc_outlives_its_sender()").expect("the check moved")..];
+    let check = &check[..check.find("\n}\n").expect("the check has no end")];
+    let lent = check.split("lookup_endpoint(b\"").nth(1).and_then(|s| s.split('"').next()).expect("the child is lent a nameless endpoint");
+    assert!(check.contains("caps::derive_taking_files(ep,"), "a file in the child's call is refused");
+    let topo = default_minimal();
+    let Some(child) = topo.tasks().iter().find(|t| t.name.as_str() == "ABICHILD.ELF") else {
+        assert!(!(cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_ABICHILD), "the ABICHILD.ELF row is missing");
+        return;
+    };
+    let receives: Vec<&str> = topo.receives_of(child).iter().map(|n| n.as_str()).collect();
+    assert_eq!(receives, [lent]);
+    let autorun = topo.tasks().iter().find(|t| t.name.as_str() == "autorun").expect("the autorun row");
+    assert!(child.priority > autorun.priority, "the server sits above its client");
+    let target = format!("endpoint.{lent}");
+    assert!(topo.caps_of(autorun).iter().any(|c| c.target.as_str() == target && c.perms == CapPerms::RW && c.transfer));
+    assert!(!topo.caps_of(child).iter().any(|c| c.target.as_str() == target), "a grant of its own reaches the server unbadged");
+}
+
 /// **The native test's children hold only the `time` warrant of their own:** `NTEST.ELF`'s row grants `WRITE` on `time`
 /// (the scheduling checks' `SYS_SCHEDCTL`) and receives only the badged call right on `endpoint.ntest` its parent mints,
 /// below the `autorun` row that serves it; that row holds the serving and minting right, starts the image, and holds no

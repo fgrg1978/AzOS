@@ -122,6 +122,8 @@ fn a_unit_closes_every_posture() {
 /// DMA_MASTER_NEEDS_IOMMU: with no unit driven nothing is probed, and the build's fail-closed answer then cuts every
 /// endpoint before the drivers and, nothing being bound, after them too; behind a unit the rule stays out of the way.
 /// **Mutation.** Dropping `!unit_up` refuses every driver behind a unit; dropping `needs_unit` refuses them on every board.
+/// **Mutant** `pci-needs-unit-kernel-unwired`: red.
+// covers: CONFIG_DMA_MASTER_NEEDS_IOMMU test
 #[test]
 fn a_required_unit_that_is_absent_refuses_the_drivers() {
     let table = [((true, false), true), ((true, true), false), ((false, false), false), ((false, true), false)];
@@ -130,6 +132,8 @@ fn a_required_unit_that_is_absent_refuses_the_drivers() {
     }
     let unbound = Standing::new((false, false), false, false);
     assert!([MasterGate::Before, MasterGate::After].iter().all(|&g| master_off(needs_absent_unit(true, false), g, unbound)));
+    let boot = include_str!("../../../../kernel/src/boot/dma.rs");
+    assert!(boot.contains("needs_absent_unit(azos_limits::DMA_MASTER_NEEDS_IOMMU, up) && refuse_unconfined()"), "the boot asks something else");
 }
 
 /// What the gates left mastering with nothing to confine it is told, once each: not a bridge, a function the unit holds, one

@@ -90,9 +90,8 @@ kernel	CONFIG_AARCH64_PAGE_64K	test red
 kernel	CONFIG_ACCEL_BACKEND_SOFT	test red
 kernel	CONFIG_ACCEL_EXAMPLE	test red
 kernel	CONFIG_ADS1115_PIPELINE	test red
-kernel	CONFIG_ALLOC_RANDOM	test red
+kernel	CONFIG_ALLOC_RANDOM	red
 kernel	CONFIG_ARCH_AARCH64	test red
-kernel	CONFIG_ARCH_RISCV64	red
 kernel	CONFIG_ARCH_X86_64	red
 kernel	CONFIG_AUDIO_CAPTURE	test red
 kernel	CONFIG_AZ_MODULES	red
@@ -100,7 +99,6 @@ kernel	CONFIG_AZ_MODULES_KERNEL	red
 kernel	CONFIG_AZ_MODULE_FLOOR_STRICT	test red
 kernel	CONFIG_BENCH_MINIMAL	test red
 kernel	CONFIG_BLK_DISCARD_BATCHED	test red
-kernel	CONFIG_BLK_DISCARD_OFF	test red
 kernel	CONFIG_BLK_DISCARD_ONLINE	test red
 kernel	CONFIG_BLK_FUA	red
 kernel	CONFIG_BLK_IOSCHED_MQ_DEADLINE	test red
@@ -113,22 +111,19 @@ kernel	CONFIG_BOARD_RPI5	red
 kernel	CONFIG_BOARD_VF2	red
 kernel	CONFIG_BOOT_SELFTESTS	red
 kernel	CONFIG_BUILD_TYPE_CERTIFIABLE	test red
-kernel	CONFIG_BUILD_TYPE_DEV	red
 kernel	CONFIG_BUILD_TYPE_RELEASE	red
 kernel	CONFIG_BUILTIN_EFFECTS_FULL	test red
 kernel	CONFIG_CAMERA_PIPELINE	test red
 kernel	CONFIG_CANARY_RUNTIME	red
 kernel	CONFIG_CAN_MCP2515	red
-kernel	CONFIG_CAP_HANDLE_MASK	red
 kernel	CONFIG_CAP_REVOKE_CHAIN_CANARY	test
 kernel	CONFIG_COMPMGR_POLL_CANARY	test red
 kernel	CONFIG_COMPMGR_SETTLED_LIE_CANARY	test red
 kernel	CONFIG_CONSOLE_FIRST_USER	test red
 kernel	CONFIG_CONSOLE_LOCKDOWN	red
-kernel	CONFIG_CONSOLE_LOGIN	red
 kernel	CONFIG_CONSOLE_PROGRAM_HELLO	test red
 kernel	CONFIG_CONSOLE_PROGRAM_NONE	test red
-kernel	CONFIG_CONSOLE_PROGRAM_SH	test red
+kernel	CONFIG_CONSOLE_PROGRAM_SH	red
 kernel	CONFIG_CONSOLE_RT_APPEND_ONLY	test red
 kernel	CONFIG_CONTROL_TXN_TICKS	test red
 kernel	CONFIG_CPU_HOTPLUG	test red
@@ -148,13 +143,11 @@ kernel	CONFIG_DMA_DOMAIN_IDENTITY	test red
 kernel	CONFIG_DMA_DOMAIN_SOFT	test red
 kernel	CONFIG_DMA_NONCOHERENT	red
 kernel	CONFIG_DMA_RING3_WITHOUT_IOMMU	test red
-kernel	CONFIG_DOMAIN_DEATH_NOTICE	red
 kernel	CONFIG_DOMAIN_ENTRY_COUNTERS	test red
 kernel	CONFIG_DRIVER_RESTART_PER_BOOT	test red
 kernel	CONFIG_DRV_AHCI	red
 kernel	CONFIG_DRV_BUZZER_PLACEMENT_RING3	test red
 kernel	CONFIG_DRV_DISPLAY_HDMI	red
-kernel	CONFIG_DRV_DISPLAY_RAMFB	red
 kernel	CONFIG_DRV_IGC	red
 kernel	CONFIG_DRV_INA219_PLACEMENT_KERNEL	red
 kernel	CONFIG_DRV_INA219_PLACEMENT_KMODULE	test red
@@ -164,7 +157,6 @@ kernel	CONFIG_DRV_NVME	red
 kernel	CONFIG_DRV_PS2	test red
 kernel	CONFIG_DRV_RING3_DEFAULT	test red
 kernel	CONFIG_DRV_RTC	test red
-kernel	CONFIG_DRV_RTC_PCF8563	red
 kernel	CONFIG_DRV_RTC_PLACEMENT_KERNEL	test red
 kernel	CONFIG_DRV_USB_HID_PLACEMENT_KERNEL	test red
 kernel	CONFIG_DRV_USB_HID_PLACEMENT_RING3	test red
@@ -213,7 +205,6 @@ kernel	CONFIG_ESTOP_STALL_FLIGHT_CUT	test red
 kernel	CONFIG_EXEC_REMOVABLE_REHASH	test red
 kernel	CONFIG_FB_CONSOLE	test
 kernel	CONFIG_FB_GENERIC	red
-kernel	CONFIG_FB_PANIC_SCREEN	red
 kernel	CONFIG_FIREWALL_INBOUND_DROP	test red
 kernel	CONFIG_FLIGHT_CONTROL_UNPROVEN	test red
 kernel	CONFIG_FLIGHT_TOOL_DRIVETRAIN	red
@@ -224,13 +215,11 @@ kernel	CONFIG_FP_SVE	test red
 kernel	CONFIG_FRAME_POOL_BACKPRESSURE	test red
 kernel	CONFIG_FRAME_POOL_OVERWRITE_OLDEST	test red
 kernel	CONFIG_FS_CHECK_FAILED_READ_ONLY	test red
-kernel	CONFIG_FS_CHECK_FAILED_REFUSE	test red
+kernel	CONFIG_FS_CHECK_FAILED_REFUSE	red
 kernel	CONFIG_FS_DEFERRED_FREE	test red
 kernel	CONFIG_FS_PKG_DIR_RESERVED	red
-kernel	CONFIG_FS_SUBDIR_CAPS	test red
 kernel	CONFIG_FS_WRITEBACK	test red
 kernel	CONFIG_FUTEX_REQUEUE	red
-kernel	CONFIG_FUTEX_SHARED	test red
 kernel	CONFIG_FW_MEM_VET	test red
 kernel	CONFIG_GEOFENCE_BREACH_LAND	test red
 kernel	CONFIG_GEOFENCE_BREACH_LATCH	test red
@@ -238,12 +227,11 @@ kernel	CONFIG_HUNG_ACTION_NONE	test red
 kernel	CONFIG_HUNG_ACTION_RESTART	test red
 kernel	CONFIG_HUNG_ACTION_SAFE_STOP	test red
 kernel	CONFIG_HUNG_DETECT	test red
-kernel	CONFIG_HV_EXAMPLE_GUEST	test red
+kernel	CONFIG_HV_EXAMPLE_GUEST	red
 kernel	CONFIG_HV_REQUIRE	test red
 kernel	CONFIG_HWBUS_AUTOBIND_AUTO	test red
 kernel	CONFIG_HWBUS_AUTOBIND_TOPOLOGY	test red
 kernel	CONFIG_HWCLASS_DESKTOP	test red
-kernel	CONFIG_HWCLASS_EMBEDDED	red
 kernel	CONFIG_HWCLASS_SBC	test red
 kernel	CONFIG_HWCLASS_SERVER	test red
 kernel	CONFIG_HYP_ACCEPT_DMA_HOLE	test red
@@ -254,19 +242,12 @@ kernel	CONFIG_IDL_UNSTABLE_OPS	red
 kernel	CONFIG_IMAGE_TRUST_LOADER	test red
 kernel	CONFIG_IMU_SAMPLE_POLLED	test red
 kernel	CONFIG_IMU_SAMPLE_QUEUED	test red
-kernel	CONFIG_IOMMU_AMDVI	red
 kernel	CONFIG_IOMMU_BYPASS	red
 kernel	CONFIG_IOMMU_LAZY_INVALIDATION	red
 kernel	CONFIG_IOMMU_STORAGE_TRANSLATE	red
-kernel	CONFIG_IOMMU_VTD	red
-kernel	CONFIG_IORING_ASYNC	red
 kernel	CONFIG_IORING_BLOCK_OWN_DEADLINE	test red
-kernel	CONFIG_IORING_WORKER	red
 kernel	CONFIG_IPC_CALL_BUDGET_ENFORCE	test red
-kernel	CONFIG_IPC_DEADLINE_CHAIN	test red
 kernel	CONFIG_IPC_FASTPATH_RESUME	red
-kernel	CONFIG_IPC_LABELS	test red
-kernel	CONFIG_IPC_PORT_NOTICES	test red
 kernel	CONFIG_IRQ_INLINE_REFUSES_RT	test red
 kernel	CONFIG_IRQ_MODERATION	test measure limit
 kernel	CONFIG_IRQ_THREADED	test red
@@ -306,7 +287,6 @@ kernel	CONFIG_KTRACE_POLICY_OVERWRITE	test red
 kernel	CONFIG_KTRACE_STATIC_KEYS	test red
 kernel	CONFIG_KTRACE_TS_CYCLES	test red
 kernel	CONFIG_KTRACE_TS_TIMEBASE	test red
-kernel	CONFIG_LAT_TRACE	red
 kernel	CONFIG_LINK_PROVISIONING_ENFORCED	red
 kernel	CONFIG_LIVEPATCH	red
 kernel	CONFIG_LIVEPATCH_FP	test red
@@ -332,13 +312,10 @@ kernel	CONFIG_MM_COMPRESS_ALGO_WKDM	test red
 kernel	CONFIG_MM_DEMAND_PAGING	test red
 kernel	CONFIG_MM_HW_DIRTY	test
 kernel	CONFIG_MM_PRECOMMIT_RT	test red
-kernel	CONFIG_MM_RECLAIM_COMPRESS	red
 kernel	CONFIG_MM_RECLAIM_OFF	test red
 kernel	CONFIG_MM_SWAP_BACKEND_EXTENTS	test red
 kernel	CONFIG_MM_SWAP_BACKEND_FILE	test red
 kernel	CONFIG_MM_SWAP_BACKEND_OFF	test red
-kernel	CONFIG_MM_SWAP_BACKEND_PARTITION	test red
-kernel	CONFIG_MM_THP_RESV	test red
 kernel	CONFIG_MOTOR_COMMANDER_EXIT_STOP	test red
 kernel	CONFIG_NET_CAP_REQUIRED	test red
 kernel	CONFIG_NET_IP_FORWARD	test red
@@ -349,12 +326,12 @@ kernel	CONFIG_NET_TX_BATCH_SELFCHECK	test red
 kernel	CONFIG_NET_UDP_ZERO_CSUM_V4	test red
 kernel	CONFIG_NET_VIRTIO_EVENT_IDX	test red
 kernel	CONFIG_NOHZ_FULL	test red
-kernel	CONFIG_NTP_CLIENT	test red
+kernel	CONFIG_NTP_CLIENT	red
 kernel	CONFIG_OTA_BLANK_BOOT_RECORD	test red
 kernel	CONFIG_OTA_FLOOR_BOOTMETA	test red
 kernel	CONFIG_OTA_FLOOR_TPM_NV	test red
 kernel	CONFIG_OTA_LOADER_ATTESTS_SLOT	test red
-kernel	CONFIG_OTA_SIG_MANDATORY	test red
+kernel	CONFIG_OTA_SIG_MANDATORY	test
 kernel	CONFIG_PANIC_POLICY_CONTAIN	test red
 kernel	CONFIG_PANIC_POLICY_RESET	test red
 kernel	CONFIG_PANIC_QUIESCE	test red
@@ -363,7 +340,6 @@ kernel	CONFIG_PCI_SOC_HOST	red
 kernel	CONFIG_PKG_BOOT_APPLY	test red
 kernel	CONFIG_PKG_FETCH_TFTP	test red
 kernel	CONFIG_PKG_TLS13_ONLY	test red
-kernel	CONFIG_PMM_BAD_FREE_HALT	red
 kernel	CONFIG_PMM_BAD_FREE_RECORD_OFFSET	test red
 kernel	CONFIG_PMM_TYPE_ZONES	test red
 kernel	CONFIG_PMU_USER	test red
@@ -385,7 +361,6 @@ kernel	CONFIG_PRESET_SERVER	test red
 kernel	CONFIG_PRESET_WEARABLE	test red
 kernel	CONFIG_PROFILER	test red
 kernel	CONFIG_PROFILER_PMU	test red
-kernel	CONFIG_PTPD	red
 kernel	CONFIG_QEMU_DEMO_GRANTS	test red
 kernel	CONFIG_QEMU_DEV_KEYS	test red
 kernel	CONFIG_QEMU_DEV_SCENARIOS	test red
@@ -406,12 +381,11 @@ kernel	CONFIG_ROBOT_NONE	test red
 kernel	CONFIG_ROBOT_WHEELED	test red
 kernel	CONFIG_RPC_COOKIE	test
 kernel	CONFIG_RPC_HELLO_MAC1	test
-kernel	CONFIG_RPC_QUIC	test red
+kernel	CONFIG_RPC_QUIC	red
 kernel	CONFIG_RPI_FIRMWARE	red
 kernel	CONFIG_RT_CONSOLE_WIRE_CHECK	test red
 kernel	CONFIG_RT_HARD	test red
 kernel	CONFIG_RT_MIXED	test red
-kernel	CONFIG_RT_SOFT	test red
 kernel	CONFIG_RV_AIA_NEVER	test red
 kernel	CONFIG_RV_AIA_PROBE	test red
 kernel	CONFIG_RV_AIA_REQUIRE	test red
@@ -496,14 +470,12 @@ kernel	CONFIG_SCHED_CORE	test red
 kernel	CONFIG_SCHED_DEFAULT_FAIR	test red
 kernel	CONFIG_SCHED_DEFAULT_LEGACY	test red
 kernel	CONFIG_SCHED_DEFAULT_RT	test red
-kernel	CONFIG_SCHED_DOMAIN_SHARE	test red
 kernel	CONFIG_SCHED_EAS	test red
 kernel	CONFIG_SCHED_FAIR_SLICE_TIMER	test red
 kernel	CONFIG_SCHED_FAIR_WAKE_PREEMPT	test red
 kernel	CONFIG_SCHED_IDLE_MONITOR_WAIT	test red measure limit
 kernel	CONFIG_SCHED_IPC_AFFINITY	test red
 kernel	CONFIG_SCHED_O1_PLACEMENT	test red
-kernel	CONFIG_SCHED_PSI	test red
 kernel	CONFIG_SCHED_REAP_EVENT	test red
 kernel	CONFIG_SCHED_REMOTE_WAKE_DEFER	test red
 kernel	CONFIG_SCHED_SWITCH_COUNTERS	test red
@@ -518,14 +490,12 @@ kernel	CONFIG_SEC_LOG	red
 kernel	CONFIG_SEC_LOG_IMAGE	test red
 kernel	CONFIG_SEC_LOG_SEAL_FORWARD	test red
 kernel	CONFIG_SEC_LOG_SEAL_TPM_NV	test red
-kernel	CONFIG_SHARED_SYSIMAGE	test red
+kernel	CONFIG_SHARED_SYSIMAGE	red
 kernel	CONFIG_SHARED_TMP	red
-kernel	CONFIG_SOC_FRAMEWORKS	red
 kernel	CONFIG_SOC_JH7110	test red
 kernel	CONFIG_SOC_K1	red
-kernel	CONFIG_SOC_SPACEMIT	red
 kernel	CONFIG_SOC_STARFIVE	red
-kernel	CONFIG_SPINLOCK_IMPL_MCS	test red
+kernel	CONFIG_SPINLOCK_IMPL_MCS	red
 kernel	CONFIG_SPINLOCK_IMPL_TTAS	test red
 kernel	CONFIG_SPINLOCK_MCS_PENDING	test red
 kernel	CONFIG_SPI_DESIGNWARE	red
@@ -538,13 +508,13 @@ kernel	CONFIG_SSHD_USER_SESSION	test red
 kernel	CONFIG_STRESS_RUN	test red
 kernel	CONFIG_STRUCTURE_HYBRID	test red
 kernel	CONFIG_STRUCTURE_RING3_DRIVERS	test red
-kernel	CONFIG_SUSPEND_FREEZER	test red measure limit
-kernel	CONFIG_SUSPEND_TO_IDLE	test red measure limit
+kernel	CONFIG_SUSPEND_FREEZER	measure limit
+kernel	CONFIG_SUSPEND_TO_IDLE	measure limit
 kernel	CONFIG_SWITCH_CENSUS	test red
 kernel	CONFIG_SYSCALL_LEAN_ENTRY	test red
 kernel	CONFIG_SYSCALL_VDSO_ONLY	test red
 kernel	CONFIG_SYSIMAGE_CRYPTO	test red
-kernel	CONFIG_SYSTEM_SUSPEND	red measure limit
+kernel	CONFIG_SYSTEM_SUSPEND	measure limit
 kernel	CONFIG_TCP_DELACK_PASS_FLUSH	test red
 kernel	CONFIG_TCP_ECN	test red
 kernel	CONFIG_TCP_SIZING	test red
@@ -555,7 +525,7 @@ kernel	CONFIG_TIMER_SBI_ONLY	test red
 kernel	CONFIG_TIME_PROTECTION	red
 kernel	CONFIG_TLB_ASID_SCOPED	test red
 kernel	CONFIG_TLB_LOCAL_ONLY	test
-kernel	CONFIG_TLB_RETAIN	test red
+kernel	CONFIG_TLB_RETAIN	red
 kernel	CONFIG_TLB_SPACE_MASK	red
 kernel	CONFIG_TOPOLOGY_DEFERRED_ROWS	test red
 kernel	CONFIG_TOPOLOGY_DEVICE_ALLOW	test
@@ -569,7 +539,6 @@ kernel	CONFIG_TOPOLOGY_MISSING_IMAGE_SAFE_MODE	test red
 kernel	CONFIG_TOPOLOGY_SOURCE_BUILTIN	test red
 kernel	CONFIG_TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN	test red
 kernel	CONFIG_USB_ADMIT_WITHOUT_ROWS	test red
-kernel	CONFIG_USB_CDC	test
 kernel	CONFIG_USB_CDC_CONSOLE	test red
 kernel	CONFIG_USB_FAULT_BAN	test red
 kernel	CONFIG_USB_HID_ADMIT	test red
@@ -584,15 +553,13 @@ kernel	CONFIG_USERSPACE_ABICHILD	test red
 kernel	CONFIG_USERSPACE_ABITEST	test red
 kernel	CONFIG_USERSPACE_ACCEL	test red
 kernel	CONFIG_USERSPACE_AUDIOD	test red
-kernel	CONFIG_USERSPACE_AUDREF	test red
+kernel	CONFIG_USERSPACE_AUDREF	red
 kernel	CONFIG_USERSPACE_BEHAVIOR	test red
-kernel	CONFIG_USERSPACE_BUZZDRV	test red
+kernel	CONFIG_USERSPACE_BUZZDRV	red
 kernel	CONFIG_USERSPACE_CAPTEST	test red
-kernel	CONFIG_USERSPACE_COMPCLI	test red
-kernel	CONFIG_USERSPACE_COMPMGR	test red
+kernel	CONFIG_USERSPACE_COMPCLI	red
 kernel	CONFIG_USERSPACE_COMPSRV	red
 kernel	CONFIG_USERSPACE_CONFIG	test red
-kernel	CONFIG_USERSPACE_COREUTIL	test red
 kernel	CONFIG_USERSPACE_DECISD	red
 kernel	CONFIG_USERSPACE_EPSRV	test red
 kernel	CONFIG_USERSPACE_EXT4D	test red
@@ -601,45 +568,39 @@ kernel	CONFIG_USERSPACE_FLIGHT	test red
 kernel	CONFIG_USERSPACE_GPIODRV	test red
 kernel	CONFIG_USERSPACE_HELLO	test red
 kernel	CONFIG_USERSPACE_HIDDRV	test red
-kernel	CONFIG_USERSPACE_INADRV	test red
+kernel	CONFIG_USERSPACE_INADRV	red
 kernel	CONFIG_USERSPACE_INPUTD	red
-kernel	CONFIG_USERSPACE_IPCTEST	test red
 kernel	CONFIG_USERSPACE_LATBENCH	test red
-kernel	CONFIG_USERSPACE_LOGD	test red
+kernel	CONFIG_USERSPACE_LOGD	red
 kernel	CONFIG_USERSPACE_LOGIND	test red
 kernel	CONFIG_USERSPACE_LXHELLO	test red
 kernel	CONFIG_USERSPACE_LXTHR	test red
 kernel	CONFIG_USERSPACE_MALLOCBE	test red
 kernel	CONFIG_USERSPACE_MCPD	test red
 kernel	CONFIG_USERSPACE_MEMPRESS	test red
-kernel	CONFIG_USERSPACE_MLSRV	test red
+kernel	CONFIG_USERSPACE_MLSRV	red
 kernel	CONFIG_USERSPACE_NAMESD	test red
 kernel	CONFIG_USERSPACE_NTEST	test red
 kernel	CONFIG_USERSPACE_NTPD	test red
 kernel	CONFIG_USERSPACE_OTA	test red
 kernel	CONFIG_USERSPACE_PKGD	test red
-kernel	CONFIG_USERSPACE_POWER	test red
 kernel	CONFIG_USERSPACE_PRESSD	test red
 kernel	CONFIG_USERSPACE_PTPD	test red
 kernel	CONFIG_USERSPACE_REFLEX	red
 kernel	CONFIG_USERSPACE_RG	red
 kernel	CONFIG_USERSPACE_RNGDRV	test red
 kernel	CONFIG_USERSPACE_RPCQUIC	test
-kernel	CONFIG_USERSPACE_RPCSRV	test red
+kernel	CONFIG_USERSPACE_RPCSRV	red
 kernel	CONFIG_USERSPACE_RTCDRV	test red
-kernel	CONFIG_USERSPACE_SDKTEST	test red
-kernel	CONFIG_USERSPACE_SH	test red
 kernel	CONFIG_USERSPACE_SSHD	test red
 kernel	CONFIG_USERSPACE_STRESS	test red
 kernel	CONFIG_USERSPACE_SYSTEST	test red
-kernel	CONFIG_USERSPACE_TERMD	test
-kernel	CONFIG_USERSPACE_TOOLBOX	test red
 kernel	CONFIG_USERSPACE_TRACECTL	test red
 kernel	CONFIG_USERSPACE_UHELLO	test red
 kernel	CONFIG_USERSPACE_VMMD	test red
 kernel	CONFIG_USERSPACE_VSBENCH	test red
 kernel	CONFIG_USERSPACE_VSSRV	test red
-kernel	CONFIG_USERSPACE_WHY	test red
+kernel	CONFIG_USERSPACE_WHY	red
 kernel	CONFIG_USERSPACE_ZENOHD	test red
 kernel	CONFIG_USER_ALLOC_POISON_FREED	test red
 kernel	CONFIG_USER_ALLOC_RANDOMIZE	test red
@@ -656,7 +617,6 @@ kernel	CONFIG_USER_LTO_NET_STACK_THIN	test red
 kernel	CONFIG_USER_LTO_OTHER_OFF	test red
 kernel	CONFIG_USER_LTO_OTHER_THIN	test red
 kernel	CONFIG_VDSO_FORCE_SYSCALL	red
-kernel	CONFIG_VIRT_HOSTED	test red
 kernel	CONFIG_VIRT_NONE	test red
 kernel	CONFIG_VIRT_SPLIT	test red
 kernel	CONFIG_VIRT_STATIC	test red
@@ -758,7 +718,7 @@ kernel	CONFIG_X86_MIT_MDS_TAA_NEVER	test red
 kernel	CONFIG_X86_MIT_MDS_TAA_PROBE	test red
 kernel	CONFIG_X86_MIT_MDS_TAA_REQUIRE	test red
 kernel	CONFIG_X86_MIT_MELTDOWN_NEVER	test red
-kernel	CONFIG_X86_MIT_MELTDOWN_PROBE	test red
+kernel	CONFIG_X86_MIT_MELTDOWN_PROBE	test
 kernel	CONFIG_X86_MIT_MELTDOWN_REQUIRE	test red
 kernel	CONFIG_X86_MIT_RETBLEED_NEVER	test red
 kernel	CONFIG_X86_MIT_RETBLEED_PROBE	test red
@@ -931,9 +891,9 @@ native	Can.set_bitrate	good@rv good@arm good@x86 refused red measure limit
 native	Can.state	good@rv good@arm good@x86 refused red measure limit
 native	CapPerms::DUP	missing
 native	CapPerms::EXEC	held missing
-native	CapPerms::MAP	held missing
+native	CapPerms::MAP	missing
 native	CapPerms::READ	missing
-native	CapPerms::TRANSFER	held missing
+native	CapPerms::TRANSFER	missing
 native	CapPerms::WRITE	missing
 native	Clock.operator_step	good@rv good@arm good@x86 refused red
 native	Clock.rtc_read	good@rv good@arm good@x86 refused red
@@ -951,6 +911,7 @@ native	DEVICE_IOPORT_ENABLE	good@rv good@arm good@x86 err:Invalid exhaust red
 native	DEVICE_IRQ_ACK	red measure limit
 native	DEVICE_MMIO_MAP	err:Unsupported exhaust red
 native	DOMAIN_CHILD_CAP	good@rv good@arm good@x86 err:Invalid err:NoTask right exhaust red
+native	DOMAIN_CLEAR_THREAD_ON_EXIT	good@rv good@arm good@x86 err:Invalid err:Unsupported right red
 native	DOMAIN_CREATE_ENDPOINT	exhaust right red
 native	DOMAIN_CREATE_PORT	err:Invalid right red
 native	DOMAIN_HANDOVER	good@rv good@arm good@x86 err:Unsupported right red
@@ -959,11 +920,10 @@ native	DOMAIN_LABEL	right red
 native	DOMAIN_MODULE_MAP_X	good@rv good@arm good@x86 right red
 native	DOMAIN_MODULE_STARTED	good@rv good@arm good@x86 err:Invalid err:Refused right red
 native	DOMAIN_MODULE_VERIFY	good@rv good@arm good@x86 right red
-native	DOMAIN_MPROTECT	err:Invalid right exhaust red
+native	DOMAIN_MPROTECT	err:Invalid exhaust red
 native	DOMAIN_NARROW	good@rv good@arm good@x86 err:Invalid right red
 native	DOMAIN_NET_GETIP	good@rv good@arm good@x86 right red
 native	DOMAIN_PLEDGE	err:Invalid right red
-native	DOMAIN_CLEAR_THREAD_ON_EXIT	good@rv good@arm good@x86 err:Invalid err:Unsupported right red
 native	DOMAIN_SET_FILTER	right red
 native	DOMAIN_SET_THREAD_POINTER	right red
 native	DOMAIN_SOCKET	good@rv good@arm good@x86 err:Invalid err:Unsupported right red
@@ -994,7 +954,7 @@ native	Display.present	good@rv good@arm good@x86 refused red
 native	Display.release	good@rv good@arm good@x86 refused red
 native	Display.surface	good@rv good@arm good@x86 refused red
 native	Display.vsync	good@rv good@arm good@x86 refused red
-native	ENDPOINT_DERIVE	good@rv good@arm good@x86 err:Invalid right red
+native	ENDPOINT_DERIVE	err:Invalid right red
 native	ENDPOINT_JOIN	good@rv good@arm good@x86 err:Busy err:Exists err:Refused right exhaust red
 native	ENDPOINT_LEAVE	good@rv good@arm good@x86 err:Busy err:NotFound err:Refused right race red
 native	Entropy.draw	refused red
@@ -1002,8 +962,6 @@ native	Entropy.feed	good@rv good@arm good@x86 refused red
 native	FUTEX_OP_PI_LOCK	good red
 native	FUTEX_OP_PI_NAME	good red
 native	FUTEX_OP_PI_TRYLOCK	red
-native	FUTEX_OP_PI_WAIT_REQUEUE	good red
-native	FUTEX_OP_REQUEUE	red
 native	Flight.arm	good@rv good@arm good@x86 refused red measure limit
 native	Flight.disarm	good@rv good@arm good@x86 refused red measure limit
 native	Frame.buffer_bytes	good@rv good@arm good@x86 refused red measure limit
@@ -1096,7 +1054,7 @@ native	NODE_MCAST_LEAVE	good@rv good@arm good@x86 right race red
 native	NODE_MKDIRAT	red
 native	NODE_MMAP	err:Again err:Busy err:Invalid err:NoDevice exhaust right red
 native	NODE_OPENAT	err:IsDir err:NameTooLong err:NotFound err:ReadOnly exhaust red
-native	NODE_READ	err:Fault red limit
+native	NODE_READ	err:Fault limit
 native	NODE_READDIR	good@rv good@arm good@x86 err:Invalid right red
 native	NODE_READLINKAT	good@rv good@arm good@x86 err:Unsupported right red
 native	NODE_RECV	good@rv good@arm good@x86 err:Eof right red measure limit
@@ -1106,7 +1064,7 @@ native	NODE_SEEK	good@rv good@arm good@x86 err:Invalid right red
 native	NODE_SEND	good@rv good@arm good@x86 right red measure limit
 native	NODE_SENDTO	good@rv good@arm good@x86 right red measure limit
 native	NODE_SETTIMESAT	good@rv good@arm good@x86 right red
-native	NODE_STAT	good@rv good@arm good@x86 right red
+native	NODE_STAT	right red
 native	NODE_STATAT	err:NotFound right red
 native	NODE_STATFS	right red
 native	NODE_SUBDIR	good@rv good@arm good@x86 err:Invalid err:NameTooLong err:NotDir err:NotFound err:Unsupported right exhaust red
@@ -1190,7 +1148,7 @@ native	SYS_CAP_DERIVE	good@rv good@arm good@x86 err:Invalid red
 native	SYS_CAP_INFO	err:Invalid right red
 native	SYS_CAP_REVOKE	right
 native	SYS_EXIT	red
-native	SYS_FUTEX_WAIT	good@rv good@arm good@x86 err:Deadlock err:Fault err:Interrupted err:Unsupported right red limit
+native	SYS_FUTEX_WAIT	err:Deadlock err:Fault err:Interrupted err:Unsupported right limit
 native	SYS_FUTEX_WAKE	err:NotOwner err:Unsupported death limit
 native	SYS_INVOKE	red limit
 native	SYS_IPC_ACCEPT	err:Again err:Fault err:Invalid err:MsgForm race red limit
@@ -1198,10 +1156,10 @@ native	SYS_IPC_CALL	err:Admission err:Deadlock err:Fault err:Invalid err:MsgForm
 native	SYS_IPC_REPLY	err:Fault err:Invalid err:MsgForm race red limit
 native	SYS_IPC_REPLY_ACCEPT	good@rv good@arm good@x86 err:NotOwner race death red limit
 native	SYS_IPC_REPLY_DELEGATE	err:Over err:PeerDied race death measure limit
-native	SYS_MO_CREATE	err:Busy err:Contained err:Purged right red
+native	SYS_MO_CREATE	err:Busy err:Contained err:Purged right
 native	SYS_MO_MAP	err:Contained err:Exists err:Purged err:Refused exhaust limit
 native	SYS_MO_UNMAP	right limit
-native	SYS_PORT_WAIT	err:Busy err:Fault err:Invalid right exhaust race red limit
+native	SYS_PORT_WAIT	err:Fault right race red limit
 native	SYS_RING_ENTER	err:Busy err:Invalid right limit
 native	SYS_RING_SETUP	err:Fault err:Invalid exhaust right death red
 native	SYS_SCHEDCTL	err:Contained err:Invalid err:Refused err:Unsupported
@@ -1328,7 +1286,6 @@ user	CONFIG_BLK_DISCARD_OFF	boot red
 user	CONFIG_BLK_FUA	boot red
 user	CONFIG_BLK_IOSCHED_RT_DEADLINE	boot red
 user	CONFIG_BOARD_GENERIC	boot red
-user	CONFIG_BOARD_IO	boot red
 user	CONFIG_BOARD_K1	boot red
 user	CONFIG_BOARD_RPI5	boot red
 user	CONFIG_BOARD_VF2	boot red
@@ -1368,7 +1325,6 @@ user	CONFIG_DOMAIN_ENTRY_COUNTERS	boot red
 user	CONFIG_DRIVER_RESTART_PER_BOOT	boot red
 user	CONFIG_DRV_AHCI	red
 user	CONFIG_DRV_BUZZER_PLACEMENT_RING3	boot red
-user	CONFIG_DRV_DISPLAY_RAMFB	red
 user	CONFIG_DRV_IGC	boot red
 user	CONFIG_DRV_INA219_PLACEMENT_RING3	boot red
 user	CONFIG_DRV_NVME	red
@@ -1627,7 +1583,7 @@ user	CONFIG_SPI_DESIGNWARE	boot red
 user	CONFIG_SPI_PL022	boot red
 user	CONFIG_STRESS_RUN	boot red
 user	CONFIG_STRUCTURE_HYBRID	boot red
-user	CONFIG_SUSPEND_FREEZER	boot red
+user	CONFIG_SUSPEND_FREEZER	red
 user	CONFIG_SUSPEND_TO_IDLE	boot red
 user	CONFIG_SYSCALL_LEAN_ENTRY	boot red
 user	CONFIG_SYSCALL_VDSO_ONLY	boot red
@@ -1652,10 +1608,8 @@ user	CONFIG_TOPOLOGY_MISSING_IMAGE_SAFE_MODE	boot red
 user	CONFIG_TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN	boot red
 user	CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED	boot red
 user	CONFIG_USB_ADMIT_WITHOUT_ROWS	boot red
-user	CONFIG_USB_CDC	boot red
 user	CONFIG_USB_DWC2	boot red
 user	CONFIG_USB_FAULT_BAN	boot red
-user	CONFIG_USB_HID	red
 user	CONFIG_USB_HID_ADMIT	boot red
 user	CONFIG_USB_HID_REFUSE_COMPOSITE	boot red
 user	CONFIG_USB_HOST	boot red
@@ -1749,7 +1703,7 @@ user	CONFIG_X86_MIT_BHI_PROBE	boot red
 user	CONFIG_X86_MIT_GDS_PROBE	boot red
 user	CONFIG_X86_MIT_L1TF_PROBE	boot red
 user	CONFIG_X86_MIT_MDS_TAA_PROBE	boot red
-user	CONFIG_X86_MIT_MELTDOWN_PROBE	boot red
+user	CONFIG_X86_MIT_MELTDOWN_PROBE	boot
 user	CONFIG_X86_MIT_RETBLEED_PROBE	boot red
 user	CONFIG_X86_MIT_RFDS_PROBE	boot red
 user	CONFIG_X86_MIT_SPECTRE_V2_PROBE	boot red
@@ -1791,20 +1745,14 @@ user	CONFIG_X86_XSAVEOPT_PROBE	boot red
 user	CONFIG_X86_XSAVES_PROBE	boot red
 user	CONFIG_X86_XSAVE_PROBE	boot red
 user	cmd:behavior	good@x86 red
-user	cmd:exit	bad red
 user	cmd:flight	good@x86 red
-user	cmd:help	bad
-user	cmd:history	bad
 user	cmd:host	good@rv good@arm good@x86
-user	cmd:jobs	bad
 user	cmd:ota	good@x86 red
-user	cmd:pwd	bad
 user	cmd:spin	bad
 user	cmd:swapoff	good@rv good@arm good@x86
 user	cmd:swapon	good@rv good@arm good@x86
 user	cmd:uptime	bad
 user	cmd:vm	good@rv good@arm good@x86
-user	cmd:wait	bad
 user	cmd:yes	bad
 user	recovery:bench	good@rv good@arm good@x86 red
 user	recovery:cat	good@rv good@arm good@x86 red
@@ -1832,7 +1780,7 @@ user	svc:compositor	death
 user	svc:decisd	good@rv good@arm good@x86 death red
 user	svc:ext4d	good@x86 death red
 user	svc:gpio_drv	good@rv good@arm good@x86 death red
-user	svc:hid_drv	good@rv good@arm good@x86 death red
+user	svc:hid_drv	good@rv good@arm death red
 user	svc:ina_drv	good@x86 red
 user	svc:infsrv	good@x86 death
 user	svc:inputd	good@x86 death red
@@ -1840,15 +1788,14 @@ user	svc:logd	death red
 user	svc:logind	good@x86 death red
 user	svc:mcpd	good@arm good@x86 death red
 user	svc:namesd	good@x86 death red
-user	svc:ntpd	good@rv good@arm good@x86 death red
+user	svc:ntpd	good@rv good@arm death
 user	svc:pkgd	death red
 user	svc:pressd	good@rv good@arm good@x86 death red
-user	svc:ptpd	death red
+user	svc:ptpd	death
 user	svc:reflex	good@arm good@x86 death red
-user	svc:rng_drv	red
 user	svc:rpcquic	good@rv good@arm good@x86 death red
 user	svc:rpcsrv	good@x86 death
-user	svc:rtc_drv	good@x86 death red
+user	svc:rtc_drv	death red
 user	svc:sshd	good@x86 death
 user	svc:termd	death
 user	svc:vmmd	good@rv good@x86 death red

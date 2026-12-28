@@ -321,11 +321,11 @@ impl Hart for Csr {
         LAST_VCPU.get(hart as usize).map_or(0, |w| w.swap(vcpu, core::sync::atomic::Ordering::Relaxed))
     }
     fn irqs_off(&mut self) -> bool {
-        csr_clear_sie()
+        crate::cpu::sie_off() & crate::cpu::SSTATUS_SIE != 0
     }
     fn irqs_restore(&mut self, were_on: bool) {
         if were_on {
-            csr_set_sie();
+            crate::cpu::sie_restore(crate::cpu::SSTATUS_SIE);
         }
     }
     fn hart_id(&mut self) -> u64 {
@@ -437,20 +437,6 @@ unsafe fn run(st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool) {
     }
     write_csr_scounteren(counteren);
     write_csr_senvcfg(envcfg);
-}
-
-#[cfg(target_arch = "riscv64")]
-fn csr_clear_sie() -> bool {
-    let old: u64;
-    // SAFETY: clears `sstatus.SIE` and returns the old `sstatus`.
-    unsafe { core::arch::asm!("csrrci {o}, sstatus, 2", o = out(reg) old, options(nostack)) };
-    old & 2 != 0
-}
-
-#[cfg(target_arch = "riscv64")]
-fn csr_set_sie() {
-    // SAFETY: re-enables the interrupts `csr_clear_sie` found enabled.
-    unsafe { core::arch::asm!("csrsi sstatus, 2", options(nostack)) };
 }
 
 #[cfg(target_arch = "riscv64")]

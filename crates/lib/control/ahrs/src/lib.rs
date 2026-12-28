@@ -72,7 +72,6 @@ impl AhrsState {
         }
     }
 
-    /// Reference pressure, once the barometer has settled.
     pub fn set_ref_pressure(&mut self, pa: u32) {
         self.baro.set_reference(pa);
     }

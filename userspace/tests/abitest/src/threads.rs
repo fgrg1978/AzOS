@@ -4,36 +4,21 @@
 
 use crate::*;
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as AO};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering as AO};
 
-#[repr(C, align(16))]
-struct ThreadStack([u8; 16 * 1024]);
+/// 16 KiB with the word of [`sys::thread::Stack`].
+const STACK_BYTES: usize = 16 * 1024 - 16;
 
-static mut T_STACKS: [ThreadStack; 3] = [const { ThreadStack([0; 16 * 1024]) }; 3];
+static T_STACKS: [sys::thread::Stack<STACK_BYTES>; 3] = [const { sys::thread::Stack::new() }; 3];
 
-/// The top of thread stack `i` (16-byte aligned).
-fn t_stack_top(i: usize) -> usize {
-    unsafe { (core::ptr::addr_of_mut!(T_STACKS[i]) as usize) + 16 * 1024 }
-}
-
-/// Start `entry` on stack `i`, which no running thread uses, with `arg`, the clear word `T_CTID[i]` and the thread pointer `tls`.
-fn t_create(entry: sys::ThreadEntry, i: usize, arg: u64, tls: u64) -> Result<sys::Cap<sys::targets::Thread>, sys::call_error::ThreadError> {
-    // SAFETY: the stack is mapped and free, the word is a static, and no entry of this file reads thread-local storage.
-    unsafe { sys::thread::create_with_tls(entry, t_stack_top(i), arg, T_CTID[i].as_ptr(), tls) }
-}
-
-/// Start `entry` on stack `i` with `arg` and the clear word `T_CTID[i]`. Its
-/// handle is closed at once (the thread runs on): the handle's word, or the
-/// failure's status as a negative word.
+/// Start `entry` on stack `i` with `arg`. Its handle is closed at once (the thread runs on): the handle's word, or the failure's
+/// status as a negative word.
 pub(crate) fn t_start(entry: sys::ThreadEntry, i: usize, arg: u64) -> isize {
-    match t_create(entry, i, arg, 0) {
+    match sys::thread::start(entry, &T_STACKS[i], arg) {
         Ok(t) => t.raw() as isize,
         Err(e) => -(e.code() as isize),
     }
 }
-
-/// Clear-tid words (a join waits for 0) and the shared state the checks read.
-pub(crate) static T_CTID: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 static T_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -155,12 +140,11 @@ pub(crate) fn check_thread_storm() {
         }
         let t1 = sys::vdso_uptime_ms();
         seen[0][3] = (t1 - t0) as isize;
-        T_CTID[2].store(u32::MAX, AO::Release);
         let t = t_start(t_exit_now, 2, 0);
         let j = t > 0 && t_join(2);
         if j { joined += 1; }
         let t2 = sys::vdso_uptime_ms();
-        seen[1] = [t, j as isize, T_CTID[2].load(AO::Acquire) as isize, (t2 - t1) as isize];
+        seen[1] = [t, j as isize, isize::from(!T_STACKS[2].is_free()), (t2 - t1) as isize];
         let pid = spawn_child(&[b"storm-fault"]);
         if pid > 0 {
             let (got, st) = reap_by_tid(pid);
@@ -199,11 +183,9 @@ pub(crate) fn check_thread_storm() {
 pub(crate) fn t_join(i: usize) -> bool {
     let mut deadline = Deadline::in_ms(5_000);
     while !deadline.expired() {
-        let v = T_CTID[i].load(AO::Acquire);
-        if v == 0 {
+        if sys::thread::join(&T_STACKS[i], 100_000_000) {
             return true;
         }
-        let _ = sys::futex::wait(&T_CTID[i], v, 100_000_000);
     }
     false
 }
@@ -225,7 +207,6 @@ pub(crate) fn check_threads() {
     T_PLAIN.store(0, AO::Relaxed);
     let mut tids = [0isize; 2];
     for i in 0..2 {
-        T_CTID[i].store(u32::MAX, AO::Release);
         tids[i] = t_start(t_contend, i, 0);
     }
     expect_true(b"threads: create two threads", tids[0] > 0 && tids[1] > 0);
@@ -234,7 +215,7 @@ pub(crate) fn check_threads() {
         T_PLAIN.store(T_PLAIN.load(AO::Relaxed) + 1, AO::Relaxed);
         t_unlock();
     }
-    let joined = t_join(0) && t_join(1);
+    let joined = tids.iter().all(|&t| t > 0) && t_join(0) && t_join(1);
     expect_true(b"threads: both joined through their cleared word", joined);
     expect_eq(b"threads: the atomic count is every thread's", T_COUNT.load(AO::Relaxed) as isize,
               (2 * T_ITERS) as isize);
@@ -248,7 +229,6 @@ pub(crate) fn check_threads() {
     // A wake reaches a waiting thread: it returns 0, not its timeout.
     T_WAKE_WORD.store(0, AO::Release);
     T_WAKE_RC.store(u64::MAX, AO::Release);
-    T_CTID[0].store(u32::MAX, AO::Release);
     let t = t_start(t_waiter, 0, 0);
     // No sleep stands in for "the waiter is parked". It used to be
     // `sleep(50)`, then a store of 1 and one wake: a waiter that first ran
@@ -289,7 +269,6 @@ pub(crate) fn check_threads() {
     T_OPENED.store(usize::MAX, AO::Relaxed);
     T_GATE.store(0, AO::Relaxed);
     T_LABEL.store(0, AO::Relaxed);
-    T_CTID[2].store(u32::MAX, AO::Release);
     let mut before = [(0u32, 0u32, 0u8); 64];
     let nb = task_rows(&mut before).unwrap_or(0).min(before.len());
     let t = t_start(t_tables, 2, 0);
@@ -312,7 +291,7 @@ pub(crate) fn check_threads() {
     expect_true(b"threads: the task list shows the thread", t > 0 && rows[..n].iter().any(new_thread));
     T_GATE.store(1, AO::Release);
     let _ = sys::futex::wake(&T_GATE, 1);
-    expect_true(b"threads: the table thread joined", t_join(2));
+    expect_true(b"threads: the table thread joined", t > 0 && t_join(2));
     if opened != 0 && opened != usize::MAX { let _ = sys::caps::close(opened as azos_abi::cap::HandleWord); }
     if h >= 0 { let _ = sys::caps::close(h as azos_abi::cap::HandleWord); }
     // 5. A thread refused for want of a slot for its handle ends alone: its process goes on. Before, its exit ended the process.
@@ -364,7 +343,6 @@ extern "C" fn x_make_port(_z: u64, _stack: u64, _arg: u64) -> ! {
 pub(crate) fn check_thread_objects() {
     const E_EAGAIN: isize = -(sys::Status::Again as isize);
     X_PORT.store(usize::MAX, AO::Release);
-    T_CTID[0].store(u32::MAX, AO::Release);
     let t = t_start(x_make_port, 0, 0);
     let joined = t > 0 && t_join(0);
     let port = X_PORT.load(AO::Acquire);
@@ -390,7 +368,6 @@ pub(crate) fn check_thread_objects() {
     // used to start every thread with its registers zeroed, so it read 0;
     // canary `thread-regs-canary`).
     X_ARG.store(0, AO::Release);
-    T_CTID[0].store(u32::MAX, AO::Release);
     let t = t_start(x_arg, 0, 0x77);
     let joined = t > 0 && t_join(0);
     let got = X_ARG.load(AO::Acquire) as i64 as isize;
@@ -421,26 +398,18 @@ fn check_thread_handles() {
     const NO_CALL: u64 = 1 << 63;
     let rc = |r: Result<(), sys::call_error::IpcError>| r.map_or_else(|e| -(e.code() as isize), |()| 0);
     X_GATE.store(0, AO::Release);
-    T_CTID[0].store(u32::MAX, AO::Release);
-    let t = t_create(x_park, 0, 0, 0);
+    let t = sys::thread::start(x_park, &T_STACKS[0], 0);
     let ty = t.as_ref().map_or(0, |h| sys::caps::describe(h.raw()).map_or(0, |i| i.ty));
     report(b"thread handle: a create gives a Thread handle", ty == sys::ty::THREAD.raw(), ty as isize);
     let held = t.as_ref().map_or(-1, |h| rc(sys::ipc::reply_delegate(NO_CALL, h.as_ref())));
     report(b"thread handle: the delegate takes it", held == -(sys::Status::NotOwner as isize), held);
     // This thread's task id, which is also its process's.
-    let by_pid = match self_tid().max(0) {
-        0 => -1,
-        // SAFETY: not zero: a word no `Cap` holds, checked by the kernel like any other.
-        p => rc(sys::ipc::reply_delegate(NO_CALL, unsafe { sys::CapRef::<sys::targets::Thread>::from_raw_unchecked(p as azos_abi::cap::HandleWord) })),
-    };
+    let by_pid = core::num::NonZeroUsize::new(self_tid().max(0) as azos_abi::cap::HandleWord)
+        .map_or(-1, |p| rc(sys::ipc::reply_delegate(NO_CALL, sys::CapRef::<sys::targets::Thread>::from_nonzero(p))));
     report(b"thread handle: the process id is no thread handle", by_pid == -(sys::Status::CapStale as isize), by_pid);
     let word = t.as_ref().map_or(0, |h| h.raw());
     drop(t);
-    let after = match word {
-        0 => -1,
-        // SAFETY: not zero: the word of the handle just closed.
-        w => rc(sys::ipc::reply_delegate(NO_CALL, unsafe { sys::CapRef::<sys::targets::Thread>::from_raw_unchecked(w) })),
-    };
+    let after = sys::CapRef::<sys::targets::Thread>::from_raw(word).map_or(-1, |h| rc(sys::ipc::reply_delegate(NO_CALL, h)));
     report(b"thread handle: a closed handle is refused", after == -(sys::Status::CapStale as isize), after);
     X_GATE.store(1, AO::Release);
     let _ = sys::futex::wake(&X_GATE, 1);
@@ -507,7 +476,6 @@ fn check_pi_names() {
     PI_NAME.store(0, AO::Release);
     PI_SEEN.store(u64::MAX, AO::Release);
     let held = rc(PI_HELD.lock(me));
-    T_CTID[1].store(u32::MAX, AO::Release);
     let started = t_start(x_pi, 1, 1) > 0;
     let joined = started && t_join(1);
     let other = PI_NAME.load(AO::Acquire);
@@ -521,7 +489,6 @@ fn check_pi_names() {
     // The ended thread's slot is taken again (by a thread that parks until
     // the gate opens); its name gives nobody now.
     X_GATE.store(0, AO::Release);
-    T_CTID[1].store(u32::MAX, AO::Release);
     let again_started = t_start(x_park, 1, 0) > 0;
     let (stale_rc, stale_word) = pi_trylock_word(other);
     X_GATE.store(1, AO::Release);
@@ -534,22 +501,22 @@ fn check_pi_names() {
     report(b"pi lock: a forged name boosts nobody (CapStale)", forged == -(sys::Status::CapStale as isize), forged);
 
     let left_by_the_dead = || {
-        T_CTID[1].store(u32::MAX, AO::Release);
         t_start(x_pi, 1, 2) > 0 && t_join(1) && PI_LEFT.lock(me).is_ok() && PI_LEFT.owner_died()
     };
     let repaired = left_by_the_dead() && PI_LEFT.mark_consistent(me).is_ok() && PI_LEFT.unlock(me).is_ok() && PI_LEFT.word() == 0;
     let closed = left_by_the_dead() && PI_LEFT.unlock(me).is_ok();
     let after = rc(PI_LEFT.lock(me));
+    // covers: SYS_FUTEX_WAIT err:NotRecoverable
     report(b"pi lock: a dead owner's lock opens again only when repaired (NotRecoverable)",
            repaired && closed && after == -(sys::Status::NotRecoverable as isize), after);
 
     let named = rc(azos_lx_sys::futex_pi_name(77));
     let fw = AtomicU32::new(0);
+    let at = fw.as_ptr() as usize;
     // SAFETY: `fw` outlives the lock, which this thread takes and gives back here.
-    let took = rc(unsafe { azos_lx_sys::futex_lock_pi_foreign_addr(fw.as_ptr() as usize, 0, true) });
-    let seen = fw.load(AO::Acquire);
-    // SAFETY: as above.
-    let freed = rc(unsafe { azos_lx_sys::futex_unlock_pi_foreign_addr(fw.as_ptr() as usize) });
+    let (took, seen, freed) = unsafe {
+        (rc(azos_lx_sys::futex_lock_pi_foreign_addr(at, 0, true)), fw.load(AO::Acquire), rc(azos_lx_sys::futex_unlock_pi_foreign_addr(at)))
+    };
     let _ = azos_lx_sys::futex_pi_name(0);
     report(b"pi lock: a foreign name is the caller's own", named == 0 && took == 0 && seen == 77 && freed == 0, seen as isize);
 }
@@ -666,7 +633,6 @@ fn check_pi_condvar() {
     CV_ERR.store(0, AO::Release);
 
     let held = sys::call_error::word_of(sys::futex_trylock_pi(&CV_PI)) == 0;
-    T_CTID[1].store(u32::MAX, AO::Release);
     let started = t_start(x_cv_raw, 1, 0) > 0;
     let ready = started && cv_until(2_000, || CV_READY.load(AO::Acquire) == 1);
     let mut moved = Ok(0);
@@ -690,8 +656,6 @@ fn check_pi_condvar() {
     };
     let lock = || cv_until(2_000, || CV_LOCK.try_lock(me).is_ok());
     let under_lock = |f: &dyn Fn() -> bool| lock() && { let ok = f(); CV_LOCK.unlock(me).is_ok() && ok };
-    T_CTID[1].store(u32::MAX, AO::Release);
-    T_CTID[2].store(u32::MAX, AO::Release);
     let started = t_start(x_cv_waiter, 1, 0) > 0 && t_start(x_cv_waiter, 2, 0) > 0;
     let ready = started && cv_until(2_000, || under_lock(&|| CV_READY.load(AO::Acquire) == 2));
     // Both asleep in the kernel, so the signal is what wakes one.
@@ -715,7 +679,6 @@ fn check_requeue() {
     CV_READY.store(0, AO::Release);
     for (i, rc) in RQ_RC.iter().enumerate() {
         rc.store(u64::MAX, AO::Release);
-        T_CTID[i + 1].store(u32::MAX, AO::Release);
     }
     let started = t_start(x_rq, 1, 0) > 0 && t_start(x_rq, 2, 1) > 0;
     let ready = started && cv_until(2_000, || CV_READY.load(AO::Acquire) == 2);
@@ -782,18 +745,18 @@ fn thread_pointer() -> u64 {
 /// `DOMAIN_SET_THREAD_POINTER` on the thread that runs: x86_64 installs the base
 /// and refuses one past the user half; elsewhere ring 3 writes the register, so
 /// the op is `Unsupported` and moves nothing.
+// covers: DOMAIN_SET_THREAD_POINTER good err:Invalid err:Unsupported
 fn check_set_thread_pointer() {
     let word = |r: Result<(), sys::Status>| r.map_or_else(|e| e.to_syscall_ret() as isize, |()| 0);
     let was = thread_pointer();
-    // SAFETY: here and below, this image keeps nothing behind the thread pointer (no `PT_TLS`).
-    let set = unsafe { sys::set_thread_pointer(TP_A) };
+    // SAFETY: this image keeps nothing behind the thread pointer (no `PT_TLS`).
+    let set_tp = |base| unsafe { sys::set_thread_pointer(base) };
+    let set = set_tp(TP_A);
     let now = thread_pointer();
     if KERNEL_WRITES_TP {
-        // SAFETY: as above.
-        let past = unsafe { sys::set_thread_pointer(1 << azos_abi::USER_VA_BITS) };
+        let past = set_tp(1 << azos_abi::USER_VA_BITS);
         let kept = thread_pointer();
-        // SAFETY: as above.
-        let back = unsafe { sys::set_thread_pointer(was) };
+        let back = set_tp(was);
         report(b"tls: the main thread sets its own thread pointer",
                set.is_ok() && now == TP_A && back.is_ok() && thread_pointer() == was, now as i64 as isize);
         report(b"tls: a thread pointer past the user half is Invalid",
@@ -807,7 +770,6 @@ fn check_set_thread_pointer() {
 /// Given [`TP_A`]: records its own pointer, makes a thread with 0 and joins it.
 extern "C" fn x_tp_given(_z: u64, _stack: u64, _arg: u64) -> ! {
     TP_SEEN[0].store(thread_pointer(), AO::Release);
-    T_CTID[2].store(u32::MAX, AO::Release);
     if t_start(x_tp_zero, 2, 0) > 0 {
         let _ = t_join(2);
     }
@@ -826,9 +788,18 @@ extern "C" fn x_tp_zero(_z: u64, _stack: u64, _arg: u64) -> ! {
 /// used to copy the creator's `tp`; aarch64 and x86_64 gave 0). Canary
 /// `thread-tls-zero-canary` (the old rule): the second line fails on riscv64.
 fn check_thread_pointer() {
-    T_CTID[1].store(u32::MAX, AO::Release);
-    let t = t_create(x_tp_given, 1, 0, TP_A);
-    let joined = t.is_ok() && t_join(1);
+    static ALIVE: AtomicU32 = AtomicU32::new(1);
+    let joined = sys::mem::pages(16 * 1024, sys::Prot::READ_WRITE).is_ok_and(|stack| {
+        let top = stack.base() + stack.bytes();
+        // SAFETY: the stack is a mapping no one else names, given back only once the thread ended; the word is a static; the entry keeps
+        // nothing behind its thread pointer.
+        let t = unsafe { sys::thread::create_with_tls(x_tp_given, top, 0, ALIVE.as_ptr(), TP_A) };
+        let ended = t.is_ok() && cv_until(5_000, || ALIVE.load(AO::Acquire) == 0);
+        if t.is_ok() && !ended {
+            core::mem::forget(stack);
+        }
+        ended
+    });
     let (a, b) = (TP_SEEN[0].load(AO::Acquire), TP_SEEN[1].load(AO::Acquire));
     report(b"tls: a thread made with tls = 8 starts with 8", joined && a == TP_A, a as i64 as isize);
     report(b"tls: a thread made with tls = 0 starts with 0, not its creator's", joined && b == 0, b as i64 as isize);
@@ -869,29 +840,33 @@ pub(crate) fn check_parked_walk() {
     let len = (512 * 1024).max(2 * run);
     outln(b"[ABITEST] parked walk: start");
     WALK_FROM.store(0, AO::Release);
-    T_CTID[0].store(u32::MAX, AO::Release);
     let started = t_start(t_path_reader, 0, 0) > 0;
     let (mut splits, mut whole, mut maps) = (0u32, started, 0);
     let mut deadline = Deadline::in_ms(2_000);
     while whole && maps < WALK_MAPS && !deadline.expired() {
         maps += 1;
-        let Ok(map) = sys::mem::map_anon(len, sys::Prot::READ_WRITE) else { whole = false; break };
-        let end = map.as_ptr() as usize + len;
-        let mut at = (map.as_ptr() as usize).next_multiple_of(run);
-        while whole && at + run <= end {
-            // SAFETY: inside the mapping above, which only the reader shares, and it does not read the page before the store below.
-            unsafe { core::ptr::copy_nonoverlapping(WALK_PATH.as_ptr(), at as *mut u8, WALK_PATH.len()) };
-            WALK_FROM.store(at as u64, AO::Release);
-            whole = walk_seen(at as u64);
-            let other = core::ptr::NonNull::new((at + run / 2) as *mut u8).expect("nonzero");
-            // SAFETY: the second page belongs to this probe and is not written afterwards.
-            whole &= unsafe { sys::mem::protect(other, sys::page_size(), sys::Prot::READ) }.is_ok();
+        let Ok(mut map) = sys::mem::pages(len, sys::Prot::READ_WRITE) else { whole = false; break };
+        let mut off = map.base().next_multiple_of(run) - map.base();
+        while whole && off + run <= len {
+            let Some(cells) = map.shared().and_then(|m| m.cells::<AtomicU8>(off, WALK_PATH.len())) else { whole = false; break };
+            for (cell, &b) in cells.iter().zip(WALK_PATH) {
+                cell.store(b, AO::Relaxed);
+            }
+            let from = (map.base() + off) as u64;
+            WALK_FROM.store(from, AO::Release);
+            whole = walk_seen(from);
+            whole &= sys::mem::protect_pages(&mut map, off + run / 2, sys::page_size(), sys::Prot::READ).is_ok();
             splits += u32::from(whole);
-            at += run;
+            off += run;
         }
         WALK_FROM.store(0, AO::Release);
-        // SAFETY: the other thread acknowledged the end of its accesses.
-        whole &= walk_seen(0) && unsafe { sys::mem::unmap_anon(map, len) }.is_ok();
+        if walk_seen(0) {
+            whole &= sys::mem::unmap_pages(map).is_ok();
+        } else {
+            // The reader may still read there.
+            core::mem::forget(map);
+            whole = false;
+        }
     }
     WALK_FROM.store(WALK_STOP, AO::Release);
     let joined = started && t_join(0);

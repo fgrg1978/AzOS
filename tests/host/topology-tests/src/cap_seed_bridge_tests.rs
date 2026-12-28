@@ -238,6 +238,8 @@ fn unminted_kinds_and_unparseable_targets_are_skipped() {
 /// refused. **Discriminates**: drop the `nicq.` arm of `device_seed` and
 /// the first assertion fails (no minter); drop the rights check and the
 /// `READ`-only row mints.
+/// Mutant `nicq-eth-names-reversed`.
+// covers: CONFIG_NET_NICQ_ETH_NAMES test
 #[test]
 fn a_nic_queue_row_mints_its_interface_and_queue_and_nothing_else() {
     let tid = fresh_tid();

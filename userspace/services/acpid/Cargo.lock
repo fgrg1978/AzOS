@@ -9,6 +9,7 @@ dependencies = [
  "azos_abi",
  "azos_aml",
  "azos_devif",
+ "azos_drvkit",
  "azos_idl",
  "azos_libsys",
  "azos_srv",
@@ -28,11 +29,25 @@ name = "azos_aml"
 version = "0.1.0"
 
 [[package]]
+name = "azos_arch_api"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_common",
+ "azos_limits_core",
+ "azos_percpu",
+]
+
+[[package]]
 name = "azos_bytepipe"
 version = "0.1.0"
 dependencies = [
  "azos_rings",
 ]
+
+[[package]]
+name = "azos_common"
+version = "0.1.0"
 
 [[package]]
 name = "azos_crng"
@@ -45,6 +60,21 @@ dependencies = [
  "azos_abi",
  "azos_idl",
  "azos_rings",
+]
+
+[[package]]
+name = "azos_dma"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+]
+
+[[package]]
+name = "azos_drvkit"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "azos_dma",
 ]
 
 [[package]]
@@ -106,6 +136,13 @@ name = "azos_limits_core"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+]
+
+[[package]]
+name = "azos_percpu"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 55
+# api_level 56
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -95,6 +95,7 @@ boot_admission::fn irq_inline	fn irq_inline(cpu: u32, lines: u64, cause: InlineC
 boot_admission::fn irq_inline_receipt	fn irq_inline_receipt(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> Receipt
 boot_admission::fn kernel_reserve_pages	const fn kernel_reserve_pages() -> u64
 boot_admission::fn lease_receipt	fn lease_receipt(e: &AdmissionError) -> Option<Receipt>
+boot_admission::fn live_update_pages	fn live_update_pages(topo: &Topology<'_>, default_pages: u32) -> u64
 boot_admission::fn may_fork	fn may_fork(t: &TaskSpec<'_>, can_fork: impl Fn(&[u8]) -> Option<bool>) -> bool
 boot_admission::fn neverallow_receipt	fn neverallow_receipt(e: &AdmissionError) -> Option<Receipt>
 boot_admission::fn partition_ids	fn partition_ids<'a>(topo: &'a Topology<'_>) -> impl Iterator<Item = u16> + 'a
@@ -268,7 +269,7 @@ builder::fn vmmd_pages	#[cfg(feature = "builtin-images")] fn vmmd_pages(guests: 
 builder::mod test_rows	#[cfg(feature = "builtin-images")]
 builder::struct BootGap	struct BootGap<'a>
 builder::struct RowFacts	struct RowFacts
-builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#efc9aa9623
+builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#6cf1c58443
 builder::test_rows::enum Sched	enum Sched
 builder::test_rows::enum Sched/Fixed(&'static [u8], u8)	
 builder::test_rows::enum Sched/OfAutorun	
@@ -331,7 +332,7 @@ builder::~sensors::const INA219_DECLARED	const INA219_DECLARED: bool = INA219.1 
 builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec { name: MaybeStr::from_bytes(b"main"), partition: matc...#3fc632247a
 builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
 builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
-crate::const API_LEVEL	const API_LEVEL: u16 = 55
+crate::const API_LEVEL	const API_LEVEL: u16 = 56
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -870,6 +871,7 @@ parser::field Binding.sched_sha256	Option<[u8; 32]>
 parser::field MotorWriteConflict.first_task	usize
 parser::field MotorWriteConflict.motor_id	u32
 parser::field MotorWriteConflict.second_task	usize
+parser::fn DtbSource::boots	const fn boots(self, image_required: bool) -> bool
 parser::fn DtbSource::word	const fn word(self) -> &'static str
 parser::fn ParseError::code	const fn code(&self) -> u32
 parser::fn cap_kind_word	fn cap_kind_word(kind: CapKind) -> Option<&'static str>

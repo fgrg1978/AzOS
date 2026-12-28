@@ -529,10 +529,8 @@ impl Dev {
     /// Hand the controller its power transition table, by the page at `(va, pa)`. Bring-up only. A controller that refuses it runs without.
     /// A reset forgets the table and [`Nvme::bring_up_again`] gives none: one that stopped answering may have done so asleep.
     fn let_sleep(&mut self, (va, pa): (usize, u64), table: &[u64; proto::POWER_STATES]) -> bool {
-        for (i, e) in table.iter().enumerate() {
-            // SAFETY: `va` is a page of ours, zeroed or a finished command's, and the table is 256 bytes at its start.
-            unsafe { core::ptr::write_volatile((va as *mut u64).add(i), e.to_le()) };
-        }
+        // SAFETY: `va` is a page of ours, zeroed or a finished command's, and the table is 256 bytes at its start.
+        unsafe { (va as *mut [u64; proto::POWER_STATES]).write(table.map(u64::to_le)) };
         for_device(self.dma, va, PAGE, Direction::ToDevice);
         self.admin(|cid| proto::set_power_transitions(cid, pa), "set power transitions").is_ok()
     }
@@ -893,13 +891,13 @@ impl Nvme {
                 return Err(NvmeError::Bars(SelftestError::BarAssign));
             }
             let table = kernel_bar(table_base);
-            for vec in 0..=routed as u16 {
-                // The MSI is a DMA write, so a translating domain has its say in it.
-                let (addr, data) = dma.message(route.target(vec)).map_err(|_| NvmeError::Dma)?;
-                azos_pci::program_msix_entry(&table, &m, vec, addr, data, false);
+            // The MSI is a DMA write, so a translating domain has its say in it. Refused, every queue is polled.
+            if azos_pci::program_msix_entries(&table, &m, routed as u16 + 1, |vec| dma.message(route.target(vec)).ok()) {
+                azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
+                msix_on = azos_pci::msix_is_enabled(cfg, info.bdf, &m);
+            } else {
+                azos_records::kwarn!("[NVME] controller {} polled: its DMA domain refused its interrupt messages", info.bdf);
             }
-            azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
-            msix_on = azos_pci::msix_is_enabled(cfg, info.bdf, &m);
             *self.msix.lock_irqsave() = msix_on.then_some((table_base, m));
             self.tokens.arm_admin(route.isr_token(VEC_ADMIN));
             for q in 0..routed {

@@ -311,6 +311,25 @@ config IOMMU_IOVA_ALLOC
       search of the domain's mappings per map (DMA_MAP_ENTRIES), no table
       or flush more. A posture above General starts at y.
 
+config IOMMU_MSI_HELD_ONLY
+    bool "Poll a kernel driver's device the IOMMU cannot hold to its own interrupts"
+    default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default n
+    depends on IOMMU_RISCV
+    help
+      A riscv64 interrupt file takes any identity from whoever writes it. A
+      RISC-V IOMMU with memory-resident interrupt files gives each device a
+      window in which it raises its own identities only, and this option
+      changes nothing there. A unit without them, and a virtio-iommu, make no
+      such window.
+      n: behind such a unit a kernel driver's device is told the interrupt
+      file itself, so a hostile card can raise any interrupt of the hart. The
+      boot warns once and records it (`hardening-fallback`, subject 10).
+      y: the device gets no message and its driver polls: slower, with the
+      cost of the polling on the CPU, and no interrupt left to forge. The
+      default from the Separation posture on. A ring-3 driver's device gets
+      no message there whatever this says.
+
 config IOMMU_LAZY_INVALIDATION
     bool "Batch the IOMMU flush of unmaps (the device keeps reaching unmapped pages until the flush)" if SECURITY_GENERAL
     default n

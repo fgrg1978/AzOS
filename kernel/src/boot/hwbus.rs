@@ -29,7 +29,7 @@ pub(super) fn wants_resources(driver: &str) -> bool {
 
 /// Firmware can supply windows absent from the board's build-time checks.
 /// Reject any that share the vDSO's 2 MiB slot.
-// arch-only: the Raspberry Pi mailbox and PM block (aarch64) are the only callers that are neither a vf2 nor a K1.
+// The Raspberry Pi mailbox and PM block (Kconfig: aarch64 only) are the only callers that are neither a vf2 nor a K1.
 #[cfg(any(
     feature = "starfive",
     feature = "spacemit",
@@ -39,15 +39,14 @@ pub(super) fn wants_resources(driver: &str) -> bool {
     feature = "spi-dw",
     feature = "gpio-pl061",
     all(feature = "soc-k1", feature = "thermal"),
-    all(feature = "rpi-firmware", target_arch = "aarch64"),
-    all(feature = "wdt-bcm2835-pm", target_arch = "aarch64"),
+    feature = "rpi-firmware",
+    feature = "wdt-bcm2835-pm",
     feature = "gpio-power-key"
 ))]
 pub(super) fn map_window(dev: &Device) -> Result<usize, hwbus::ProbeError> {
     map_reg(dev, dev.base, dev.size)
 }
 
-// arch-only: as `map_window`.
 #[cfg(any(
     feature = "starfive",
     feature = "spacemit",
@@ -57,8 +56,8 @@ pub(super) fn map_window(dev: &Device) -> Result<usize, hwbus::ProbeError> {
     feature = "spi-dw",
     feature = "gpio-pl061",
     all(feature = "soc-k1", feature = "thermal"),
-    all(feature = "rpi-firmware", target_arch = "aarch64"),
-    all(feature = "wdt-bcm2835-pm", target_arch = "aarch64"),
+    feature = "rpi-firmware",
+    feature = "wdt-bcm2835-pm",
     feature = "gpio-power-key"
 ))]
 fn map_reg(dev: &Device, base: u64, size: u64) -> Result<usize, hwbus::ProbeError> {
@@ -858,6 +857,24 @@ pub(crate) struct PciFn<'a> {
     pub(crate) cpus: usize,
 }
 
+/// One function lent alone, for a probe of it and no other.
+#[cfg(feature = "pci")]
+impl PciProbe for PciFn<'_> {
+    fn function(&mut self, dev: &Device) -> Option<PciFn<'_>> {
+        let at = self.f.bdf;
+        if (dev.pci.bus, dev.pci.device, dev.pci.function) != (at.bus, at.device, at.function) {
+            return None;
+        }
+        Some(PciFn {
+            cfg: &mut *self.cfg,
+            f: self.f,
+            window: &mut *self.window,
+            #[cfg(any(feature = "nvme", feature = "igc"))]
+            cpus: self.cpus,
+        })
+    }
+}
+
 /// The identity a line and a record print: `pci:1af4:1041`, `dt:ns16550a`,
 /// `virtio:2`.
 struct Ident<'a>(&'a Device);
@@ -1036,9 +1053,8 @@ pub(crate) fn note_firmware_virtio() {
     }
 }
 
-/// The transports of a device-tree machine.
-// arch-only: x86_64 lists its own.
-#[cfg(all(any(target_arch = "riscv64", target_arch = "aarch64"), not(any(feature = "starfive", feature = "spacemit"))))]
+/// The transports of a device-tree machine (x86_64 lists its own).
+#[cfg(all(feature = "fw-device-tree", not(any(feature = "starfive", feature = "spacemit"))))]
 pub(crate) fn tree_virtio(sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
     use azos_board::{choose, Choice};
     use azos_drv_virtio::virtio::{slots::Window, VIRTIO_MMIO_BASE, VIRTIO_MMIO_COUNT, VIRTIO_MMIO_STRIDE};
@@ -1057,9 +1073,9 @@ pub(crate) fn tree_virtio(sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::W
     });
 }
 
-/// Map the transports' registers. A run of pages that does not map is no transport: a probe there would fault.
-// arch-only: x86_64 maps them with the kernel tables.
-#[cfg(all(any(target_arch = "riscv64", target_arch = "aarch64"), not(any(feature = "starfive", feature = "spacemit"))))]
+/// Map the transports' registers (x86_64 maps them with the kernel tables). A run of pages that does not map is no transport:
+/// a probe there would fault.
+#[cfg(all(feature = "fw-device-tree", not(any(feature = "starfive", feature = "spacemit"))))]
 pub(crate) fn map_virtio_windows() {
     azos_drv_virtio::virtio::slots::SLOTS.for_each_run(azos_arch::PAGE_SIZE, |start, bytes| {
         let mapped = crate::boot::map_mmio_region(start, bytes);
@@ -1334,18 +1350,57 @@ fn pci_device(f: &azos_pci::FunctionInfo, window: &azos_pci::BarWindow, dma_mask
     d.with_dma_mask(dma_mask)
 }
 
-/// The function at `bdf` on the bus, and whether no kernel driver is for it.
+/// What `read` makes of the slot of the function at `bdf`.
 #[cfg(feature = "pci")]
-fn function_at(bdf: azos_pci::Bdf) -> Option<(hwbus::Handle, bool)> {
+fn pci_slot<R>(bdf: azos_pci::Bdf, read: impl FnOnce(hwbus::Handle, &hwbus::Slot) -> R) -> Option<R> {
     let at = (bdf.bus, bdf.device, bdf.function);
     hwbus::with(|b| {
         b.iter()
             .find(|(_, s)| s.dev.kind == hwbus::BusKind::Pci && (s.dev.pci.bus, s.dev.pci.device, s.dev.pci.function) == at)
-            .map(|(h, s)| {
-                let native = matches!(hwbus::natural(&s.dev, &Rules::new(NATIVE, &[], Policy::BUILD)), Some(Choice::Native(_)));
-                (h, s.state == State::Detected && !native)
-            })
+            .map(|(h, s)| read(h, s))
     })
+}
+
+/// The function at `bdf` on the bus, and whether no kernel driver is for it.
+#[cfg(feature = "pci")]
+fn function_at(bdf: azos_pci::Bdf) -> Option<(hwbus::Handle, bool)> {
+    pci_slot(bdf, |h, s| {
+        let native = matches!(hwbus::natural(&s.dev, &Rules::new(NATIVE, &[], Policy::BUILD)), Some(Choice::Native(_)));
+        (h, s.state == State::Detected && !native)
+    })
+}
+
+/// The function at `bdf` on the bus, and how it stands there.
+#[cfg(feature = "pci")]
+pub(crate) fn pci_state(bdf: azos_pci::Bdf) -> Option<(hwbus::Handle, State)> {
+    pci_slot(bdf, |h, s| (h, s.state))
+}
+
+/// The bus learns where the BARs of `f`, in `h`, are now.
+#[cfg(feature = "pci")]
+fn note_placed<C: azos_pci::ConfigSpace>(
+    h: hwbus::Handle, cfg: &C, f: &azos_pci::FunctionInfo, window: &azos_pci::BarWindow, dma_mask: u64,
+) {
+    hwbus::with(|b| b.refresh(h, pci_device(&azos_pci::placed_now(cfg, f), window, dma_mask)));
+}
+
+/// Ask the driver of `f`, in `h`, once more, under the rules now in force. The name of the driver that took it.
+#[cfg(feature = "pci")]
+pub(crate) fn probe_pci_again(h: hwbus::Handle, mut p: PciFn<'_>, dma_mask: u64) -> Option<hwbus::Name> {
+    {
+        let mut env = KernelEnv { pci: Some(&mut p) };
+        let mut kd = Records { records: &RECORDS, env: &mut env };
+        with_rules(|rules| hwbus::Locked.bind(h, rules, &mut kd, &mut Console));
+    }
+    let took = hwbus::with(|b| match b.get(h) {
+        Some(s) if s.state == State::Bound => match s.binding {
+            hwbus::Binding::Native(name) => Some(name),
+            hwbus::Binding::None => None,
+        },
+        _ => None,
+    })?;
+    note_placed(h, &*p.cfg, p.f, p.window, dma_mask);
+    Some(took)
 }
 
 /// Once every kernel driver had its turn: give each function none of them has what a ring-3 driver needs, since ring 3 writes no
@@ -1363,7 +1418,7 @@ pub(crate) fn open_pci_to_ring3<C: azos_pci::ConfigSpace>(
         let endpoint = cfg.read8(f.bdf, azos_pci::OFF_HEADER_TYPE) & azos_pci::HEADER_TYPE_MASK == 0;
         let Some((h, free)) = function_at(f.bdf) else { continue };
         if !free || !endpoint {
-            hwbus::with(|b| b.refresh(h, pci_device(&azos_pci::placed_now(cfg, f), window, dma_mask)));
+            note_placed(h, cfg, f, window, dma_mask);
             continue;
         }
         let mut f = *f;
@@ -1418,7 +1473,7 @@ fn config_page<C: azos_pci::ConfigSpace>(cfg: &C, bdf: azos_pci::Bdf) -> Option<
     let at = azos_mm::addr::phys_to_virt(page) as *mut u32;
     for i in 0..azos_arch::PAGE_SIZE / 4 {
         // SAFETY: the page was just allocated, is mapped in the kernel's window, and nobody else has it.
-        unsafe { at.add(i).write_volatile(view.get(i).copied().unwrap_or(0)) };
+        unsafe { at.add(i).write(view.get(i).copied().unwrap_or(0)) };
     }
     Some(page as u64)
 }
@@ -1455,13 +1510,7 @@ pub(crate) fn dma_of(f: &azos_pci::FunctionInfo) -> Option<bool> {
 
 #[cfg(feature = "pci")]
 pub(crate) fn pci_bound(f: &azos_pci::FunctionInfo) -> bool {
-    hwbus::with(|b| {
-        b.iter().any(|(_, s)| {
-            s.state == State::Bound
-                && s.dev.kind == hwbus::BusKind::Pci
-                && (s.dev.pci.bus, s.dev.pci.device, s.dev.pci.function) == (f.bdf.bus, f.bdf.device, f.bdf.function)
-        })
-    })
+    matches!(pci_state(f.bdf), Some((_, State::Bound)))
 }
 
 /// The first function of `funcs` the native table gives to `driver`: for the

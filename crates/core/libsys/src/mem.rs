@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The caller's anonymous pages, shared regions (`Cap<Shm>`), and their protection.
 
+#[cfg(target_arch = "riscv32")]
+use crate::rv32::is_kept;
 use core::ptr::NonNull;
 
 use azos_abi::call_error::{is_error_word, MemError};
@@ -10,13 +12,13 @@ use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF, MEMOBJ_ACQUIRE, MEMOBJ_DESC
 use azos_abi::syscall_nr::{SHM_CREATE_CLONE, SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP};
 
 use super::caps::Names;
-use super::{invoke, invoke_args, invoke_values, syscall2, syscall3, syscall5};
+use super::{invoke, invoke_args, invoke_values, syscall3, syscall5};
 
 word64! {
 use azos_abi::call_error::TableError;
-use azos_abi::invoke::MEMOBJ_END_DROP;
+use azos_abi::invoke::{MEMOBJ_END_DROP, NODE_MMAP};
 use azos_rings::region::SharedMap;
-use azos_abi::cap::{CapError, CapRef};
+use azos_abi::cap::{targets::File, CapError, CapRef};
 use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 }
 
@@ -54,7 +56,6 @@ fn forget_closed() {
     }
 }
 
-/// Forget the record of `w`, a region that was never mapped.
 pub(crate) fn unrecord(w: HandleWord) {
     for k in &KEPT {
         let _ = k.compare_exchange(w as usize, 0, Ordering::AcqRel, Ordering::Relaxed);
@@ -100,7 +101,6 @@ impl Kept {
 
 pub use azos_abi::mem::{MapFlags, Prot};
 
-/// [`create`]'s access: read-only.
 pub const SHM_RO: u64 = 0;
 /// [`create`]'s access: read-write.
 pub const SHM_RW: u64 = 1;
@@ -113,7 +113,14 @@ pub fn map_anon(len: usize, prot: Prot) -> Result<NonNull<u8>, MemError> {
 
 #[inline(always)]
 fn map_pages(at: u64, len: usize, prot: Prot, flags: MapFlags) -> Result<NonNull<u8>, MemError> {
-    address(unsafe { syscall5(SYS_MO_MAP, 0, at, len as u64, prot.bits(), flags.bits()) })
+    place([0, at, len as u64, prot.bits(), flags.bits()])
+}
+
+/// `SYS_MO_MAP`: a new mapping, never over another one.
+#[inline(always)]
+fn place(w: [u64; 5]) -> Result<NonNull<u8>, MemError> {
+    // SAFETY: no word names memory this program uses: a taken place is refused.
+    address(unsafe { syscall5(SYS_MO_MAP, w[0], w[1], w[2], w[3], w[4]) })
 }
 
 /// [`map_anon`] plus `POPULATE` (commit every page now) and `LOCKED` (the range never faults). Any other bit is `Invalid`, and the call is not made.
@@ -152,9 +159,9 @@ pub unsafe fn unmap_anon(at: NonNull<u8>, len: usize) -> Result<(), MemError> {
     done(unsafe { syscall3(SYS_MO_UNMAP, 0, at.as_ptr() as u64, len as u64) })
 }
 
+word64! {
 /// `len` bytes, whole pages, with a page on each side that holds nothing: a touch of either faults. The address is the first byte
 /// between them. [`unmap_guarded`] gives all of it back.
-#[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub fn map_guarded(len: usize, prot: Prot) -> Result<NonNull<u8>, MemError> {
     let page = super::page_size();
@@ -167,13 +174,13 @@ pub fn map_guarded(len: usize, prot: Prot) -> Result<NonNull<u8>, MemError> {
 ///
 /// # Safety
 /// As [`unmap_anon`].
-#[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub unsafe fn unmap_guarded(at: NonNull<u8>, len: usize) -> Result<(), MemError> {
     let page = super::page_size();
     let Some(base) = NonNull::new(at.as_ptr().wrapping_sub(page)) else { return Err(MemError::Invalid) };
     // SAFETY: the caller's promise, and nothing is in the guards.
     unsafe { unmap_anon(base, len + 2 * page) }
+}
 }
 
 /// New access for the caller's own pages at `at`. `Prot::NONE` returns their backing pages.
@@ -185,6 +192,101 @@ pub unsafe fn unmap_guarded(at: NonNull<u8>, len: usize) -> Result<(), MemError>
 pub unsafe fn protect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), MemError> {
     // SAFETY: the caller's contract.
     done(unsafe { invoke(DOMAIN_SELF.to_word(), DOMAIN_MPROTECT, [at.as_ptr() as u64, len as u64, prot.bits(), 0]) }.0)
+}
+
+/// Pages at addresses that are this value's alone: the drop gives them back. A touch their access does not allow ends the process.
+#[cfg(target_pointer_width = "64")]
+pub struct Pages {
+    base: NonNull<u8>,
+    bytes: usize,
+    /// One mapping of anonymous pages, every one of which takes loads and stores.
+    open: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+pub fn pages(bytes: usize, prot: Prot) -> Result<Pages, MemError> {
+    map_anon(bytes, prot).map(|base| Pages { base, bytes, open: prot == Prot::READ_WRITE })
+}
+
+/// `bytes` of `file` from `off`, both whole pages, shared with whoever maps or reads it, so it lends no slice. A touch after a
+/// revoke of the file ends the process; the addresses stay this value's.
+#[cfg(target_pointer_width = "64")]
+pub fn map_file(file: impl Names<File>, off: u64, bytes: usize, prot: Prot) -> Result<Pages, MemError> {
+    let (at, _) = invoke_values::<NODE_MMAP>(file.name(), [bytes as u64, off, prot.bits(), MapFlags::SHARED.bits()]);
+    address(at).map(|base| Pages { base, bytes, open: false })
+}
+
+/// New access for the `len` bytes of `pages` from `off`, whole pages. `Prot::NONE` gives what they hold back. `Invalid` past the end.
+#[cfg(target_pointer_width = "64")]
+pub fn protect_pages(pages: &mut Pages, off: usize, len: usize, prot: Prot) -> Result<(), MemError> {
+    let inside = off.checked_add(len).is_some_and(|end| end <= pages.bytes);
+    let from = NonNull::new(pages.base.as_ptr().wrapping_add(off)).filter(|_| inside).ok_or(MemError::Invalid)?;
+    pages.open &= prot == Prot::READ_WRITE;
+    // SAFETY: inside the mapping, borrowed whole; `slice` lends no page that lost an access.
+    unsafe { protect(from, len, prot) }
+}
+
+/// Give `pages` back and learn whether the kernel took them.
+#[cfg(target_pointer_width = "64")]
+pub fn unmap_pages(pages: Pages) -> Result<(), MemError> {
+    give_back(&mut core::mem::ManuallyDrop::new(pages))
+}
+
+#[cfg(target_pointer_width = "64")]
+fn give_back(pages: &mut Pages) -> Result<(), MemError> {
+    // SAFETY: the value's own range, and the value ends here: `unmap_pages` and the drop are the callers.
+    unsafe { unmap_anon(pages.base, pages.bytes) }
+}
+
+#[cfg(target_pointer_width = "64")]
+impl Drop for Pages {
+    fn drop(&mut self) {
+        let _ = give_back(self);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+impl Pages {
+    pub fn base(&self) -> usize {
+        self.base.as_ptr() as usize
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The mapping as words other threads and the kernel may use meanwhile.
+    pub fn shared(&self) -> Option<SharedMap<'_>> {
+        // SAFETY: mapped until the drop. `slice` borrows the value whole, so no reference is live beside this one.
+        unsafe { SharedMap::from_mapping(self.base(), self.bytes) }
+    }
+
+    /// The bytes of one anonymous mapping, while every page takes loads and stores.
+    pub fn slice(&mut self) -> Option<&mut [u8]> {
+        // SAFETY: as in `shared`, and borrowed whole for as long as the slice is.
+        self.open.then(|| unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr(), self.bytes) })
+    }
+
+    /// The pages from `off` on, cut off as a value of their own. `None`, and nothing changes, where no page begins inside.
+    pub fn split_off(&mut self, off: usize) -> Option<Self> {
+        if off == 0 || off >= self.bytes || !off.is_multiple_of(super::page_size()) {
+            return None;
+        }
+        let base = NonNull::new(self.base.as_ptr().wrapping_add(off))?;
+        let rest = Self { base, bytes: self.bytes - off, open: self.open };
+        self.bytes = off;
+        Some(rest)
+    }
+
+    /// `next`, taken into this value where it begins at its end, so that one call gives both back. They lend no slice from then on.
+    pub fn join(&mut self, next: Self) -> Result<(), Self> {
+        if next.base() != self.base() + self.bytes {
+            return Err(next);
+        }
+        self.bytes += core::mem::ManuallyDrop::new(next).bytes;
+        self.open = false;
+        Ok(())
+    }
 }
 
 /// A shared region of `pages` pages. `perms` is `SHM_RO` or `SHM_RW`, plus the kind and attribute fields of `SYS_MO_CREATE`. [`snapshot`] clones.
@@ -265,7 +367,6 @@ impl Mapped {
         self.cap
     }
 
-    /// The mapping as memory a ring can sit in.
     pub fn shared(&self) -> SharedMap<'_> {
         self.map
     }
@@ -330,7 +431,6 @@ impl AsMut<[u8]> for Scratch {
     }
 }
 
-/// What a region is, as [`acquire`] reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Region {
     pub pages: usize,
@@ -387,7 +487,6 @@ pub fn acquire(shm: impl Names<Shm>) -> Result<Region, MemError> {
 #[inline(always)]
 pub fn release<R: Rights>(shm: Cap<Shm, R>) -> Result<(), MemError> {
     let w = shm.into_raw();
-    #[cfg(not(target_arch = "riscv32"))]
     if is_kept(w) {
         return Err(MemError::Busy);
     }
@@ -410,7 +509,7 @@ pub fn end_drop(shm: CapRef<'_, Shm>, ends: u64) -> Result<(), MemError> {
 
 #[inline(always)]
 fn map_object(shm: azos_abi::cap::HandleWord, how: u64) -> Result<NonNull<u8>, MemError> {
-    address(unsafe { syscall2(SYS_MO_MAP, shm as u64, how) })
+    place([shm as u64, how, 0, 0, 0])
 }
 
 /// A mapping of memory another Domain lent. The lender can take the object back at any moment: the mapping

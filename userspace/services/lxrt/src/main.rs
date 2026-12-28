@@ -53,12 +53,8 @@ fn path_dir(path: &[u8]) -> Result<(DirRef, &[u8]), i64> {
 fn private_buffer(len: usize, use_buf: &mut dyn FnMut(&mut [u8]) -> i64) -> Result<i64, ()> {
     let mut local = [0; 512];
     if len <= local.len() { return Ok(use_buf(&mut local[..len])); }
-    let at = sys::mem::map_anon(len, sys::Prot::READ_WRITE).map_err(|_| ())?;
-    // SAFETY: this new private mapping covers len writable bytes for the closure's lifetime.
-    let result = use_buf(unsafe { core::slice::from_raw_parts_mut(at.as_ptr(), len) });
-    // SAFETY: the temporary mapping is no longer borrowed.
-    let _ = unsafe { sys::mem::unmap_anon(at, len) };
-    Ok(result)
+    let mut pages = sys::mem::pages(len, sys::Prot::READ_WRITE).map_err(|_| ())?;
+    Ok(use_buf(pages.slice().ok_or(())?))
 }
 
 /// The pipe end a descriptor's word names.
@@ -441,16 +437,15 @@ impl Native for Sys {
 #[cfg(target_arch = "x86_64")]
 mod successor {
     use super::{sys, ForeignFrame};
+    use core::sync::atomic::AtomicU8;
     use azos_abi::syscall_nr::{SLEEP_RELATIVE, SYS_SLEEP_UNTIL, SYS_THREAD_CREATE};
 
     /// Successor stack, from its first instruction until it resumes the program, one at a time.
     /// x86_64 has no Linux-thread rows yet: two `arch_prctl(ARCH_SET_FS)` calls at once would share it.
     const STACK_BYTES: usize = 4096;
     #[repr(C, align(16))]
-    struct Stack(core::cell::UnsafeCell<[u8; STACK_BYTES]>);
-    // SAFETY: only the successor thread touches it, see above.
-    unsafe impl Sync for Stack {}
-    static STACK: Stack = Stack(core::cell::UnsafeCell::new([0; STACK_BYTES]));
+    struct Stack([AtomicU8; STACK_BYTES]);
+    static STACK: Stack = Stack([const { AtomicU8::new(0) }; STACK_BYTES]);
 
     // Successor entry: `rsp` at its stack's aligned top, frame in `rdx`. Own section, padded to 16: `_start` after it keeps its alignment, and the kernel refuses an odd entry.
     core::arch::global_asm!(
@@ -473,7 +468,7 @@ mod successor {
     /// The frame and the program's stack below it are the program's again the moment the successor runs, so nothing may touch the stack after the create.
     /// The park loop is registers only, and the parked thread is ended with the process (the successor's `exit_group`).
     pub(super) fn start(frame: &ForeignFrame, tp: u64) -> i64 {
-        let top = STACK.0.get() as usize + STACK_BYTES;
+        let top = STACK.0.as_ptr() as usize + STACK_BYTES;
         // The program's thread moves to the successor, and its PI name with it.
         let _ = azos_lx_sys::futex_pi_name(0);
         let r: i64;

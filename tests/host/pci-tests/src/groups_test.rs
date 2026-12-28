@@ -345,3 +345,42 @@ fn allowance_needs_the_whole_group() {
     let v = verdicts(&mut t, &|_, _| true);
     assert_eq!((v[&(0, 5, 0)], v[&(0, 5, 1)]), (Verdict::Allowed, Verdict::Allowed));
 }
+
+/// What the bring-up left decides what a row that covers a function does: it opens one held for want of a unit or a domain, and
+/// touches no other. **Mutants** `device-allow-in-use`, `device-allow-any-reason`, `device-allow-topology-disk`: red.
+#[test]
+fn late_allowance_opens_only_unconfinable() {
+    use azos_pci::allow::{late, Late, Left};
+    let left = |unconfinable, taken, topology_disk| Left { unconfinable, taken, topology_disk };
+    assert_eq!(late(Verdict::Allowed, left(true, false, false)), Late::Open);
+    for unconfinable in [false, true] {
+        for disk in [false, true] {
+            assert_eq!(late(Verdict::Allowed, left(unconfinable, true, disk)), Late::Taken, "in use");
+        }
+    }
+    for disk in [false, true] {
+        assert_eq!(late(Verdict::Allowed, left(false, false, disk)), Late::OtherReason, "held for another reason");
+    }
+    assert_eq!(late(Verdict::Allowed, left(true, false, true)), Late::TopologyDisk);
+    assert_eq!(late(Verdict::Unlisted, left(true, false, false)), Late::Unlisted);
+    assert_eq!(late(Verdict::Refused(Refusal::Group), left(true, false, false)), Late::Refused(Refusal::Group));
+}
+
+/// The kernel judges the rows once, when the topology is installed and before its routes; the bring-up reads no topology. A
+/// function whose driver does not take it loses its bus master and goes back to Block. **Mutants** `device-allow-unjudged`,
+/// `device-allow-left-open`: red.
+#[test]
+fn late_allowance_runs_after_topology() {
+    let topology = include_str!("../../../../kernel/src/boot/topology.rs");
+    let at = |s: &str, what: &str| s.find(what).unwrap_or_else(|| panic!("no {what}"));
+    let judged = at(topology, "    super::pci_allow::judge_rows();\n");
+    assert!(at(topology, "[TOPO] Topology installed:") < judged);
+    assert!(judged < at(topology, "    super::net::install_static_routes();\n"));
+    assert!(!include_str!("../../../../kernel/src/boot/dma.rs").contains("azos_topology::get()"));
+    assert!(!include_str!("../../../../kernel/src/boot/pci.rs").contains("azos_topology::get()"));
+    let kernel = include_str!("../../../../kernel/src/boot/pci_allow.rs");
+    assert!(kernel.contains("BRING_UP.lock().take()"), "judged once");
+    let open = kernel.split("\nfn open(").nth(1).unwrap();
+    let failed = open.split("        None => {\n").nth(1).unwrap();
+    assert!(at(failed, "azos_pci::stop_master(cfg, f);") < at(failed, "super::let_through(rid, false)"));
+}

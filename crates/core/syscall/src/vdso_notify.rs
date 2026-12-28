@@ -381,7 +381,9 @@ fn requeue(from: u64, nr_wake: u32, to: u64, nr_requeue: u64, expected: u64) -> 
     };
     let nr_requeue = nr_requeue.min(u64::from(u32::MAX)) as u32;
     let look = || futex_look(from, true);
-    match futex::requeue_user(&look, &|| futex_settle(from), to, nr_wake, nr_requeue, Some(expected as u32), &ring_word)
+    // Canary `stale-words-served-canary`: the source is not compared with what the caller read.
+    let cmp = (!cfg!(feature = "stale-words-served-canary")).then_some(expected as u32);
+    match futex::requeue_user(&look, &|| futex_settle(from), to, nr_wake, nr_requeue, cmp, &ring_word)
     {
         Ok((woken, moved)) => (u64::from(woken) | u64::from(moved) << 32) as i64,
         Err(e) => e,

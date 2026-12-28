@@ -181,36 +181,33 @@ fn window(pa: u64) -> Mmio {
     unsafe { azos_drvkit::Window::new(pa as usize) }
 }
 
-/// The driver's SPI bus: the `Spi` interface of the TPM's chip select, called in this address space.
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("boot::tpm: name what this ISA's firmware may describe besides a TIS window");
+
+/// What the firmware may name besides a TIS window. x86_64: the CRB of the TPM2 table.
+#[cfg(target_arch = "x86_64")]
+type Other = azos_tpm::crb::Crb<Mmio, KClock>;
+/// riscv64, aarch64: the FIFO behind the SPI chip select of the device tree's node, its bus called in this address space.
 #[cfg(not(target_arch = "x86_64"))]
-type TpmSpi = azos_devif::spi::SpiDirect<azos_drv_bus::spi::SpiPort>;
+type Other = Tis<azos_tpm::spi::SpiTis<azos_devif::spi::SpiDirect<azos_drv_bus::spi::SpiPort>>, KClock>;
 
 /// The interface the probe found: x86_64 from the TPM2 table, riscv64 and aarch64 from the device tree.
 enum Iface {
     Tis(Tis<azos_tpm::mmio::MmioTis<Mmio>, KClock>),
-    #[cfg(target_arch = "x86_64")]
-    Crb(azos_tpm::crb::Crb<Mmio, KClock>),
-    #[cfg(not(target_arch = "x86_64"))]
-    Spi(Tis<azos_tpm::spi::SpiTis<TpmSpi>, KClock>),
+    Other(Other),
 }
 
 impl azos_tpm::Transport for Iface {
     fn probe(&mut self) -> Result<azos_tpm::tis::DeviceInfo, Error> {
         match self {
             Iface::Tis(t) => t.probe(),
-            #[cfg(target_arch = "x86_64")]
-            Iface::Crb(c) => c.probe(),
-            #[cfg(not(target_arch = "x86_64"))]
-            Iface::Spi(t) => t.probe(),
+            Iface::Other(t) => t.probe(),
         }
     }
     fn transmit(&mut self, cmd: &[u8], rsp: &mut [u8], dur: azos_tpm::tis::Duration) -> Result<usize, Error> {
         match self {
             Iface::Tis(t) => t.transmit(cmd, rsp, dur),
-            #[cfg(target_arch = "x86_64")]
-            Iface::Crb(c) => c.transmit(cmd, rsp, dur),
-            #[cfg(not(target_arch = "x86_64"))]
-            Iface::Spi(t) => t.transmit(cmd, rsp, dur),
+            Iface::Other(t) => t.transmit(cmd, rsp, dur),
         }
     }
     fn pause_us(&mut self, us: u32) {
@@ -219,10 +216,7 @@ impl azos_tpm::Transport for Iface {
     fn bus(&self) -> azos_tpm::Bus {
         match self {
             Iface::Tis(t) => t.bus(),
-            #[cfg(target_arch = "x86_64")]
-            Iface::Crb(c) => c.bus(),
-            #[cfg(not(target_arch = "x86_64"))]
-            Iface::Spi(t) => t.bus(),
+            Iface::Other(t) => t.bus(),
         }
     }
 }
@@ -311,7 +305,7 @@ fn probe() -> Option<Probed> {
                 cmd: window(buf.cmd),
                 rsp: window(buf.rsp),
             };
-            Some((Iface::Crb(crb::Crb::new(win, KClock, start, buf)), via, table.log))
+            Some((Iface::Other(crb::Crb::new(win, KClock, start, buf)), via, table.log))
         }
         Interface::Unsupported(m) => {
             kprintln!("[TPM] ACPI TPM2 start method {}: not driven, TPM not used", m);
@@ -394,7 +388,7 @@ fn probe_spi(blob: azos_dtb::Dtb<'_>) -> Option<Probed> {
         }
     }
     let regs = azos_tpm::spi::SpiTis::new(azos_devif::spi::SpiDirect(port));
-    Some((Iface::Spi(Tis::new(regs, KClock, 0)), "device tree tcg,tpm_tis-spi", None))
+    Some((Iface::Other(Tis::new(regs, KClock, 0)), "device tree tcg,tpm_tis-spi", None))
 }
 
 /// A code for the decision record's `how`: the TPM response code, or above 32 bits a name for the driver's own error.

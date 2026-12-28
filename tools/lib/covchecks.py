@@ -19,6 +19,7 @@ import shlex
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "."))
+import azos_tools  # noqa: E402
 import codestrip  # noqa: E402
 import covitems  # noqa: E402
 
@@ -218,8 +219,10 @@ class Program:
 
     def called(self, fn, text):
         ops = self.lib.called(text, self.local, self.imports[fn.file])
-        for var, iface in re.findall(r"let (?:mut )?(\w+) = (?:\w+::)*(\w+)Client::new", fn.masked):
-            ops |= {f"{iface}.{m}" for m in re.findall(r"\b%s\.(\w+)\(" % var, mask(text)) if m in self.lib.methods.get(iface, ())}
+        # A client by name, or a closure that makes one: `let ask = || BlockClient::new(..)`, `ask().used(0)`.
+        for var, made, iface in re.findall(r"let (?:mut )?(\w+) = (\|\| )?(?:\w+::)*(\w+)Client::new", fn.masked):
+            use = r"\b%s%s\.(\w+)\(" % (var, r"\(\)" if made else "")
+            ops |= {f"{iface}.{m}" for m in re.findall(use, mask(text)) if m in self.lib.methods.get(iface, ())}
         return ops
 
     @staticmethod
@@ -342,9 +345,9 @@ def isas_of(fn):
 
 
 def shell_words(lines, first):
-    """The words of the gate command that starts at line `first`, strings kept whole across lines."""
+    """The words of the gate command that starts at line `first`, strings and a list `name=(...)` kept whole across lines."""
     text = "\n".join(lines[first:first + 90])
-    q, i = "", 0
+    q, i, listed = "", 0, bool(re.match(r"\s*(?:local )?\w+=\(", text))
     while i < len(text):
         c = text[i]
         if q:
@@ -356,7 +359,9 @@ def shell_words(lines, first):
             q = c
         elif c == "\\":
             i += 1
-        elif c == "\n":
+        elif c == ")" and listed:
+            listed = False
+        elif c == "\n" and not listed:
             break
         i += 1
     try:
@@ -410,6 +415,8 @@ class Evidence:
                       if k.startswith("const ") and (m := re.search(r"Status::([A-Z]\w+)", v))}
         self.lib = Library(root, self.native)
         self.rows, self.isa_of, self.lines = rows, isa_of, gate_lines
+        # The gate text holds the rows; what several of them type stands between their functions, in the row files.
+        self.shared = [covitems.read(root, p).splitlines() for p in azos_tools.gate_sources(root)]
         self.fn_rows = collections.Counter(r["fn"] for r in rows)
         self.texts = [" ".join([r["key"], r["env"], *r["args"]]) for r in rows]
 
@@ -493,7 +500,7 @@ class Evidence:
         for case in cases:
             owner = [l for l in lists if any(n.split("@")[0] == case for n in self.items[l, ident].needs)]
             if owner:
-                out.append((owner[0], ident, case))
+                out += [(lst, ident, case) for lst in owner]
             else:
                 self.bad_mark(where, f"{ident} needs no case `{case}`")
         return out
@@ -540,7 +547,8 @@ class Evidence:
                     src = covitems.read(self.root, rel)
                     if not re.search(r"\bktest(_late)?!" if level == "ktest" else r"#\[test\]", src):
                         continue
-                    marks = {no: m[1] for no, l in enumerate(src.splitlines(), 1) if (m := MARK.match(l))}
+                    lines = src.splitlines()
+                    marks = {no: m[1] for no, l in enumerate(lines, 1) if (m := MARK.match(l))}
                     for fn in functions(rel, src):
                         if level == "host" and "#[test]" not in fn.head:
                             continue
@@ -564,7 +572,10 @@ class Evidence:
                             if r in nev:
                                 self.add("kernel", "neverallow:" + r, "test", level, what)
                                 self.tests[fn.name].add("neverallow:" + r)
-                        for no in [n for n in marks if fn.line - fn.head.count("\n") - 2 <= n < fn.line]:
+                        top = fn.line - fn.head.count("\n") - 3
+                        while top > 0 and lines[top - 1].lstrip().startswith(("//", "#[")):
+                            top -= 1
+                        for no in [n for n in marks if top < n < fn.line]:
                             for lst, ident, case in self.mark_parts(f"{rel}:{no}", marks.pop(no)):
                                 self.kernel_mark(f"{rel}:{no}", lst, ident, case, level, what, fn, src)
                     for no in marks:
@@ -612,7 +623,7 @@ class Evidence:
                 if level == "boot":
                     self.add("user", sym, "red" if canary else "boot", "boot", r["key"])
             if canary:
-                for ident in set().union(*(self.tests.get(a.split("::")[-1], ()) for a in r["args"])):
+                for ident in set().union(*(self.tests.get(w, ()) for a in r["args"] for w in re.findall(r"\w+", a))):
                     self.add("kernel", ident, "red", level, r["key"])
             if level != "boot":
                 continue
@@ -626,12 +637,20 @@ class Evidence:
                         self.add("user", "svc:" + s, "good", "boot", r["key"], isa)
         self.row_marks()
 
+    def built_with(self, r):
+        """The options the row's own function turns on, `CONFIG_X_$1=y` read with the row's arguments: what a mark on the row may name."""
+        if self.fn_rows[r["fn"]] > 12:
+            return set()
+        code = "\n".join(l for l in r["body"].splitlines() if not l.lstrip().startswith("#"))
+        names = {m[1] + end for m in re.finditer(r"CONFIG_(\w+?)(\$\{?\w+\}?)?=y", code) for end in (r["args"] if m[2] else [""])}
+        return {self.by_word.get(n) for n in names}
+
     def shell_row(self, r, isa):
         words = shell_words(self.lines, r["line"] - 1)
         at = next((k for k, w in enumerate(words) if w in ("PASS", "FAIL")), None)
         if at is None or at + 3 > len(words):
             return ""
-        script, answers = self.shell_script(r), words[at + 3:]
+        script, answers = self.shell_script(r), [a for w in words[at + 3:] for a in self.listed(w, r["line"])]
         asked = collections.defaultdict(list)
         for cmd, given in typed(script):
             asked[cmd].append(given)
@@ -645,17 +664,35 @@ class Evidence:
                 self.add("user", "cmd:" + cmd, "bad", "boot", r["key"])
             if not wrong or len(uses) > 1:
                 self.add("user", "cmd:" + cmd, "good", "boot", r["key"], isa)
-        return " ".join([script, *words[at + 2:]])
+        return " ".join([script, words[at + 2], *answers])
+
+    def assigned(self, name, line):
+        """The words of the assignment a row at `line` reads `$name` from: the last one above it, else the only one
+        a row file makes outside its functions."""
+        above = [n for n in range(line) if re.match(r"\s*(?:local )?%s=" % name, self.lines[n])]
+        if above:
+            return shell_words(self.lines, above[-1])
+        outside = [(f, n) for f in self.shared for n, l in enumerate(f) if l.startswith(name + "=")]
+        return shell_words(*outside[0]) if len(outside) == 1 else []
+
+    def listed(self, word, line):
+        """The answers a word of a row stands for: the list `"${name[@]}"` holds, or itself."""
+        m = re.fullmatch(r"\$\{(\w+)\[@\]\}", word)
+        words = self.assigned(m[1], line) if m else []
+        if not words:
+            return [word]
+        words = [words[0].split("=", 1)[1].removeprefix("("), *words[1:]]
+        return [w for w in [*words[:-1], words[-1].removesuffix(")")] if w]
 
     def shell_script(self, r):
-        """What a shell row types, its variable read."""
+        """What a shell row types, each line that is a variable read."""
         words = shell_words(self.lines, r["line"] - 1)
         at = next((k for k, w in enumerate(words) if w in ("PASS", "FAIL")), None)
         script = words[at + 1] if at is not None and at + 1 < len(words) else ""
-        if m := re.fullmatch(r"\$\{?(\w+)\}?", script):
-            sets = [n for n in range(r["line"]) if re.match(r"\s*(?:local )?%s=" % m[1], self.lines[n])]
-            script = shell_words(self.lines, sets[-1])[-1].split("=", 1)[1] if sets else ""
-        return script
+        def value(m):
+            words = self.assigned(m[1], r["line"])
+            return words[-1].split("=", 1)[-1] if words else ""
+        return re.sub(r"(?m)^\$\{?(\w+)\}?$", value, script)
 
     def row_marks(self):
         starts = collections.defaultdict(list)
@@ -679,11 +716,12 @@ class Evidence:
                 for r, text in below:
                     text += " " + r["body"] + " ".join(shell_words(self.lines, r["line"] - 1))
                     if r["fn"] == "ushell_row":
-                        text += " " + self.shell_script(r)
+                        text += " " + self.shell_row(r, self.isa_of(r))
                     level = "host" if NOT_BOOTED.match(r["fn"]) else "ktest" if "ktest" in r["fn"] else "boot"
                     ring3 = any(h.check.startswith(p + ": ") for h in self.hits.get((lst, ident), ()) for p in PROGRAMS
                                 if h.level == "ring3" and re.search(r"\b%s\b" % p, text, re.I))
-                    if not ring3 and not re.search(word, text, re.I) and self.tags.get(ident[7:], "\0") not in text:
+                    if (not ring3 and not re.search(word, text, re.I) and self.tags.get(ident[7:], "\0") not in text
+                            and ident not in self.built_with(r)):
                         self.bad_mark(where, f"the row `{r['key']}` never names {ident}")
                     elif case == "red" and not self.is_canary(r, text):
                         self.bad_mark(where, f"the row `{r['key']}` is no canary")

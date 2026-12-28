@@ -3,7 +3,7 @@
 //! The namespace as a caller of `Acpi` sees it, and the events.
 
 use crate::asm::{device, dword, field, join, method, named, pkg, region, table};
-use crate::machine::{service, with_tables, Acpid, Block};
+use crate::machine::{service, with_tables, Acpid, Block, GPE};
 use azos_devif::acpi::{name, Device, Piece, EVAL_BADGE, HELD, KIND_BUFFER, KIND_DEVICE, KIND_END, KIND_INTEGER, KIND_PACKAGE};
 use azos_devif::outcome::{BAD_ARGUMENT, DENIED, FAULT, NOT_READY, NO_RESOURCE};
 use azos_devif::Acpi;
@@ -196,7 +196,7 @@ fn with_events() -> (Acpid, Block) {
     let (mut s, _) = service(&join(&[&cells(), &sb(&join(&[&button, &wakes])), &gpe(&methods)])).unwrap();
     let block = Block::default();
     block.0.borrow_mut().status = [0xFF, 0xFF];
-    assert_eq!(s.take_events(block.clone(), 2), 2);
+    assert_eq!(s.take_events(block.clone(), GPE.0, GPE.1), 2);
     (s, block)
 }
 
@@ -237,7 +237,7 @@ fn failing_event_is_turned_off() {
     let good = method(b"_L04", 0, &[]);
     let (mut s, _) = service(&join(&[&port, &gpe(&join(&[&bad, &good]))])).unwrap();
     let block = Block::default();
-    assert_eq!(s.take_events(block.clone(), 2), 2);
+    assert_eq!(s.take_events(block.clone(), GPE.0, GPE.1), 2);
     block.0.borrow_mut().status[0] = 0x18;
     assert_eq!(s.fired(), 1);
     assert_eq!(block.0.borrow().enable, [0x10, 0]);

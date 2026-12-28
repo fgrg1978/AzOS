@@ -352,6 +352,14 @@ pub use sim::*;
 // JH7110 `sysgpio` (`starfive,jh7110-sys-pinctrl`, `pinctrl@13040000`) is a pin mux. `DOUT` and `DOEN` are byte-per-pin selectors, 7 and 6 live bits. The level is `GPIOIN`.
 // Plain GPIO uses `GPOUT_LOW` / `GPOUT_HIGH` and `GPOEN_ENABLE` / `GPOEN_DISABLE`. Layout follows Linux `pinctrl-starfive-jh7110.c` and `pinctrl-starfive-jh7110-sys.c`.
 
+/// The registers of the controller the bus bound to `at`. `None` before that.
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
+#[inline(always)]
+fn registers(at: &azos_drv_base::window::Window) -> Option<azos_drvkit::Window> {
+    // SAFETY: the bus bound this base and the kernel mapped it. Each backend uses only the word registers of its own controller.
+    at.base().map(|b| unsafe { azos_drvkit::Window::new(b) })
+}
+
 #[cfg(feature = "starfive")]
 pub mod mmio {
     use super::*;
@@ -385,8 +393,7 @@ pub mod mmio {
     /// Callers should have checked [`bound`]. A miss still cannot land off the controller. An unbound read is 0 and an unbound write is dropped.
     #[inline(always)]
     fn regs() -> Option<azos_drvkit::Window> {
-        // SAFETY: the bus bound this base and the kernel mapped it. Every offset used here is a word register in the pad controller window.
-        WINDOW.base().map(|b| unsafe { azos_drvkit::Window::new(b) })
+        super::registers(&WINDOW)
     }
 
     #[inline(always)]
@@ -657,8 +664,7 @@ pub mod k1 {
 
     #[inline(always)]
     fn controller() -> Option<K1Gpio<azos_drvkit::Window>> {
-        // SAFETY: the bus bound this base and the kernel mapped it. `gpio_k1` only uses its own register offsets, all below 0x200.
-        WINDOW.base().map(|b| K1Gpio::new(unsafe { azos_drvkit::Window::new(b) }))
+        super::registers(&WINDOW).map(K1Gpio::new)
     }
 
     /// `pin` is in the range this kernel exposes. The K1 block has more.

@@ -21,7 +21,7 @@ const GROUP_OBJS: usize = 2 * MAX_PIECES;
 
 /// Groups system-wide (Kconfig `FILE_LEASE_GROUPS`): one per (process, file capability) with a mapping, shared or private, so it is sized by mappings and not by cache objects.
 const MAX_GROUPS: usize = azos_limits::FILE_LEASE_GROUPS;
-/// Groups one Domain may own (Kconfig `FILE_LEASE_DOMAIN_GROUPS`): each takes a lease slot in the capability table of the process that maps.
+/// Groups one Domain may own (Kconfig `FILE_LEASE_DOMAIN_GROUPS`): the capability table of the process that maps has as many slots for them beside its program's own.
 const GROUPS_PER_DOMAIN: usize = azos_limits::FILE_LEASE_DOMAIN_GROUPS;
 /// A Domain below this many groups is served from the reserve; past it, only while more than `RESERVE` groups are free, so greedy Domains cannot take the groups the others still need.
 const RESERVE_SHARE: usize = GROUPS_PER_DOMAIN / 4;

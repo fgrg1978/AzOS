@@ -90,7 +90,7 @@ pub(crate) fn install() {
 }
 
 /// Where the service answers. Published even with nothing asked, for the row names it.
-static ANSWERS: azos_sync::SpinLock<Option<&'static acpi_answers::Page>> = azos_sync::SpinLock::new(None);
+static ANSWERS: azos_sync::SpinLock<Option<acpi_answers::Page<'static>>> = azos_sync::SpinLock::new(None);
 
 fn share_answers() {
     use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec};
@@ -98,8 +98,8 @@ fn share_answers() {
         kwarn!("[ACPI] no memory for the service's answers: the firmware is asked nothing");
         return;
     };
-    // SAFETY: a fresh, zeroed, page-aligned kernel page that is never freed. Every field is an atomic, so what the service writes is a value read here, never an access made.
-    let page = unsafe { &*(azos_mm::addr::phys_to_virt(phys) as *const acpi_answers::Page) };
+    // SAFETY: a fresh, zeroed, page-aligned kernel page that is never freed. Every word is an atomic, so what the service writes is a value read here, never an access made.
+    let page = acpi_answers::Page::over(unsafe { &*(azos_mm::addr::phys_to_virt(phys) as *const [AtomicU32; acpi_answers::WORDS]) });
     #[cfg(feature = "pci")]
     if crate::boot::pci_errors::watching() {
         page.ask_errors();

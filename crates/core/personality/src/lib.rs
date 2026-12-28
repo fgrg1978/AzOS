@@ -19,7 +19,6 @@ pub trait StateWord: Copy + Default + Send + Sync + 'static {
     fn to_word(self) -> u64;
 }
 
-/// A personality that keeps nothing per task.
 impl StateWord for () {
     #[inline(always)]
     fn from_word(_: u64) -> Self {}
@@ -41,7 +40,6 @@ pub trait Personality: 'static {
     fn encode_status(s: Status) -> i64;
 }
 
-/// The native personality.
 pub struct Native;
 
 impl Personality for Native {
@@ -98,7 +96,6 @@ macro_rules! __personality_registry {
             )+
         };
 
-        /// Does this build answer personality `id`?
         pub fn built(id: $crate::PersonalityId) -> bool {
             match id {
                 $(

@@ -580,7 +580,6 @@ impl<const N: usize> TrustedKeys for KeySet<N> {
     }
 }
 
-/// The keys of one role of a set ([`KeySet::of`]).
 #[derive(Clone, Copy)]
 pub struct RoleKeys<const N: usize> {
     set: KeySet<N>,

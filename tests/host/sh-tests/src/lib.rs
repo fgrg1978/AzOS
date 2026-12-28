@@ -64,6 +64,7 @@ mod commands {
     const SIX: [&[u8]; 6] = [b"basename", b"cat", b"dirname", b"false", b"pwd", b"true"];
 
     /// **Canary.** `command_image` answers `c.1` whatever `one` says: red.
+    // covers: CONFIG_UUTILS_ONE test
     #[test]
     fn shape_picks_the_image() {
         assert_eq!(COMMANDS.iter().map(|c| c.0).collect::<Vec<_>>(), SIX);

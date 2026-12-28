@@ -109,3 +109,5 @@ devif	34	a passphrase confirms one order over SSH; a stream ends with its client
 hwbus	19	a window over the firmware's screen is refused: WindowRefusal::Screen (+1 -0 ~1)
 drv_api	13	a disk's interrupt is told late or lost by the time its row lasted (+2 -0 ~2)
 devif	35	key policies name their algorithm: signature and public key lengths follow it (+15 -1 ~3)
+devif	36	block 40: signed device allowance judged after the topology, live update seats, answer pages over words (+2 -2 ~2)
+drvkit	5	block 40: signed device allowance judged after the topology, live update seats, answer pages over words (+0 -0 ~2)

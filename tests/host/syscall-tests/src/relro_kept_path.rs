@@ -56,7 +56,7 @@ fn probe_asks_the_startup_block() {
     let probe = code(include_str!("../../../../userspace/tests/abitest/src/memory.rs"));
     let check = from(&probe, "fncheck_vdso_word_sealed(startup:Option<&azos_abi::ushell::StartupBlock>)");
     let check = &check[..check.find("fncheck_aslr_places(").expect("the next check")];
-    assert!(check.contains("startup.map_or(azos_abi::vdso::VDSO_USER_BASE,|block|block.vdso_baseasusize)") && check.contains("read_volatile(wordas*constusize)}==placed"));
+    assert!(check.contains("startup.map_or(azos_abi::vdso::VDSO_USER_BASE,|block|block.vdso_baseasusize)") && check.contains("sys::vdso_user_base()==placed"));
     let main = code(include_str!("../../../../userspace/tests/abitest/src/main.rs"));
     assert!(main.contains("fn_start(_a0:usize,startup:usize)->!{abitest_main(startup)}") && main.contains("check_vdso_word_sealed(unsafe{(startupas*constazos_abi::ushell::StartupBlock).as_ref()});"));
 }

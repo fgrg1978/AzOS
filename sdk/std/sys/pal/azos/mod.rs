@@ -10,13 +10,21 @@ pub mod os;
 
 use azos_stdrt::{stopped, time, Status as S};
 
+use crate::ffi::OsString;
 use crate::io::{self, ErrorKind as K};
+use crate::sys::FromInner;
+use crate::sys::os_str::Buf;
 
 // SAFETY: must be called only once during runtime initialization. The entry (`_azos_entry` in azos_stdrt) has already read the startup block.
 pub unsafe fn init(_argc: isize, _argv: *const *const u8, _sigpipe: u8) {}
 
 // SAFETY: must be called only once during runtime cleanup.
 pub unsafe fn cleanup() {}
+
+/// Every byte string is an `OsString` here: the encoding is bytes.
+pub fn os_string(bytes: Vec<u8>) -> OsString {
+    OsString::from_inner(Buf::from_inner(bytes))
+}
 
 pub fn unsupported<T>() -> io::Result<T> {
     Err(unsupported_err())

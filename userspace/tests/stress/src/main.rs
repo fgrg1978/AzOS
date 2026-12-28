@@ -25,7 +25,8 @@ use azos_inspect_lib::{str_in, u64_in, Inspector, Source, Value};
 use azos_libsys as sys;
 use core::sync::atomic::{AtomicU32, Ordering};
 use sys::targets::{Domain, Shm};
-use sys::{Cap, CapRef, Role, RoleEntry};
+use sys::thread::Stack;
+use sys::{Cap, CapRef, Role};
 
 mod calls;
 mod filed;
@@ -106,24 +107,18 @@ fn until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
 
 const THREADS: usize = 3;
 
-#[repr(C, align(16))]
-struct Stack([u8; 16 * 1024]);
-static mut STACKS: [Stack; THREADS] = [const { Stack([0; 16 * 1024]) }; THREADS];
-/// The kernel clears a thread's word as it ends.
-static ALIVE: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
+/// 16 KiB each with the word of [`Stack`].
+static STACKS: [Stack<{ 16 * 1024 - 16 }>; THREADS] = [const { Stack::new() }; THREADS];
 
 /// Start `entry(_, _, arg)` as thread `i`, which is not running.
 fn thread(i: usize, entry: sys::ThreadEntry, arg: u64) {
-    ALIVE[i].store(1, Ordering::Release);
-    let top = (&raw mut STACKS) as usize + (i + 1) * core::mem::size_of::<Stack>();
-    // SAFETY: stack `i` is free while thread `i` does not run, and its word is a static.
-    if let Err(e) = unsafe { sys::thread::create_with_tls(entry, top, arg, ALIVE[i].as_ptr(), 0) } {
+    if let Err(e) = sys::thread::start(entry, &STACKS[i], arg) {
         bad(b"FAIL no thread", &[(b"i", i as u64), (b"rc", e.code() as u64)]);
     }
 }
 
 fn joined(i: usize, ms: u64) -> bool {
-    until(ms, || ALIVE[i].load(Ordering::Acquire) == 0)
+    until(ms, || STACKS[i].is_free())
 }
 
 // ── Children: this image again, its mode in argv[1] ─────────────────────────
@@ -414,19 +409,16 @@ fn run(p: Plan) -> ! {
 
 // ── Entry ───────────────────────────────────────────────────────────────────
 
-/// What the parent lent as `Grant(0)`. libsys takes every lent region for a pipe and gives back one that is not, so the
-/// startup block is read here, before it is.
-fn startup(a1: usize) -> Option<CapRef<'static, Shm>> {
-    use azos_rt_core::startup;
-    let mut roles = [RoleEntry::EMPTY; sys::STARTUP_ROLES];
-    // SAFETY: `startup_at` reads only the region the block's header states, which stays mapped.
-    let block = startup::startup_at(a1, &mut roles, |at, len| unsafe { core::slice::from_raw_parts(at as *const u8, len) });
-    // SAFETY: `a1` is the entry register, and no other thread exists yet.
-    if block.is_err() || unsafe { startup::init(a1, |_, _| None) }.is_err() {
-        sys::exit(i32::from(azos_abi::exit_note::EXIT_STARTUP_REFUSED));
-    }
-    let grant = roles.iter().find(|e| e.role == Role::Grant(0).word())?;
-    CapRef::from_raw(grant.handle as azos_abi::cap::HandleWord)
+/// The region the parent lent as `Grant(0)`, taken here: libsys takes every lent region for a pipe and gives back one that is not.
+fn startup(a1: sys::StartupWord) -> Option<CapRef<'static, Shm>> {
+    let mut grant = None;
+    sys::startup_init_with(a1, |region, role| {
+        if role == Role::Grant(0) {
+            grant = CapRef::from_raw(region);
+        }
+        None
+    });
+    grant
 }
 
 fn arg(i: usize) -> &'static [u8] {
@@ -438,7 +430,7 @@ fn num(i: usize) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
+pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
     let shm = startup(a1);
     let (seed, ms) = (num(2), num(3));
     match arg(1) {

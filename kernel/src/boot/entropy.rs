@@ -223,8 +223,8 @@ const CPU_LATE_WAITS: u32 = if azos_limits::ENTROPY_CPU_TEST_LATE_AFTER {
     0
 };
 const _: () = assert!(
-    CPU_LATE_WAITS == 0 || (azos_limits::BUILD_TYPE_DEV && !cfg!(feature = "secure-boot-enforced")),
-    "ENTROPY_CPU_TEST_LATE withholds the CPU's seed: a gate test, never in a signed or a release image"
+    CPU_LATE_WAITS == 0 || !cfg!(feature = "secure-boot-enforced"),
+    "ENTROPY_CPU_TEST_LATE withholds the CPU's seed: a gate test, never in a signed image (kernel/build.rs refuses it in a release build)"
 );
 static CPU_HELD: azos_crypto::seed_policy::HeldWaits = azos_crypto::seed_policy::HeldWaits::new(CPU_LATE_WAITS);
 

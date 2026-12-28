@@ -8,10 +8,12 @@
 //! `ABICHILD.ELF`. A child that pledges is a process of its own, since a pledge binds the whole Domain: this image again,
 //! argument `caps-<mode>`.
 
-use crate::{report_steps, run_child, st, steps_code, until, Tap};
+use crate::{join, report_steps, run_child, st, steps_code, until, Tap, STACK};
+use azos_abi::invoke::{DomainMemory, DOMAIN_MEMORY, MEMORY_COMMITTED};
+use azos_abi::syscall_nr::SYS_CAP_REVOKE;
 use azos_abi::ushell::SPAWN_REQ_SIZE;
 use azos_libsys as sys;
-use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use sys::caps::Revoked;
 use sys::targets::Domain;
 use sys::{Cap, CapPerms, CapRef, Status};
@@ -71,6 +73,7 @@ fn lent_child() -> Result<Cap<Domain>, isize> {
 
 // ── Endpoint copies ─────────────────────────────────────────────────────────
 
+// covers: SYS_CAP_REVOKE err:Invalid
 fn endpoint_copies(t: &mut Tap) {
     let Ok(mut ep) = sys::ipc::create_endpoint() else {
         t.check(b"an endpoint to derive from", false, -1);
@@ -104,6 +107,11 @@ fn endpoint_copies(t: &mut Tap) {
         t.check(b"a badged copy cannot mint another badge", rc == st(Status::CapPerms), rc);
     }
 
+    // SAFETY: a handle word and a reserved argument; the call reads and writes no memory.
+    let rc = unsafe { azos_rt_core::syscall5(SYS_CAP_REVOKE, ep.raw() as u64, 1, 0, 0, 0) };
+    let kept = narrow.as_ref().is_ok_and(|c| sys::caps::info(c.as_ref()).is_ok()) && sys::caps::info(ep.as_ref()).is_ok();
+    t.check(b"a revoke with a reserved argument is Invalid and takes nothing back", rc == st(Status::Invalid) && kept, rc);
+
     let said = revoke_done(&mut ep);
     let gone = [narrow.as_ref(), timed.as_ref()].into_iter().all(|c| c.map_or(true, |c| stale(sys::caps::info(c.as_ref()))));
     let kept = sys::caps::info(ep.as_ref()).is_ok_and(|i| i.badge == 0 && i.rights & CapPerms::DUP.bits() != 0);
@@ -130,6 +138,18 @@ pub(crate) fn revoke_done<T: sys::CapTarget>(cap: &mut Cap<T>) -> bool {
 fn domain_copies(t: &mut Tap, dom: &Cap<Domain>) {
     let lent = sys::caps::info(dom.as_ref());
     t.check(b"a lent child Domain handle may be copied", lent.is_ok_and(|i| i.rights & CapPerms::DUP.bits() != 0), lent.map_or_else(|e| e.word(), |i| i.rights as isize));
+    let mut memory = DomainMemory::NONE;
+    let rc = sys::invoke_args::<DOMAIN_MEMORY, _>(dom.raw(), (&mut memory,)).0;
+    let told = if azos_limits::DOMAIN_CAP { rc > 0 && memory.get(MEMORY_COMMITTED).is_some_and(|m| m.used > 0) } else { rc == st(Status::Unsupported) };
+    t.check(b"a child tells its memory to who may read it", told, rc);
+    let Ok(blind) = sys::caps::narrow(dom.as_ref(), CapPerms::WRITE, 0, 0) else {
+        t.check(b"a Domain copy that only writes", false, -1);
+        return;
+    };
+    let mut memory = DomainMemory::NONE;
+    let rc = sys::invoke_args::<DOMAIN_MEMORY, _>(blind.raw(), (&mut memory,)).0;
+    let refused = rc == st(Status::CapPerms) || !azos_limits::DOMAIN_CAP && rc == st(Status::Unsupported);
+    t.check(b"a child tells its memory to no copy that may not read it", refused && memory.told == 0, rc);
     let Ok(dup) = sys::caps::narrow(dom.as_ref(), CapPerms::READ.union(CapPerms::DUP), 0, 0) else {
         t.check(b"a Domain copy that keeps DUP", false, -1);
         return;
@@ -151,6 +171,18 @@ fn region_copy(t: &mut Tap) {
         t.check(b"a region to copy", false, -1);
         return;
     };
+    let told = sys::mem::describe(&mem);
+    t.check(
+        b"a region tells its pages, its access and that its owner borrows nothing",
+        told.is_ok_and(|o| o.region.pages == 1 && o.region.writable && o.borrows == 0),
+        told.map_or_else(|e| e.word(), |o| o.borrows as isize),
+    );
+    let Ok(blind) = sys::caps::narrow(mem.as_ref(), CapPerms::MAP, 0, 0) else {
+        t.check(b"a region copy that only maps", false, -1);
+        return;
+    };
+    let rc = sys::mem::describe(&blind).map_or_else(|e| e.word(), |o| o.region.pages as isize);
+    t.check(b"a region tells nothing to a copy that may not read it", rc == st(Status::CapPerms), rc);
     let read = CapPerms::READ.union(CapPerms::MAP);
     let copy = sys::caps::narrow(mem.as_ref(), read, 0, 0);
     let seen = copy.as_ref().map_err(|e| e.word()).and_then(|c| sys::caps::info(c.as_ref()).map_err(|e| e.word()));
@@ -165,11 +197,6 @@ fn region_copy(t: &mut Tap) {
 
 // ── Revoke while another thread uses a copy ─────────────────────────────────
 
-#[repr(C, align(16))]
-struct Stack([u8; 16 * 1024]);
-static mut STACK: Stack = Stack([0; 16 * 1024]);
-/// The kernel clears it as the worker ends.
-static ALIVE: AtomicU32 = AtomicU32::new(0);
 static TARGET: AtomicUsize = AtomicUsize::new(0);
 /// Set once the revoke answered done.
 static DONE: AtomicU32 = AtomicU32::new(0);
@@ -228,7 +255,7 @@ fn revoke_race(t: &mut Tap, dom: &mut Cap<Domain>) {
 }
 
 // covers: SYS_CAP_REVOKE race
-/// One round: false when the worker could not be started or did not end, so the stack is not reused.
+/// One round: false when the worker could not be started or did not end, which stops the rounds.
 fn round(dom: &mut Cap<Domain>, r: &mut Rounds, label: Result<u64, isize>, rights: Result<u8, isize>) -> bool {
     let Ok(mid) = sys::caps::narrow(dom.as_ref(), CapPerms::READ.union(CapPerms::DUP), 0, 0) else { return false };
     let Ok(leaf) = sys::caps::narrow(mid.as_ref(), CapPerms::READ, 0, 0) else { return false };
@@ -237,11 +264,7 @@ fn round(dom: &mut Cap<Domain>, r: &mut Rounds, label: Result<u64, isize>, right
     USES.store(0, Ordering::Release);
     LAST_ERR.store(0, Ordering::Relaxed);
     GIVE_UP_NS.store(crate::now_ns().saturating_add(2 * PATIENCE_MS * 1_000_000), Ordering::Relaxed);
-    ALIVE.store(1, Ordering::Release);
-    let top = (&raw mut STACK) as usize + core::mem::size_of::<Stack>();
-    // SAFETY: STACK is this one thread's until ALIVE, a static, reads 0.
-    if unsafe { sys::thread::create_with_tls(worker, top, 0, ALIVE.as_ptr(), 0) }.is_err() {
-        ALIVE.store(0, Ordering::Release);
+    if sys::thread::start(worker, &STACK, 0).is_err() {
         return false;
     }
     r.ran += u32::from(until(PATIENCE_MS, || USES.load(Ordering::Acquire) >= USES_BEFORE));
@@ -250,7 +273,7 @@ fn round(dom: &mut Cap<Domain>, r: &mut Rounds, label: Result<u64, isize>, right
         DONE.store(1, Ordering::Release);
     }
     r.done += u32::from(done);
-    let ended = until(2 * PATIENCE_MS, || ALIVE.load(Ordering::Acquire) == 0);
+    let ended = join(&STACK, 2 * PATIENCE_MS);
     r.late += LATE.swap(0, Ordering::Relaxed);
     let worker_saw = LAST_ERR.load(Ordering::Relaxed) == st(Status::CapStale);
     let copies = stale(sys::caps::info(mid.as_ref())) && stale(sys::caps::info(leaf.as_ref()));
@@ -299,14 +322,12 @@ fn pledge_child() -> ! {
 
 fn page_round_trip() -> bool {
     let page = sys::page_size();
-    let Ok(at) = sys::mem::map_anon(page, sys::Prot::READ_WRITE) else { return false };
-    let p = at.as_ptr();
-    // SAFETY: a fresh private page of `page` bytes, this thread's alone until the unmap below.
-    let back = unsafe {
-        p.write_volatile(0xA5);
-        p.add(page - 1).write_volatile(0x5A);
-        (p.read_volatile(), p.add(page - 1).read_volatile())
-    };
-    // SAFETY: the test has finished accessing its mapping.
-    unsafe { sys::mem::unmap_anon(at, page) }.is_ok() && back == (0xA5, 0x5A)
+    let Ok(at) = sys::mem::pages(page, sys::Prot::READ_WRITE) else { return false };
+    let back = at.shared().and_then(|m| m.cells::<AtomicU8>(0, page)).map(|bytes| {
+        let ends = [&bytes[0], &bytes[page - 1]];
+        ends[0].store(0xA5, Ordering::Relaxed);
+        ends[1].store(0x5A, Ordering::Relaxed);
+        core::hint::black_box(ends).map(|b| b.load(Ordering::Relaxed))
+    });
+    sys::mem::unmap_pages(at).is_ok() && back == Some([0xA5, 0x5A])
 }

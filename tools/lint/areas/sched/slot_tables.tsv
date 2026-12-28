@@ -9,13 +9,14 @@ crates/core/caps/src/calls.rs	ACTIVE	stays	-	the call of the task that runs, and
 crates/core/caps/src/calls.rs	IN_TABLE	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/calls.rs	USED	stays	-	the call of the task that runs, and an exec is made in none
 crates/core/caps/src/cap_store.rs	CapTables::p	stays	-	not indexed by the task slot: by the Domain, which both threads are in
-crates/core/caps/src/cap_store.rs	KMEM_REFUSED	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/kmem.rs	KMEM_REFUSED	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/cap_store.rs	MSI_BOUND	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/cap_store.rs	OWED_EPOCH	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/cap_store.rs	OWNER	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/handle_mask.rs	HANDLE_MASKS	stays	-	not indexed by the task slot: by the Domain, which both threads are in; every exec draws another mask
 crates/core/caps/src/rest.rs	Domains::at	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/rest.rs	Domains::shared	stays	-	not indexed by the task slot: a bit for each Domain, which both threads are in
+crates/core/caps/src/rest.rs	Rest::crowd	stays	-	not indexed by the task slot: a bit for the place of each Domain, which both threads are in
 crates/core/caps/src/rest.rs	Rests::at	stays	-	not indexed by the task slot: a pool of what a Domain has past its share of the list
 crates/core/caps/src/rest.rs	Walk::seen	stays	-	not indexed by the task slot: a bit for each record of the pool
 crates/core/caps/src/rest.rs	Walk::todo	stays	-	not indexed by the task slot: the records still to look at in one walk
@@ -27,6 +28,7 @@ crates/core/ipc/src/endpoint.rs	ENTRIES	cleared	crates/core/ipc/src/endpoint.rs:
 crates/core/ipc/src/endpoint/label.rs	PRINCIPAL	carried	crates/core/ipc/src/endpoint/label.rs::carry	added to the process's: a thread sheds neither
 crates/core/ipc/src/endpoint/label.rs	SCOPE	carried	crates/core/ipc/src/endpoint/label.rs::carry	what the thread had read, which is all the image got from the old one
 crates/core/ipc/src/endpoint/label.rs	ACTING	stays	-	zero but while the task in the slot runs one ring entry, which no exec interrupts
+crates/core/ipc/src/endpoint/label.rs	SHARED	stays	-	the process's, in its leader's slot: what one thread read and the others are told, which never goes down while the process lives
 crates/core/ipc/src/io_ring/left.rs	RINGS	stays	-	a count of the process's rings, lowered as each ends
 crates/core/ipc/src/ep_queue.rs	BADGES	stays	-	of a call the leader made and withdrew on its way out; stamped with its generation
 crates/core/ipc/src/ep_queue.rs	CEILINGS	stays	-	of a call the leader made and withdrew on its way out; stamped with its generation
@@ -92,11 +94,14 @@ crates/core/sched/src/hist_check.rs	SINCE	stays	-	an audit of the slot's place i
 crates/core/sched/src/hung.rs	Hung::tasks	stays	-	the watch of the leader goes on
 crates/core/sched/src/ioport.rs	GRANTS	stays	-	only a native image opens ports, and none of them execs in place
 crates/core/sched/src/pac.rs	TABLE	stays	-	one process, one set of keys; the exec draws new ones
+crates/core/sched/src/row_gate.rs	CHILDREN	stays	-	not indexed by the task slot: by topology row
+crates/core/sched/src/row_gate.rs	CHILD_ROW	stays	-	the process's, in its leader's slot: its place among the forks of its row, given back by an exec into another row (process.rs::exec_commit)
 crates/core/sched/src/row_gate.rs	ROW_CAP	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/row_gate.rs	ROW_LIVE	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/row_gate.rs	ROW_SINCE	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/rt.rs	CALL_METER	stays	-	tagged with the key of the call it meters
 crates/core/sched/src/rt.rs	EXEMPT	stays	-	kernel tasks only
+crates/core/sched/src/rt.rs	STOP_TIME	stays	-	kernel tasks only
 crates/core/sched/src/rt/declare.rs	LATCH	stays	-	the leader's own overrun
 crates/core/sched/src/rt/row.rs	SHARES	stays	-	the leader's own booking; the thread's ends with the thread
 crates/core/sched/src/rt/payer.rs	LENDS	stays	-	who waits on the leader: the wait graph writes it, and its payer's CPU ends it
@@ -116,7 +121,7 @@ crates/core/sched/src/scheduler/lifecycle.rs	PARENT_TID	stays	-	the process's, i
 crates/core/sched/src/scheduler/lifecycle.rs	SCHED_BY_TASK	stays	-	a diagnostic count of the slot
 crates/core/sched/src/scheduler/lifecycle.rs	STOP_TID	cleared	crates/core/sched/src/scheduler/exec.rs::carry	the exec's own stop of the leader; one that was asked is written again
 crates/core/sched/src/scheduler/lifecycle.rs	STOP_WORD	stays	-	read only under a STOP_TID of the task
-crates/core/sched/src/scheduler/lifecycle.rs	SUBREAPER	stays	-	the process's, in its leader's slot: its place in the task tree
+crates/core/sched/src/scheduler/lifecycle.rs	ORPHAN_ADOPTER	stays	-	the process's, in its leader's slot: its place in the task tree
 crates/core/sched/src/scheduler/lifecycle.rs	TASK_EXITING	stays	-	set past the point where the leader enters the image instead
 crates/core/sched/src/scheduler/lifecycle.rs	TASK_EXIT_CODE	stays	-	set past the point where the leader enters the image instead
 crates/core/sched/src/scheduler/lifecycle.rs	WAITS_CHILD	stays	-	cleared by the wait the leader left
@@ -174,6 +179,7 @@ crates/core/sched/src/task.rs	Task::fork_entry	stays	-	consumed at the thread's 
 crates/core/sched/src/task.rs	Task::fork_regs	stays	-	consumed at the thread's first run
 crates/core/sched/src/task.rs	Task::fork_satp	stays	-	consumed at the thread's first run
 crates/core/sched/src/task.rs	Task::fork_user_sp	stays	-	consumed at the thread's first run
+crates/core/sched/src/task.rs	Task::last_cpu	stays	-	the leader's own kernel context and its place in the scheduler
 crates/core/sched/src/task.rs	Task::mem	stays	-	the process's, in its leader's slot
 crates/core/sched/src/task.rs	Task::name	stays	-	the process's, in its leader's slot
 crates/core/sched/src/task.rs	Task::personality_state	stays	-	the process's, in its leader's slot
@@ -224,7 +230,7 @@ crates/core/topology/src/types.rs	Topology::tasks	stays	-	not indexed by the tas
 kernel/src/boot/inspect.rs	ROW_BUSY	stays	-	the slot's row of the task list, drawn again by TaskHooks::view
 kernel/src/boot/inspect.rs	ROW_OF	stays	-	the slot's row of the task list, drawn again by TaskHooks::view
 kernel/src/boot/inspect_metrics.rs	SWITCHES	stays	-	counts by slot, summed over all of them
-kernel/src/boot/inspect_metrics.rs	State::switches	stays	-	counts by slot, summed over all of them
+kernel/src/tasks/reclaim.rs	WAITS	stays	-	a wait for a page, tagged with the TID: over at the next page the leader gets, and begun again at the first failure on another page
 kernel/src/boot/launch.rs	UNNEEDED	stays	-	not indexed by the task slot: by topology row
 kernel/src/boot/launch.rs	UNSTARTABLE	stays	-	not indexed by the task slot: by topology row
 kernel/src/entry/x86_64/ext/shstk.rs	LINES	cleared	kernel/src/entry/x86_64/ext/shstk.rs::forget	the shadow stack the leader had in the old address space; the new image takes its own as it enters ring 3

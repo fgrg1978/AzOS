@@ -8,7 +8,6 @@
 
 /// [`Provider`] and [`Manifest`] only grow by addition, each raising [`API_MINOR`].
 pub const API_LEVEL: u16 = 1;
-/// The contract's minor: the additions since its major.
 pub const API_MINOR: u16 = 1;
 
 pub struct Provider {
@@ -47,7 +46,6 @@ pub type SpawnLoop = fn(&'static EffectLoop);
 /// A check may latch the e-stop and record the reason without deciding motion.
 pub struct Enforcer {
     pub name: &'static str,
-    /// How often it runs, in milliseconds.
     pub period_ms: u32,
     /// One check, at timebase tick `now`.
     pub tick: fn(now: u64),

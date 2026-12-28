@@ -17,6 +17,7 @@ import re
 SNAPSHOT = "tools/lint/abi_snapshot.tsv"
 ISAS = ("rv", "arm", "x86")
 GOOD = tuple("good@" + i for i in ISAS)
+ARCH_OPTIONS = {"ARCH_RISCV64": "rv", "ARCH_AARCH64": "arm", "ARCH_X86_64": "x86"}
 
 # One case stands for each group of answers.
 REFUSED_RIGHT = {"CapPerms", "CapKind", "CapStale", "BadHandle", "Denied"}
@@ -89,6 +90,22 @@ def doc_errors(text, statuses):
     return out
 
 
+def unsupported_on(text):
+    """{constant: the ISAs whose doc comment says that the call is `Unsupported` there}: no good answer is owed on them."""
+    out, doc = {}, []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("///"):
+            doc.append(s[3:].strip())
+        elif m := re.match(r"pub const (\w+)\s*:", s):
+            said = re.search(r"`Unsupported` on ((?:riscv64|aarch64|x86_64)(?: and (?:riscv64|aarch64|x86_64))*)", " ".join(doc))
+            out[m[1]] = {ARCH_OPTIONS["ARCH_" + a.upper()] for a in said[1].split(" and ")} if said else set()
+            doc = []
+        elif not s.startswith("#["):
+            doc = []
+    return out
+
+
 def error_cases(names):
     out = ["err:" + n for n in sorted(names - REFUSED_RIGHT - EXHAUSTED)]
     if names & REFUSED_RIGHT:
@@ -112,8 +129,29 @@ def call_needs(name, errors, blocks, handle):
     return needs
 
 
-def native(root):
+def good_on(isas):
+    return ["good@" + i for i in ISAS if i in isas]
+
+
+def ring3_interfaces(root, syms):
+    """{interface: the ISAs whose configuration can have a program that serves it} of those no kernel code serves."""
+    out = {}
+    for d, images, _, _ in programs(root):
+        served = {n for p in glob.glob(os.path.join(root, d, "src/**/*.rs"), recursive=True)
+                  for n in re.findall(r"\b([A-Z]\w+)Idl::dispatch\b", read(root, os.path.relpath(p, root)))}
+        for n in served:
+            out.setdefault(n, set()).update(image_isas(images, syms))
+    for top in ("crates", "kernel"):
+        for p in glob.glob(os.path.join(root, top, "**/*.rs"), recursive=True):
+            if out and "/devif/" not in p and "/target/" not in p:
+                for n in set(re.findall(r"\b([A-Z]\w+)Idl\b", read(root, os.path.relpath(p, root)))) & set(out):
+                    del out[n]
+    return out
+
+
+def native(root, syms=None):
     snap = snapshot(root)
+    ring3 = ring3_interfaces(root, syms) if syms else {}
     statuses = {k.split("::")[1] for k in snap.get("errors", {}) if k.startswith("variant Status::")}
     sysc, inv, idl = (snap.get(s, {}) for s in ("syscall", "invoke", "idl"))
     out, src = [], "crates/core/abi/src/syscall_nr.rs"
@@ -134,17 +172,18 @@ def native(root):
                 if re.fullmatch(pat, key[6:]):
                     out.append(Item("native", key[6:], ["good", "red"], src, owner))
     src = "crates/core/abi/src/invoke.rs"
-    docs = doc_errors(read(root, src), statuses)
+    docs, absent = doc_errors(read(root, src), statuses), unsupported_on(read(root, src))
     for key, val in inv.items():
         if key.startswith("const ") and "=op(CapKind::" in val and "::" not in key:
             n = key[6:]
-            out.append(Item("native", n, call_needs(n, docs.get(n, set()), "CLASS_WAIT" in val, True), src))
+            needs = call_needs(n, docs.get(n, set()), "CLASS_WAIT" in val, True)
+            out.append(Item("native", n, [c for c in needs if c not in good_on(absent.get(n, ()))], src))
     for key, val in idl.items():
         m = re.fullmatch(r"method (\w+)\.(\w+)", key)
         # `op=NODE_READ`: the method is the operation listed above.
         if not m or re.search(r"#\[op=[A-Z]", val):
             continue
-        needs = list(GOOD) + ["refused"]
+        needs = good_on(ring3.get(m[1], ISAS)) + ["refused"]
         if "on_failure(safe_state)" in val:
             needs.append("death")
         needs.append("red")
@@ -203,9 +242,30 @@ def commands(root, progs):
     return out
 
 
+def possible(expr, arch, busy=()):
+    """May the Kconfig expression hold on `arch`? What does not depend on the architecture may."""
+    import kconfiglib as K
+    if isinstance(expr, tuple):
+        op, rest = expr[0], expr[1:]
+        if op is K.NOT:
+            return getattr(rest[0], "name", None) != arch
+        parts = [possible(e, arch, busy) for e in rest] if op in (K.AND, K.OR) else [True]
+        return all(parts) if op is K.AND else any(parts)
+    if isinstance(expr, K.Choice) or expr in busy:
+        return True
+    if expr.is_constant:
+        return expr.str_value != "n"
+    return expr.name == arch if expr.name in ARCH_OPTIONS else possible(expr.direct_dep, arch, busy + (expr,))
+
+
+def image_isas(images, syms):
+    """The ISAs whose configuration can have one of the images."""
+    return {i for elf in images for i in syms.get("USERSPACE_" + elf.split(".")[0].upper(), ("", (), ISAS))[2]}
+
+
 def kconfig(root):
-    """(symbols, tags): every promptable bool with the file that defines it and the presets that
-    turn it on, and {symbol: cargo feature}."""
+    """(symbols, tags): every promptable bool with the file that defines it, the presets that
+    turn it on and the ISAs that can have it, and {symbol: cargo feature}."""
     import kconfig_to_cargo
     import kconfiglib
     tags = {sym: feat for sym, feat, _ in kconfig_to_cargo.parse_cargo_feature_tags(root)[0]}
@@ -220,21 +280,24 @@ def kconfig(root):
             for s in bools:
                 if s.str_value == "y":
                     on[s.name].add(os.path.basename(cfg)[:-7])
-        return {s.name: (s.nodes[0].filename, on[s.name]) for s in bools}, tags
+        return {s.name: (s.nodes[0].filename, on[s.name], {i for a, i in ARCH_OPTIONS.items() if possible(s, a)})
+                for s in bools}, tags
     finally:
         os.chdir(here)
 
 
 def user(root, syms):
     progs = programs(root)
-    out = [Item("user", "cmd:" + n, list(GOOD) + ["bad", "red"], "userspace/services", "+".join(who))
+    own = {i.split(".")[0].lower(): image_isas(images, syms) for _, images, _, _ in progs for i in images}
+    out = [Item("user", "cmd:" + n, good_on(own.get(n, ISAS) if len(who) == 1 else ISAS) + ["bad", "red"],
+                "userspace/services", "+".join(who))
            for n, who in commands(root, progs).items()]
     recovery = "crates/core/recovery/src/lib.rs"
     out += [Item("user", "recovery:" + n, list(GOOD) + ["red"], recovery)
             for n in re.findall(r'\bcmd == b"(\w+)"', read(root, recovery))]
-    out += [Item("user", "svc:" + os.path.basename(d), list(GOOD) + ["death", "red"], d, " ".join(images))
+    out += [Item("user", "svc:" + os.path.basename(d), good_on(image_isas(images, syms)) + ["death", "red"], d, " ".join(images))
             for d, images, starts, argv in progs if (starts or not argv) and os.path.basename(d) not in PROVIDERS]
-    out += [Item("user", "CONFIG_" + n, ["boot", "red"], f, f"{len(on)} presets") for n, (f, on) in syms.items() if on]
+    out += [Item("user", "CONFIG_" + n, ["boot", "red"], f, f"{len(on)} presets") for n, (f, on, _) in syms.items() if on]
     return dedup(out)
 
 
@@ -242,7 +305,7 @@ def kernel(root, syms):
     import req_trace
     import safety_core_trace
     out = []
-    for n, (f, _) in syms.items():
+    for n, (f, *_) in syms.items():
         out.append(Item("kernel", "CONFIG_" + n, ["test", "red"] + (["measure", "limit"] if ENERGY.search(n) else []), f))
     for r in req_trace.parse_ledger(read(root, req_trace.LEDGER))[0]:
         out.append(Item("kernel", f"INV-{r.inv}", ["test", "red"], req_trace.LEDGER, " ".join(sorted(r.chk_tests))))

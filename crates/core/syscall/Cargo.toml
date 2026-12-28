@@ -173,6 +173,10 @@ wait-needs-domain-cap-canary = []
 give-up-by-tid-canary = []
 # Gate canaries (syscall-tests `domain_cap`, `typed_ipc`): `DOMAIN_TRIM` is held to `READ`, does not clamp the pages, answers 0 with no listener, lets the unused words pass; a second observer takes the first's place.
 trim-needs-read-canary = []
+# Gate canary (row `ntest: a description asks no right canary (arm)`): `MEMOBJ_DESCRIBE` and `DOMAIN_MEMORY` answer a handle without `READ`.
+read-asks-no-right-canary = []
+# Gate canary (row `ntest: stale words served canary (arm)`): a revoke with a reserved argument is served, and a requeue compares nothing.
+stale-words-served-canary = []
 trim-no-clamp-canary = []
 trim-no-listener-ok-canary = []
 trim-unused-word-canary = []
@@ -515,7 +519,7 @@ row-template-noseal-canary = ["foreign-fork-template-tamper-canary"]
 # numbers are unassigned and the kernel cannot make ring-3 memory executable.
 az-modules = ["dep:azos_azmod"]
 # Kconfig CANARY_RUNTIME: the module loader's runtime gate canaries exist.
-canary-runtime = []
+canary-runtime = ["azos_devhost/canary-runtime"]
 # Host canary, never in a real build: text that is not the bound one is an
 # error code to its host, not the host's end (`module_postreloc::outcome`).
 module-tamper-eperm-canary = ["az-modules"]

@@ -843,6 +843,9 @@ fn named_keyboard_needs_code() {
 
 /// The boot tells what `named_keyboard_needs_code` shows of the time it names. Mutants `usb-boot-limit-untold`, `usb-boot-limit-any-row`,
 /// `usb-boot-limit-other-controller`, `usb-boot-limit-no-serial`.
+/// Mutants `usb-confirm-never-asked`, `usb-named-always-trusted`.
+// covers: CONFIG_USB_HID_CONFIRM test
+// covers: CONFIG_USB_HID_TRUST_NAMED test
 #[test]
 fn boot_tells_the_ids_limit() {
     let rows = |all: &[Row]| {
@@ -865,6 +868,11 @@ fn boot_tells_the_ids_limit() {
     let elsewhere = Row { on: azos_usb::admit::On::Other, ..named };
     let refused = Row { allow: false, ..named };
     assert_eq!(boot_limit(true, false, 3000, false, &rows(&[elsewhere, refused])), None);
+    let usb = include_str!("../../../../kernel/src/boot/usb.rs");
+    assert!(usb.contains("boot_limit(azos_limits::USB_HID_CONFIRM, azos_limits::USB_HID_TRUST_NAMED, "), "the boot tells another limit");
+    let gate = include_str!("../../../../kernel/src/boot/usb/gate.rs");
+    let policy = include_str!("../../../../crates/drivers/usb/src/confirm.rs");
+    assert!(gate.contains("Gate::new(azos_limits::USB_HID_CONFIRM)") && policy.contains("Self::with_policy(on, azos_limits::USB_HID_TRUST_NAMED)"));
 }
 
 /// Which presets and postures ask, expanded from the Kconfig tree.

@@ -66,7 +66,7 @@ X86_BARE = {
     "tools/gate/ci_check.sh": 1,  # the same, generated
     "tools/gate/rows/arch-hal.sh": 2,
     "tools/gate/rows/arch-x86_64.sh": 3,
-    "tools/gate/rows/ipc.sh": 1,
+    "tools/gate/rows/ipc.d/ring3_drivers.sh": 1,
     "tools/gate/rows/ota-pkg.sh": 1,
 }
 

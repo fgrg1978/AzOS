@@ -75,7 +75,7 @@ impl super::bench_core::Scale for AzosAbi {
         let va = sys::call_error::word_of(sys::mem::map(cap as azos_libsys::HandleWord));
         if va > 0 {
             // SAFETY: the first word of the page just mapped read-write.
-            unsafe { core::ptr::write_volatile(va as *mut u32, 1) };
+            unsafe { core::sync::atomic::AtomicU32::from_ptr(va as *mut u32) }.store(1, core::sync::atomic::Ordering::Relaxed);
         }
         let rel = sys::Cap::from_raw(cap as azos_libsys::HandleWord).map_or(-1, |c| sys::call_error::word_of(sys::mem::release(c)));
         if va <= 0 { return if va == 0 { -1 } else { va as i64 }; }
@@ -188,7 +188,8 @@ impl Ipc for AzosAbi {
     #[inline(always)]
     fn round_trip(&self, peer: u64, val: u64) -> Result<u64, i64> {
         // SAFETY: `peer` is the non-zero handle `spawn_peer` looked up.
-        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(peer as azos_libsys::HandleWord) };
+        let peer = unsafe { core::num::NonZeroUsize::new_unchecked(peer as azos_libsys::HandleWord) };
+        let ep = sys::CapRef::<sys::targets::Endpoint>::from_nonzero(peer);
         // A failed round trip is retried and never timed. Decoding the error here would cost the timed path its frame.
         match sys::ipc::call(ep, [val, 0, 0, 0]) {
             Ok(r) => Ok(r[0]),

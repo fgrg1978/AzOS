@@ -13,6 +13,7 @@ use azos_libsys as sys;
 use sys::call_error::{SchedError, ThreadError};
 use sys::sched::Class;
 use sys::targets::Endpoint;
+use sys::thread::Stack;
 use sys::CapRef;
 
 use crate::{now_ns, report_steps, run_child, steps_code, until, Deadline, Tap};
@@ -23,48 +24,24 @@ const FAIR_TOP: u32 = 12;
 pub(crate) const FAIR_LAST: u32 = 30;
 const BAND_LEVEL: u32 = 11;
 
-const STACK: usize = 8 * 1024;
+/// 8 KiB with the word of [`Stack`].
+const STACK: usize = 8 * 1024 - 16;
 /// The spinners and the stamper of the real-time check: the most threads a check here starts.
 const POOL: usize = RT_MAX + 1;
 
-#[repr(C, align(16))]
-struct Stack([u8; STACK]);
-
-static mut STACKS: [Stack; POOL] = [const { Stack([0; STACK]) }; POOL];
-/// Clear-tid words: `u32::MAX` while thread `i` lives, 0 once the kernel ended it.
-static CTID: [AtomicU32; POOL] = [const { AtomicU32::new(0) }; POOL];
+static STACKS: [Stack<STACK>; POOL] = [const { Stack::new() }; POOL];
 
 const WAIT_MS: u64 = 10_000;
 
 /// Start `entry(arg)` on pool slot `i`. The handle is closed at once: the thread runs on.
 fn start(i: usize, entry: sys::ThreadEntry, arg: u64) -> Result<(), ThreadError> {
-    let Some(ctid) = CTID.get(i) else { return Err(ThreadError::Invalid) };
-    ctid.store(u32::MAX, O::Release);
-    let top = core::ptr::addr_of_mut!(STACKS) as usize + (i + 1) * STACK;
-    // SAFETY: a slot is started again only after `join` saw its word cleared; the word is a static.
-    match unsafe { sys::thread::create_with_tls(entry, top, arg, ctid.as_ptr(), 0) } {
-        Ok(_handle) => Ok(()),
-        Err(e) => {
-            ctid.store(0, O::Release);
-            Err(e)
-        }
-    }
+    let stack = STACKS.get(i).ok_or(ThreadError::Invalid)?;
+    sys::thread::start(entry, stack, arg).map(drop)
 }
 
-/// Until the kernel cleared slot `i`'s word.
+/// Until the kernel ended the thread of slot `i`.
 fn join(i: usize, ms: u64) -> bool {
-    let Some(ctid) = CTID.get(i) else { return false };
-    let d = Deadline::in_ms(ms);
-    loop {
-        let v = ctid.load(O::Acquire);
-        if v == 0 {
-            return true;
-        }
-        if d.expired() {
-            return false;
-        }
-        let _ = sys::futex::wait(ctid, v, 20_000_000);
-    }
+    STACKS.get(i).is_some_and(|stack| crate::join(stack, ms))
 }
 
 /// This process's live tasks, `u32::MAX` when the kernel does not say.

@@ -19,7 +19,7 @@ use crate::cap_store::{
 pub(crate) const ANCHORS: usize = 8;
 /// The slot number the first one goes by in a reference.
 const FIRST: u16 = u16::MAX - (ANCHORS as u16 - 1);
-const _: () = assert!(super::MAX_CAPS_PER_TASK <= FIRST as usize);
+const _: () = assert!(super::TABLE_SLOTS <= FIRST as usize);
 
 const LIVE: u32 = 1 << 16;
 

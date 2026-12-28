@@ -47,7 +47,6 @@ impl SigAlg {
         self as u16
     }
 
-    /// Bytes of a public key.
     pub const fn key_len(self) -> usize {
         match self {
             SigAlg::Ed25519 => crate::ed25519::ED25519_PUBLIC_KEY_SIZE,
@@ -143,7 +142,6 @@ impl<T: TrustedKeys + ?Sized> TrustedKeys for &T {
     }
 }
 
-/// `RSIG`.
 pub const RSIG_MAGIC: [u8; 4] = *b"RSIG";
 /// Bytes of an `RSIG` before the signature.
 pub const RSIG_FIXED_LEN: usize = 48;
@@ -204,13 +202,11 @@ pub fn manifest_message(
 pub struct Rsig<'a> {
     /// The algorithm: always [`SigAlg::CONFIGURED`].
     pub alg: SigAlg,
-    /// The id of the key that signed ([`key_id`]).
     pub key_id: &'a [u8; 32],
     /// Size of the payload the signature covers. Signed.
     pub payload_size: u32,
     /// Signed version. Meaning depends on [`RsigKind`].
     pub fw_version: u32,
-    /// The signature.
     pub signature: &'a [u8],
 }
 
@@ -254,7 +250,6 @@ impl<'a> Rsig<'a> {
     }
 }
 
-/// `DSIG`.
 pub const DSIG_MAGIC: [u8; 4] = *b"DSIG";
 /// Bytes of a `DSIG` before the signature.
 pub const DSIG_FIXED_LEN: usize = 8;

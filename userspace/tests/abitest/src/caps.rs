@@ -129,7 +129,7 @@ pub(crate) fn check_endpoint_exchange() {
     let mut status: i32 = -12345;
     let mut got = -1isize;
     for _ in 0..2_000 {
-        got = domain_wait(srv as u32, &mut status as *mut i32);
+        got = domain_wait(srv as u32, &mut status);
         if got != STILL_RUNNING { break; }
         sys::sleep(2);
     }

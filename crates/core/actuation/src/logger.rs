@@ -501,7 +501,6 @@ pub const fn semantic_level_record(
     }
 }
 
-/// Size of a log record on disk (bytes).
 pub const LOG_RECORD_SIZE: usize = 32;
 /// Payload bytes per record (after fixed 12-byte header).
 pub const LOG_PAYLOAD_BYTES: usize = 20;

@@ -131,6 +131,7 @@ fn required_place_waits_for_seed() {
 /// reads as it is, nor a seeded one.
 /// One that is held without a seed waits as long. **Mutants** `floor-seed-wait-short`, `floor-seed-wait-for-all`,
 /// `floor-seed-wait-unasked`, `seed-hold-at-once`: red.
+// covers: CONFIG_ENTROPY_UNSEEDED_HOLD test
 #[test]
 fn unread_floor_waits_longer() {
     let wait = |holds, ends, needs, seeded_at: usize| {
@@ -185,6 +186,7 @@ fn held_start_needs_a_yes() {
 /// Whoever opens a held start gets the console where the build says so and a person reads it: on a screen, or on a serial line of a
 /// machine whose safe mode runs something. **Mutants** `held-console-unchosen`, `held-console-screen-unseen`,
 /// `held-console-line-alone`, `held-console-line-unseen`: red.
+// covers: CONFIG_ENTROPY_HOLD_CONSOLE test
 #[test]
 fn held_console_needs_a_reader() {
     for screen in [false, true] {

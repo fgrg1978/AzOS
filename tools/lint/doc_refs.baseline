@@ -8,7 +8,6 @@ Documentation/design/durable-record-integrity.md	LOG_MAC_INTERVAL
 Documentation/design/effect-leases.md	CAUSE_LEASE
 Documentation/effects.md	CapTable::refund_quota
 Documentation/ipc.md	CAP_REVOKE_NOTICES
-Documentation/memory.md	F_SWAPPED
 Documentation/security.md	PTE_WRITE
 Documentation/security.md	TOPOLOGY_INVALID
 Documentation/security.md	X86_INTR_REMAP

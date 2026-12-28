@@ -9,5 +9,5 @@ crates/drivers/bus/src/i2c.rs	2
 crates/drivers/bus/src/i2c_txn.rs	4
 crates/drivers/bus/src/spi.rs	1
 crates/drivers/bus/src/uart_bridge.rs	1
-crates/drivers/gpio/src/gpio.rs	2
+crates/drivers/gpio/src/gpio.rs	1
 kernel/src/boot/tpm.rs	3

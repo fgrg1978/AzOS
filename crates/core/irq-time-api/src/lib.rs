@@ -72,7 +72,6 @@ pub trait IrqHost {
     fn current_tid() -> u32;
     /// Book `share` for the calling task.
     fn reserve(share: Share) -> Result<(), Refusal>;
-    /// End the calling task.
     fn exit_task() -> !;
     /// Event port owned by task `tid`, packed as a reference.
     fn create_port(tid: u32) -> Option<u32>;
@@ -85,7 +84,6 @@ pub trait IrqHost {
     fn wait_line(port: u32, tid: u32, now: fn() -> u64) -> Option<IrqLine>;
     /// Unmask `line` for its owner `tid` unless the budget is spent.
     fn ack_unmask(line: IrqLine, tid: u32);
-    /// Stop the CPU until the next interrupt.
     fn wait_for_interrupt();
 
     /// Sleep until the timebase reaches `deadline` or a wake of the task.

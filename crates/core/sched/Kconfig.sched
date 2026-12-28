@@ -865,7 +865,7 @@ config SCHED_PSI
 
       Off: no cell, no clock read at the enqueue, the pick or the switch, and
       PORT_SRC_PRESSURE needs MM_RECLAIM_COMPRESS as before.
-      Cost: 64 bytes per task slot (MAX_TASKS) on each CPU the machine has,
+      Cost: a cell per task slot (MAX_TASKS) on each CPU the machine has,
       one clock read at an enqueue, a removal and a switch, and what the
       kernel task last read of each cell.
 

@@ -193,11 +193,14 @@ fn only_set_current_task_writes_current_idx() {
     let body = &code[at..close_of(&code, at + code[at..].find('{').unwrap(), b'{', b'}')];
     assert!(body.contains("current_idx.store(next_idx"), "the one write is not the setter's: {body}");
     assert!(
-        body.contains("core::ptr::addr_of!(TASKS[next_idx].syscall_filter)"),
+        body.contains("table::switched_filter(next_idx, &FILTER_WORD[next_idx])"),
         "the setter must derive the cached pointer from the index it just stored, \
          not take it as an argument: {body}",
     );
     assert!(body.contains("current_filter.store("), "the setter no longer caches: {body}");
+    let at = code.find("fn switched_filter(idx: usize").expect("switched_filter moved or changed signature");
+    let word = &code[at..close_of(&code, at + code[at..].find('{').unwrap(), b'{', b'}')];
+    assert!(word.contains("core::ptr::addr_of!(TASKS[idx].syscall_filter)"), "a native slot's word is its own filter: {word}");
 }
 
 /// No row reaches the filter's capacity: `allow` would drop the rest in

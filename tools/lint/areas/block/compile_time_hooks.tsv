@@ -22,3 +22,4 @@
 # feature<TAB>class<TAB>why
 mmc-flush-canary	pending	
 mmc-poll-canary	pending	
+installer-any-partition-canary	host-shared	crates/core/devhost/src/block_host.rs, also built by tests/host/syscall-tests with this feature

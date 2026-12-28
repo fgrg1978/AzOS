@@ -99,7 +99,7 @@ pub(crate) fn check_ioports() {
         let mut got = -1isize;
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            got = domain_wait(pid as u32, &mut status as *mut i32);
+            got = domain_wait(pid as u32, &mut status);
             if got > 0 { break; }
             sys::sleep(1);
         }

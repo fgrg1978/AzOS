@@ -23,6 +23,7 @@
 //! `isolate_entry.S` moves the frame to the stacks above.
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use azos_arch::cpu::{self, PerCpu};
 use azos_arch::mmu::isolate;
@@ -142,21 +143,25 @@ fn ist_gate_stack(cpu: usize, k: usize) -> usize {
 unsafe fn arm_isolation(cpu: usize) {
     let area = X86_64_PERCPU.0[cpu].get();
     let flip = isolate::cr3_flip(azos_arch::mmu::pcid_on());
-    // SAFETY: the caller's contract: nobody else touches this area. The TSS fields are inside a packed struct.
+    // SAFETY: the caller's contract: nobody else touches this area but the CPU's entry code, which reads whole words. The TSS fields are
+    // inside a packed struct.
     unsafe {
+        let word = |at: *mut u64| AtomicU64::from_ptr(at);
         for k in 0..idt::IST_USED {
-            (&raw mut (*area).ist).cast::<u64>().add(k).write_volatile(ist_stack(cpu, k) as u64);
+            word((&raw mut (*area).ist).cast::<u64>().add(k)).store(ist_stack(cpu, k) as u64, Ordering::Relaxed);
             let top = ist_gate_stack(cpu, k) as *mut u64;
-            top.write_volatile(area as u64);
-            top.add(1).write_volatile(k as u64 + 1);
+            word(top).store(area as u64, Ordering::Relaxed);
+            word(top.add(1)).store(k as u64 + 1, Ordering::Relaxed);
         }
-        (&raw mut (*area).entry_words).cast::<u64>().write_volatile(flip);
+        word((&raw mut (*area).entry_words).cast::<u64>()).store(flip, Ordering::Relaxed);
+        // The TSS stores are plain: an NMI between them must find the words above written.
+        core::sync::atomic::compiler_fence(Ordering::Release);
         for k in 0..idt::IST_USED {
             (&raw mut (*area).tss.ist).cast::<u64>().add(k).write_unaligned(ist_gate_stack(cpu, k) as u64);
         }
         (&raw mut (*area).tss.rsp).cast::<u64>().write_unaligned(area as u64 + cpu::entry_stack_end(0) as u64);
         // Last: a return to ring 3 on it changes CR3 from here on.
-        (&raw mut (*area).cr3_flip).write_volatile(flip);
+        word(&raw mut (*area).cr3_flip).store(flip, Ordering::Release);
     }
 }
 
@@ -225,8 +230,8 @@ pub fn init_cpu(cpu: usize) {
         for k in 0..idt::IST_USED {
             let rsp = ist_stack(cpu, k);
             // The paranoid entry's GS: [rsp] = PerCpu address, [rsp+8] = 0.
-            (rsp as *mut u64).write_volatile(area as u64);
-            ((rsp + 8) as *mut u64).write_volatile(0);
+            (rsp as *mut u64).write(area as u64);
+            ((rsp + 8) as *mut u64).write(0);
             // IST index k+1 (1 = #DF, 2 = NMI, 3 = #MC, 4 = #DB, `idt::ist_for`; 5 = #MC's second).
             (*area).tss.ist[k] = rsp as u64;
         }

@@ -98,6 +98,7 @@ mod code_place {
 
     /// Mutants `termd-code-place-unread`, `sshd-code-place-unread`, `install-code-place-unread`,
     /// `sshd-usb-contained-own-words`.
+    // covers: CONFIG_HMI_TRUSTED_PLANE test
     #[test]
     fn programs_read_the_board() {
         let place = "CodePlace { screen: azos_limits::HMI_TRUSTED_PLANE, wired: azos_limits::UART_CONSOLE_WIRED }";

@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 and x86_64 counterpart of `test.S` (phase 6 prep, aarch64 parity).
-//!
-//! Same checks as the RISC-V original, in the same order: `SYS_GETPID` refused,
-//! the console `WRITE` (banner), `SYS_MO_MAP` (one anonymous page), a store
-//! and a load through that page, the console `WRITE` (verdict). Raw traps —
-//! no `libsys` — matching `test.S`'s own character.
-//!
-//! ABI (`crates/core/abi/src/syscall_nr.rs`, "Register convention"):
-//!   aarch64: x8 = syscall number, x0..x5 = arguments, svc #0, x0 = return value;
-//!   x86_64: rax = syscall number, rdi rsi rdx r10 r8 r9 = arguments, syscall,
-//!   rax = return value.
-//!
-//! See `userspace/tests/hello`'s module doc for why this crate exists at all
-//! (no aarch64 GNU cross-assembler on this host).
+//! The checks of `test.S` (riscv64) on aarch64 and x86_64, in the same order and also with raw traps, no `libsys`: `SYS_GETPID` refused,
+//! the console `WRITE` (banner), `SYS_MO_MAP` (one page), a store and a load through it, the console `WRITE` (verdict).
 
 #![no_std]
 #![no_main]

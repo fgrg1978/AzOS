@@ -28,6 +28,7 @@ fn sink_cannot_show_code() {
 }
 
 /// Mutants `trusted-contained-plane-alone`, `trusted-wired-uart-told`, `trusted-containment-unread`, `trusted-wired-uart-works`.
+// covers: CONFIG_HMI_TRUSTED_SERIAL test
 #[test]
 fn contained_code_reaches_both_places() {
     let wanted = trusted::trusted_wanted;
@@ -45,6 +46,7 @@ fn contained_code_reaches_both_places() {
 ///
 /// Mutants `trusted-wired-board-unheard`, `trusted-wired-bridge-unheard`, `trusted-wired-reason-untold`, `trusted-wired-option-unread`,
 /// `usb-refused-reason-untold`, `usb-waiting-reason-untold`.
+// covers: CONFIG_UART_CONSOLE_WIRED test
 #[test]
 fn wired_console_shows_no_code() {
     const UART: u64 = 0x1001_0000;

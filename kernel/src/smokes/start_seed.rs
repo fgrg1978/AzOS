@@ -49,7 +49,7 @@ fn read_slot(pt: usize, sp: u64, word: u64, was_ready: bool) -> Result<Seed, &'s
 fn prepare(elf: spawn::ElfImage<'_>, limit: u32) -> Result<spawn::SpawnPrepared, spawn::SpawnError> {
     let mem = process::MemSpec { limit, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, ceiling: 0, partition: 0, wide_va: false };
     spawn::spawn_prepare(elf, azos_sched::filter::SyscallFilter::disabled(), "seed-probe", None, mem,
-        azos_abi::personality::PersonalityId::NATIVE, false, -1, false)
+        azos_abi::personality::PersonalityId::NATIVE, false, -1, false, azos_sched::row_gate::Seat::Own)
 }
 
 azos_ktest::ktest_late! {

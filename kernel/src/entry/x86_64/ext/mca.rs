@@ -336,6 +336,7 @@ mod ktests {
 
     azos_ktest::ktest_late! {
         // Canary `canary=mca-consumed-ignored`: the task goes on.
+        // covers: CONFIG_X86_MCA_RECOVERY test
         fn mca_consumed_error_ends_its_task() {
             if !banks_can_be_written() {
                 return azos_ktest::skip!("needs machine-check banks the kernel can fill (QEMU TCG)");
@@ -368,6 +369,7 @@ mod ktests {
     // would have started on. Its return address is the one word looked at.
     // Canary `canary=mca-stack-not-switched`: the second is written over it.
     azos_ktest::ktest_late! {
+        // covers: CONFIG_X86_MCA test
         fn mca_nested_check_spares_the_first() {
             if !banks_can_be_written() || !azos_limits::X86_MCA {
                 return azos_ktest::skip!("needs machine-check banks the kernel can fill (QEMU TCG)");
@@ -385,7 +387,7 @@ mod ktests {
                     super::raise();
                     super::finished(cpu, on);
                 }
-                let spared = (&raw const (*first).rip).read_volatile() == 0x5AFE;
+                let spared = (&raw const (*first).rip).read() == 0x5AFE;
                 first.write(kept);
                 spared
             };

@@ -49,6 +49,9 @@ azos_cam_ring = { workspace = true, optional = true }
 
 [features]
 block-sectors-unopened-canary = []
+installer-any-partition-canary = []
+# Kconfig CANARY_RUNTIME: `sensor-describe-short` can be armed for a boot.
+canary-runtime = []
 # Partition scope canary, never in a real build: `block_host::scope` adds the
 # partition's start but drops the end check, so a `block` endpoint reaches
 # every sector past its partition. The host tests

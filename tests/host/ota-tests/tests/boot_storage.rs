@@ -840,6 +840,9 @@ fn lost_records_fail_closed() {
 /// anyone says yes, and whether a receive or a system switch even begins. A record already on the volume and its
 /// confirmation are left alone.
 /// **Mutants** `floor-loss-open`, `floor-loss-recv-open`, `floor-loss-switch-open`, `floor-loss-commit-open`: red.
+// covers: CONFIG_TPM_ABSENT_GO_ON test
+// covers: CONFIG_TPM_ABSENT_RECORD test
+// covers: CONFIG_TPM_ABSENT_REFUSE test
 #[test]
 fn floor_loss_follows_the_policy() {
     use floor::OnLoss;

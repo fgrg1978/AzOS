@@ -120,6 +120,8 @@ pub struct IoDomain<const N: usize> {
     kept: [Option<Region>; MAX_KEPT],
     /// Where a kernel driver's device writes its messages, if the unit has a place for them ([`Self::open_doorbells`]).
     doorbells: Option<Doorbells>,
+    /// Without such a place a message is refused, not told as it is.
+    held_only: bool,
     /// Where the unit has the window each page of which raises one interrupt, if it makes the device's messages.
     msi_at: Option<u64>,
     /// Where bus addresses come from. `None`: they are the physical ones.
@@ -170,6 +172,7 @@ impl<const N: usize> IoDomain<N> {
             entries: entries.into_boxed_slice(),
             kept: [None; MAX_KEPT],
             doorbells: None,
+            held_only: false,
             msi_at: None,
             window: None,
             next: 0,
@@ -188,9 +191,11 @@ impl<const N: usize> IoDomain<N> {
         self
     }
 
-    /// The first message of a kernel driver opens what `doorbells` says.
-    pub fn with_doorbells(mut self, doorbells: Doorbells) -> Self {
+    /// The first message of a kernel driver opens what `doorbells` says. Where the unit makes no window, `held_only` (Kconfig
+    /// `IOMMU_MSI_HELD_ONLY`) refuses the message, and the driver polls; without it the device is told the interrupt file.
+    pub fn with_doorbells(mut self, doorbells: Doorbells, held_only: bool) -> Self {
         self.doorbells = Some(doorbells);
+        self.held_only = held_only;
         self
     }
 
@@ -526,6 +531,9 @@ impl<const N: usize> DomainOps for IoDomain<N> {
     fn message(&mut self, (doorbell, data): (u64, u32)) -> Result<(u64, u32), DmaError> {
         if let Some(doorbells) = self.doorbells.filter(|_| !self.enabled || !self.windowed()) {
             self.open_doorbells(doorbells)?;
+        }
+        if self.held_only && !self.windowed() {
+            return Err(DmaError::Iommu);
         }
         if !self.windowed() {
             self.allow_msi(doorbell)?;

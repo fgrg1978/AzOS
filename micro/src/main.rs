@@ -44,9 +44,8 @@ fn halt() -> ! {
 #[no_mangle]
 pub extern "C" fn micro_main() -> ! {
     let _ = writeln!(hw::Console, "[MICRO] AzOS-micro, riscv32 M-mode, PMP");
-    // SAFETY: the one hart, before any task: nothing else touches the
-    // topology, and the shared reference below is taken after the last write.
-    let topo = unsafe { &mut *core::ptr::addr_of_mut!(TOPOLOGY) };
+    // SAFETY: the one hart, before any task: the only reference to the topology.
+    let topo: &'static mut Topology<'static> = unsafe { &mut *core::ptr::addr_of_mut!(TOPOLOGY) };
     // No device record and no counter store. What gets checked is the signature and SCHED.TOM's hash.
     let ctx = DeviceContext { device_id: None, floor: 0, bind_device: false, enforce_floor: false };
     let files = SignedFiles { caps: CAPS, caps_sig: CAPS_SIG, sched: SCHED };
@@ -55,8 +54,8 @@ pub extern "C" fn micro_main() -> ! {
         halt();
     }
     let _ = writeln!(hw::Console, "[MICRO] topology verified: {} rows", topo.tasks_len());
-    // SAFETY: `TOPOLOGY` is complete and never written again.
-    let topo: &'static Topology<'static> = unsafe { &*core::ptr::addr_of!(TOPOLOGY) };
+    // Complete, and never written again.
+    let topo: &'static Topology<'static> = topo;
     let range = |a: &u8, b: &u8| (a as *const u8 as usize, b as *const u8 as usize);
     // SAFETY: linker symbols; only their addresses are taken.
     let info = unsafe {

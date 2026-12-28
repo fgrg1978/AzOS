@@ -19,6 +19,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("ipctest: no syscall instruction for this ISA (riscv64, aarch64, x86_64)");
 
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_abi::cap::CapError;
@@ -61,8 +62,7 @@ fn answer<T, E: Wire>(r: &Result<T, E>, ok: impl FnOnce(&T) -> isize) -> isize {
 /// Endpoint a word names. Any nonzero word is enough: the kernel checks it.
 /// A typed handle is never `CAP_NULL`.
 fn ep_ref(ep: azos_abi::cap::HandleWord) -> Option<sys::CapRef<'static, sys::targets::Endpoint>> {
-    // SAFETY: not zero.
-    (ep != 0).then(|| unsafe { sys::CapRef::from_raw_unchecked(ep) })
+    NonZeroUsize::new(ep).map(sys::CapRef::from_nonzero)
 }
 
 /// Reply words, or `-errno`. `CAP_NULL` reaches nobody; the kernel refuses
@@ -1073,9 +1073,9 @@ fn phase_c_guesser(shm: azos_abi::cap::HandleWord, port: azos_abi::cap::HandleWo
     // Poll, bind, destroy, and last a blocking wait. A wait that resolved
     // would block on an empty port and this child would never report. The
     // right `CapStale` returns at once.
-    // SAFETY: the parent's word, not zero; this task does not hold it, so it is
-    // never closed here.
-    let port = core::mem::ManuallyDrop::new(unsafe { sys::Cap::<sys::targets::Port>::from_raw_unchecked(port) });
+    // This task does not hold the word, so it is never closed here.
+    let port = NonZeroUsize::new(port).expect("the parent's word");
+    let port = core::mem::ManuallyDrop::new(sys::Cap::<sys::targets::Port>::from_nonzero(port));
     let stale: Result<(), PortError> = Err(PortError::Cap(CapError::Stale));
     if sys::port::poll(port.as_ref()).map(|_| ()) != stale {
         port_hits = port_hits.saturating_add(1);
@@ -1626,8 +1626,7 @@ fn phase_h_client() -> ! {
             let base = va as usize as *mut u64;
             // SAFETY: `va` is this task's mapping of a one-page RW region.
             unsafe { core::ptr::write_volatile(base, H_WORD_CLIENT) };
-            // SAFETY: `cap > 0`, a `Cap<Shm>` this task just created.
-            let moving = unsafe { sys::Cap::<sys::targets::Shm>::from_raw_unchecked(cap) };
+            let moving = sys::Cap::<sys::targets::Shm>::from_nonzero(NonZeroUsize::new(cap).expect("a region just created"));
             let got = match sys::ipc::call_moving(srv.as_ref(), [H_REQ_TAG, 0, 0, 0], moving) {
                 Ok(w) => Some(w[0]),
                 Err((_, back)) => {
@@ -1827,12 +1826,9 @@ fn phase_r() {
     if cap > 0 {
         let mut m = MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, n_caps: 1, ..MsgDesc::default() };
         m.caps[0] = sys::CapDesc { handle: cap as u64, mode: sys::ipc_msg_abi::CAP_MODE_DUP | sys::ipc_msg_abi::CAP_MODE_SAME_RIGHTS, _pad: 0, rights: 0, _pad2: 0, expiry_ns: 1 };
-        // SAFETY: not zero; a well-formed endpoint word that names nothing held.
-        let unheld = unsafe {
-            sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(
-                azos_abi::cap::CapHandle::pack_checked(sys::ty::ENDPOINT, 2000, 5).expect("a slot that fits").to_word(),
-            )
-        };
+        // A well-formed word that names nothing held.
+        let word = azos_abi::cap::CapHandle::pack_checked(sys::ty::ENDPOINT, 2000, 5).expect("a slot that fits").to_word();
+        let unheld = ep_ref(word).expect("a word is not zero");
         expect_eq(b"R/cap entry born expired [EDEADLINE]", answer(&sys::ipc::call_msg(unheld, &mut m), |_| 0), -(sys::Status::Deadline as isize));
         m.caps[0].expiry_ns = 0;
         expect_true(

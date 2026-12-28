@@ -20,7 +20,7 @@ crates/core/relobj	0	0	0	0	1	0
 crates/drivers/api	0	0	0	0	1	0
 crates/drivers/base	0	0	0	0	1	0
 crates/drivers/hwbus	0	0	0	0	1	0
-crates/drivers/kit	11	8	0	0	0	66
+crates/drivers/kit	10	8	0	0	0	66
 userspace/drivers/buzz_drv	0	0	0	1	0	-
 userspace/drivers/gpio_drv	0	0	0	1	0	-
 userspace/drivers/hid_drv	1	0	0	0	0	-

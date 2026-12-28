@@ -12,11 +12,8 @@
 //!                               info = "azos-dice node static key v2")
 //! ```
 //!
-//! The **measured chain** ([`Cdi`]) starts from an independent root and takes
-//! one layer per measured boot stage. It is for attestation and sealing
-//! ([`Cdi::key_for`]), never for the pinned key: another kernel, configuration
-//! or topology is another chain, so a value derived from it identifies a boot,
-//! not a node.
+//! The **measured chain** ([`Cdi`]) starts from an independent root and takes one layer per measured boot stage. It is for
+//! attestation and sealing ([`Cdi::key_for`]), never for the pinned key: it identifies a boot, not a node.
 //!
 //! The **service name** is the shipped image's row name; for a packaged image
 //! the kernel hashes the package owner and row name under a distinct label. A new version of a service (another image digest under the same

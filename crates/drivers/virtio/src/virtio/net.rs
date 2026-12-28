@@ -1294,7 +1294,7 @@ where
     map_buffers(&mut net, dma).map_err(|_| PciNetError::Dma)?;
 
     let msix = info.msix.filter(|m| m.table_size as usize >= NUM_VECTORS);
-    let irq = msix.is_some() && route.prepare(NUM_VECTORS as u16);
+    let mut irq = msix.is_some() && route.prepare(NUM_VECTORS as u16);
     let mut msix_on = false;
     if let (true, Some(m)) = (irq, msix) {
         let table_base = bar_base.get(m.table_bar as usize).copied().unwrap_or(0);
@@ -1302,16 +1302,15 @@ where
             return Err(PciNetError::Bars(super::pci::msix_selftest::SelftestError::BarAssign));
         }
         let table = kernel_bar(table_base);
-        for vec in 0..NUM_VECTORS as u16 {
-            // The message is a DMA write: a translating domain has its say in it.
-            let (addr, data) = dma.message(route.target(vec)).map_err(|_| PciNetError::Dma)?;
-            azos_pci::program_msix_entry(&table, &m, vec, addr, data, false);
+        // The message is a DMA write: a translating domain has its say in it, and a refused one leaves the NIC polled.
+        irq = azos_pci::program_msix_entries(&table, &m, NUM_VECTORS as u16, |vec| dma.message(route.target(vec)).ok());
+        if irq {
+            // Read one entry back so a table the device ignores shows up here
+            // rather than as silence later.
+            let _ = Mmio::read32(&table, m.table_offset as usize);
+            azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
+            msix_on = azos_pci::msix_is_enabled(cfg, info.bdf, &m);
         }
-        // Read one entry back so a table the device ignores shows up here
-        // rather than as silence later.
-        let _ = Mmio::read32(&table, m.table_offset as usize);
-        azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
-        msix_on = azos_pci::msix_is_enabled(cfg, info.bdf, &m);
     }
 
     let (caps, n) = find_virtio_caps(cfg, info.bdf);
@@ -1403,7 +1402,7 @@ where
             MSI_TOKEN[2].load(Ordering::Relaxed),
             if TX_IRQ_ALWAYS { "always" } else { "ring-full" });
     } else {
-        azos_records::kprintln!("[NET] virtio-net-pci {} mode=poll (no MSI route on this machine)",
+        azos_records::kprintln!("[NET] virtio-net-pci {} mode=poll (no MSI it may use)",
             info.bdf);
     }
     azos_records::kprintln!(

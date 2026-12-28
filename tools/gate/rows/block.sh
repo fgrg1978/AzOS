@@ -404,12 +404,18 @@ gate_rows_nvme_reset_row() {
     # A second disk: the boot is from NVMe, and a virtio-blk disk beside it is reached by ring 3
     # through `block.gpt.<GUID>` alone (`disk-data-row`). captest reads its boot sector and writes its
     # last sector; the host then finds the mark on that image, at the partition's absolute end, and not on the boot disk.
-    blk_data_disk_row() {
-        local label="block: a data disk's partition by its GUID" kimg why="" want
+    blk_data_disk_row() { # blk_data_disk_row <label> [canary]
+        local label="$1" canary="${2:-}" why="" want
+        local -a says=('[CAPTEST] ALL PASSED')
+        # A partition's endpoint answers what an installer asks: captest finds it, and nothing else fails.
+        [ -z "$canary" ] || says=('[CAPTEST]  FAIL  used() of a partition is refused' '[CAPTEST]  FAIL  blank() of a partition is refused' \
+            '[CAPTEST]  FAIL  asked() of a partition is refused' '[CAPTEST]  FAIL  installed() of a partition is refused' \
+            '[CAPTEST]  FAIL  ask() of a partition is refused' '[CAPTEST]  FAIL  erase() of a partition is refused')
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
-        local log="$CI_LOG_DIR/blk-data-disk.log" boot="$CI_LOG_DIR/blk-data-boot.img" data="$CI_LOG_DIR/blk-data.img" kcopy="$CI_LOG_DIR/kernel-blk-data"
-        kbuild "qemu,pci,nvme,disk-data-row,captest-row" || { bad; echo "      kernel build failed"; return; }
+        local at="$CI_LOG_DIR/blk-data${canary:+-canary}"
+        local log="$at-disk.log" boot="$at-boot.img" data="$at.img" kcopy="$at-kernel"
+        kbuild "qemu,pci,nvme,disk-data-row,captest-row${canary:+,$canary}" || { bad; echo "      kernel build failed"; return; }
         cp "$KERNEL" "$kcopy"
         # The boot disk has an MBR: its FAT32 volume is found, and none of its partitions has a name to grant.
         { row_disk $AZOS_OUT/build/disk-captest.img "$boot.volume" \
@@ -429,7 +435,7 @@ gate_rows_nvme_reset_row() {
         done
         kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
         for want in '[NVME] controller' '[DISK] partitions: 2 (MBR)' '[DISK] data disk ' 'partition(s) known by GUID' 'minted kind=Endpoint target=block.gpt.40976651' \
-                '[CAPTEST] data disk checks done' '[CAPTEST] ALL PASSED'; do
+                '[CAPTEST] data disk checks done' "${says[@]}"; do
             grep -aqF "$want" "$log" || { why="missing '$want'"; break; }
         done
         [ -n "$why" ] || why="$(python3 - "$boot" "$data" <<'PY'
@@ -446,7 +452,14 @@ PY
         rm -f "${boot:?}" "${data:?}" "${kcopy:?}"
         if [ -z "$why" ]; then ok; rm -f "${log:?}"; else bad; echo "      $why; log kept: $log"; fi
     }
-    par "block: a data disk's partition by its GUID" blk_data_disk_row
+    par "block: a data disk's partition by its GUID" blk_data_disk_row "block: a data disk's partition by its GUID"
+    # covers: Block.used red
+    # covers: Block.blank red
+    # covers: Block.asked red
+    # covers: Block.installed red
+    # covers: Block.ask red
+    # covers: Block.erase red
+    par "block: a partition answers an installer canary" blk_data_disk_row "block: a partition answers an installer canary" installer-any-partition-canary
     # An installer: captest may ask for a disk (`disk-install-row`). This one holds data: first it is erased, then written, each on a
     # code of its own. The kernel puts the disk and the code on the board's UART (no screen here), the row types it on a virtio
     # keyboard with Ctrl and Alt held, as a person would, and captest writes a table.
@@ -515,14 +528,16 @@ PY
         "block: sectors refuses an unopened install disk canary" canary
     host_job host_canary_row "block: unopened install disk answers bad argument canary (host)" \
         syscall-tests block-sectors-unopened-canary sectors_requires_a_ready_partition
+    host_job host_canary_row "block: a partition answers an installer canary (host)" \
+        syscall-tests installer-any-partition-canary a_partition_answers_no_installer
     # The same with the program that does it (INSTALL.ELF, config/fragments/overlays/install.frag), and the disk it made booted alone.
-    install_row() { # install_row <riscv64|aarch64|x86_64>
-        local isa="$1" out="$CI_LOG_DIR/install-$1.out"
-        printf "  %-26s" "install: the system on an empty disk ($isa)..."
+    install_row() { # install_row <label> <riscv64|aarch64|x86_64> [lost]
+        local out="$CI_LOG_DIR/install-$2${3:+-$3}.out"
+        printf "  %-26s" "$1..."
         mkdir -p "$CI_LOG_DIR"
         par_ready
         if AZOS_OUT="$AZOS_OUT" CI_LOG_DIR="$CI_LOG_DIR" GATE_PGROUP_DIR="$GATE_PGROUP_DIR" \
-            python3 "$REPO_ROOT/tools/gate/install_row.py" "$isa" >"$out" 2>&1; then
+            python3 "$REPO_ROOT/tools/gate/install_row.py" "${@:2}" >"$out" 2>&1; then
             ok; rm -f "${out:?}"
         else
             bad; sed 's/^/      /' "$out"
@@ -534,9 +549,15 @@ PY
         if out="$(python3 "$REPO_ROOT/tools/gate/install_row.py" --self-test 2>&1)"; then ok; else bad; printf '%s\n' "$out" | sed 's/^/      /'; fi
     }
     par "install: the row's judge" host_row_install_judge
-    par -s "install: the system on an empty disk (riscv64)" install_row riscv64
-    par -s "install: the system on an empty disk (aarch64)" install_row aarch64
-    par -s "install: the system on an empty disk (x86_64)" install_row x86_64
+    # covers: cmd:install good bad
+    par -s "install: the system on an empty disk (riscv64)" install_row "install: the system on an empty disk (riscv64)" riscv64
+    # What `install` prints is lost (runtime canary `console-answer-lost`): neither its usage nor its list may be there.
+    # covers: cmd:install red
+    par -s "install: the installer's answers lost canary (riscv64)" install_row "install: the installer's answers lost canary (riscv64)" riscv64 lost
+    # covers: cmd:install good bad
+    par -s "install: the system on an empty disk (aarch64)" install_row "install: the system on an empty disk (aarch64)" aarch64
+    # covers: cmd:install good bad
+    par -s "install: the system on an empty disk (x86_64)" install_row "install: the system on an empty disk (x86_64)" x86_64
     # A disk of 4 KiB logical blocks on namespace 3, the controller's only one: its GPT
     # counts blocks, the FAT32 volume in it keeps 512-byte sectors, so nearly every
     # read and write of the boot is smaller than a block. The self-test reads single sectors.

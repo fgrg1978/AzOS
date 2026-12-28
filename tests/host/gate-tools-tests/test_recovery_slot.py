@@ -128,6 +128,40 @@ class Slot(Case):
         self.assertEqual((code, "KERN_R.BIN (100000 bytes) does not fit" in text), (1, True), text)
         self.assertEqual(self.slot(medium), (None, None))
 
+    def files(self, medium):
+        return {p.name for p in medium.iterdir()}
+
+    def used_medium(self):
+        """A volume that already started: a system in A, half an update in B, its records."""
+        medium = self.work / "medium"
+        medium.mkdir()
+        for name in (*recovery_slot.OTHER_SLOTS, *recovery_slot.RECORDS, "CONFIG.INI"):
+            (medium / name).write_bytes(b"active_slot=a")
+        return medium
+
+    def test_a_medium_starts_recovery_alone(self):
+        medium = self.used_medium()
+        code, text = self.run_tool(EMULATED, medium, "--starts")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.files(medium), {"KERN_R.BIN", "KERN_R.SIG", "BOOTMETA", "CONFIG.INI"})
+        record = (medium / "BOOTMETA").read_text().splitlines()
+        self.assertLessEqual({"factory=1", "active_slot=r", "last_good=r"}, set(record))
+        self.assertEqual((medium / "KERN_R.BIN").read_bytes(), KERNEL)
+
+    def test_a_medium_of_another_kernel_stops(self):
+        medium = self.used_medium()
+        code, text = self.run_tool(RELEASE, medium, "--starts", *self.signed())
+        self.assertEqual((code, "carries another kernel" in text), (1, True), text)
+        self.assertEqual(self.slot(medium), (None, None))
+        code, text = self.run_tool(RELEASE, medium, "--starts", *self.signed(), "--kernel", self.recovery)
+        self.assertEqual(code, 0, text)
+
+    def test_a_medium_needs_the_recovery_role(self):
+        for config in ("CONFIG_BOOT_SLOTS=y\n", "CONFIG_SECURE_BOOT_ENFORCED=y\n"):
+            with self.subTest(config=config):
+                code, text = self.run_tool(config, self.volume(), "--starts")
+                self.assertEqual((code, "no recovery medium" in text), (1, True), text)
+
     def test_a_build_that_enforces_nothing_is_left_alone(self):
         medium = self.volume()
         for config in (EMULATED.replace("CONFIG_SECURE_BOOT_ENFORCED=y\n", ""), EMULATED.replace("CONFIG_BOOT_SLOTS=y\n", "")):
@@ -167,6 +201,11 @@ class Targets(Case):
         steps = [recipe.index(f"--no-print-directory {goal}") for goal in ("efi-slot-a", "recovery-slot", "efi-disk", "system-disk")]
         self.assertEqual(steps, sorted(steps))
         self.assertIn("$(call QEMU_CONFIG,SECURE_BOOT_ENFORCED)),$(MAKE) --no-print-directory recovery-slot,:)", recipe)
+
+    def test_a_medium_is_named_by_content(self):
+        recipe = (ROOT / "mk/kernel.mk").read_text().split("\nrecovery-medium:\n")[1].split("\n\n")[0]
+        self.assertIn("make_parted_disk.py --gpt --esp $(RECOVERY_MEDIUM).vol $(RECOVERY_MEDIUM)", recipe)
+        self.assertLess(recipe.index("--starts"), recipe.index("make_parted_disk.py"))
 
     def test_a_volume_that_holds_three_kernels_is_larger(self):
         base = "CONFIG_ARCH_X86_64=y\nCONFIG_X86_BOOT_EFI=y\n"

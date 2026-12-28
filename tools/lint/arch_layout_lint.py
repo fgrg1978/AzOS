@@ -61,7 +61,7 @@ REQUIRED = {
     "cpu": ("errata", "features"),
     "entry": (
         "arch_entry", "asm", "board_map", "boot_hooks", "ext", "fp", "irq", "resume",
-        "smp", "trap",
+        "seam", "smp", "trap",
     ),
     "asm": ("boot.S", "context_switch.S", "trap_entry.S"),
 }

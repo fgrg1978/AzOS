@@ -12,3 +12,4 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 arch/x86_64	189	26	2	15	0	56
 userspace/lib/aml	0	0	0	0	1	-
+userspace/services/acpid	2	0	0	0	0	-

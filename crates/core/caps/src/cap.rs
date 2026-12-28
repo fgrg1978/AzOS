@@ -175,6 +175,7 @@ pub fn trace_grant_cap(tid: u32, perms: CapPerms) -> Option<Cap<targets::Trace>>
 /// local copy rather than the configured value. `crates/core/topology/src/types.rs`
 /// was already importing its neighbours `MAX_TASKS`/`MAX_CAPS_TOTAL` this way.
 pub use azos_limits::MAX_CAPS_PER_TASK;
+pub use chunk::TABLE_SLOTS;
 
 /// The slot field in a packed [`CapHandle`] must be able to address every one
 /// of those slots.
@@ -195,7 +196,7 @@ const fn slot_fits_kept(slot_bits: u32, kept: u32, per_task: usize) -> bool {
 // A receipt and a parent link must name the same slot as the handle.
 const _: () = assert!(
     azos_decision::WARRANT_SLOT_BITS == u16::BITS
-        && slot_fits_kept(azos_abi::cap::CapHandle::SLOT_BITS, azos_decision::WARRANT_SLOT_BITS, MAX_CAPS_PER_TASK),
+        && slot_fits_kept(azos_abi::cap::CapHandle::SLOT_BITS, azos_decision::WARRANT_SLOT_BITS, TABLE_SLOTS),
     "slot field exceeds the warrant reference"
 );
 
@@ -1628,7 +1629,7 @@ pub struct CapTable {
     cache: [core::sync::atomic::AtomicUsize; LOOKUP_CACHE],
     /// One past the highest slot ever granted since the table was last
     /// wiped: every occupied slot is below it, so a search stops there
-    /// instead of at MAX_CAPS_PER_TASK. Raised (release) after the slot's
+    /// instead of at [`TABLE_SLOTS`]. Raised (release) after the slot's
     /// store; a reader loads it (acquire) before the slots.
     used: core::sync::atomic::AtomicU32,
     /// One past the last ordinary grant. Only a committed grant advances the cursor.
@@ -1644,6 +1645,9 @@ pub struct CapTable {
     senders: core::sync::atomic::AtomicU16,
     /// Occupied slots with a parent. The subtree sweep skips a table with none.
     derived: core::sync::atomic::AtomicU16,
+    /// Occupied slots that are the program's, and those that are leases ([`Self::note_occupied`]). Writers only.
+    own: core::sync::atomic::AtomicU16,
+    leased: core::sync::atomic::AtomicU16,
     /// Occupied slots something was derived from ("may have children").
     kids: core::sync::atomic::AtomicU16,
     /// Slots the sweep revoked here that their holder has not yet been told
@@ -1689,6 +1693,8 @@ impl CapTable {
             restarts: core::sync::atomic::AtomicU32::new(0),
             senders: core::sync::atomic::AtomicU16::new(0),
             derived: core::sync::atomic::AtomicU16::new(0),
+            own: core::sync::atomic::AtomicU16::new(0),
+            leased: core::sync::atomic::AtomicU16::new(0),
             kids: core::sync::atomic::AtomicU16::new(0),
             notices: core::sync::atomic::AtomicU16::new(0),
             anchors: cap_anchor::Anchors::NONE,
@@ -1862,6 +1868,7 @@ impl CapTable {
         let handed = mode.hands_on() && self.hand_on(i, w);
         self.mark_below(i, w, mode);
         cell.clear();
+        self.note_occupied(w, false);
         self.note_sender(w, -1);
         serving::gone(w);
         self.tell_below(i, w, mode);
@@ -2050,7 +2057,7 @@ impl CapTable {
         if ext.rights_hi & !CapExt::known(kind) != 0 {
             return None;
         }
-        let at = self.allocate(!warrant.caveats.is_empty())?;
+        let at = if kind == ty::FILE_MAP { self.place_lease()? } else { self.allocate(!warrant.caveats.is_empty())? };
         let handle = CapHandle::pack_checked(kind, u32::from(at.generation), at.slot)?;
         self.publish_grant(handle, CapSlot { ty: kind, perms, generation: at.generation, resource }, ext, warrant, at.block);
         Some(handle)
@@ -2079,6 +2086,7 @@ impl CapTable {
         self.note_sender(cell.word(), 1);
         Self::note_minted(cell.word(), 1);
         message_refs::slot(cell.word(), 1);
+        self.note_occupied(cell.word(), true);
         self.note_used(slot_idx);
         self.free_from.store(slot + 1, core::sync::atomic::Ordering::Relaxed);
         self.uncache(s.ty, s.resource);
@@ -3395,6 +3403,7 @@ impl CapTable {
         self.note_sender(cell.word(), 1);
         Self::note_minted(cell.word(), 1);
         message_refs::slot(cell.word(), 1);
+        self.note_occupied(cell.word(), true);
         self.note_used(handle.slot() as usize);
         self.uncache(kind, resource);
         true
@@ -3503,7 +3512,7 @@ impl CapTable {
         }
         // Past the last slot ever granted: done, as at the table's end.
         if i >= end {
-            i = MAX_CAPS_PER_TASK;
+            i = TABLE_SLOTS;
         }
         (n, i)
     }
@@ -4511,7 +4520,7 @@ mod tests {
         assert!(t.first.ext.iter().all(|c| c.load(Relaxed) == 0));
         assert!(t.first.warrant.iter().all(|w| w.parent.load(Relaxed) == 0 && w.expiry.load(Relaxed) == 0 && w.meta.load(Relaxed) == 0));
         assert!(t.first.caveats.iter().all(|c| c.owner.load(Relaxed) == 0 && c.meta.load(Relaxed) == 0 && c.arg.iter().all(|a| a.load(Relaxed) == 0)));
-        let small = [t.used.load(Relaxed) as u64, t.free_from.load(Relaxed) as u64, t.parked.load(Relaxed) as u64,
+        let small = [t.own.load(Relaxed) as u64, t.leased.load(Relaxed) as u64, t.used.load(Relaxed) as u64, t.free_from.load(Relaxed) as u64, t.parked.load(Relaxed) as u64,
             t.no_slot.load(Relaxed) as u64, t.restarts.load(Relaxed) as u64, t.senders.load(Relaxed) as u64,
             t.derived.load(Relaxed) as u64, t.kids.load(Relaxed) as u64, t.notices.load(Relaxed) as u64,
             t.weak_tid.load(Relaxed) as u64, t.shadow_refused.load(Relaxed) as u64, t.owner.load(Relaxed) as u64,
@@ -5098,7 +5107,7 @@ mod tests {
         child.revoke(h);
         assert!(!child.install_at(h.raw(), CapPerms::READ, 44, &Warrant::ROOT), "the slot's counter reached the generation: refused");
         assert!(!child.install_at(azos_abi::cap::CAP_NULL, CapPerms::READ, 1, &Warrant::ROOT), "null");
-        let wide = CapHandle::pack_checked(ty::SOCKET, 1, MAX_CAPS_PER_TASK as u32).expect("handle fields fit");
+        let wide = CapHandle::pack_checked(ty::SOCKET, 1, TABLE_SLOTS as u32).expect("handle fields fit");
         assert!(!child.install_at(wide, CapPerms::READ, 1, &Warrant::ROOT), "a slot outside the table");
         // scan in chunks of one finds both parent entries, in slot order.
         let mut out = [(azos_abi::cap::CAP_NULL, CapPerms::NONE, 0u32); 1];

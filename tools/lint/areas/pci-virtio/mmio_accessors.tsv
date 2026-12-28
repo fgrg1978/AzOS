@@ -10,4 +10,4 @@
 3	crates/drivers/virtio/src/virtio/iommu.rs	request answers and fault reports, in RAM
 3	crates/drivers/virtio/src/virtio/mod.rs	virtqueue rings, in RAM
 10	crates/drivers/virtio/src/virtio/pci.rs	a probe frame and its virtqueue, in RAM
-4	crates/drivers/virtio/src/virtio/snd.rs	virtqueue rings and status slots, in RAM
+1	crates/drivers/virtio/src/virtio/snd.rs	virtqueue rings and status slots, in RAM

@@ -406,11 +406,11 @@ pub(super) fn libsys_fns() -> Fns {
                 None => name.to_string(),
             };
             let key = if module.is_empty() { name.clone() } else { format!("{module}::{name}") };
-            // Constructors of two types, and the one word of each kind of handle (`caps::Names`, `caps::Handle`), and what both views of a mapping do (`mem::Mapped`, `mem::Loan`), and the words of each argument (`invoke_args`) share a bare name. Nothing is lost while neither body issues a call.
+            // Constructors of two types, and the one word of each kind of handle (`caps::Names`, `caps::Handle`), and what both views of a mapping do (`mem::Mapped`, `mem::Loan`, `mem::Pages`), and the words of each argument (`invoke_args`), and a port write and its instruction (`device`), share a bare name. Nothing is lost while neither body issues a call.
             let issues = !syms.is_empty();
             if let Some((had, more)) = fns.get_mut(&key) {
                 assert!(
-                    !issues && had.is_empty() && matches!(name.as_str(), "new" | "name" | "give" | "at" | "read" | "shared" | "leak" | "put"),
+                    !issues && had.is_empty() && matches!(name.as_str(), "new" | "name" | "base" | "bytes" | "give" | "at" | "read" | "write" | "shared" | "leak" | "put"),
                     "libsys defines `{name}` more than once; this scanner would merge \
                      the bodies. Teach it which one the image compiles.",
                 );
@@ -501,7 +501,7 @@ pub(super) fn closure(fns: &Fns, root: &str) -> BTreeSet<String> {
         out.extend(syms.iter().cloned());
         // A bare call inside a module names that module's function first,
         // then the root's.
-        let module = n.rsplit_once("::").map(|(m, _)| m);
+        let module = n.split_once("::").map(|(m, _)| m);
         for c in calls {
             let local = module.filter(|_| !c.contains("::")).map(|m| format!("{m}::{c}"));
             match local.filter(|l| fns.contains_key(l)) {

@@ -1206,7 +1206,9 @@ pub fn shm_describe(cap_raw: u64) -> Result<[u64; 3], i64> {
     let tid = azos_sched::current_proc_tid();
     let cap: Cap<Shm> = Cap::from_raw(crate::caps::open_handle(tid, cap_raw)?);
     let op = azos_abi::invoke::MEMOBJ_DESCRIBE;
-    let r = cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, op))
+    // Canary `read-asks-no-right-canary`: any handle of the region describes it.
+    let need = if cfg!(feature = "read-asks-no-right-canary") { CapPerms::NONE } else { CapPerms::READ };
+    let r = cap_store::with_table(tid, |t| t.get_op(cap, need, op))
         .ok_or(Status::Invalid.to_syscall_ret())?
         .map_err(|e| errno_for_memobj_err(e.into()))?;
     let d = memobj::memobj_describe_ref(r).map_err(errno_for_memobj_err)?;

@@ -163,7 +163,7 @@ const ABICHILD_GATED: &[GatedCap] = &[
 #[cfg(feature = "ipc-endpoint-canary")]
 const NTEST_INSTANCES: u16 = 6;
 
-/// One below the `autorun` row, which serves `endpoint.ntest` to the children of `NTEST.ELF` and `IPCTEST.ELF`
+/// One below the `autorun` row, which serves `endpoint.ntest` to the children of `NTEST.ELF`, `IPCTEST.ELF` and `ABITEST.ELF`
 /// (`Topology::server_not_above_client`).
 #[cfg(feature = "ipc-endpoint-canary")]
 const NTEST_CHILD_PRIORITY: u8 = AUTORUN_PRIORITY + 1;
@@ -307,9 +307,9 @@ pub const TEST_ROWS: &[TestRow] = &[
         abi: None,
         shell_grant: false,
         receives_dir: false,
-        receives: &[],
+        receives: NTEST_RECEIVES,
         image: TASK_ABICHILD_IMAGE,
-        sched: Sched::Fixed(NAME_SOFT_RT, AUTORUN_PRIORITY),
+        sched: Sched::Fixed(NAME_SOFT_RT, NTEST_CHILD_PRIORITY),
         caps: ABICHILD_CAPS,
         gated: ABICHILD_GATED,
         mem_pages: Some(ABICHILD_MEM_PAGES),

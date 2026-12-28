@@ -31,6 +31,9 @@ in `[package.metadata.azos]`, a C program in `azos.toml` (`[azos]` table):
     image_depends = ["NAME.ELF: <expr>"]   # `depends` for one image of a directory
                             # that builds several (famtools: FLIGHT.ELF is the
                             # robot domain's, CONFIG.ELF is every domain's)
+    image_follows = ["NAME.ELF: <expr>"]   # the image is on exactly when this
+                            # holds and has no prompt (one the topology
+                            # declares beside another of its directory)
     start    = "<expr>"     # the Kconfig condition under which the topology
                             # STARTS the image at boot (absent: never)
     console  = "NAME.ELF"   # an image this directory builds that can run at
@@ -138,16 +141,25 @@ def image_depends(meta, image, where):
         if not (isinstance(dep, str) and dep.strip()):
             raise GenError(f"{where}: depends must be a Kconfig expression")
         exprs.append(dep.strip())
-    own = meta.get("image_depends", [])
+    exprs += per_image(meta, "image_depends", image, where)
+    return " && ".join(exprs) if exprs else None
+
+
+def per_image(meta, key, image, where):
+    """The expressions of `key` (a list of "NAME.ELF: expr") that name `image`."""
+    own = meta.get(key, [])
     if not isinstance(own, list) or not all(isinstance(e, str) and ":" in e for e in own):
-        raise GenError(f"{where}: image_depends must be a list of \"NAME.ELF: expr\"")
+        raise GenError(f"{where}: {key} must be a list of \"NAME.ELF: expr\"")
+    out = []
     for e in own:
         name, expr = (x.strip() for x in e.split(":", 1))
         if not expr:
-            raise GenError(f"{where}: image_depends {name} has no expression")
+            raise GenError(f"{where}: {key} {name} has no expression")
+        if name not in meta.get("images", [name]):
+            raise GenError(f"{where}: {key} names {name}, which the directory does not build")
         if name == image:
-            exprs.append(expr)
-    return " && ".join(exprs) if exprs else None
+            out.append(expr)
+    return out
 
 
 def stem_of(image):
@@ -245,7 +257,10 @@ def render(root):
                 a("")
                 a(f"config USERSPACE_{stem}")
                 topo = bool(meta.get("topology"))
-                if topo:
+                follows = per_image(meta, "image_follows", img, f"userspace/{cls}/{d}")
+                if follows:
+                    a("    bool")
+                elif topo:
                     # No prompt outside a small board: the volume always carries it.
                     a(f'    bool "{img} (userspace/{cls}/{d})" if HWCLASS_EMBEDDED')
                 else:
@@ -259,18 +274,27 @@ def render(root):
                     raise GenError(f"userspace/{cls}/{d}: start must be a Kconfig expression")
                 # Large boards: the program's own default. Small boards: only a
                 # started row (the owner rule, tools/lint/check_presets.py).
-                if topo or dflt is True or dflt == "y":
+                if follows:
+                    a(f"    default {' && '.join(follows)}")
+                elif topo or dflt is True or dflt == "y":
                     a("    default y if !HWCLASS_EMBEDDED")
                 elif isinstance(dflt, str) and dflt and dflt != "n":
                     a(f"    default y if !HWCLASS_EMBEDDED && ({dflt})")
-                if start:
+                if start and not follows:
                     a(f"    default y if HWCLASS_EMBEDDED && ({start})")
-                a("    default n")
+                if not follows:
+                    a("    default n")
                 a("    help")
                 for ln in wrap(desc or f"The program built from userspace/{cls}/{d}."):
                     a(ln)
                 a("")
-                if topo:
+                if follows:
+                    for ln in wrap(
+                        f"On exactly when {' && '.join(follows)}: the built-in topology then has "
+                        f"a row for {img}, so the board volume carries it."
+                    ):
+                        a(ln)
+                elif topo:
                     for ln in wrap(
                         f"The built-in topology has a row for {img}, so the board volume "
                         "carries it (not a choice). On a small board (HWCLASS_EMBEDDED) the "

@@ -55,5 +55,7 @@ opt-in-feature	optin	AZ_MODULE_FLOOR_STRICT,ESTOP_INGRESS_RELEASE,HYP_MONITOR,PE
 command-shape	optin	USERSPACE_UUTILS	-	one image for the commands from uutils is chosen by hand; every preset has one image per command
 ring3-placement	optin	USERSPACE_HIDDRV,USERSPACE_RNGDRV,USERSPACE_RTCDRV,USB_RING3	-	the ring-3 placement of a driver is chosen by hand; no preset places one there
 posture-only	optin	X86_IOMMU_REQUIRED	-	default y under the Confidential posture, which no preset reaches
+posture-separation	optin	DTB_IMAGE_REQUIRED,IOMMU_MSI_HELD_ONLY	-	default y from the Separation posture on, on a machine with a device tree or a riscv64 IOMMU; no preset is one
+held-start-screen	optin	ENTROPY_HOLD_SCREEN	-	default y where ENTROPY_HOLD_CONSOLE meets a generic framebuffer; no preset has both
 posture-general-dev	optin	BUILTIN_EFFECTS_FULL,ESTOP_DEV_RELEASE,KASLR_PRINT_SLIDE,OTA_BLANK_BOOT_RECORD	-	default y under the General posture of a development build, which no preset takes: the relaxation is chosen by hand
 posture-hardened-dev	optin	PMM_PAGE_OWNER	-	default y in a hardened development build and in a ktest build; no preset is either

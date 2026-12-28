@@ -217,10 +217,12 @@ fn irq_off() -> usize {
     // x86_64: the shootdown is a maskable IPI (no firmware does it, as riscv64's SBI does), so the toucher cannot sit with IF clear. TPR holds back every class below 15 and IF stays set. A reschedule IPI in the window is caught by the toucher (`IPI_RECEIVED`).
     #[cfg(target_arch = "x86_64")]
     {
+        /// The task priority that blocks LAPIC classes 0..14 (vectors below 0xF0).
+        const TPR_SYSTEM_ONLY: u32 = 0xE0;
         let f: usize;
         unsafe { core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) f) };
         let tpr = azos_arch::irq::apic::read(azos_arch::irq::encode::LAPIC_TPR) as usize;
-        azos_arch::irq::apic::write(azos_arch::irq::encode::LAPIC_TPR, X86_TPR_SYSTEM_ONLY);
+        azos_arch::irq::apic::write(azos_arch::irq::encode::LAPIC_TPR, TPR_SYSTEM_ONLY);
         unsafe { core::arch::asm!("sti") };
         saved = (f & (1 << 9)) | (tpr << 32);
     }
@@ -246,9 +248,6 @@ const VOIDED: u64 = u64::MAX - 2;
 #[cfg(feature = "ktest")]
 const VOIDED_RETRIES: u32 = 4;
 
-/// The task priority that blocks LAPIC classes 0..14 (vectors below 0xF0).
-#[cfg(target_arch = "x86_64")]
-const X86_TPR_SYSTEM_ONLY: u32 = 0xE0;
 /// Reschedule IPIs on this CPU (x86_64). One inside the toucher's window switches it off P and flushes, which reads as a pass.
 fn resched_ipis() -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -506,12 +505,6 @@ azos_ktest::ktest_late! {
         if azos_percpu::nr_cpu_ids() < 3 {
             return azos_ktest::skip!("needs 3 CPUs (runner on CPU 1, toucher on CPU 2)");
         }
-        #[cfg(target_arch = "aarch64")]
-        if canary!("ttbr0-holders-self") {
-            azos_arch::tlb::canary_holders_self();
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {}
         // x86_64: a reschedule IPI inside the toucher's window voids the run (`resched_ipis`). Run it again, a bounded number of times.
         let probes = || -> Result<(), &'static str> {
             crate::ktest::probe("tlb-probe", runner, TOUCH, PROBE_PRIO, 1)?;
@@ -522,12 +515,7 @@ azos_ktest::ktest_late! {
             }
             Ok(())
         };
-        #[cfg(target_arch = "riscv64")]
-        azos_arch::tlb::canary_scan_nobody(true);
-        let ran = probes();
-        #[cfg(target_arch = "riscv64")]
-        azos_arch::tlb::canary_scan_nobody(false);
-        ran?;
+        crate::entry::this::under_shootdown_canary(probes)?;
         if SECOND_CAUSE.load(Ordering::SeqCst) == VOIDED {
             return Err("every run was voided by a reschedule IPI in the toucher's window");
         }

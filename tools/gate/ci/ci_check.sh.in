@@ -5771,7 +5771,7 @@ cat RTOUT.TXT"
         [ -f "$elf" ] && printf '%s\n' "$elf"
     }
     if ci_wants "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)" \
-            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)"; then
+            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)" "memory: a page kept per request canary (rv)"; then
         ush_ck="$(ush_display_kernel)"
         if [ -z "$ush_ck" ]; then
             printf "  %-26s" "compositor: window, damage, trusted path (rv)..."; bad; echo "      the ramfb kernel did not build"
@@ -5780,7 +5780,7 @@ cat RTOUT.TXT"
         fi
     else
         ci_skip_rows "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)" \
-            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)"
+            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)" "memory: a page kept per request canary (rv)"
     fi
 
     # ── console program (make config > Userspace programs) ─────────────────

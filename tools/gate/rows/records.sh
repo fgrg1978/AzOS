@@ -816,7 +816,6 @@ gate_rows_ktest_heap_guard_rv() {
     par "ktest image zeros uncharged canary (arm)" ktest_row "ktest image zeros uncharged canary (arm)" arm "" \
         "+untouched_buffer_is_charged" "canary=image-zeros-uncharged"
     # A program's stack (kernel/src/smokes/stack_demand.rs): left to its touches, taken whole for a locked or real-time program.
-    # covers: CONFIG_MM_STACK_ON_DEMAND boot red
     for isa in rv arm; do
         par "ktest stack whole canary ($isa)" ktest_row "ktest stack whole canary ($isa)" "$isa" "" "+fair_stack_waits_for_touches" "canary=stack-whole"
         par "ktest stack locked canary ($isa)" ktest_row "ktest stack locked canary ($isa)" "$isa" ",mem-locked-canary" "+locked_and_rt_stacks_whole"
@@ -1039,6 +1038,10 @@ gate_rows_ktest_hv_exit_rv() {
     ktest_h_row() { KTEST_QEMU_EXTRA="-cpu rv64,h=true" ktest_row "$@"; }
     par "ktest hv exit (rv)" ktest_h_row "ktest hv exit (rv)" rv ",CONFIG_VIRT_HOSTED=y" "" "" '^ok [0-9]+ - rv_guest_exit_zeroes_regs$'
     par "ktest hv exit canary (rv)" ktest_h_row "ktest hv exit canary (rv)" rv ",CONFIG_VIRT_HOSTED=y,rv-guest-exit-canary" "rv_guest_exit_zeroes_regs"
+    # The same for x0-x30 at EL2 (kernel/src/entry/aarch64/ext/hv_exit_ktest.rs).
+    ktest_el2_row() { KTEST_QEMU_EXTRA="-machine virtualization=on" ktest_row "$@"; }
+    par "ktest hv exit (arm)" ktest_el2_row "ktest hv exit (arm)" arm ",CONFIG_VIRT_HOSTED=y" "" "" '^ok [0-9]+ - a64_guest_exit_hides_guest_regs$'
+    par "ktest hv exit canary (arm)" ktest_el2_row "ktest hv exit canary (arm)" arm ",CONFIG_VIRT_HOSTED=y,a64-guest-exit-canary" "a64_guest_exit_hides_guest_regs"
 } # gate rows
 
 # gate-slot: ktest_lockdep_canaries_rv 10

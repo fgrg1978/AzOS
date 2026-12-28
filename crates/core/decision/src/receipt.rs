@@ -11,7 +11,6 @@ pub const KIND_SAFE: u8 = 0;
 /// A reversible effect (a drive).
 pub const KIND_REVERSIBLE: u8 = 1;
 
-/// The device has left no receipt of this kind.
 pub const MISSING: u8 = 1;
 /// The newest receipt of this kind is older than the caveat allows.
 pub const OLD: u8 = 2;

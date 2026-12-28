@@ -2,14 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Is this package what one of the device's signers signed?
 //!
-//! Parse the container first ([`Package::parse`]). Then the algorithm, which
-//! must be the device's ([`azos_crypto::sig::SigAlg::CONFIGURED`]), and the
-//! key and signature lengths it allows. Then the key id against the
-//! topology's `[signer.NAME]` sections. A key the device does not admit is
-//! refused before its signature is looked at. Then the signature over the
-//! 78-byte message, and after that the metadata. Image length is checked
-//! with the head ([`verify_head`]). Each image's SHA-256 needs the bytes
-//! ([`verify`]). The rows are left to [`crate::admit`].
+//! The order is the contract: the container ([`Package::parse`]), the algorithm, which must be the device's
+//! ([`azos_crypto::sig::SigAlg::CONFIGURED`]), the lengths it allows, the key id against the topology's `[signer.NAME]`
+//! sections, the signature, and only then the metadata. Each image's SHA-256 needs the bytes ([`verify`], [`verify_head`]).
+//! The rows are left to [`crate::admit`].
 
 use azos_crypto::sha256::sha256;
 use azos_topology::{SignerSpec, Topology};

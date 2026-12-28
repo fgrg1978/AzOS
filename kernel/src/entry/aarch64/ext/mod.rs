@@ -28,3 +28,7 @@ mod specres_ktest;
 mod percpu_ktest;
 #[cfg(feature = "ktest")]
 mod pac_ktest;
+#[cfg(feature = "ktest")]
+mod ras_copy_ktest;
+#[cfg(all(feature = "ktest", feature = "hv"))]
+mod hv_exit_ktest;

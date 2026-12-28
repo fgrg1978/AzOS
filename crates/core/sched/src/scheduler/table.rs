@@ -3,7 +3,7 @@
 use super::{on_this_hart, task_source, PerCpuSched, TaskDonation, Task, MAX_CPUS, MAX_TASKS, PER_CPU, TASK_VALID};
 use crate::donation::DonationCell;
 use crate::filter::SlotFilter;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 pub(super) struct TaskTable {
     slots: [AtomicPtr<Task>; MAX_TASKS],
@@ -86,6 +86,20 @@ impl core::ops::Index<usize> for TaskTable {
         let p = self.slots[idx].load(Ordering::Acquire);
         // SAFETY: a made task is never freed (retained cache, kept per slot).
         if p.is_null() { &EMPTY_TASK } else { unsafe { &*p } }
+    }
+}
+
+/// A build where a task's calls can go to a personality: the slot's word is then 0, and only the word says so.
+pub(super) const PERSONALITY: bool = azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN;
+
+/// What a switch to slot `idx` caches for its calls: the slot's published `word`, or the address of its filter where every call is
+/// native. A thread switched out in foreign mode comes back in it.
+#[inline(always)]
+pub(super) fn switched_filter(idx: usize, word: &AtomicUsize) -> usize {
+    if PERSONALITY {
+        word.load(Ordering::Relaxed)
+    } else {
+        core::ptr::addr_of!(TASKS[idx].syscall_filter) as usize
     }
 }
 

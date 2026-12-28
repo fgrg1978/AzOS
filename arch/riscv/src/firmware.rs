@@ -636,15 +636,12 @@ fn hart_now() -> usize {
     }
 }
 
-/// Clear `sstatus.SIE`. Returns the old bit.
+/// [`crate::cpu::sie_off`]; nothing on the host, where the tests run this file.
 #[inline]
 fn irq_mask() -> usize {
     #[cfg(target_arch = "riscv64")]
     {
-        let old: usize;
-        // SAFETY: clears sstatus.SIE only.
-        unsafe { core::arch::asm!("csrrci {}, sstatus, 2", out(reg) old, options(nostack)) };
-        old & 2
+        crate::cpu::sie_off()
     }
     #[cfg(not(target_arch = "riscv64"))]
     {
@@ -655,10 +652,7 @@ fn irq_mask() -> usize {
 #[inline]
 fn irq_restore(old: usize) {
     #[cfg(target_arch = "riscv64")]
-    // SAFETY: sets sstatus.SIE back to what `irq_mask` found.
-    unsafe {
-        core::arch::asm!("csrs sstatus, {}", in(reg) old, options(nostack));
-    }
+    crate::cpu::sie_restore(old);
     #[cfg(not(target_arch = "riscv64"))]
     let _ = old;
 }

@@ -656,7 +656,8 @@ pkg_canary_row neverallow-canary cases::a_manifest_that_breaks_a_neverallow_rule
 gate_rows_x86_floor_anchor_row() {
     # The server's own EFI on q35 under OVMF over one swtpm state, for the rows below. The firmware measures BOOTX64.EFI,
     # which carries the kernel, into PCR 4. The disk is the one `make qemu` boots; its first partition ($img@@1M) holds that
-    # application and the system's files. The helpers use the row's locals: label, why, tdir, code, vars, volume, mk.
+    # application and the system's files. The helpers use the row's locals: label, why, tdir, code, vars, volume, mk, and
+    # second_disk, the arguments of another disk, if it has one.
     # Without swtpm, or with an OVMF that measures nothing, the row SKIPs. Return 1: the row has its verdict.
     # The row's `preset`, or the server's.
     efi_tpm_system() { # efi_tpm_system <configuration line>...: builds it, and leaves factory.img and vars.fd in $ROW_DIR
@@ -696,7 +697,7 @@ gate_rows_x86_floor_anchor_row() {
             tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0)
         fi
         qemu_wait
-        qemu-system-x86_64 "${argv[@]}" -accel tcg ${tpm[@]+"${tpm[@]}"} </dev/null >"$log" 2>&1 &
+        qemu-system-x86_64 "${argv[@]}" -accel tcg ${tpm[@]+"${tpm[@]}"} ${second_disk[@]+"${second_disk[@]}"} </dev/null >"$log" 2>&1 &
         pid=$!
         while [ "$i" -lt 600 ] && kill -0 "$pid" 2>/dev/null && ! grep -aqE "$stop" "$log"; do i=$((i + 1)); sleep 0.5; done
         sleep "$after"
@@ -751,6 +752,34 @@ gate_rows_x86_floor_anchor_row() {
     par -s "x86_64: server volume's floors rise when confirmed" x86_product_floors_row "x86_64: server volume's floors rise when confirmed" server PASS
     par -s "x86_64: desktop volume's floors rise when confirmed" x86_product_floors_row "x86_64: desktop volume's floors rise when confirmed" desktop PASS
     par -s "x86_64: volume's floors, not confirmed canary" x86_product_floors_row "x86_64: volume's floors, not confirmed canary" server FAIL
+    # The stick a person starts recovery from (target recovery-medium, tools/sign/recovery_slot.py), in a PC whose own disk
+    # holds the system of the same build, slot A of the same kernel. The stick starts as recovery with a signature of that
+    # role, and the machine's disk has the bytes it had. In the canary the stick has the signature of slot A instead, which
+    # is of the same kernel: it is refused for its role.
+    x86_recovery_medium_row() { # x86_recovery_medium_row <label> <PASS|FAIL>
+        local label="$1" expect="$2" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk log="$ROW_DIR/boot1.log"
+        local -a second_disk=(-drive "file=$ROW_DIR/machine.img,format=raw,if=none,id=machine" -device nvme,serial=azos-machine,drive=machine)
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y || return
+        "${mk[@]}" recovery-medium >>"$ROW_DIR/make.log" 2>&1 && cp "$("${mk[@]}" -s print-RECOVERY_MEDIUM)" "$ROW_DIR/disk.img" \
+            && cp "$ROW_DIR/factory.img" "$ROW_DIR/machine.img" || { bad; echo "      no recovery medium: $ROW_DIR/make.log"; return; }
+        if [ "$expect" = FAIL ]; then
+            mcopy -n -i "$ROW_DIR/factory.img@@1M" ::KERN_A.SIG "$ROW_DIR/KERN_A.SIG" \
+                && mcopy -o -i "$ROW_DIR/disk.img@@1M" "$ROW_DIR/KERN_A.SIG" ::KERN_R.SIG || { bad; echo "      the medium takes no other signature"; return; }
+        fi
+        par_ready
+        efi_tpm_boot 1 '\[SECURE-BOOT\] Slot|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 30 || return
+        if [ -z "$why" ] && ! grep -aqF "[OTA] Boot: slot=R " "$log"; then why="the stick did not start as recovery"; fi
+        if [ -z "$why" ] && ! cmp -s "$ROW_DIR/factory.img" "$ROW_DIR/machine.img"; then why="the start of the stick wrote the machine's disk"; fi
+        if [ -z "$why" ] && [ "$expect" = PASS ]; then
+            grep -aqF "[SECURE-BOOT] Slot R signature: verified (" "$log" || why="the stick's signature did not verify"
+        elif [ -z "$why" ]; then
+            grep -a "\[SECURE-BOOT\] Slot R signature:" "$log" | grep -qF "signed for the other role" || why="slot A's signature was taken for recovery"
+        fi
+        rm -f "${ROW_DIR:?}/machine.img"
+        efi_tpm_verdict
+    }
+    par -s "recovery: stick beside the machine's disk (x86)" x86_recovery_medium_row "recovery: stick beside the machine's disk (x86)" PASS
+    par -s "recovery: stick signed as slot A canary (x86)" x86_recovery_medium_row "recovery: stick signed as slot A canary (x86)" FAIL
     # The floors a TPM extend index vouches for (crates/core/ota/src/floor_anchor.rs, kernel/src/boot/tpm.rs
     # `install_floor_anchor`), in three boots.
     #   1: the factory volume, slot A signed at version 1. The boot is confirmed, the floor goes into FLOORS.A/.B and the
@@ -886,8 +915,6 @@ gate_rows_x86_floor_anchor_row() {
     # The canary: the instruction gives nothing in that minute either (ENTROPY_CPU_TEST_LATE_AFTER). The start must not be
     # confirmed, and the check must fail on the seed.
     # Not secure boot enforced: that build arms no test of the seed's sources. First boot: not run when this was written.
-    # covers: CONFIG_ENTROPY_CPU_TEST_LATE_FLOOR test
-    # covers: CONFIG_ENTROPY_CPU_TEST_LATE_AFTER test red
     x86_floor_seed_row() { # x86_floor_seed_row <label> <FLOOR|AFTER>
         local label="$1" late="$2" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n wait_ms held seeded_ms
         efi_tpm_system '# CONFIG_SECURE_BOOT_ENFORCED is not set' CONFIG_BUILD_TYPE_DEV=y CONFIG_OTA_SIG_MANDATORY=y \
@@ -935,7 +962,9 @@ gate_rows_x86_floor_anchor_row() {
         fi
         efi_tpm_verdict
     }
+    # covers: CONFIG_ENTROPY_CPU_TEST_LATE_FLOOR test
     par -s "x86_64: a late seed after an update starts by itself" x86_floor_seed_row "x86_64: a late seed after an update starts by itself" FLOOR
+    # covers: CONFIG_ENTROPY_CPU_TEST_LATE_AFTER test red
     par -s "x86_64: a late seed after an update, too late canary" x86_floor_seed_row "x86_64: a late seed after an update, too late canary" AFTER
     # A machine that does not start without its floor (Kconfig OTA_FLOOR_UNREADABLE_HALT, kernel/src/boot/floor_loss.rs), in
     # three boots of one disk: 1 with its TPM, 2 with the TPM taken out, 3 with it back. The image carries its own kernel, so
@@ -1124,6 +1153,7 @@ host_job mutant_row "azpkg: list reads unsigned metadata canary" pkg-listed-unve
 
 # gate-slot: x86_panic_splice_row 30
 gate_rows_x86_64_pkg_outdated_and_upgrade() {
+    # covers: cmd:azpkg good
     par "x86_64: azpkg outdated and upgrade" pkgup_row x86_64 upgrade
 } # gate rows
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 35
+# api_level 36
 acpi::const ACPI_ID	const ACPI_ID: u32 = 0x4143_5049
 acpi::const ARGS	const ARGS: usize = 3
 acpi::const ENDPOINT	const ENDPOINT: &str = "endpoint.acpi"
@@ -48,15 +48,15 @@ acpi::trait Acpi/fn notice	fn notice(&self, seen: u32) -> Out<Notice> @req
 acpi::trait Acpi/fn piece	fn piece(&self, result: u32, at: u32) -> Out<Piece> @req
 acpi::trait Acpi/fn read	fn read(&mut self, device: u32, object: u64) -> Out<Held> @req
 acpi_answers::const BUSES	const BUSES: usize = 256
+acpi_answers::const WORDS	const WORDS: usize = ERRORS + BUSES
 acpi_answers::fn Page::answer_errors	fn answer_errors(&self, bus: u8, given: bool)
 acpi_answers::fn Page::ask_errors	fn ask_errors(&self)
 acpi_answers::fn Page::errors_asked	fn errors_asked(&self) -> bool
 acpi_answers::fn Page::errors_given	fn errors_given(&self, bus: u8) -> Option<bool>
 acpi_answers::fn Page::finish	fn finish(&self)
 acpi_answers::fn Page::finished	fn finished(&self) -> bool
-acpi_answers::fn Page::new	const fn new() -> Self
-acpi_answers::impl impl Default for Page	
-acpi_answers::struct Page	#[repr(C)] struct Page @opaque
+acpi_answers::fn Page::over	const fn over(words: &'a [AtomicU32; WORDS]) -> Self
+acpi_answers::struct Page	struct Page<'a> @opaque
 acpi_tables::const CONFIGS_MAX	const CONFIGS_MAX: usize = 4
 acpi_tables::const MAGIC	const MAGIC: u64 = u64::from_le_bytes(*b"AzACPI\x02\x00")
 acpi_tables::const TABLES_MAX	const TABLES_MAX: usize = 32
@@ -301,7 +301,7 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 35
+crate::const API_LEVEL	const API_LEVEL: u16 = 36
 crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#7b503ca9bf
 crate::field Iface.id	u32
 crate::field Iface.key	u16

@@ -2,14 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Threads over `SYS_THREAD_CREATE`.
 //!
-//! A thread runs on a stack this layer maps, guard pages included, and ends with
-//! `SYS_THREAD_EXIT`. The kernel clears the 32-bit word `ctid` names and wakes its
-//! futex once the thread is gone. [`Thread::join`] waits on that word. Drop without
-//! a join leaves the stack mapped: the thread cannot unmap the stack it stands on,
-//! so detaching costs the stack.
-//!
-//! Thread-local storage is the [`crate::tls`] registry ([`REG`], one per process).
-//! [`spawn`] claims a stack range. Exit runs the destructors and gives the range back.
+//! The kernel clears the 32-bit word `ctid` names and wakes its futex once the thread is gone; [`Thread::join`] waits on it.
+//! Drop without a join leaves the stack mapped: the thread cannot unmap the stack it stands on.
 
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -30,7 +24,6 @@ pub fn available_parallelism() -> usize {
     crate::tls::parallelism(&online)
 }
 
-/// Default thread stack, in bytes.
 pub const DEFAULT_STACK: usize = config::SDK_THREAD_STACK_KB * 1024;
 
 // SAFETY: the two ends of the shared heap.
@@ -58,8 +51,7 @@ pub fn key_destroy(k: usize) {
     REG.key_destroy(k)
 }
 
-/// The calling thread as the registry knows it: by its thread pointer, or, where that cannot be read or is not
-/// one of the registry's cells, by its stack pointer.
+/// The calling thread by its thread pointer, or, where that is not one of the registry's cells, by its stack pointer.
 #[derive(Clone, Copy)]
 pub enum Me {
     Tp(usize),
@@ -117,8 +109,7 @@ pub fn adopt_main(sp0: usize) {
     Tp::write(REG.tp_of(None));
 }
 
-/// A started thread: its stack, exit word, function, and the `Cap<Thread>` from create.
-/// Drop closes that handle.
+/// A started thread. Drop closes its `Cap<Thread>`.
 pub struct Thread {
     body: Body,
     handle: azos_abi::cap::HandleWord,
@@ -155,8 +146,7 @@ impl Body {
 }
 
 impl Drop for Body {
-    /// A finished thread returns its stack. One still running keeps it, because it
-    /// stands on that stack. That is what a detach costs.
+    /// A finished thread returns its stack; one still running keeps it.
     fn drop(&mut self) {
         if self.ctid().is_some_and(|word| word.load(Ordering::Acquire) != 0) {
             return;

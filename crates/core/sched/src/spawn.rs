@@ -259,6 +259,7 @@ pub fn spawn_prepare(
     hosted: bool,
     affinity: i8,
     startup_block: bool,
+    seat: crate::row_gate::Seat,
 ) -> Result<SpawnPrepared, SpawnError> {
     let linux = personality == azos_abi::personality::PersonalityId::LINUX;
     // Refused on an ISA whose Linux ABI the in-kernel table cannot translate, unless the ring-3 runtime hosts it.
@@ -398,7 +399,7 @@ pub fn spawn_prepare(
     }
 
     // Given back on the failure exits below. From `set_task_mem_row` on, the child's exit gives it back.
-    if !crate::scheduler::row_claim(mem.row, mem.instances) {
+    if !crate::scheduler::row_claim_seat(mem.row, mem.instances, seat) {
         let live = crate::scheduler::row_live(mem.row);
         let n = crate::scheduler::note_mm_instance_refusal();
         azos_records::kwarn!(

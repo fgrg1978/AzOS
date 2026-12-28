@@ -4,7 +4,8 @@
 
 use crate::asm::{device, dword, field, join, method, named, pkg, region};
 use crate::machine::{service, Acpid};
-use azos_devif::acpi_answers::Page;
+use azos_devif::acpi_answers::{Page, WORDS};
+use std::sync::atomic::AtomicU32;
 
 /// PNP0A08.
 const ROOT: u32 = 0x080A_D041;
@@ -80,7 +81,8 @@ fn only_bridges_that_are_there() {
 /// **Mutation.** `acpi-answers-no-is-yes`.
 #[test]
 fn answers_cross_the_page() {
-    let page = Page::new();
+    let words = [const { AtomicU32::new(0) }; WORDS];
+    let page = Page::over(&words);
     assert!(!page.errors_asked() && !page.finished());
     page.ask_errors();
     page.answer_errors(0, true);

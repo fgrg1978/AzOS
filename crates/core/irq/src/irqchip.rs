@@ -210,7 +210,6 @@ pub fn msi_ipi_work() {
     }
 }
 
-/// Enable or disable `id` in this hart's IMSIC file.
 fn imsic_write(id: u32, on: bool) {
     if on { imsic::enable(id) } else { imsic::disable(id) }
 }
@@ -248,7 +247,7 @@ pub fn wire_aia_user_source(source: u32, hart: u32, edge: bool) -> Option<u32> {
     if !is_aia() || source == 0 || source > APLIC_NUM_SOURCES.load(Ordering::Relaxed) {
         return None;
     }
-    let sm = if edge { aplic::SOURCECFG_SM_EDGE_RISE } else { aplic::SOURCECFG_SM_LEVEL_HIGH };
+    let sm = aplic::trigger_mode(edge);
     let readback = aplic().wire_source_sm(source, hart, source, sm);
     if readback != sm {
         return None;

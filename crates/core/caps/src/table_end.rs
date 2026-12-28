@@ -119,6 +119,8 @@ impl CapTable {
         }
         self.kids.store(0, core::sync::atomic::Ordering::Relaxed);
         self.derived.store(0, core::sync::atomic::Ordering::Release);
+        self.own.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.leased.store(0, core::sync::atomic::Ordering::Relaxed);
         self.notices.store(0, core::sync::atomic::Ordering::Relaxed);
         self.weak_tid.store(0, core::sync::atomic::Ordering::Relaxed);
         self.shadow_refused.store(0, core::sync::atomic::Ordering::Relaxed);

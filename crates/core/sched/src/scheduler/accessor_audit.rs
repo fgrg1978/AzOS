@@ -114,7 +114,7 @@ pub fn ktest_accessor_contracts() -> Result<(), &'static str> {
     set_current_syscall_filter(probe);
     use crate::filter::FilterVerdict::{Allow, Deny, Personality};
     let cached = || (current_syscall_verdict(17), current_syscall_verdict(18));
-    let zero = if azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN { Personality } else { Allow };
+    let zero = if table::PERSONALITY { Personality } else { Allow };
     let native_word = filter_word_of(idx) != 0;
     let pass = cached() == (if native_word { (Allow, Deny) } else { (zero, zero) })
         && (current_native_verdict(17), current_native_verdict(18)) == (Allow, Deny);

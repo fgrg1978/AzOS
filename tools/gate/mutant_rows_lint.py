@@ -9,14 +9,15 @@ arguments. That job runs every ID without a gate row in its named host suite.
 A listing or a run of only one suite does not cover the whole table.
 """
 import argparse
-from pathlib import Path
+import os
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "test"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
 import mutate  # noqa: E402
 
 
-def main(argv, root=mutate.azos_tools.ROOT):
+def main(argv, root=azos_tools.ROOT):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.parse_args(argv)
     findings = mutate.run_by_nothing(root)

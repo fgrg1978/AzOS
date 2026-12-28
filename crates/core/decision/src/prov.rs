@@ -8,39 +8,30 @@
 //! [`PART_CRITICAL`]. Another major is [`ProvError::Version`]. The full and compact versions move separately.
 use core::fmt;
 
-/// Size of the full form. Asserted.
 pub const SIZE: usize = 160;
 /// Size of the full form at minor 0, which has no `launch`.
 pub const SIZE_MINOR_0: usize = 152;
 
 /// `present` bits: which groups of fields the writer captured.
 pub const PRESENT_CLOCK: u16 = 1 << 0;
-/// `slack`, `slack_unit`.
 pub const PRESENT_SLACK: u16 = 1 << 1;
 /// `warrant`, `parent`.
 pub const PRESENT_AUTHORITY: u16 = 1 << 2;
 /// `topology_row_id`, `signer`.
 pub const PRESENT_ROW: u16 = 1 << 3;
-/// `image_hash_prefix`.
 pub const PRESENT_IMAGE: u16 = 1 << 4;
 /// `session_id`.
 pub const PRESENT_BOOT: u16 = 1 << 5;
-/// `cite_count`, `cites`.
 pub const PRESENT_CITES: u16 = 1 << 6;
-/// `site`.
 pub const PRESENT_SITE: u16 = 1 << 7;
-/// `launch`.
 pub const PRESENT_LAUNCH: u16 = 1 << 8;
 
 /// Flight-recorder payload code of the compact base (the receipt).
 pub const COMPACT_BASE_CODE: u8 = 0x1B;
 /// Flight-recorder payload code of the compact parts after the first.
 pub const COMPACT_EXT_CODE: u8 = 0x1C;
-/// The compact layout's major.
 pub const COMPACT_MAJOR: u8 = 1;
-/// The compact layout's minor.
 pub const COMPACT_MINOR: u8 = 1;
-/// The compact layout's version, in the high nibble of every payload's byte 3.
 pub const COMPACT_VERSION: u8 = COMPACT_MINOR << 2 | COMPACT_MAJOR;
 /// Who caused the decision. Closed list: the renderer sets an element's origin from the capability label it arrived by, never from a claim of the app.
 pub mod origin {
@@ -98,19 +89,15 @@ pub struct Cite {
     pub pad1: u32,
     pub ts_ns: u64,
 }
-/// Bytes of one [`Cite`] on the wire.
 pub const CITE_SIZE: usize = 24;
 const _: () = assert!(core::mem::size_of::<Cite>() == CITE_SIZE);
 
-/// One decision with its provenance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ProvenanceRecord {
     pub rule: u8,
     pub verdict: u8,
-    /// [`FULL_VERSION`].
     pub version: u8,
-    /// The unit of `slack` ([`crate::slack::unit`]; 0 none).
     pub slack_unit: u8,
     /// The task id, or a CPU/row count: per rule (`RuleInfo::subject`).
     pub subject: u32,
@@ -136,7 +123,6 @@ pub struct ProvenanceRecord {
     pub node_id: u32,
     /// The 1-based topology signer that signed the row or the package; 0 none.
     pub signer: u16,
-    /// Which groups of fields were captured (`PRESENT_*`).
     pub present: u16,
     /// Cited samples the decision judged (all of them; two are kept).
     pub cite_count: u8,
@@ -144,7 +130,6 @@ pub struct ProvenanceRecord {
     pub site: u8,
     /// 0. A reader refuses another value in this version.
     pub origin: u8,
-    /// Sensitivity of the content the record points to, one of [`tier`].
     pub tier: u8,
     pub cites: [Cite; 2],
     /// The launch the subject was, for equality only ([`crate::launch`]); 0 a subject of no Domain, or one already gone.
@@ -164,7 +149,6 @@ impl Default for ProvenanceRecord {
 /// Why a record did not decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProvError {
-    /// Fewer bytes than the form needs.
     Short,
     /// The compact payload has an unknown code or uses the wrong code for its part number.
     Code(u8),
@@ -176,9 +160,7 @@ pub enum ProvError {
     Mismatch,
     /// A part the layout requires is missing (a receipt cut by a reset).
     Incomplete,
-    /// `origin` is not in the closed list [`origin`].
     Origin(u8),
-    /// `tier` is not in the closed list [`tier`].
     Tier(u8),
 }
 
@@ -207,11 +189,8 @@ pub const OFF_TIER: usize = 103;
 pub const OFF_CITES: usize = 104;
 pub const OFF_LAUNCH: usize = SIZE_MINOR_0;
 
-/// The full form's major.
 pub const FULL_MAJOR: u8 = 1;
-/// The full form's minor.
 pub const FULL_MINOR: u8 = 1;
-/// The full form's version, byte [`OFF_VERSION`].
 pub const FULL_VERSION: u8 = FULL_MINOR << 4 | FULL_MAJOR;
 
 /// The surface name of the full form, in a [`ProvError::Version`].
@@ -838,7 +817,6 @@ impl ProvenanceRecord {
     }
 }
 
-/// The compact payloads of one receipt ([`ProvenanceRecord::to_compact`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Compact {
     len: usize,
@@ -851,7 +829,6 @@ impl Compact {
         self.len += 1;
     }
 
-    /// The payloads, head first.
     pub fn as_slice(&self) -> &[[u8; COMPACT_BYTES]] {
         &self.parts[..self.len]
     }

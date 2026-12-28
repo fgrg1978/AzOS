@@ -7,11 +7,9 @@
 //! What must hold: a mapping shows the page of the file it was asked for, and none outlives the capability it was made through.
 
 use super::*;
-use azos_abi::invoke::NODE_MMAP;
-use azos_abi::mem::{MapFlags, Prot};
-use core::ptr::NonNull;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU64, AtomicUsize};
 use sys::caps::Revoked;
+use sys::mem::{Pages, Prot};
 
 const NAME: &[u8] = sys::cstr!(b"STRESS.MAP");
 const PAGES: u64 = 4;
@@ -35,28 +33,27 @@ fn mark(p: u64, i: usize) -> u64 {
 }
 
 /// Page `p` of the file, mapped, seen to be that page, and written with what it holds. `None`: refused, as a full table may.
-fn map_page(file: usize, p: u64) -> Option<usize> {
+fn map_page(file: usize, p: u64) -> Option<Pages> {
     let page = sys::page_size();
-    let at = sys::invoke_values::<NODE_MMAP>(file, [page as u64, p * page as u64, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]).0;
-    let at = usize::try_from(at).ok().filter(|a| *a != 0)?;
+    let map = sys::mem::map_file(file, p * page as u64, page, Prot::READ_WRITE).ok()?;
     MAPS.fetch_add(1, Ordering::Relaxed);
-    for i in 0..WORDS {
-        let word = (at + i * 8) as *mut u64;
-        // SAFETY: inside the page just mapped, which this thread alone gives back.
-        let got = unsafe { word.read_volatile() };
+    let at = map.base();
+    let Some(words) = map.shared().and_then(|m| m.cells::<AtomicU64>(0, WORDS)) else {
+        bad(b"FAIL file: a mapping of no page", &[(b"at", at as u64)])
+    };
+    for (i, word) in words.iter().enumerate() {
+        let got = word.load(Ordering::Relaxed);
         if got != mark(p, i) {
             bad(b"FAIL file: another page is mapped", &[(b"at", at as u64), (b"page", p), (b"word", i as u64), (b"got", got), (b"want", mark(p, i))]);
         }
-        // SAFETY: as above.
-        unsafe { word.write_volatile(got) };
+        word.store(got, Ordering::Relaxed);
     }
-    Some(at)
+    Some(map)
 }
 
-fn unmap(at: usize, bytes: usize) {
-    let Some(p) = NonNull::new(at as *mut u8) else { return };
-    // SAFETY: the worker returns its own unused buffer.
-    if let Err(e) = unsafe { sys::mem::unmap_anon(p, bytes) } {
+fn unmap(map: Pages) {
+    let at = map.base();
+    if let Err(e) = sys::mem::unmap_pages(map) {
         bad(b"FAIL file: unmap", &[(b"rc", e.code() as u64), (b"at", at as u64)]);
     }
 }
@@ -72,7 +69,6 @@ fn park(round: u32) -> bool {
 
 extern "C" fn pairs(_z: u64, _top: u64, seed: u64) -> ! {
     let mut rng = Rng::new(seed, 1);
-    let page = sys::page_size();
     loop {
         let round = ROUND.load(Ordering::Acquire);
         loop {
@@ -81,19 +77,19 @@ extern "C" fn pairs(_z: u64, _top: u64, seed: u64) -> ! {
                 break;
             }
             let two = [map_page(file, rng.below(PAGES)), map_page(file, rng.below(PAGES))];
-            let (Some(a), Some(b)) = (two[0], two[1]) else {
-                two.into_iter().flatten().for_each(|at| unmap(at, page));
-                sys::yield_now();
-                continue;
+            let (mut lower, upper) = match two {
+                [Some(a), Some(b)] if a.base() < b.base() => (a, b),
+                [Some(a), Some(b)] => (b, a),
+                some => {
+                    some.into_iter().flatten().for_each(unmap);
+                    sys::yield_now();
+                    continue;
+                }
             };
-            let (lower, upper) = (a.min(b), a.max(b));
-            UPPER.store(upper, Ordering::Release);
-            if lower + page == upper {
-                unmap(lower, 2 * page);
-            } else {
-                unmap(lower, page);
-                unmap(upper, page);
-            }
+            UPPER.store(upper.base(), Ordering::Release);
+            let apart = lower.join(upper).err();
+            unmap(lower);
+            apart.into_iter().for_each(unmap);
         }
         if !park(round) {
             sys::thread_exit(0)
@@ -103,7 +99,6 @@ extern "C" fn pairs(_z: u64, _top: u64, seed: u64) -> ! {
 
 extern "C" fn singles(_z: u64, _top: u64, seed: u64) -> ! {
     let mut rng = Rng::new(seed, 2);
-    let page = sys::page_size();
     loop {
         let round = ROUND.load(Ordering::Acquire);
         let mut kept = None;
@@ -112,21 +107,21 @@ extern "C" fn singles(_z: u64, _top: u64, seed: u64) -> ! {
             if file == 0 {
                 break;
             }
-            let Some(at) = map_page(file, rng.below(PAGES)) else {
+            let Some(map) = map_page(file, rng.below(PAGES)) else {
                 sys::yield_now();
                 continue;
             };
-            if at == UPPER.load(Ordering::Acquire) {
-                HELD.store(at, Ordering::Release);
+            if map.base() == UPPER.load(Ordering::Acquire) {
+                HELD.store(map.base(), Ordering::Release);
                 FILE.store(0, Ordering::Release);
-                kept = Some(at);
+                kept = Some(map);
                 break;
             }
-            unmap(at, page);
+            unmap(map);
         }
         let more = park(round);
         // The address is this process's until it gives it back, whether the capability still stands behind it or not.
-        kept.into_iter().for_each(|at| unmap(at, page));
+        kept.into_iter().for_each(unmap);
         if !more {
             sys::thread_exit(0)
         }

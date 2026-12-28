@@ -28,6 +28,12 @@ mod abi_cases;
 mod filemap;
 mod no_network;
 mod verdict;
+mod riscv64;
+mod aarch64;
+mod x86_64;
+
+/// What a check asks of the ISA it runs on: each of the three files above answers with the same names.
+pub(crate) enum Isa {}
 
 /// Handlers' permission denial (`NotOwner`), not dispatch's `-1`.
 
@@ -91,11 +97,11 @@ impl abi_cases::Env for RingThree {
     fn fast_call(&mut self, endpoint: usize, words: [usize; 4]) -> isize {
         let w = words.map(|v| v as u64);
         // A typed handle is never null, so ring 3 refuses 0 here and returns the kernel's code.
-        if endpoint == 0 {
+        let Some(endpoint) = core::num::NonZeroUsize::new(endpoint) else {
             return -(sys::call_error::IpcError::Refused.code() as isize);
-        }
-        // SAFETY: not zero (checked above); the case sends a forged word to see the kernel refuse it.
-        let ep = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(endpoint as azos_abi::cap::HandleWord) };
+        };
+        // The case sends a forged word to see the kernel refuse it.
+        let ep = sys::CapRef::<sys::targets::Endpoint>::from_nonzero(endpoint);
         match sys::ipc::call(ep, w) {
             Ok(_) => 0,
             Err(e) => -(e.code() as isize),
@@ -335,6 +341,19 @@ fn stamped_reads() {
     let mut short = [0u8; 23];
     report(b"sensor read(IMU, 23-byte buffer) reports the 24-byte record",
            matches!(imu.map(|e| sys::dev::sensor_read(e, &mut short)), Some(Ok(smp)) if smp.len == 24), 0);
+    if let Some(imu) = imu {
+        let (mut index, mut bytes) = (0, 0);
+        let end = loop {
+            match sys::dev::sensor_describe(imu, index) {
+                Ok(value) => (index, bytes) = (index + 1, bytes + value.width as isize),
+                Err(code) => break code,
+            }
+        };
+        // covers: Sensor.describe good
+        report(b"sensor describe(IMU) tells every byte of its record", bytes == 24, bytes);
+        // covers: Sensor.describe refused
+        report(b"sensor describe(IMU) past its last value is refused", end == sys::dev::outcome::UNSUPPORTED, end as isize);
+    }
     if FAILURES.load(Ordering::Relaxed) == before {
         sys::println(b"[CAPTEST] sensorts: IMU and RANGE stamped, ODOM and ENCODER stamped or not ready, samples within bound and monotonic");
     }
@@ -518,7 +537,8 @@ fn install_on_a_blank_disk(ep: azos_abi::cap::HandleWord) {
     let disk = sys::dev::value(ask().used(0)).unwrap_or_default();
     report(b"used(0) is the disk with the row's serial number",
            disk.id_kind == BLANK_ID_SERIAL && &disk.id[..disk.id_len as usize] == b"AZINST0001", disk.id_len as isize);
-    report(b"the boot disk is not listed", sys::dev::value(ask().used(1)).is_err() && sys::dev::value(ask().blank(0)).is_err(), 0);
+    let nothing = Err(sys::dev::outcome::NO_RESOURCE);
+    report(b"the boot disk is not listed", sys::dev::value(ask().used(1)).map(|_| ()) == nothing && sys::dev::value(ask().blank(0)).map(|_| ()) == nothing, 0);
     report(b"ask(a used disk) is refused", sys::dev::value(ask().ask(disk.name)) == Err(sys::dev::outcome::REFUSED), 0);
     report(b"erase(the disk)", sys::dev::value(ask().erase(disk.name)).is_ok(), 0);
     let state = answer();
@@ -652,6 +672,15 @@ pub extern "C" fn _start() -> ! {
         };
         let n = sys::dev::value(BlockClient::new(Ep(data)).sectors()).unwrap_or(0) as u32;
         report(b"sectors(data disk's partition)", n > 1 << 14, n as isize);
+        // What an installer asks is asked of its own endpoint, never of a partition's.
+        let ask = || BlockClient::new(Ep(data));
+        let none = Err(sys::dev::outcome::UNSUPPORTED);
+        report(b"used() of a partition is refused", sys::dev::value(ask().used(0)).map(|_| ()) == none, 0);
+        report(b"blank() of a partition is refused", sys::dev::value(ask().blank(0)).map(|_| ()) == none, 0);
+        report(b"asked() of a partition is refused", sys::dev::value(ask().asked()).map(|_| ()) == none, 0);
+        report(b"installed() of a partition is refused", sys::dev::value(ask().installed()).map(|_| ()) == none, 0);
+        report(b"ask() of a partition is refused", sys::dev::value(ask().ask(0)).map(|_| ()) == none, 0);
+        report(b"erase() of a partition is refused", sys::dev::value(ask().erase(0)).map(|_| ()) == none, 0);
         let mut sector = [0u8; 512];
         let rc = br.io(false, DATA_BADGE, 0, &mut sector);
         report(b"block read(data disk, rel 0) is its FAT32 boot sector", rc == 0 && &sector[82..87] == b"FAT32", rc);
@@ -878,6 +907,8 @@ pub extern "C" fn _start() -> ! {
         if hf >= 0 {
             expect_errno(b"file_write_typed(HERMF.TXT, 1 byte)", write_at_word(hf as azos_abi::cap::HandleWord, 0, b"x"), 1);
             expect_errno(b"close_typed(HERMF.TXT)", sys::call_error::word_of(sys::caps::close(hf as azos_abi::cap::HandleWord)), 0);
+            let taken = open_root(sys::cstr!(b"/fat/HERMF.TXT"), sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | sys::OpenFlags::NEW);
+            expect_errno(b"file_open_typed(HERMF.TXT, CREATE | NEW) of a taken name -> Exists", taken, E_EXIST);
         }
         expect_errno(b"unlink(/fat/HERMF.TXT) -> 0 [FAT32]",
                      rc(sys::fs::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), 0);
@@ -963,6 +994,7 @@ pub extern "C" fn _start() -> ! {
             expect_errno(b"i2c transfer of 118 bytes", rc, 0);
             report(b"its last byte is WHO_AM_I", regs[0x75] == 0x68, regs[0x75] as isize);
             let rc = sys::dev::i2c_transfer(ep, &[0x75], &mut regs[..1]).map_or_else(|e| -(e.0 as isize), |()| 0);
+            // covers: I2c.transfer refused
             expect_errno(b"i2c transfer that sends [read-only endpoint]", rc, O_DENIED);
         }
 
@@ -1136,37 +1168,13 @@ pub extern "C" fn _start() -> ! {
     // reset the board before the failure is printed.
     //
     // Ring 3 must not unmap the console or the interrupt controller. The
-    // addresses differ by ISA. riscv64 is CLINT, PLIC and UART. aarch64
-    // has no CLINT or PLIC; it is the GICv3 distributor and redistributor.
+    // addresses differ by ISA (`Isa::KERNEL_CRITICAL`).
     // The literals match what `kernel/src/main.rs` maps with
     // `map_mmio_region` (`hw::UART_BASE`, `GICD_BASE` / `GICR_BASE`, and
     // the riscv64 CLINT/PLIC literals). Copied rather than imported: this
     // `no_std` / `no_main` crate does not link the kernel drivers or arch
-    // crates, and each ISA is its own ELF. A `#[cfg(target_arch)]` table
-    // here follows ipctest's `spawn()` register names. It is not a second
-    // copy of a kernel constant.
-    #[cfg(target_arch = "riscv64")]
-    let kernel_critical: [(&[u8], u64); 3] = [
-        (b"munmap(CLINT) is refused", 0x0200_0000u64),
-        (b"munmap(PLIC) is refused",  0x0C00_0000u64),
-        (b"munmap(UART) is refused",  0x1000_0000u64),
-    ];
-    #[cfg(target_arch = "aarch64")]
-    let kernel_critical: [(&[u8], u64); 3] = [
-        (b"munmap(GICD) is refused", 0x0800_0000u64),
-        (b"munmap(GICR) is refused", 0x080A_0000u64),
-        (b"munmap(UART) is refused", 0x0900_0000u64),
-    ];
-    // x86_64 QEMU microvm: local APIC (`lapic_pa`), the I/O APIC, and the
-    // first virtio-mmio slot, which holds the boot volume. The console is
-    // port I/O, so there is no UART page to unmap.
-    #[cfg(target_arch = "x86_64")]
-    let kernel_critical: [(&[u8], u64); 3] = [
-        (b"munmap(LAPIC) is refused", 0xFEE0_0000u64),
-        (b"munmap(IOAPIC) is refused", 0xFEC0_0000u64),
-        (b"munmap(virtio-mmio) is refused", 0xFEB0_0000u64),
-    ];
-    for (name, addr) in kernel_critical {
+    // crates, and each ISA is its own ELF.
+    for (name, addr) in Isa::KERNEL_CRITICAL {
         let rc = unmap_word(addr, 4096);
         report(name, rc < 0, rc);
     }
@@ -1597,7 +1605,7 @@ fn irq_section() {
 /// bindings of the line remain. The row wants 0.
 fn absent_line(port: &sys::Cap<sys::targets::Port>) {
     const E_NODEV: isize = -(sys::Status::NoDevice as isize);
-    let absent_cap = sys::device::irq(ABSENT_IRQ);
+    let absent_cap = sys::device::irq(Isa::ABSENT_IRQ);
     report(b"irq: cap_lookup(Irq, absent line) [granted]", absent_cap.is_ok(), cap_word(&absent_cap));
     let Ok(absent_cap) = absent_cap else { return };
     expect_errno(b"irq: irq_bind(absent line) -> -ENODEV",
@@ -1605,17 +1613,6 @@ fn absent_line(port: &sys::Cap<sys::targets::Port>) {
                      .map_or_else(|e| -(e.code() as isize), |_| 0),
                  E_NODEV);
 }
-
-/// Inside the capability range, not implemented by QEMU `virt`: PLIC
-/// source 100. The PLIC has 1..=95, the APLIC 1..=96.
-#[cfg(target_arch = "riscv64")]
-const ABSENT_IRQ: u32 = 100;
-/// SPI 1000: past the GICv3 distributor's `ITLinesNumber`.
-#[cfg(target_arch = "aarch64")]
-const ABSENT_IRQ: u32 = 1000;
-/// GSI 1000: an I/O APIC has 24 inputs (the topology's x86_64 placeholder).
-#[cfg(target_arch = "x86_64")]
-const ABSENT_IRQ: u32 = 1000;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

@@ -1559,7 +1559,7 @@ mod bring_up {
         }
 
         /// A vector a queue and one for the transmit ring, for as many queues as the table, the CPUs and the route allow. How many
-        /// queues; 0 when fewer than two, and nothing is changed then.
+        /// queues; 0 when fewer than two, and nothing is changed then. `None`: the domain refuses the messages, so the NIC is polled.
         fn vector_a_queue<Cfg: ConfigSpace, R: MsiRoute>(
             &self,
             cfg: &mut Cfg,
@@ -1568,34 +1568,33 @@ mod bring_up {
             route: &mut Lease<'_, R>,
             cpus: usize,
             dma: &KernelDma,
-        ) -> Result<usize, NicError> {
-            let Some(m) = info.msix else { return Ok(0) };
+        ) -> Result<Option<usize>, NicError> {
+            let Some(m) = info.msix else { return Ok(Some(0)) };
             let table = bars.get(m.table_bar as usize).copied().unwrap_or(0);
             let mut n = Q.min(cpus).min((m.table_size as usize).saturating_sub(1));
             while n > 1 && !route.prepare(n as u16 + 1) {
                 n -= 1;
             }
             if n < 2 {
-                return Ok(0);
+                return Ok(Some(0));
             }
             if table == 0 {
                 return Err(NicError::NoRegisters);
             }
             let table = kernel_bar(table);
-            for v in 0..=n {
-                // The message is a DMA write: a translating domain has its say in it.
-                let (addr, data) = dma.domain().message(route.target(v as u16)).map_err(|_| NicError::Dma)?;
-                azos_pci::program_msix_entry(&table, &m, v as u16, addr, data, false);
-                if v < n {
-                    self.rx[v].intr.bind(route.isr_token(v as u16));
-                }
+            // The message is a DMA write: a translating domain has its say in it.
+            if !azos_pci::program_msix_entries(&table, &m, n as u16 + 1, |vec| dma.domain().message(route.target(vec)).ok()) {
+                return Ok(None);
+            }
+            for (v, rx) in self.rx[..n].iter().enumerate() {
+                rx.intr.bind(route.isr_token(v as u16));
             }
             azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
             if !azos_pci::msix_is_enabled(cfg, info.bdf, &m) {
                 return Err(NicError::NoMessages);
             }
             route.running();
-            Ok(n)
+            Ok(Some(n))
         }
 
         fn bring_up<Cfg: ConfigSpace, R: MsiRoute>(
@@ -1621,12 +1620,13 @@ mod bring_up {
 
             // MSI is programmed through the function's own config space before interrupts are unmasked.
             let mut token = None;
-            let queues = self.vector_a_queue(cfg, info, bars, route, cpus, dma)?;
+            let vectors = self.vector_a_queue(cfg, info, bars, route, cpus, dma)?;
+            let queues = vectors.unwrap_or(0);
             if queues != 0 {
                 self.set_queues(queues, route.isr_token(queues as u16));
-            } else if let Some(msi) = info.msi {
-                if route.prepare(1) {
-                    let (addr, data) = dma.domain().message(route.target(0)).map_err(|_| NicError::Dma)?;
+            } else if let Some(msi) = info.msi.filter(|_| vectors.is_some()) {
+                let message = route.prepare(1).then(|| dma.domain().message(route.target(0)).ok()).flatten();
+                if let Some((addr, data)) = message {
                     let mut f = Function::new(cfg, info.bdf);
                     if azos_pci::program_msi_on(&mut f, &msi, addr, data) && azos_pci::msi_is_enabled_on(&f, &msi) {
                         token = Some(route.isr_token(0));
@@ -1654,7 +1654,7 @@ mod bring_up {
                 kprintln!("[NET] {} {} mode=irq token={} {} rx={} tx={}",
                     C::NAME, info.bdf, token, Detail::<C>(model), RX_N, TX_N);
             } else {
-                kprintln!("[NET] {} {} mode=poll (no MSI route on this machine) {} rx={} tx={}",
+                kprintln!("[NET] {} {} mode=poll (no MSI it may use) {} rx={} tx={}",
                     C::NAME, info.bdf, Detail::<C>(model), RX_N, TX_N);
             }
             let place = azos_pci::path_to(cfg, info.bdf).and_then(|p| Place::new(p.steps()));

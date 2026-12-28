@@ -27,7 +27,6 @@ pub struct Policy {
 pub enum Refuse {
     /// The posture gives a line to one owner.
     Off,
-    /// The topology does not list this function as a sharer.
     NotListed,
     /// The function's Interrupt Status cannot be read: it cannot be told from another one.
     NoStatus,
@@ -42,7 +41,6 @@ pub enum Refuse {
 /// One answer to [`Mediator::ack`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ack {
-    /// The delivery is answered: the function may raise the line again.
     Done,
     /// Nothing was delivered to this function's sharer: it claimed an interrupt that was not its own and lost the line.
     FalseClaim,
@@ -69,7 +67,6 @@ impl Policy {
     }
 }
 
-/// The mediator of the build: `IRQ_INTX_LINES` lines of `IRQ_INTX_SHARERS` sharers.
 pub type Shared = Mediator<{ azos_limits::IRQ_INTX_LINES }, { azos_limits::IRQ_INTX_SHARERS }>;
 
 #[derive(Clone, Copy)]
@@ -228,12 +225,10 @@ impl<const L: usize, const S: usize> Mediator<L, S> {
         }
     }
 
-    /// The place `function` holds now.
     pub fn place_of(&self, function: u32) -> Option<u32> {
         self.find(function).and_then(|(li, si)| self.lines[li].as_ref()?.sharers[si]).map(|s| s.place)
     }
 
-    /// `place` is the place `function` holds now.
     pub fn holds(&self, function: u32, place: u32) -> bool {
         self.place_of(function) == Some(place)
     }
@@ -273,7 +268,6 @@ impl<const L: usize, const S: usize> Mediator<L, S> {
         }
     }
 
-    /// Sharers on `line`.
     pub fn sharers(&self, line: u32) -> usize {
         self.lines.iter().flatten().filter(|l| l.line == line).map(|l| l.sharers[..S].iter().flatten().count()).sum()
     }

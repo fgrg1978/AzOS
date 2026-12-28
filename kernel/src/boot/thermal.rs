@@ -41,9 +41,9 @@ enum Board {
         lagged: u32,
     },
     /// Raspberry Pi: the VideoCore mailbox.
-    // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
+    // The Raspberry Pi boards are aarch64 (Kconfig `RPI_FIRMWARE`); no other ISA has this firmware.
     // The gate row builds the fake board instead, and never constructs this one.
-    #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+    #[cfg(feature = "rpi-firmware")]
     #[cfg_attr(feature = "thermal-watch-smoke", expect(dead_code, reason = "the thermal smoke constructs the fake board"))]
     Rpi { sensors: u32 },
     /// x86_64: `sensed` is false with no `THERMAL` or when the probe finds no package sensor. `pc` is the level request and energy meter.
@@ -63,8 +63,7 @@ impl Board {
             Board::Jh7110 { .. } => "jh7110",
             #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
             Board::K1 { .. } => "k1",
-            // arch-only: as the variant.
-            #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+            #[cfg(feature = "rpi-firmware")]
             Board::Rpi { .. } => "rpi",
             // arch-only: as the variant.
             #[cfg(all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")))]
@@ -95,7 +94,7 @@ const NO_FANS: Fans = ();
     not(any(
         all(feature = "starfive", feature = "soc"),
         all(feature = "soc-k1", feature = "spacemit"),
-        all(target_arch = "aarch64", feature = "rpi-firmware"),
+        feature = "rpi-firmware",
         all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")),
         feature = "thermal-watch-smoke"
     )),
@@ -355,12 +354,11 @@ impl azos_thermal::k1_soc::K1Clocks for LockedClocks {
 }
 
 /// The SoC temperature the VideoCore reports. The read is a mailbox exchange. The firmware answers in milliseconds, so it waits.
-// arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
-#[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+// The Raspberry Pi boards are aarch64 (Kconfig `RPI_FIRMWARE`); no other ISA has this firmware.
+#[cfg(feature = "rpi-firmware")]
 struct RpiChip;
 
-// arch-only: as the type.
-#[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+#[cfg(feature = "rpi-firmware")]
 impl SensorChip for RpiChip {
     fn read(&self) -> Result<Sample, ReadError> {
         match crate::entry::aarch64::ext::rpi_mbox::with(|fw| fw.read_mdeg(0)) {
@@ -373,19 +371,16 @@ impl SensorChip for RpiChip {
     }
 }
 
-// arch-only: as the type.
-#[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+#[cfg(feature = "rpi-firmware")]
 #[cfg_attr(feature = "thermal-watch-smoke", expect(dead_code, reason = "the thermal smoke registers its scripted sensor instead of the Pi sensor"))]
 static RPI_SENSOR: Sensor = Sensor::new(&sensor_class::TEMPERATURE_CHANNELS, Source::Chip(&RpiChip));
 
 /// The ARM clock, moved through the firmware one request at a time.
-// arch-only: as the type.
-#[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+#[cfg(feature = "rpi-firmware")]
 #[cfg_attr(feature = "thermal-tick-canary", expect(dead_code, reason = "the tick canary bypasses Pi clock updates"))]
 struct RpiClock;
 
-// arch-only: as the type.
-#[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+#[cfg(feature = "rpi-firmware")]
 impl azos_energy::opp::OppActuator for RpiClock {
     fn set_opp(&mut self, domain: usize, opp: &azos_energy::model::Opp) -> Result<(), azos_energy::opp::ActuateError> {
         crate::entry::aarch64::ext::rpi_mbox::with(|fw| fw.set_opp(domain, opp))
@@ -416,8 +411,8 @@ pub(crate) fn install() {
     install_x86(model);
     #[cfg(all(not(feature = "thermal-watch-smoke"), not(target_arch = "x86_64")))]
     {
-        // arch-only: a Pi without ENERGY still needs the validated mailbox for temperature.
-        #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "energy")))]
+        // A Pi without ENERGY still needs the validated mailbox for temperature.
+        #[cfg(all(feature = "rpi-firmware", not(feature = "energy")))]
         let _ = crate::entry::aarch64::ext::rpi_mbox::enable_from_tree();
         let dt = zones_of();
         let Some((rt, r, board)) = board_runtime(dt.as_ref(), model) else {
@@ -474,7 +469,7 @@ fn zones_of() -> Option<azos_dtb::DtThermal> {
     not(feature = "thermal-watch-smoke"),
     any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", feature = "rpi-firmware"),
+        feature = "rpi-firmware",
         all(feature = "starfive", feature = "soc"),
         all(feature = "soc-k1", feature = "spacemit")
     )
@@ -674,8 +669,8 @@ fn board_runtime(
             return Some((rt, r, Board::K1 { plan, lagged: 0 }));
         }
     }
-    // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
-    #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+    // The Raspberry Pi boards are aarch64 (Kconfig `RPI_FIRMWARE`); no other ISA has this firmware.
+    #[cfg(feature = "rpi-firmware")]
     if let Some(built) = crate::entry::aarch64::ext::rpi_mbox::with(|fw| {
         // The ARM clock moves only if `rpi_mbox::energy_model` found a range. An emulated property channel (QEMU `raspi`) does not, so the object is the sensor alone and every cap is refused. With no zone and no range there is nothing to do.
         let clock = fw.clock();
@@ -864,8 +859,7 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
             note = opp.take_lag();
             settled
         }
-        // arch-only: as the variant.
-        #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
+        #[cfg(feature = "rpi-firmware")]
         Board::Rpi { sensors } => {
             // The firmware's lock is taken per operation, not across the tick. The sensor's read takes it too.
             let sensor = ClassSensors { base: *sensors };

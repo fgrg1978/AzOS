@@ -29,6 +29,8 @@ $press" 240 "${want[@]}"
     host_job mutant_row "power key: release counted canary" power-key-release-counts
     host_job mutant_row "power key: any code canary" power-key-any-code
     host_job mutant_row "power key: wake press counted canary" power-key-wake-counted
+    # covers: CONFIG_GPIO_POWER_KEY boot
     par_row a64_power_key_row "aarch64: power key powers the machine off" PASS
+    # covers: CONFIG_GPIO_POWER_KEY red
     par_row a64_power_key_row "aarch64: power key off canary" CANARY
 } # gate rows

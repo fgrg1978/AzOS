@@ -58,7 +58,7 @@ pub(super) fn image() -> [u8; FILE] {
 fn launch(limit: u32, locked: bool) -> Result<spawn::SpawnPrepared, spawn::SpawnError> {
     let mem = process::MemSpec { limit, locked, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, ceiling: 0, partition: 0, wide_va: false };
     spawn::spawn_prepare(spawn::ElfImage::Bytes(&image()), azos_sched::filter::SyscallFilter::disabled(), "zero-run", None, mem,
-        azos_abi::personality::PersonalityId::NATIVE, false, -1, false)
+        azos_abi::personality::PersonalityId::NATIVE, false, -1, false, azos_sched::row_gate::Seat::Own)
 }
 
 fn launched(locked: bool) -> Result<(spawn::SpawnPrepared, SpaceRef), &'static str> {

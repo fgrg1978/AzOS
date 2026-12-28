@@ -26,6 +26,8 @@ panic = "abort"
 # configuration starts it.
 [package.metadata.azos]
 images = ["SDKTEST.ELF", "SDKDIR.ELF"]
+# The topology declares SDKDIR's row with SDKTEST's when subdirectory caps are built.
+image_follows = ["SDKDIR.ELF: USERSPACE_SDKTEST && FS_SUBDIR_CAPS"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

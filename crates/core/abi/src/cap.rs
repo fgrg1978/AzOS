@@ -1590,18 +1590,12 @@ pub struct CapRef<'a, T: CapTarget, R: Rights = Full>(NonZeroUsize, PhantomData<
 
 impl<T: CapTarget> Cap<T> {
     /// The handle a word names, without checking its type tag: for the word
-    /// a call that mints a `T` has just returned.
-    ///
-    /// # Safety
-    ///
-    /// `w` is not zero. A word of another type is not unsound (the kernel
-    /// checks type and generation on every use and answers `CapKind` or
-    /// `CapStale`), but the `Cap` then closes a slot it does not stand for.
+    /// a call that mints a `T` has just returned. The kernel checks type and
+    /// generation on every use (`CapKind`, `CapStale`), but a word of another
+    /// type makes a `Cap` that closes a slot it does not stand for.
     #[inline(always)]
-    #[allow(unsafe_code, reason = "the word was minted by the kernel; the caller's contract is in Safety")]
-    pub const unsafe fn from_raw_unchecked(w: HandleWord) -> Self {
-        // SAFETY: the caller guarantees `w != 0`.
-        Self(unsafe { NonZeroUsize::new_unchecked(w) }, PhantomData)
+    pub const fn from_nonzero(w: NonZeroUsize) -> Self {
+        Self(w, PhantomData)
     }
 
     /// The handle a word names, if its type tag is `T`'s; `None` for another
@@ -1677,15 +1671,9 @@ impl<T: CapTarget> CapRef<'static, T> {
 
     /// [`from_raw`](Self::from_raw) without the type check: for a word
     /// checked once, on a path that pays per use.
-    ///
-    /// # Safety
-    ///
-    /// `w` is not zero.
     #[inline(always)]
-    #[allow(unsafe_code, reason = "the word was minted by the kernel; the caller's contract is in Safety")]
-    pub const unsafe fn from_raw_unchecked(w: HandleWord) -> Self {
-        // SAFETY: the caller guarantees `w != 0`.
-        Self(unsafe { NonZeroUsize::new_unchecked(w) }, PhantomData)
+    pub const fn from_nonzero(w: NonZeroUsize) -> Self {
+        Self(w, PhantomData)
     }
 }
 

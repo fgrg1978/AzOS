@@ -211,7 +211,6 @@ pub fn go_live() -> usize {
     n
 }
 
-/// Gate canary `canary=chaos-inert`.
 pub fn set_inert() {
     INERT.store(true, Ordering::Relaxed);
 }

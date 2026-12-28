@@ -17,6 +17,7 @@ const GUARDED: &[&str] = &[
     "domain::charge(",
     "charge_request(",
     "row_claim(",
+    "row_claim_seat(",
     "row_claim_for_fork(",
     "admit_domain_lock(",
 ];
@@ -194,7 +195,7 @@ fn exec_without_stack_is_refused() {
     let s = strip(include_str!("../../../../crates/core/sched/src/spawn.rs"));
     for (f, call, row) in [
         (body(&p, "fn exec_admit("), "if !back_stack(space, &mut ctx, lazy_stack) {", "row_claim(spec.row"),
-        (body(&s, "pub fn spawn_prepare("), "if !crate::process::back_stack(space, &mut ctx, lazy) {", "row_claim(mem.row"),
+        (body(&s, "pub fn spawn_prepare("), "if !crate::process::back_stack(space, &mut ctx, lazy) {", "row_claim_seat(mem.row"),
     ] {
         let at = f.find(call).expect("the stack is not backed, or its refusal is not checked");
         let refused = &f[at..];

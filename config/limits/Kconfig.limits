@@ -660,6 +660,9 @@ config MAX_CAPS_PER_TASK
       objects and devices alike.  The slot field of a handle names more
       (crates/core/abi/src/cap.rs).
 
+      The kernel's lease of a file mapping counts apart, up to
+      FILE_LEASE_DOMAIN_GROUPS.
+
       A table starts with CAP_CHUNK_SLOTS slots and grows by as many when a
       grant needs them, charged to the task's Domain, so a high value costs
       a task that holds few nothing.
@@ -678,12 +681,13 @@ config CAP_CHUNK_SLOTS
     help
       A task's capability table starts with this many slots (rounded up to a
       power of two). A grant that finds no slot free adds as many again, up
-      to MAX_CAPS_PER_TASK, charged to the kernel memory of the task's
+      to MAX_CAPS_PER_TASK and those of its leases, charged to the task's
       Domain, and refused when that or the memory runs out. They are given
       back when the Domain ends. 48 bytes a slot, and 80 per eight slots for
-      caveats. A value of MAX_CAPS_PER_TASK or more makes every table whole
-      when it is made: no grant then asks for memory, which is what a
-      real-time build wants. Without RCU_QSBR tables are always whole.
+      caveats. A value of MAX_CAPS_PER_TASK and FILE_LEASE_DOMAIN_GROUPS
+      together, or more, makes every table whole when it is made: no grant
+      then asks for memory, which is what a real-time build wants. Without
+      RCU_QSBR tables are always whole.
 
 config CAP_SWEEP_BUDGET
     int "Slots a revoke looks at before it leaves the rest"
@@ -1638,10 +1642,10 @@ config FILE_LEASE_DOMAIN_GROUPS
     default 64
     help
       The files the processes of one Domain may map at the same time; one
-      more answers NoMemory. Each takes a slot of the capability table of the
-      process that maps, so more than MAX_CAPS_PER_TASK buys nothing and the
-      build refuses it. It also refuses a value over what FILE_LEASE_GROUPS
-      leaves outside the reserve.
+      more answers NoMemory. The capability table of the process that maps has
+      as many slots beside the MAX_CAPS_PER_TASK of the program, made when a
+      mapping needs one. The build refuses more than MAX_CAPS_PER_TASK, and a
+      value over what FILE_LEASE_GROUPS leaves outside the reserve.
 
 config FILE_LEASE_RESERVE_PCT
     int "File mappings: part of the lease groups kept for Domains with few (%)"
@@ -3060,9 +3064,6 @@ config SDK_THREAD_STACK_KB
       whole, when it is made, so a program with a tight `mem_pages` row wants
       this small; a deep recursion wants it large. Rounded up to the page
       size, with a guard page below and above.
-
-config USERSPACE_SDKTEST
-    select USERSPACE_SDKDIR if FS_SUBDIR_CAPS
 
 config SDK_TEST_PROGRAMS
     bool "Native SDK: build the SDK's own test and the TLS probe with the system"

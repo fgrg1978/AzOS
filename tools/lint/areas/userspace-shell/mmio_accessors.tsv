@@ -4,4 +4,3 @@
 # <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
 # register the ISA crate or the EL2 monitor reaches itself; a driver's register
 # goes through azos_drvkit::Mmio instead.
-1	userspace/services/toolbox/src/window.rs	a shared framebuffer

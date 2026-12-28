@@ -44,6 +44,7 @@ gate	row_paths.tsv	placed	-
 gate	gen_driver.py	placed	-
 gate	driver_equiv.py	placed	-
 gate	row_layout.py	placed	-
+gate	ktap.py	placed	-
 gate	serial_rows.py	placed	-
 gate	serial_rows.tsv	placed	-
 gate	row_args.py	placed	-
@@ -110,3 +111,5 @@ gate	randconfig_nightly.sh	manual	run by the nightly row of tools/gate/rows/nigh
 gate	test_randconfig_nightly.py	placed	-
 gate	prompt_memory.py	placed	-
 gate	prompt_memory.tsv	placed	-
+gate	agent_power.py	placed	-
+gate	ntp_peer.py	placed	-

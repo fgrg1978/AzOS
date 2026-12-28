@@ -106,7 +106,11 @@ fn track_linker_scripts() {
 /// Features that add a demo grant, a test key or a test scenario without being a canary by name.
 const DEV_ONLY_FEATURES: &[&str] = &["qemu-demo-grants", "qemu-dev-keys", "qemu-dev-scenarios"];
 
-/// A `*-canary` feature, a `DEV_ONLY_FEATURES` one or a test hook of
+/// Options that make a mechanism fail for a gate row. Their Kconfig choice depends on BUILD_TYPE_DEV; a
+/// configuration written by hand does not.
+const DEV_ONLY_OPTIONS: &[&str] = &["CONFIG_ENTROPY_CPU_TEST_LATE_FLOOR=y", "CONFIG_ENTROPY_CPU_TEST_LATE_AFTER=y"];
+
+/// A `*-canary` feature, a `DEV_ONLY_FEATURES` or `DEV_ONLY_OPTIONS` one or a test hook of
 /// `tools/lint/areas/*/compile_time_hooks.tsv` breaks or bypasses a mechanism or grants what no
 /// product holds, so a bare-metal build that is not BUILD_TYPE_DEV refuses it.
 fn refuse_test_hooks_outside_dev() {
@@ -118,6 +122,7 @@ fn refuse_test_hooks_outside_dev() {
     let mut refused: Vec<String> = env::vars()
         .filter_map(|(k, _)| Some(k.strip_prefix("CARGO_FEATURE_")?.to_lowercase().replace('_', "-")))
         .filter(|f| f.ends_with("-canary") || DEV_ONLY_FEATURES.contains(&f.as_str()) || hooks.contains(f))
+        .chain(text.lines().map(str::trim).filter(|l| DEV_ONLY_OPTIONS.contains(l)).map(String::from))
         .collect();
     if !refused.is_empty() {
         refused.sort();

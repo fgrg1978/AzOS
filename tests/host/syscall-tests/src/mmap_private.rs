@@ -769,8 +769,11 @@ fn fork_refused_without_child_lease() {
     let (g, b, c, _, _, va) = delegated(7252);
     let _h = hooked(&g);
     cap_store::with_table(c.tid, |t| {
-        let w = azos_caps::cap::Warrant::ROOT;
-        while t.grant_warranted(azos_abi::cap::ty::FILE, CapPerms::NONE, 9, azos_caps::cap::CapExt::NONE, w).is_some() {}
+        // Its program's slots, then those a lease has beside them.
+        for kind in [azos_abi::cap::ty::FILE, azos_abi::cap::ty::FILE_MAP] {
+            let w = azos_caps::cap::Warrant::ROOT;
+            while t.grant_warranted(kind, CapPerms::NONE, 9, azos_caps::cap::CapExt::NONE, w).is_some() {}
+        }
     });
     assert!(!try_fork_to(&b, &c), "the child's table has no slot for the lease");
     assert_eq!(demand_page(&b, va), Ok(()), "the parent's mapping reads under its group");

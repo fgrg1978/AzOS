@@ -111,17 +111,12 @@ impl ArchPlatform for Riscv64 {
 
     #[inline(always)]
     fn irq_mask(&self) -> usize {
-        let t: usize;
-        // SAFETY: clears `sstatus.SIE` and returns the old word; no `nomem`, so
-        // the caller's accesses stay inside the window.
-        unsafe { core::arch::asm!("csrrci {0}, sstatus, 2", out(reg) t, options(nostack)) };
-        t
+        crate::cpu::sie_off()
     }
 
     #[inline(always)]
     fn irq_unmask(&self, token: usize) {
-        // SAFETY: sets `sstatus.SIE` back only when the token had it.
-        unsafe { core::arch::asm!("csrs sstatus, {0}", in(reg) token & crate::cpu::SSTATUS_SIE, options(nostack)) };
+        crate::cpu::sie_restore(token);
     }
 
     /// RISC-V instruction fetch is made coherent by `fence.i` (Zifencei), not

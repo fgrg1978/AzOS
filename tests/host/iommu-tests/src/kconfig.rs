@@ -80,6 +80,18 @@ fn own_addresses_follow_level() {
     }
 }
 
+/// From Separation on a device whose interrupts the unit cannot hold is polled; a value set by hand wins.
+///
+/// **Mutation.** `msi-held-level`: the default ignores the level.
+#[test]
+fn unheld_messages_follow_level() {
+    let on = "CONFIG_IOMMU_MSI_HELD_ONLY=y";
+    for p in POSTURES {
+        assert_eq!(has(&resolve(p, &[]), on), p == "SEPARATION_STATIC", "{p}");
+        assert_eq!((has(&resolve(p, &["IOMMU_MSI_HELD_ONLY=y"]), on), has(&resolve(p, &["IOMMU_MSI_HELD_ONLY=n"]), on)), (true, false), "{p}");
+    }
+}
+
 /// With a unit that blocks, a storage controller handed physical addresses is a disk missing at boot: the option cannot go off
 /// but under IOMMU_BYPASS, and a configuration that asks is refused by name, not mended in silence.
 ///

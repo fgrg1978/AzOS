@@ -6,3 +6,4 @@
 # goes through azos_drvkit::Mmio instead.
 3	crates/core/ipc/src/trace.rs	kernel text (jump sites)
 5	userspace/tests/ipctest/src/main.rs	shared memory and ring windows
+1	userspace/tests/ntest/src/memory.rs	the store that must fault

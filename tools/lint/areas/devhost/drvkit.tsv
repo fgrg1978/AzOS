@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # drvkit: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 4
+# api_level 5
 az::class::const BEFORE_DEVHOST	const BEFORE_DEVHOST: u8 = 2
 az::class::const NORMAL	const NORMAL: u8 = 0
 az::class::const RT	const RT: u8 = 1
@@ -53,7 +53,7 @@ az::place::const STATIC	const STATIC: u8 = 1 <<0
 az::struct Grant	#[repr(C)] struct Grant
 az::struct Note	struct Note @opaque
 az::struct Symbol	struct Symbol
-crate::const API_LEVEL	const API_LEVEL: u16 = 4
+crate::const API_LEVEL	const API_LEVEL: u16 = 5
 crate::enum Width	enum Width
 crate::enum Width/W16	
 crate::enum Width/W32	
@@ -89,7 +89,7 @@ crate::use dma::{Direction, Dma, DmaBuf, DmaError}
 crate::use irq::{Ack, Irq}	
 crate::use pci::{rmw_command, PciConfig}	
 crate::use window::Window	#[cfg(feature = "window")]
-fake::const FakeBuf::IDLE	const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: core::ptr::null() }
+fake::const FakeBuf::IDLE	const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: None }
 fake::enum Access	enum Access
 fake::enum Access/Read { off: usize, width: u8, val: u64 }	
 fake::enum Access/Write { off: usize, width: u8, val: u64 }	

@@ -335,9 +335,9 @@ const RESOURCE_ENDPOINT_DEMO: &[u8] = b"endpoint.demo";
 #[cfg(feature = "ipc-endpoint-canary")]
 const RESOURCE_ENDPOINT_BENCH: &[u8] = b"endpoint.bench";
 
-/// The meeting point of the native system test and of the IPC probe: the `autorun` row serves it and mints each child it
-/// starts a badged call right, lent at the start to the row of `NTEST.ELF` or `IPCTEST.ELF`, which `receives` it and holds
-/// no grant of its own on it.
+/// The meeting point of the native system test, the IPC probe and the ABI probe: the `autorun` row serves it and mints each
+/// child it starts a badged call right, lent at the start to the row of `NTEST.ELF`, `IPCTEST.ELF` or `ABICHILD.ELF`, which
+/// `receives` it and holds no grant of its own on it.
 #[cfg(feature = "ipc-endpoint-canary")]
 const RESOURCE_ENDPOINT_NTEST: &[u8] = b"endpoint.ntest";
 

@@ -12,4 +12,3 @@ kernel/src/entry/x86_64/arch_entry.rs	1	0
 kernel/src/entry/x86_64/boot_hooks.rs	3	0
 kernel/src/entry/x86_64/ext/hv.rs	4	0
 kernel/src/entry/x86_64/ext/limine.rs	1	0
-userspace/services/acpid/src/main.rs	1	0

@@ -3,6 +3,8 @@
 //! riscv64 ring-3 vector state: a task's v0-v31, `vl` and `vtype` survive its yields while three other tasks use
 //! theirs, and a new process starts with all of them zero.
 
+#![cfg(target_arch = "riscv64")]
+
 use crate::*;
 use core::sync::atomic::{AtomicU64, Ordering as AO};
 use shared::vregs;
@@ -39,7 +41,6 @@ pub(crate) fn check_vector_state() {
     let mut made = 0;
     for k in 0..THREADS {
         V_BAD[k].store(u64::MAX, AO::Release);
-        T_CTID[k].store(u32::MAX, AO::Release);
         if t_start(v_thread, k, k as u64) > 0 {
             made += 1;
         }

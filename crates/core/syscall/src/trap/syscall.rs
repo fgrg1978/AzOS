@@ -6,7 +6,7 @@
 
 use azos_abi::error::Status;
 use azos_abi::invoke::pledge_bit;
-use azos_abi::syscall_nr::{syscall_case, unused_args_zero};
+use azos_abi::syscall_nr::{syscall_case, unused_args_zero, SYS_CAP_REVOKE};
 
 use super::Frame;
 use azos_syscall_api::services::{EntryKind, SyscallServices};
@@ -25,6 +25,10 @@ pub fn prologue<S: SyscallServices<F>, F: Frame>(frame: &F, num: u64, kind: Entr
 /// `a1`, which their register form wants zero, so the fast branch costs one compare.
 #[inline(always)]
 fn args_ok<F: Frame, const FAST: bool>(frame: &F, num: u64) -> bool {
+    // Canary `stale-words-served-canary`: a revoke is served whatever its reserved words hold.
+    if cfg!(feature = "stale-words-served-canary") && num == SYS_CAP_REVOKE {
+        return true;
+    }
     (FAST && frame.syscall_arg(1) == 0) || unused_args_zero(num, &core::array::from_fn(|n| frame.syscall_arg(n)), 64)
 }
 

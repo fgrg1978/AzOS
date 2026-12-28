@@ -74,6 +74,46 @@ fn map_loop_never_runs_out() {
     }
 }
 
+/// **Once as many ranges wait as can, a round of maps needs no new page table**: it takes addresses an earlier round left, or
+/// a range given back before the rounds, however far from them. `NTEST.ELF`'s soak compares its charge after such rounds.
+/// Mutant `va-full-list-loses-ranges`.
+#[test]
+fn warm_rounds_need_no_table() {
+    let _g = serial();
+    const APART: usize = 2 << 20;
+    let table = PAGE_SIZE / 8 * PAGE_SIZE;
+    for older in [0, 1, 3, 8] {
+        let pt = new_space(false);
+        let shared = |len: usize| {
+            let at = mmap_place_shared(pt, len).expect("room in the mmap area");
+            mmap_area_placed(at, at + len);
+            at
+        };
+        let mut left = Vec::new();
+        for _ in 0..older {
+            left.extend([map(PAGE_SIZE), shared(PAGE_SIZE)]);
+            map(APART);
+            shared(APART);
+        }
+        left.iter().for_each(|&at| unmap(at, PAGE_SIZE));
+        let mut tables: std::collections::BTreeSet<usize> = left.iter().map(|at| at / table).collect();
+        let round = || {
+            let anon = map(2 * PAGE_SIZE);
+            unmap(anon, 2 * PAGE_SIZE);
+            let region = shared(PAGE_SIZE);
+            unmap(region, PAGE_SIZE);
+            [anon / table, (anon + PAGE_SIZE) / table, region / table]
+        };
+        for _ in 0..azos_limits::MM_VA_QUARANTINE_RANGES {
+            tables.extend(round());
+        }
+        for i in 0..600 {
+            let used = round();
+            assert!(used.iter().all(|t| tables.contains(t)), "{older} older pairs, round {i}: {used:x?} beyond {tables:x?}");
+        }
+    }
+}
+
 /// **A stale pointer faults while its range waits**, and the range is handed out again only once the quarantine was given back behind it.
 #[test]
 fn freed_address_waits_its_turn() {

@@ -1587,11 +1587,11 @@ mod rings_ports_calls {
     use azos_abi::io_ring::{CQ_ENTRIES, CQ_TAIL, DATA, DATA_SIZE, SQ_ENTRIES, SQ_SIZE, SQ_TAIL};
     use ring::{Buf, Geometry, Ring, CALL_WINDOW, CALL_WORDS, GEOMETRY, HEADER, IO_RING_VERSION};
 
-    fn word<T: CapTarget>(slot: u32) -> azos_abi::cap::HandleWord {
+    pub(super) fn word<T: CapTarget>(slot: u32) -> azos_abi::cap::HandleWord {
         CapHandle::pack_checked(T::TYPE, 3, (slot) as u32).expect("handle fields fit").to_word()
     }
 
-    fn kernel(answers: &[isize]) {
+    pub(super) fn kernel(answers: &[isize]) {
         K.with(|k| *k.borrow_mut() = Kernel { answers: answers.iter().copied().collect(), ..Kernel::default() });
     }
 
@@ -1599,11 +1599,11 @@ mod rings_ports_calls {
         K.with(|k| f(&mut k.borrow_mut()));
     }
 
-    fn calls() -> Vec<Call> {
+    pub(super) fn calls() -> Vec<Call> {
         K.with(|k| core::mem::take(&mut k.borrow_mut().calls))
     }
 
-    fn closed() -> Vec<azos_abi::cap::HandleWord> {
+    pub(super) fn closed() -> Vec<azos_abi::cap::HandleWord> {
         K.with(|k| core::mem::take(&mut k.borrow_mut().closed))
     }
 
@@ -2301,39 +2301,10 @@ mod rings_ports_calls {
         let _ = ipc::accept_msg_taking(&mut m, 3);
         assert_eq!(m, MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_caps: 3, ..MsgDesc::default() });
     }
-
-    extern "C" fn no_entry(_: u64, _: u64, _: u64) -> ! {
-        unreachable!()
-    }
-
-    /// The call's word, typed `Cap<Thread>`, closed once on drop. Mutant `thread-starts-at-base`. A failed create is its family's error and holds nothing.
-    #[test]
-    fn a_thread_create_holds_the_threads_handle() {
-        use azos_abi::call_error::ThreadError;
-        let h = word::<targets::Thread>(4);
-        kernel(&[h as isize, -(Status::Again as isize), -(Status::TableFull as isize), -1]);
-        let stack = || Box::leak(Box::new(thread::Stack::<4096>::new()));
-        let own = stack();
-        let top = &raw mut *own as u64 + 4096;
-        assert_eq!(top % 16, 0);
-        let t = thread::create(no_entry, own, 7).expect("started");
-        assert_eq!(t.raw(), h);
-        assert_eq!(thread::create(no_entry, stack(), 7).err(), Some(ThreadError::Again));
-        assert_eq!(
-            // SAFETY: the fake kernel starts no thread.
-            unsafe { thread::create_with_tls(no_entry, 0x1000, 7, core::ptr::null_mut(), 0x50) }.err(),
-            Some(ThreadError::Cap(CapError::NoSpace))
-        );
-        assert_eq!(thread::create(no_entry, stack(), 7).err(), Some(ThreadError::Refused));
-        let c = calls();
-        let entry: super::ThreadEntry = no_entry;
-        assert_eq!(c[0], (SYS_THREAD_CREATE, [entry as usize as u64, top, 7, 0, 0, 0]), "the top of the stack it was given");
-        assert_eq!(c[2].1[4], 0x50, "the thread pointer");
-        assert!(closed().is_empty());
-        drop(t);
-        assert_eq!(closed(), vec![h], "closed once");
-    }
 }
 
 #[cfg(test)]
 mod devices;
+
+#[cfg(test)]
+mod threads;

@@ -6,6 +6,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(target_arch = "aarch64")]
+use azos_arch_api::qos::{Mapped, Regs};
+
 const GICD_CTLR: usize = 0x000;
 const GICD_TYPER: usize = 0x004;
 const GICD_ISENABLER0: usize = 0x100;
@@ -150,26 +153,22 @@ pub fn interface_mask(key: u32) -> Option<u8> {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn read32(addr: usize) -> u32 {
-    azos_arch_api::mmio::read32(addr)
+fn window(n: usize) -> Mapped {
+    let (base, len) = windows()[n];
+    // SAFETY: a window [`select`] was given: the boot maps it as device memory before the first access, for good.
+    unsafe { Mapped::new(base, len) }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn write32(addr: usize, val: u32) {
-    azos_arch_api::mmio::write32(addr, val);
+fn gicd() -> Mapped {
+    window(0)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn gicd() -> usize {
-    GICD.load(Ordering::Relaxed)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn gicc() -> usize {
-    GICC.load(Ordering::Relaxed)
+fn gicc() -> Mapped {
+    window(1)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -181,26 +180,24 @@ fn my_key() -> u32 {
 /// Revision from `GICD_PIDR2`. The distributor window has to be mapped already.
 #[cfg(target_arch = "aarch64")]
 pub fn hardware_arch_rev() -> u32 {
-    pidr2_arch_rev(unsafe { read32(gicd() + GICD_PIDR2) })
+    pidr2_arch_rev(gicd().read32(GICD_PIDR2))
 }
 
 /// Once, before [`init_cpu_interface`]. `GICD_CTLR` bit 0 is the non-secure enable.
 #[cfg(target_arch = "aarch64")]
 pub fn init_distributor() {
     let d = gicd();
-    unsafe {
-        write32(d + GICD_CTLR, 0);
-        let typer = read32(d + GICD_TYPER);
-        let it_lines = (typer & 0x1F) as usize;
-        super::gic::note_spi_limit(typer);
-        for i in 1..=it_lines {
-            write32(d + GICD_ICENABLER0 + i * 4, 0xFFFF_FFFF);
-        }
-        for i in 8..(8 + it_lines * 8) {
-            write32(d + GICD_IPRIORITYR0 + i * 4, DEFAULT_PRIORITY_WORD);
-        }
-        write32(d + GICD_CTLR, 1);
+    d.write32(GICD_CTLR, 0);
+    let typer = d.read32(GICD_TYPER);
+    let it_lines = (typer & 0x1F) as usize;
+    super::gic::note_spi_limit(typer);
+    for i in 1..=it_lines {
+        d.write32(GICD_ICENABLER0 + i * 4, 0xFFFF_FFFF);
     }
+    for i in 8..(8 + it_lines * 8) {
+        d.write32(GICD_IPRIORITYR0 + i * 4, DEFAULT_PRIORITY_WORD);
+    }
+    d.write32(GICD_CTLR, 1);
 }
 
 /// Runs on the calling CPU. The SGI/PPI bank and the interface bit both belong to it.
@@ -208,38 +205,43 @@ pub fn init_distributor() {
 pub fn init_cpu_interface() {
     let d = gicd();
     let c = gicc();
-    unsafe {
-        let mask = own_interface_mask(read32(d + GICD_ITARGETSR0));
-        debug_assert!(mask != 0, "GICD_ITARGETSR0 gave this CPU no interface");
-        let _ = register_interface(my_key(), mask);
-        write32(d + GICD_ICENABLER0, 0xFFFF_FFFF);
-        for i in 0..8 {
-            write32(d + GICD_IPRIORITYR0 + i * 4, DEFAULT_PRIORITY_WORD);
-        }
-        write32(c + GICC_PMR, GICC_PMR_ALL);
-        write32(c + GICC_CTLR, 1);
+    let mask = own_interface_mask(d.read32(GICD_ITARGETSR0));
+    debug_assert!(mask != 0, "GICD_ITARGETSR0 gave this CPU no interface");
+    let _ = register_interface(my_key(), mask);
+    d.write32(GICD_ICENABLER0, 0xFFFF_FFFF);
+    for i in 0..8 {
+        d.write32(GICD_IPRIORITYR0 + i * 4, DEFAULT_PRIORITY_WORD);
     }
+    c.write32(GICC_PMR, GICC_PMR_ALL);
+    c.write32(GICC_CTLR, 1);
 }
 
 /// SGI or PPI. The register is the calling CPU's bank.
 #[cfg(target_arch = "aarch64")]
 pub fn enable_ppi(intid: u32) {
     debug_assert!(intid < 32, "use enable_spi for INTIDs >= 32");
-    unsafe { write32(gicd() + GICD_ISENABLER0, 1 << intid) };
+    gicd().write32(GICD_ISENABLER0, 1 << intid);
 }
 
 #[cfg(target_arch = "aarch64")]
 pub fn enable_spi(intid: u32) {
-    unsafe { write32(gicd() + GICD_ISENABLER0 + (intid / 32) as usize * 4, 1 << (intid % 32)) };
+    gicd().write32(GICD_ISENABLER0 + (intid / 32) as usize * 4, 1 << (intid % 32));
 }
 
 /// No register-write-pending bit: a `dsb` is what makes the disable visible.
 #[cfg(target_arch = "aarch64")]
 pub fn disable_spi(intid: u32) {
-    unsafe {
-        write32(gicd() + GICD_ICENABLER0 + (intid / 32) as usize * 4, 1 << (intid % 32));
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
+    gicd().write32(GICD_ICENABLER0 + (intid / 32) as usize * 4, 1 << (intid % 32));
+    crate::sysregs::dsb_sy();
+}
+
+/// The byte of an INTID in the registers that hold one each (`GICD_IPRIORITYR`, `GICD_ITARGETSR`): its neighbours are other lines'.
+#[cfg(target_arch = "aarch64")]
+fn write_byte(off: usize, v: u8) {
+    let (base, len) = windows()[0];
+    assert!(off < len, "distributor register past its window");
+    // SAFETY: as `window`, inside it; both registers take bytes.
+    unsafe { azos_arch_api::mmio::write8(base + off, v) }
 }
 
 /// Target is that PE's interface, or the boot CPU's if it has none yet. Caller holds the route lock: `ICFGR` is shared by 16 INTIDs.
@@ -252,45 +254,39 @@ pub fn program_route(intid: u32, mpidr: u64, edge: bool) {
             if_entry_key(e).map(|_| if_entry_mask(e))
         }))
         .unwrap_or(0);
-    unsafe {
-        let cfg = d + GICD_ICFGR0 + (intid / 16) as usize * 4;
-        write32(cfg, super::gic::icfgr_with_trigger(read32(cfg), intid, edge));
-        azos_arch_api::mmio::write8(d + itargetsr_offset(intid), mask);
-    }
+    let cfg = GICD_ICFGR0 + (intid / 16) as usize * 4;
+    d.write32(cfg, super::gic::icfgr_with_trigger(d.read32(cfg), intid, edge));
+    write_byte(itargetsr_offset(intid), mask);
 }
 
 #[cfg(target_arch = "aarch64")]
 pub fn set_priority(intid: u32, priority: u8) {
-    // SAFETY: the mapped distributor; `GICD_IPRIORITYR` is byte-accessible.
-    unsafe { azos_arch_api::mmio::write8(gicd() + GICD_IPRIORITYR0 + intid as usize, priority) };
+    write_byte(GICD_IPRIORITYR0 + intid as usize, priority);
 }
 
 /// `(interface mask, edge, enabled)`.
 #[cfg(target_arch = "aarch64")]
 pub fn spi_state(intid: u32) -> (u64, bool, bool) {
     let d = gicd();
-    unsafe {
-        let target = azos_arch_api::mmio::read8(d + itargetsr_offset(intid));
-        let cfg = read32(d + GICD_ICFGR0 + (intid / 16) as usize * 4);
-        let en = read32(d + GICD_ISENABLER0 + (intid / 32) as usize * 4);
-        (target as u64, cfg & (1 << (((intid % 16) * 2) + 1)) != 0, en & (1 << (intid % 32)) != 0)
-    }
+    // `GICD_ITARGETSR` holds an INTID a byte.
+    let targets = d.read32(itargetsr_offset(intid) & !3).to_ne_bytes();
+    let cfg = d.read32(GICD_ICFGR0 + (intid / 16) as usize * 4);
+    let en = d.read32(GICD_ISENABLER0 + (intid / 32) as usize * 4);
+    (targets[intid as usize % 4] as u64, cfg & (1 << (((intid % 16) * 2) + 1)) != 0, en & (1 << (intid % 32)) != 0)
 }
 
 /// A CPU with no interface mask gets nothing.
 #[cfg(target_arch = "aarch64")]
 pub fn send_sgi(target_affinity: u32, intid: u8) {
     let Some(mask) = interface_mask(target_affinity) else { return };
-    unsafe {
-        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
-        write32(gicd() + GICD_SGIR, sgir_encode(mask, intid));
-    }
+    crate::sysregs::dsb_ishst();
+    gicd().write32(GICD_SGIR, sgir_encode(mask, intid));
 }
 
 /// INTID, 1023 when none. An SGI's sender is kept for [`eoir`].
 #[cfg(target_arch = "aarch64")]
 pub fn iar() -> u32 {
-    let raw = unsafe { read32(gicc() + GICC_IAR) };
+    let raw = gicc().read32(GICC_IAR);
     let intid = iar_intid(raw);
     if intid < 16 {
         if let Some(i) = slot_of(my_key()) {
@@ -308,5 +304,5 @@ pub fn eoir(intid: u32) {
     } else {
         0
     };
-    unsafe { write32(gicc() + GICC_EOIR, eoir_encode(intid, source)) };
+    gicc().write32(GICC_EOIR, eoir_encode(intid, source));
 }

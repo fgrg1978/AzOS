@@ -105,7 +105,6 @@ impl RegisterError {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnregisterError {
-    /// No handler holds the line.
     Absent,
     /// The line is released, but a call of the old handler is still inside after the wait: its token is not free yet.
     Busy,
@@ -138,7 +137,6 @@ pub struct Spec {
     pub epoch: u32,
     /// Stamped on every event of this binding.
     pub key: u64,
-    /// CPU the line is routed to.
     pub cpu: u32,
     /// The owner serves the line on its reservation.
     pub budgeted: bool,
@@ -737,7 +735,6 @@ pub const LPI_POOL: usize = azos_limits::IRQ_MSI_IDS_MAX.div_ceil(64) * 64;
 /// Descriptors for LPIs, past the wired ones, on a controller that has LPIs.
 pub const LPI_DESCS: usize = <crate::Chip as crate::IrqChip>::LPI_DESCS;
 
-/// Descriptors of the build: `IRQ_DESC_MAX` wired ones, then the LPI ones.
 pub const DESC_COUNT: usize = azos_limits::IRQ_DESC_MAX + LPI_DESCS;
 
 /// The descriptor of `hwirq` among `wired` wired descriptors followed by `lpis` LPI ones. A number below the first LPI INTID is its own
@@ -752,7 +749,6 @@ pub const fn index_in(hwirq: u32, wired: usize, lpis: usize) -> Option<usize> {
     }
 }
 
-/// [`index_in`] for this build.
 pub const fn index(hwirq: u32) -> Option<u32> {
     match index_in(hwirq, azos_limits::IRQ_DESC_MAX, LPI_DESCS) {
         Some(i) => Some(i as u32),

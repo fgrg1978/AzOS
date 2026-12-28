@@ -18,7 +18,6 @@ static EXT_HART: AtomicU32 = AtomicU32::new(0);
 /// The harts that may receive a routed line, by logical CPU.
 static EXT_READY: AtomicCpuMask = AtomicCpuMask::new();
 
-/// No hart, for the route and first-delivery tables.
 const NO_HART: u16 = u16::MAX;
 const _: () = assert!(azos_percpu::NR_CPUS < NO_HART as usize, "a hart index must fit the route tables");
 

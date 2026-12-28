@@ -4,6 +4,7 @@
 """install_row.py — the gate's `install:` rows: a system puts itself on an empty disk, and that disk boots alone.
 
     install_row.py <riscv64|aarch64|x86_64>   (AZOS_OUT set; CI_LOG_DIR optional)
+    install_row.py <riscv64|aarch64> lost     the canary: what programs write is lost, and `install` must say nothing
     install_row.py --self-test                the judge on made-up disks
 
 What a person does: `make defconfig-<cell>+install`, `make build`, boot the medium in a
@@ -42,6 +43,9 @@ CELLS = {
 }
 RECORDS_TYPE = bytes.fromhex("aad73e65ca51d8439af754775962c612")
 SHELL = "azos$ "
+LOST = "console-answer-lost"
+USAGE = "usage: install [N]"
+EMPTY_DISK = re.compile(r"^  (\d+)  [^\n]*serial %s[^\n]*, empty$" % SERIAL, re.M)
 DEAD = re.compile(r"KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|AARCH64-TRAP\] unhandled")
 CODE = re.compile(r"\[TRUSTED\] ([^\n]*) the disk [^\n]*serial %s[^\n]* type (\d{6}) on " % SERIAL)
 
@@ -172,15 +176,38 @@ def install(argv, log, sock, limit):
 
     with Machine(argv, log, limit) as m:
         m.until("the shell", lambda t: SHELL in t)
+        m.type("install x")
+        m.until("the usage of `install`", lambda t: USAGE in t)
         m.type("install")
-        line = re.compile(r"^  (\d+)  [^\n]*serial %s[^\n]*, empty$" % SERIAL, re.M)
-        n = m.until("the new disk in the installer's list", line.search).group(1)
+        n = m.until("the new disk in the installer's list", EMPTY_DISK.search).group(1)
         m.type("install " + n)
         end = m.until("the end of the installation", re.compile(r"install: (done\.|NOT INSTALLED: [^\n]*)").search, answer)
         if not end.group(1).startswith("done"):
             raise Red(end.group(0))
         if len(said) != 1:
             raise Red("%d questions about an empty disk" % len(said))
+
+
+def silent(text):
+    """The canary's console: the kernel says the fault is armed, and `install` answered nothing."""
+    if "[CANARY] armed: " + LOST not in text:
+        raise Red("the kernel armed no canary")
+    if USAGE in text or EMPTY_DISK.search(text):
+        raise Red("`install` answered on a console that loses every answer")
+
+
+def lost(argv, log, limit):
+    """What `install` prints is lost: the good row's two looks must find nothing."""
+    with Machine(argv, log, limit) as m:
+        m.until("the shell", lambda t: SHELL in t)
+        for line in ("install x", "install"):
+            m.type(line)
+            time.sleep(30)
+        if DEAD.search(m.text()):
+            raise Red("the kernel died")
+        silent(m.text())
+    print("ok: the row's looks find nothing when the answers are lost")
+    return 0
 
 
 def make(env, *goal):
@@ -209,10 +236,10 @@ def swap(argv, old, new):
     return [new if a == old else a for a in argv]
 
 
-def run(isa):
+def run(isa, mode=""):
     out_root = os.environ["AZOS_OUT"]
     logs = os.environ.get("CI_LOG_DIR") or os.path.join(out_root, "build")
-    work = os.path.join(logs, "install-" + isa)
+    work = os.path.join(logs, "-".join(filter(None, ("install", isa, mode))))
     os.makedirs(work, exist_ok=True)
     at = lambda name: os.path.join(work, name)
     env = dict(os.environ, KCONFIG_CONFIG=at("config"))
@@ -245,6 +272,8 @@ def run(isa):
         if isa == "riscv64":
             argv = swap(argv, "virt", "virt,aia=aplic-imsic")
         alone = qemu(env, isa, new, [])
+    if mode:
+        return lost(argv + ["-append", "canary=" + LOST], at("lost.log"), limit)
     install(argv, at("install.log"), sock, limit)
     # Mapped: most of it is a hole.
     with open(new, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
@@ -325,6 +354,21 @@ def self_test():
     if [c for _, c in found] != ["123456"]:
         bad = 1
         print("FAIL the kernel's question was not read: %s" % found)
+    armed = "[CANARY] armed: %s (this boot breaks its property on purpose)\n%s\n" % (LOST, SHELL)
+    for name, text, red in [
+        ("answers lost", armed, None),
+        ("no canary", "Kernel command line: canary=%s\n%s" % (LOST, SHELL), "armed no canary"),
+        ("usage said", armed + USAGE, "answered"),
+        ("disk listed", armed + "  1  mmio 0x10008000, serial %s, 4096 MB, empty\n" % SERIAL, "answered"),
+    ]:
+        try:
+            silent(text)
+            got = None
+        except Red as e:
+            got = str(e)
+        if (got is None) != (red is None) or red and red not in got:
+            bad = 1
+            print("FAIL %s: %s, wanted %s" % (name, got, red))
     if not bad:
         print("install_row: judge ok")
     return bad
@@ -333,11 +377,13 @@ def self_test():
 def main():
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
-    if len(sys.argv) != 2 or sys.argv[1] not in CELLS:
+    # The x86_64 kernel is started by its firmware's loader, which passes no command line of QEMU's.
+    lost_on = [[isa, "lost"] for isa in CELLS if isa != "x86_64"]
+    if sys.argv[1:] not in [[isa] for isa in CELLS] + lost_on:
         print(__doc__)
         return 2
     try:
-        return run(sys.argv[1])
+        return run(*sys.argv[1:])
     except Red as e:
         print("%s\nlogs kept beside install-%s/" % (e, sys.argv[1]))
         return 1

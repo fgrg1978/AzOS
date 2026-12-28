@@ -2,18 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Node ops on the task's root `Cap<Dir>` and on an open file.
 //!
-//! The kernel keeps no working directory and accepts no absolute path. This module
-//! uses the designated root and starts its local path resolution at `/`, and makes every path
-//! absolute and lexically normal ([`crate::fspure`]) before naming it under the root
-//! `Cap<Dir>`. A path only reaches what that capability and the row's write trees
-//! allow. A row with no root directory opens nothing.
+//! The kernel keeps no working directory and accepts no absolute path: a path is made absolute and lexically normal
+//! ([`crate::fspure`]), then named under the root `Cap<Dir>`. It reaches only what that capability and the row's write
+//! trees allow. A row with no root directory opens nothing.
 //!
-//! A handle can read and write at an offset, say its record, set its size and fsync.
-//! The place a `File` reads and writes next is `std`'s own ([`Cursor`]). A call that
-//! needs the name is not answered for the name the file was opened by (that name may
-//! now belong to another file). `std` gets `Unsupported`.
-//!
-//! A failure is a [`Status`]. The std overlay maps it to an `io::ErrorKind`.
+//! The place a `File` reads and writes next is `std`'s own ([`Cursor`]). A call that needs the name of an open file is
+//! `Unsupported`: that name may now belong to another file.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
@@ -192,7 +186,6 @@ fn stat_abs(abs: &[u8]) -> Result<Stat, Status> {
     Ok(Stat::from_bytes(&b))
 }
 
-/// Stat record of `path`.
 pub fn stat(path: &[u8]) -> Result<Stat, Status> {
     with_abs(path, |abs| stat_abs(abs))
 }

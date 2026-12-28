@@ -935,21 +935,6 @@ azos_ktest::ktest_late! {
 #[cfg(feature = "ktest")]
 azos_ktest::ktest! {
     fn hwcap_hides_what_ring3_cannot_use() {
-        #[cfg(target_arch = "x86_64")]
-        if azos_mm::vdso::vdso_hwcap() & azos_abi::vdso::HWCAP_X86_CET_SHSTK != 0 && !azos_arch::cpu::cfi::user_shadow_stack() {
-            return Err("the published hwcap carries a shadow stack no program gets");
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            let published = azos_mm::vdso::vdso_hwcap() & azos_abi::vdso::HWCAP_RV_V != 0;
-            let dt_v = DTB_HWCAP.load(core::sync::atomic::Ordering::Acquire) & azos_abi::vdso::HWCAP_RV_V != 0;
-            if published && !azos_arch::fp::user_v_ready() {
-                return Err("the published hwcap carries V without the first-use trap and its save");
-            }
-            if !published && dt_v && azos_arch::fp::user_v_ready() {
-                return Err("V is usable by ring 3 but the hwcap word was built without it");
-            }
-        }
-        Ok(())
+        crate::entry::this::hwcap_hides_unusable()
     }
 }

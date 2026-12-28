@@ -151,6 +151,7 @@ par "riscv64: reference auditor's files verified" audref_row riscv64 pass
 
 # gate-slot: riscv64_pkg_outdated_and_upgrade 10
 gate_rows_riscv64_pkg_outdated_and_upgrade() {
+    # covers: cmd:azpkg good
     par "riscv64: azpkg outdated and upgrade" pkgup_row riscv64 upgrade
 } # gate rows
 
@@ -461,6 +462,7 @@ gate_rows_ktest_ram_above_user_half_rv() {
         local half; half="$(sed -n 's/^pub const UPPER_HALF: u64 = \(0x[0-9A-F_]*\);.*/\1/p' "$REPO_ROOT/arch/riscv/src/mmu/kaslr.rs" | tr -d _ | tr A-F a-f)"
         ktest_row "$1" rv "" "" "" "^\[MM\] Kernel image mapped at .* RAM in the direct map at ${half:-unknown}\$"
     }
+    # covers: CONFIG_RV_LINEAR_HIGH test
     par "ktest RAM above the user half (rv)" rv_linear_high_row "ktest RAM above the user half (rv)"
     host_job mutant_row "riscv64: high RAM map canary" rv-linear-map-low
 } # gate rows
@@ -886,6 +888,7 @@ gate_rows_rv_satp_mode() {
         "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv57, cap Sv57" 60 -smp 4 -cpu rv64,sv57=on
     par "satp: probe finds sv48 (rv)" kq "qemu" "satp: probe finds sv48 (rv)" \
         "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv48, cap Sv57" 60 -smp 4 -cpu rv64,sv48=on,sv57=off
+    # covers: CONFIG_RV_SATP_MAX_SV39 test
     par "satp: cap sv39 writes no deeper mode (rv)" kq "qemu,CONFIG_RV_SATP_MAX_SV39=y" "satp: cap sv39 writes no deeper mode (rv)" \
         "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv39, cap Sv39" 60 -smp 4 -cpu rv64,sv57=on
     # The probe skipped: the Sv57 machine reports Sv39, so the first row's pattern is not met.
@@ -1080,6 +1083,7 @@ gate_rows_riscv64_user_isa() {
 # gate-slot: rvv_vector_path_runs 32
 gate_rows_rv_firmware_console() {
     # The kernel's lines through SBI DBCN, with the UART out of its hands: a byte that does not reach the firmware reaches nothing.
+    # covers: CONFIG_RV_DBCN_ALWAYS test
     par "boot: firmware console (rv)" kq "qemu,CONFIG_RV_DBCN_ALWAYS=y" "boot: firmware console (rv)" \
         "Console:  the firmware's \(SBI DBCN\), output only" 60 -smp 2
 } # gate rows
@@ -1087,8 +1091,12 @@ gate_rows_rv_firmware_console() {
 # gate-slot: ktest_row 47
 gate_rows_ktest_misaligned_kill_rv() {
     # Every hart takes ring 3's misaligned accesses from the firmware; the canary leaves the secondaries out.
-    ktest_misaligned_row() { KCFG_TAG=misaligned KCFG_LINE="CONFIG_RV_MISALIGNED_KILL=y" KCFG_GREP="CONFIG_RV_MISALIGNED_KILL=y" ktest_row_cfgline "$@"; }
+    ktest_misaligned_row() {
+        KCFG_TAG=misaligned KCFG_LINE="CONFIG_RV_MISALIGNED_KILL=y" KCFG_GREP="CONFIG_RV_MISALIGNED_KILL=y" ktest_row_cfgline "$@"
+    }
+    # covers: CONFIG_RV_MISALIGNED_KILL test
     par "ktest misaligned kill (rv)" ktest_misaligned_row "ktest misaligned kill (rv)" rv "" ""
+    # covers: CONFIG_RV_MISALIGNED_KILL red
     par "ktest misaligned kill canary (rv)" ktest_misaligned_row "ktest misaligned kill canary (rv)" rv "" \
         "rv_misaligned_reaches_kernel_everywhere" "canary=misaligned-boot-only"
 } # gate rows

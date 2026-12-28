@@ -13,11 +13,16 @@ dependencies = [
  "azos_abi",
  "azos_aml",
  "azos_devif",
+ "azos_drvkit",
  "azos_idl",
 ]
 
 [[package]]
 name = "azos_aml"
+version = "0.1.0"
+
+[[package]]
+name = "azos_common"
 version = "0.1.0"
 
 [[package]]
@@ -27,6 +32,20 @@ dependencies = [
  "azos_abi",
  "azos_idl",
  "azos_rings",
+]
+
+[[package]]
+name = "azos_dma"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+]
+
+[[package]]
+name = "azos_drvkit"
+version = "0.1.0"
+dependencies = [
+ "azos_dma",
 ]
 
 [[package]]

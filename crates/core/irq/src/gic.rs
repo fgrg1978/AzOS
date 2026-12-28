@@ -69,9 +69,7 @@ pub struct Node<'a> {
     pub compatible: &'a [u8],
     /// The `n`th `reg` entry.
     pub reg: &'a dyn Fn(usize) -> Option<(u64, u64)>,
-    /// `#redistributor-regions`.
     pub rdist_regions: u32,
-    /// `redistributor-stride`.
     pub rdist_stride: u64,
 }
 

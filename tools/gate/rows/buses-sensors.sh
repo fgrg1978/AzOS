@@ -444,6 +444,7 @@ gate_rows_tpm_tis_rows() {
         return 0
     }
     tpm_tis_row() { # tpm_tis_row <label> <rv|arm|x86> <PASS|FAIL|CREDIT>
+        # On the two device-tree ISAs the probe is Kconfig TPM_TIS_MMIO_DT.
         local label="$1" isa="$2" expect="$3" why="" can="" via
         local stop='\[TPM\] PCR[0-9]+ read-back|TPM not used|no TPM 2\.0 answers|KERNEL PANIC'
         if ! command -v swtpm >/dev/null 2>&1; then
@@ -498,7 +499,9 @@ gate_rows_tpm_tis_rows() {
         if [ -z "$why" ]; then ok; rm -f "$log" "$log.bus"; return; fi
         bad; echo "      $why"; echo "      log kept: $log"
     }
+    # covers: CONFIG_TPM_TIS_MMIO_DT boot test
     par "riscv64: TPM over TIS MMIO (virt tpm-tis-device)" tpm_tis_row "riscv64: TPM over TIS MMIO (virt tpm-tis-device)" rv PASS
+    # covers: CONFIG_TPM_TIS_MMIO_DT red
     par "riscv64: TPM over TIS MMIO canary" tpm_tis_row "riscv64: TPM over TIS MMIO canary" rv FAIL
     par "aarch64: TPM over TIS MMIO (virt tpm-tis-device)" tpm_tis_row "aarch64: TPM over TIS MMIO (virt tpm-tis-device)" arm PASS
     par "aarch64: TPM over TIS MMIO canary" tpm_tis_row "aarch64: TPM over TIS MMIO canary" arm FAIL

@@ -948,6 +948,20 @@ pub fn program_msix_entry<M: azos_drvkit::Mmio>(
     true
 }
 
+/// Write the messages of entries `0..n`, unmasked, for a kernel driver about to turn MSI-X on. `false`: `message` refuses one, or
+/// the table is shorter. What was written is masked again, and the driver leaves MSI-X off and polls.
+pub fn program_msix_entries<M: azos_drvkit::Mmio>(mem: &M, msix: &MsixInfo, n: u16, mut message: impl FnMut(u16) -> Option<(u64, u32)>) -> bool {
+    for vec in 0..n {
+        if !message(vec).is_some_and(|(addr, data)| program_msix_entry(mem, msix, vec, addr, data, false)) {
+            for written in 0..vec {
+                mask_msix_entry(mem, msix, written, true);
+            }
+            return false;
+        }
+    }
+    true
+}
+
 /// Write the message in entry `index` and let it through, MSI-X on. The first entry of a function whose MSI-X is off (as a reset
 /// leaves it) masks all the others first, whatever the firmware left there. `false`: past the table, or the function did not
 /// turn MSI-X on.

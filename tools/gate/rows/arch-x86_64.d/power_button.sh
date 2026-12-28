@@ -52,7 +52,10 @@ $press" 240 "${want[@]}"
         if [ -z "$why" ]; then ok; rm -f "${log:?}" "${log:?}.mon"; return; fi
         bad; echo "      $why"; echo "      log kept: $log"
     }
+    # covers: CONFIG_X86_POWER_KEY boot
+    # covers: CONFIG_X86_POWER_KEY test
     par_row x86_power_button_row "x86_64: power button powers the machine off (q35)" PASS
+    # covers: CONFIG_X86_POWER_KEY red
     par_row x86_power_button_row "x86_64: power button off canary (q35)" CANARY
     par "x86_64: power button with no power service (q35)" x86_power_unanswered_row "x86_64: power button with no power service (q35)"
 } # gate rows

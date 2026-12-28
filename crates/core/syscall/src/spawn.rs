@@ -14,6 +14,7 @@ use crate::row_seed::{self, Grant, Seeded};
 use azos_ipc::cap_seed::SeedOutcome;
 use azos_records::kwarn;
 use azos_sched::process::elf_bounds::{lay_head, HEAD_BYTES};
+use azos_sched::row_gate::Seat;
 use azos_sched::spawn::SpawnError;
 use azos_topology::MaybeStr;
 
@@ -27,12 +28,12 @@ pub const SPAWN_REFUSED_ACTION_STREAM_DIGEST: u8 = 6;
 
 /// The child is what a ring-3 `SYS_SPAWN_EX` of the same file would start, with the calling kernel task as its parent.
 pub fn spawn_path(path: &[u8]) -> i64 {
-    spawn_path_hooked(path, &mut |_| {})
+    spawn_path_hooked(path, Seat::Own, &mut |_| {})
 }
 
 /// `before_release` runs once the child is seeded and before it is released, so it has run no user instruction. Not called when no child was created.
-pub fn spawn_path_hooked(path: &[u8], before_release: &mut dyn FnMut(u32)) -> i64 {
-    match spawn_path_ex(path, &mut |_, _| true, &mut |child| {
+pub fn spawn_path_hooked(path: &[u8], seat: Seat, before_release: &mut dyn FnMut(u32)) -> i64 {
+    match spawn_path_ex(path, seat, &mut |_, _| true, &mut |child| {
         // Native entry needs its vDSO address. An empty role list would lend nothing, so the console is named.
         if !child.is_linux() && !crate::ushell::write_startup(child, &[], 0, &[], 0, &[RoleEntry::new(Role::Console, 0)]) {
             return false;
@@ -189,6 +190,7 @@ pub enum SpawnEx {
 /// `authorize` runs after the digest and the row are known, before any address space exists. `before_release` may write the parked child and may abort it.
 pub fn spawn_path_ex(
     path: &[u8],
+    seat: Seat,
     authorize: &mut dyn FnMut(&str, &[u8; 32]) -> bool,
     before_release: &mut dyn FnMut(&mut azos_sched::spawn::SpawnPrepared) -> bool,
 ) -> SpawnEx {
@@ -322,7 +324,7 @@ pub fn spawn_path_ex(
         let t_elf = census::now();
         cs.add(census::POLICY, t_policy, t_elf);
         let prepare = |elf: azos_sched::spawn::ElfImage<'_>| {
-            azos_sched::spawn::spawn_prepare(elf, plan.filter, plan.profile.image, params, mem, personality, hosted, pin, true)
+            azos_sched::spawn::spawn_prepare(elf, plan.filter, plan.profile.image, params, mem, personality, hosted, pin, true, seat)
         };
         let prepared = match &mut src {
             Source::Kept(p) => prepare(azos_sched::spawn::ElfImage::Cached { pages: &p.pages, kept: p.kept }),

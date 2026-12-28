@@ -22,7 +22,6 @@ fn stream(role: Role) -> Stream {
     crate::stream_of(crate::startup_roles(), role)
 }
 
-/// The pipe end lent as `role`.
 #[inline]
 fn pipe_of(role: Role) -> Option<pipe::PipeEnd> {
     match azos_rt_core::startup::role(role)?.what {
@@ -61,7 +60,6 @@ pub fn write(role: Role, buf: &[u8]) -> Result<usize, IoError> {
     }
 }
 
-/// Write all of `buf` to `role`. `Ok` once every byte was taken.
 pub fn write_all(role: Role, mut buf: &[u8]) -> Result<(), IoError> {
     while !buf.is_empty() {
         match write(role, buf)? {

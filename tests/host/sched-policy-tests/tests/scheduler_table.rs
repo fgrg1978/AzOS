@@ -83,6 +83,18 @@ fn current_filter_follows_hart() {
     assert!(table::with_current_filter(|f| f.is_some_and(|f| std::ptr::eq(f, &FILTER))));
 }
 
+/// A program in foreign mode is switched out and in again: its next trap is still reflected and never judged by the filter of
+/// its runtime. Mutant `switch-drops-foreign-mode`.
+#[test]
+fn a_switch_keeps_foreign_mode() {
+    let filter = core::ptr::addr_of!(table::TASKS[0].syscall_filter) as usize;
+    let word = AtomicUsize::new(filter);
+    assert_eq!(table::switched_filter(0, &word), filter, "a native slot");
+    word.store(0, Ordering::Relaxed);
+    let hosts = azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN;
+    assert_eq!(table::switched_filter(0, &word), if hosts { 0 } else { filter }, "a slot in foreign mode");
+}
+
 /// The leader runs the image a thread gave it, so it ends with the thread's filter, whole, and nothing of its own wider one.
 /// Mutants `exec-filter-not-carried`, `exec-filter-from-leader`.
 #[test]

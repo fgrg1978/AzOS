@@ -3,21 +3,14 @@
 //! The encrypted link's secure channel (the robot extension's companion link is its user): a Noise handshake (`noise.rs`) and the
 //! Noise transport it yields, framed for a TCP byte stream.
 //!
-//! Pure `no_std`, no allocation, no RNG, no clock: the caller hands in every
-//! ephemeral private key and every buffer, so a session is a function of its
-//! inputs and the host tests can pin every wire byte an external peer's Python
-//! implementation (`AzOSRobotBrain/secure_channel.py`) must reproduce.
+//! Pure `no_std`, no allocation, no RNG, no clock: the caller hands in every ephemeral private key and every buffer, so the host
+//! tests pin every wire byte the peer's Python implementation (`AzOSRobotBrain/secure_channel.py`) must reproduce.
 //!
 //! ## Roles
 //!
-//! The robot is the TCP client (it dials the companion) and the Noise
-//! **initiator**; the companion is the TCP server and the Noise responder. One
-//! inversion fewer than the previous design, and the one `IK` needs: its
-//! initiator already knows the responder's static key, which is the companion's,
-//! pinned in the signed topology (`[peer.companion]`, `noise_pk`).
-//!
-//! The robot requires the companion public key from the signed topology.
-//! The companion authenticates the robot static recovered from IK message 1.
+//! The robot is the TCP client and the Noise **initiator**; the companion is the TCP server and the responder. `IK` needs that:
+//! its initiator already knows the responder's static key, pinned in the signed topology (`[peer.companion]`, `noise_pk`). The
+//! companion authenticates the robot static recovered from IK message 1.
 //!
 //! ## Wire
 //!
@@ -48,30 +41,15 @@
 //!
 //! ## No session survives a restore
 //!
-//! A `Link` has no export and no import, and no path in the tree carries one
-//! across a restart: a service swap (`Documentation/update.md`, "Service
-//! update by endpoint handover") starts the successor from its image, and a
-//! crash restart does the same, so the next session is always a fresh
-//! handshake with fresh ephemerals and its counters start at 0 under a key no
-//! earlier session had. The (key, nonce) pair therefore cannot repeat through
-//! anything the OS does. The one way it could is a rewind of the whole
-//! machine's memory below the OS (a hypervisor snapshot restored while the
-//! live image runs on); the OS cannot see that, and no `Link` step can cure
-//! it from inside the image, so this module carries none. If a freeze/thaw of
-//! a running session is ever built, it needs its own design (an epoch agreed
-//! with the peer, a real caller on both ends) and lands with that caller.
+//! A `Link` has no export and no import: a service swap and a crash restart start from the image, so the next session is always
+//! a fresh handshake and no (key, nonce) pair repeats through anything the OS does. A rewind of the whole machine's memory below
+//! the OS (a hypervisor snapshot) could repeat one; the OS cannot see that. A freeze/thaw of a running session would need an epoch
+//! agreed with the peer.
 //!
 //! ## There is no other mode
 //!
-//! The companion link is always this session: no plaintext mode, no MAC-only mode,
-//! and no runtime switch (a key in `/fat/CONFIG.INI` would live on the FAT
-//! volume of a removable card, so it would be an attacker-writable
-//! downgrade). A frame travels only inside a message of an
-//! established session authenticated by both pinned statics.
-//!
-//! In-session replay is the transport's counter, so a captured frame replays
-//! nowhere; across sessions it fails the AEAD under the new keys. There is no
-//! second replay floor and no second MAC: one authenticated channel.
+//! No plaintext mode, no MAC-only mode, and no runtime switch: a key in `/fat/CONFIG.INI` would live on the FAT volume of a
+//! removable card, so it would be an attacker-writable downgrade.
 //!
 //! `link-provisioning-enforced` (Kconfig `LINK_PROVISIONING_ENFORCED`) hardens the
 //! provisioning around that fact, fixed at COMPILE time like
@@ -107,7 +85,6 @@ pub const FRAME_OVERHEAD: usize = FRAME_HEAD + TAG_LEN;
 pub const HANDSHAKE_MSG_MAX: usize = 128;
 /// Largest handshake output: the prefix and the message.
 pub const HANDSHAKE_OUT_MAX: usize = FRAME_HEAD + HANDSHAKE_MSG_MAX;
-/// Size of a session id.
 pub const SESSION_ID_BYTES: usize = 16;
 /// Largest message [`Link::seal_message`] accepts.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -255,8 +232,6 @@ pub fn is_link_key_made_here(data: &[u8]) -> bool {
     link_key_record_decode(data).map(|mut k| secure_zero(&mut k)).is_ok() && data[4] == LINK_KEY_MADE_HERE
 }
 
-// ── Framing ────────────────────────────────────────────────────────────
-
 /// Why a transport frame did not open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecordError {
@@ -305,8 +280,6 @@ pub fn frame_len(head: &[u8], max_body: usize) -> Result<usize, RecordError> {
 pub const fn max_body_for(max_message: usize) -> usize {
     max_message + TAG_LEN
 }
-
-// ── Handshake ──────────────────────────────────────────────────────────
 
 /// Why a handshake step failed. Every variant ends the handshake: the caller
 /// closes the connection.
@@ -441,8 +414,6 @@ impl<S: StaticDh> Initiator<S> {
     }
 }
 
-// ── Session ids ────────────────────────────────────────────────────────
-
 /// Recently seen session ids, for refusing a repeated session (a repeat means
 /// both ephemerals repeated).
 ///
@@ -491,7 +462,6 @@ pub enum RecordKind {
     Rekey,
 }
 
-/// One opened frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Opened {
     pub kind: RecordKind,

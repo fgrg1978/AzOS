@@ -11,13 +11,16 @@ NTPv4 server (RFC 5905, mode 4, stratum 2) at that address, answering with this 
 seconds: 0 is an honest server, anything else one that lies. One line per answer. It runs until it is killed.
 """
 import argparse
+import os
 import select
 import socket
 import struct
 import sys
 import time
 
-import dns_peer as net
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+import dns_peer as net  # noqa: E402
 
 NTP_PORT = 123
 EPOCH_OFFSET = 2_208_988_800

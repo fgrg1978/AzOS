@@ -66,7 +66,6 @@ impl Socket {
         make::<{ inv::NET_CONNECT }>(addr, deadline_ns.unwrap_or(u64::MAX), Op::Connect).map(|h| Socket::from_handle(h, true))
     }
 
-    /// A listener at `addr` and its port.
     pub fn listener(addr: &Addr) -> Result<(Socket, u16), Kind> {
         make_at::<{ inv::NET_LISTEN }>(addr, Op::Listen).map(|(h, port)| (Socket::from_handle(h, true), port))
     }

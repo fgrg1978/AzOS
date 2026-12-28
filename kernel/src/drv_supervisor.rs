@@ -77,6 +77,7 @@ use azos_actuation::logger::{
 };
 use azos_records::kprintln;
 use azos_time::{freq, now};
+use azos_sched::row_gate::Seat;
 use azos_sched::supervisor::{
     sup_entry, sup_held, sup_mark_recorded, sup_next_due,
     sup_next_unrecorded, sup_note_started, sup_on_exit, sup_respawn_failed,
@@ -209,7 +210,7 @@ pub(crate) fn spawn_supervised(path: &[u8]) -> i64 {
             let _ = sup_set_restart(s, restart);
         }
     };
-    let rc = azos_syscall::spawn::spawn_path_hooked(path, &mut hook);
+    let rc = azos_syscall::spawn::spawn_path_hooked(path, Seat::Own, &mut hook);
     if rc > 0 {
         match slot {
             Some(_) => kprintln!("[SUP] {} tid={} supervised from its start: restart = {} ({} \
@@ -635,7 +636,7 @@ fn respawn_spawned(slot: usize, e: &SupEntry) {
                     heir = tid;
                 }
             };
-            azos_syscall::spawn::spawn_path_hooked(e.image(), &mut hook)
+            azos_syscall::spawn::spawn_path_hooked(e.image(), Seat::Own, &mut hook)
         }
     };
     if rc > 0 && heir as i64 == rc {
@@ -790,7 +791,7 @@ fn swap(slot: usize) {
                 refused = Some("the handover was refused");
             }
         };
-        azos_syscall::spawn::spawn_path_hooked(e.image(), &mut hook)
+        azos_syscall::spawn::spawn_path_hooked(e.image(), Seat::Successor, &mut hook)
     };
     let give_up = |why: &str, new: u32| {
         let _ = endpoint_swap_cancel(old);

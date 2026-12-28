@@ -189,7 +189,6 @@ impl Backend {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policy {
-    /// One of [`purpose`].
     pub purpose: u8,
     /// One that [`Alg::serves`] the purpose.
     pub alg: Alg,

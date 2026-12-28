@@ -46,10 +46,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "on")]
 use azos_records::record as rec_ring;
 
-/// The ring is linked in this build.
 pub const ON: bool = cfg!(feature = "on");
 
-/// The durable refusal sink is built in (Kconfig `DECISION_REFUSALS_DURABLE`).
 pub const DURABLE: bool = cfg!(feature = "durable");
 
 /// A ring-3 refusal receipt carries the Domain's own id. Off, or with nothing stored, the answer is 0.
@@ -125,13 +123,10 @@ pub enum Rule {
     ShadowRefusal = 20,
     /// A policy set on a node of the domain tree decided an operation under it.
     SubtreePolicy = 21,
-    /// A capability was revoked on behalf of another node, or the request was refused.
     RemoteRevoke = 22,
     /// Pages were compressed in memory instead of reclaimed another way.
     Compress = 23,
-    /// Pages were written out to the backing store to free memory.
     SwapOut = 24,
-    /// Kernel memory was charged to a domain's quota, or the charge was refused.
     KmemCharge = 25,
     /// A clock was stepped by more than its slew limit, or the step was refused.
     ClockStep = 26,
@@ -139,11 +134,8 @@ pub enum Rule {
     PacketRefused = 27,
     /// A guest (the Linux personality or a VM) tried to reach something outside its grant.
     GuestEgress = 28,
-    /// A live patch of the running kernel was applied or refused.
     Livepatch = 29,
-    /// A CPU was taken offline or brought online, or the change was refused.
     CpuHotplug = 30,
-    /// The system, or a domain, was suspended, or the suspend was refused.
     Suspend = 31,
     /// The system dropped to a lower mode because the battery ran low.
     BatteryDegrade = 32,
@@ -221,7 +213,6 @@ pub enum Rule {
     CpuRefused = 81,
     /// A slot's generation ran out and a sweep restarted it. A handle from the previous cycle can recur.
     CapSlotRestart = 82,
-    /// A grant found no slot in the domain's capability table.
     CapTableFull = 83,
     /// Every CPU is real-time, so the RCU callback task runs on CPU 0. The one place those callbacks reach a real-time CPU.
     RcuCallbackCpu = 84,
@@ -301,7 +292,6 @@ pub enum Rule {
     CopiedChildren,
 }
 
-/// The rules [`Rule::is_safety`] names.
 const SAFETY_RULES: [Rule; 11] = [
     Rule::EffectDeadline,
     Rule::SafeState,
@@ -402,7 +392,7 @@ pub enum Guard {
     NvPassword = 8,
     /// The kernel's page-table pool. Also written as an admit, when its protection holds.
     PageTablePool = 9,
-    /// x86_64 interrupt remapping.
+    /// Interrupt remapping: x86_64's, and the MSI windows of a riscv64 unit. An admit when what it leaves open is closed another way.
     InterruptRemapping = 10,
     /// A floor the PCR binding cannot protect: no index is defined.
     FloorUnmeasured = 11,
@@ -412,7 +402,6 @@ pub enum Guard {
     SeclogRefused = 13,
     /// The handle mask came from the clock: the entropy pool was unseeded.
     HandleMaskUnseeded = 14,
-    /// The boot record is lost.
     BootRecordLost = 15,
     /// The key set's floors are only in `BOOTMETA`, on the volume.
     KeyFloorOnVolume = 16,
@@ -531,7 +520,6 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "-",
     },
     RuleInfo {
-        // `descendant` is [`numbers::Revoked`].
         name: "cap-revoke",
         subject: "domain",
         fields: ["-", "-", "descendant"],
@@ -1181,7 +1169,6 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "let a ring-3 driver program a device that reaches any physical address: the kernel's memory is the driver's to write",
     },
     RuleInfo {
-        // `why` is [`numbers::LineWhy`].
         name: "line-grant",
         subject: "tid",
         fields: ["line", "-", "why"],
@@ -1189,7 +1176,6 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "grant a line a kernel device shares: the ring-3 holder takes interrupts of a device it does not drive",
     },
     RuleInfo {
-        // `why` is [`numbers::MsiWhy`].
         name: "msi-vector",
         subject: "tid",
         fields: ["vector", "slot", "why"],
@@ -1486,19 +1472,13 @@ pub struct Record {
 /// The block sits at the top of the byte, away from where [`Rule`] grows by position.
 pub mod reserved_rule {
     pub const FIRST: u8 = 240;
-    /// An object moved to another node.
     pub const MOVE: u8 = FIRST;
-    /// An object returned to the node it came from.
     pub const RETURN: u8 = FIRST + 1;
-    /// An object's home moved.
     pub const HOME_TRANSFER: u8 = FIRST + 2;
-    /// A node was fenced off.
     pub const FENCE: u8 = FIRST + 3;
     pub const LEASE_GRANT: u8 = FIRST + 4;
     pub const LEASE_EXPIRY: u8 = FIRST + 5;
-    /// A node was asked to relocate something.
     pub const RELOCATE_ASK: u8 = FIRST + 6;
-    /// The answer to a relocation request.
     pub const RELOCATE_ANSWER: u8 = FIRST + 7;
     pub const IMPORT_ADMIT: u8 = FIRST + 8;
     pub const IMPORT_REFUSE: u8 = FIRST + 9;
@@ -1562,7 +1542,6 @@ azos_common::ro_hook! {
 
 /// Durable denials per second per subject (Kconfig `DECISION_DENY_DURABLE_PER_SEC`). 0 means no durable denial record.
 pub const DENY_DURABLE_PER_SEC: u64 = azos_limits::DECISION_DENY_DURABLE_PER_SEC as u64;
-/// The bucket depth (Kconfig `DECISION_DENY_DURABLE_BURST`).
 pub const DENY_DURABLE_BURST: u64 = azos_limits::DECISION_DENY_DURABLE_BURST as u64;
 const _: () = assert!(DENY_DURABLE_BURST >= 1 && DENY_DURABLE_BURST <= 64);
 const _: () = assert!(DENY_DURABLE_PER_SEC <= 1000);
@@ -2091,7 +2070,6 @@ pub fn get(seq: u64) -> Option<Record> {
     }
 }
 
-/// Read one decision, distinguishing an in-flight publication from a lost record.
 #[cfg(feature = "on")]
 pub fn read_ring(seq: u64) -> Result<Record, rec_ring::Read> {
     let index = seq.checked_sub(1).ok_or(rec_ring::Read::Empty)?;

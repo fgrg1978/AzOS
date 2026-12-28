@@ -21,6 +21,7 @@
 #
 # feature<TAB>class<TAB>why
 energy-model-canary	pending	
+energy-model-sim	pending	adds the simulated model to the built-in topology (crates/core/topology): a runtime name needs it gated at run time too
 estop-latch-smoke	pending	
 thermal-floor-canary	pending	
 thermal-tick-canary	pending	

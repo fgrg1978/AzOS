@@ -7,27 +7,28 @@
 //! Canary: boot argument `canary=ring-child-end-silent` (an exit tells no ring): a wait never completes.
 
 use super::*;
-use core::sync::atomic::AtomicPtr;
+use core::sync::atomic::AtomicUsize;
 use sys::ring::{self, Cqe, Ring};
+use sys::targets::IoRing;
 
 const BATCH: usize = 12;
 const KIDS: usize = 3;
 const KID_CODE: i32 = 40;
 const WITHDRAW: u64 = 100;
 
-static SHARED: AtomicPtr<Ring<'static>> = AtomicPtr::new(core::ptr::null_mut());
+/// The ring the passes run on; 0 while there is none.
+static SHARED: AtomicUsize = AtomicUsize::new(0);
 static OVER: AtomicU32 = AtomicU32::new(0);
 
 pub fn round(seeds: &mut Rng, ms: u64) -> bool {
     crowd([b"rings", b"rings"], seeds, ms)
 }
 
-/// Runs passes on whatever ring the main thread shows.
+/// Runs passes on whatever ring the main thread shows, and never looks at it.
 extern "C" fn passes(_z: u64, _top: u64, _arg: u64) -> ! {
     while OVER.load(Ordering::Acquire) == 0 {
-        // SAFETY: null, or a ring the main thread keeps until this thread has ended. An enter only names its handle.
-        if let Some(r) = unsafe { SHARED.load(Ordering::Acquire).as_ref() } {
-            let _ = ring::enter(r);
+        if let Some(r) = CapRef::<IoRing>::from_raw(SHARED.load(Ordering::Acquire)) {
+            let _ = ring::pass(r);
         }
         sys::yield_now();
     }
@@ -59,7 +60,7 @@ fn restriction(rng: &mut Rng) {
         bad(b"FAIL ring: no list", &[(b"rc", e.code() as u64)]);
     }
     OVER.store(0, Ordering::Release);
-    SHARED.store((&raw mut r).cast(), Ordering::Release);
+    SHARED.store(r.cap().raw(), Ordering::Release);
     thread(0, passes, 0);
     let mut timers = true;
     let cut = rng.below(8);
@@ -110,7 +111,7 @@ fn restriction(rng: &mut Rng) {
     if !joined(0, HANG_MS) {
         bad(b"FAIL ring: the pass thread hangs", &[]);
     }
-    SHARED.store(core::ptr::null_mut(), Ordering::Release);
+    SHARED.store(0, Ordering::Release);
     let _ = (sys::mem::release(mine), sys::mem::release(other));
 }
 

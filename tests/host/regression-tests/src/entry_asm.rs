@@ -371,8 +371,8 @@ fn a64_guest_exit_clears_registers() {
     let exit = between("arch/aarch64/src/ext/hv/stub.rs", "//", "azos_hv_gexit:", "mov     sp, x1");
     assert_eq!(never_written(&exit, &all), [""; 0]);
     let clear = at(&exit, ".irp reg,");
-    assert_eq!(exit[clear + 1..clear + 3], ["mov     \\reg, xzr", ".endr"]);
-    assert_eq!(exit[clear - 1], "str     x30, [sp, #240]", "cleared before the guest's were saved");
+    assert_eq!(exit[clear + 1..clear + 4], ["mov     \\reg, xzr", ".endr", ".endif"]);
+    assert_eq!(exit[clear - 2..clear], ["str     x30, [sp, #240]", ".if {exit_clear}"], "cleared before the guest's were saved");
 }
 
 #[test]

@@ -130,6 +130,7 @@ fn spawn_refusal(img: &[u8]) -> Option<azos_sched::spawn::SpawnError> {
         false,
         -1,
         false,
+        azos_sched::row_gate::Seat::Own,
     )
     .err()
 }

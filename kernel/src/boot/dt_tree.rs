@@ -13,8 +13,8 @@ pub(super) fn set_early(tree: Option<Dtb<'static>>) {
     *EARLY.lock() = tree;
 }
 
-// arch-only: riscv64 and aarch64 ask the tree before the heap is up; x86 boots from ACPI.
-#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+/// Before the heap is up; a machine whose firmware gives no device tree (x86_64: ACPI) has no early reader.
+#[cfg(feature = "fw-device-tree")]
 pub(crate) fn early<T>(f: impl FnOnce(Dtb<'_>) -> T) -> Option<T> {
     let guard = EARLY.lock();
     Some(f((*guard)?))

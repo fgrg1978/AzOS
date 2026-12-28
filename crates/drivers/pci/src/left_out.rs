@@ -3,7 +3,7 @@
 //! What a boot that needs an IOMMU (Kconfig `DMA_MASTER_NEEDS_IOMMU`) left out for want of one, and the words for the person at the machine.
 
 /// Base classes of the class code.
-const CLASS_STORAGE: u32 = 0x01;
+pub(crate) const CLASS_STORAGE: u32 = 0x01;
 const CLASS_NETWORK: u32 = 0x02;
 
 /// Columns and lines of the trusted screen.

@@ -21,6 +21,8 @@ with its minor raised. The tree-wide changelog is
 
 ### Changed
 
+- `cap::Cap::from_nonzero` and `CapRef::from_nonzero` take a `NonZeroUsize` and replace the unsafe `from_raw_unchecked`.
+
 - ABI 1.9 serves the reserved event count in `a3` of `SYS_PORT_WAIT`. Zero still requests one event. The return value counts bytes.
 
 - `SpawnReq` 3.2 (`SPAWN_REQ_MINOR_PAGE_LIMIT`): `page_limit` at offset 64, the prefix 72 bytes. The child's Domain is held to
@@ -579,7 +581,7 @@ with its minor raised. The tree-wide changelog is
   held to what is left of it; a refusal with a receipt leaves it in the entry's
   window (`CALL_REFUSED_WORDS`). The data buffer is unchanged.
 
-- `cap::CapRef::from_raw` and `from_raw_unchecked`: a view of a handle word
+- `cap::CapRef::from_raw` and `from_nonzero`: a view of a handle word
   that no `Cap` holds, checked against `T`'s type tag (or not, for a word
   checked once), for the layers that still keep handles as words. It closes
   nothing.

@@ -18,7 +18,6 @@ use crate::sha256::sha256;
 
 /// First bytes of the signed message.
 pub const CONTEXT: &[u8; 20] = b"AZOS-OPERATOR-KEY-v1";
-/// Bytes of the signed message.
 pub const MESSAGE_LEN: usize = 92;
 /// Bytes of a key's fingerprint.
 pub const FP_BYTES: usize = 16;

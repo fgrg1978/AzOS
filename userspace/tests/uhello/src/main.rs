@@ -14,8 +14,8 @@ use azos_libsys as sys;
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::println(b"[uhello] Rust user-space ELF running");
-    // SAFETY: not zero. The word names nothing: the trap is what is refused.
-    let nothing = unsafe { sys::CapRef::<sys::targets::Endpoint>::from_raw_unchecked(1) };
+    // The word names nothing: the trap is what is refused.
+    let nothing = sys::CapRef::<sys::targets::Endpoint>::from_nonzero(core::num::NonZeroUsize::MIN);
     let _ = sys::ipc::call(nothing, [0; sys::ipc::WORDS]);
     sys::println(b"[uhello] FAILED: a fast IPC call outside the UHELLO.ELF profile was answered");
     sys::exit(1);

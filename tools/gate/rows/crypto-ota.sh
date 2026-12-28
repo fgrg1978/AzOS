@@ -965,6 +965,8 @@ for i in range(3):
         ended=yes
     }
     sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary|keys|kept|flood|noin|silent|alone|admin|adminoff|reboot|order|orderwrong|usb|usbwrong|oldcopy|oldboth|tpmonce|tpmnever>
+        # The server's program is Kconfig USERSPACE_SSHD. The console's `ssh_key` page goes through Login.offer_key and Login.ssh_key, and from the login service to Keys.ssh_key.
+        # `admin` is Kconfig SSHD_ADMIN_TOOLS; `order` SSHD_ADMIN_PASSPHRASE and Keys.login_confirm; `usb` USB_APPROVE, SSHD_USB_APPROVE and Keys.device_answer.
         local label="$1" isa="$2" mode="$3" code="" port="" in=/dev/null SK_WHY="" SK_OPEN="" SK_SILENT="" SSHD_QPID=""
         local -a nic=()
         printf "  %-26s" "${label}..."
@@ -1107,6 +1109,7 @@ for i in range(3):
     }
     # The server preset's own machine, logged in to over SSH as its owner does it (tools/gate/preset_release.tsv).
     release_ssh_row() { # release_ssh_row <label> <riscv64|aarch64|x86_64> <preset|early|same|package|packagewrong|admin|reboot|order>
+        # The key is set with Login.offer_key and Login.ssh_key; `package` is Kconfig SSHD_ADMIN_PKG_REMOVE, its order confirmed by Keys.login_confirm.
         local label="$1" isa="$2" mode="$3" port code="" pid i SK_WHY="" SK_OPEN="" SK_SILENT="" ended=no
         local cfg="$ROW_DIR/server.config" log="$ROW_DIR/console.log" vol="$ROW_DIR/server.img"
         printf "  %-26s" "${label}..."
@@ -1157,6 +1160,8 @@ for i in range(3):
 gate_rows_release_log_in_over_ssh_server() {
     par -s "release: log in over SSH (server riscv64)" release_ssh_row "release: log in over SSH (server riscv64)" riscv64 preset
     par -s "release: log in over SSH (server aarch64)" release_ssh_row "release: log in over SSH (server aarch64)" aarch64 preset
+    # covers: Login.offer_key good
+    # covers: Login.ssh_key good
     par -s "release: log in over SSH (server x86_64)" release_ssh_row "release: log in over SSH (server x86_64)" x86_64 preset
     par -s "release: SSH port open canary (server riscv64)" release_ssh_row "release: SSH port open canary (server riscv64)" riscv64 early
     par -s "release: SSH port open canary (server aarch64)" release_ssh_row "release: SSH port open canary (server aarch64)" aarch64 early
@@ -1166,9 +1171,12 @@ gate_rows_release_log_in_over_ssh_server() {
     par -s "release: SSH right key canary (server x86_64)" release_ssh_row "release: SSH right key canary (server x86_64)" x86_64 same
     par -s "release: a package removed over SSH (server riscv64)" release_ssh_row "release: a package removed over SSH (server riscv64)" riscv64 package
     par -s "release: a package removed over SSH (server aarch64)" release_ssh_row "release: a package removed over SSH (server aarch64)" aarch64 package
+    # covers: Keys.login_confirm good
+    # covers: CONFIG_SSHD_ADMIN_PKG_REMOVE boot
     par -s "release: a package removed over SSH (server x86_64)" release_ssh_row "release: a package removed over SSH (server x86_64)" x86_64 package
     par -s "release: a package over SSH with a wrong passphrase canary (server riscv64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server riscv64)" riscv64 packagewrong
     par -s "release: a package over SSH with a wrong passphrase canary (server aarch64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server aarch64)" aarch64 packagewrong
+    # covers: CONFIG_SSHD_ADMIN_PKG_REMOVE red
     par -s "release: a package over SSH with a wrong passphrase canary (server x86_64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server x86_64)" x86_64 packagewrong
     # The administrator's orders over SSH on the server preset of x86_64, which the rows of sshd_row do not boot.
     par -s "release: an administrator turns the machine off over SSH (server x86_64)" release_ssh_row "release: an administrator turns the machine off over SSH (server x86_64)" x86_64 admin
@@ -1178,21 +1186,37 @@ gate_rows_release_log_in_over_ssh_server() {
 
 # gate-slot: sshd_listens_with_a_login_sshd_isa 10
 gate_rows_sshd_listens_with_a_login_sshd_isa() {
+        # covers: CONFIG_USERSPACE_SSHD boot
         par_row sshd_row "sshd: listens with a login ($sshd_isa)" "$sshd_isa" login
         par_row sshd_row "sshd: row without login refused ($sshd_isa)" "$sshd_isa" nologin
         par_row sshd_row "sshd: open row canary ($sshd_isa)" "$sshd_isa" canary
+        # covers: Login.offer_key good
+        # covers: Login.ssh_key good
+        # covers: Keys.ssh_key good
         par_row sshd_row "sshd: key set and removed at the console ($sshd_isa)" "$sshd_isa" keys
+        # covers: Login.ssh_key red
+        # covers: Keys.ssh_key red
         par_row sshd_row "sshd: key kept at the console canary ($sshd_isa)" "$sshd_isa" kept
         par_row sshd_row "sshd: login kept through a flood ($sshd_isa)" "$sshd_isa" flood
         par_row sshd_row "sshd: flood without a login canary ($sshd_isa)" "$sshd_isa" noin
         par_row sshd_row "sshd: login past silent connections ($sshd_isa)" "$sshd_isa" silent
         par_row sshd_row "sshd: silent connections alone canary ($sshd_isa)" "$sshd_isa" alone
         par_row sshd_row "sshd: an administrator turns the machine off ($sshd_isa)" "$sshd_isa" admin
+        # covers: CONFIG_SSHD_ADMIN_TOOLS red
         par_row sshd_row "sshd: no administrator's tools canary ($sshd_isa)" "$sshd_isa" adminoff
         par_row sshd_row "sshd: an administrator restarts the machine ($sshd_isa)" "$sshd_isa" reboot
+        # covers: Keys.login_confirm good
+        # covers: CONFIG_SSHD_ADMIN_PASSPHRASE boot
         par_row sshd_row "sshd: an order with the passphrase ($sshd_isa)" "$sshd_isa" order
+        # covers: Keys.login_confirm refused red
+        # covers: CONFIG_SSHD_ADMIN_PASSPHRASE red
         par_row sshd_row "sshd: an order with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" orderwrong
+        # covers: Keys.device_answer good
+        # covers: CONFIG_USB_APPROVE boot
         par_row sshd_row "sshd: a USB stick allowed over SSH ($sshd_isa)" "$sshd_isa" usb
+        # covers: Keys.device_answer refused red
+        # covers: CONFIG_SSHD_USB_APPROVE red
+        # covers: CONFIG_USB_APPROVE red
         par_row sshd_row "sshd: a USB stick with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" usbwrong
         par_row sshd_row "sshd: an old disk copy keeps a removed key out ($sshd_isa)" "$sshd_isa" oldcopy
         par_row sshd_row "sshd: old disk copy with its old TPM canary ($sshd_isa)" "$sshd_isa" oldboth

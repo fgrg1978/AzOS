@@ -205,8 +205,8 @@ pub mod msix_selftest {
         Ok(Opened { dev, bars })
     }
 
-    /// Vector 0 routed and MSI-X on, for a driver that needs one: the token its handler sees ([`MsiRoute::isr_token`]). `None`: no
-    /// MSI-X, or no route on this machine.
+    /// Vector 0 routed and MSI-X on: the token the driver's handler sees ([`MsiRoute::isr_token`]). `None`, and the driver polls: no
+    /// MSI-X, no route on this machine, or a message the function's DMA domain refuses.
     pub fn route_one<C: ConfigSpace, R: MsiRoute>(
         cfg: &mut C,
         info: &FunctionInfo,
@@ -219,8 +219,9 @@ pub mod msix_selftest {
         if table == 0 || !route.prepare(1) {
             return Ok(None);
         }
-        let (addr, data) = dma.message(route.target(0)).map_err(|_| SelftestError::Dma)?;
-        azos_pci::program_msix_entry(&kernel_bar(table), &m, 0, addr, data, false);
+        if !azos_pci::program_msix_entries(&kernel_bar(table), &m, 1, |vec| dma.message(route.target(vec)).ok()) {
+            return Ok(None);
+        }
         azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
         Ok(azos_pci::msix_is_enabled(cfg, info.bdf, &m).then(|| route.isr_token(0)))
     }

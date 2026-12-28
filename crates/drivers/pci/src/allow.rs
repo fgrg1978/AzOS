@@ -4,6 +4,7 @@
 //! whether the function it found is one an allowance can cover at all.
 
 use crate::groups::{is_bridge, isolation_groups, MAX_GROUPED};
+use crate::left_out::CLASS_STORAGE;
 use crate::{walk_capabilities, ConfigSpace, FunctionInfo, CAP_ID_PCI_EXPRESS, OFF_SECONDARY_BUS};
 
 /// Most hops of a route: the bridges between the root complex and the function, then the function.
@@ -48,6 +49,49 @@ pub enum Verdict {
     Unlisted,
     Refused(Refusal),
     Allowed,
+}
+
+/// How the bring-up left a function, for [`late`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Left {
+    /// Its driver was asked and does not have it, for want of a unit or of a domain of its own and for nothing else.
+    pub unconfinable: bool,
+    /// A driver has it.
+    pub taken: bool,
+    /// The volume the topology is read from may be behind it: a disk controller, in a start that found no disk.
+    pub topology_disk: bool,
+}
+
+/// What an allowance does for a function the bring-up is over with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Late {
+    Unlisted,
+    Refused(Refusal),
+    /// In use: nothing of it changes.
+    Taken,
+    /// It is held for a reason no allowance answers.
+    OtherReason,
+    /// The topology that names it comes from the volume, so no row can bring that volume up.
+    TopologyDisk,
+    /// Let through, and its driver asked again.
+    Open,
+}
+
+/// The topology is known only after the bring-up, so its allowances are judged against what the bring-up left.
+pub const fn late(verdict: Verdict, left: Left) -> Late {
+    match verdict {
+        Verdict::Unlisted => Late::Unlisted,
+        Verdict::Refused(why) => Late::Refused(why),
+        Verdict::Allowed if left.taken => Late::Taken,
+        Verdict::Allowed if !left.unconfinable => Late::OtherReason,
+        Verdict::Allowed if left.topology_disk => Late::TopologyDisk,
+        Verdict::Allowed => Late::Open,
+    }
+}
+
+/// `f` is a disk controller.
+pub const fn is_disk(f: &FunctionInfo) -> bool {
+    f.class >> 16 == CLASS_STORAGE
 }
 
 fn slot_hotplug<C: ConfigSpace>(cfg: &C, port: &FunctionInfo) -> bool {

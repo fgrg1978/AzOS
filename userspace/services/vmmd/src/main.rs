@@ -349,7 +349,7 @@ static PORT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::
 /// View of the port `main` keeps. The view never closes it.
 fn port_of(w: azos_abi::cap::HandleWord) -> sys::CapRef<'static, sys::targets::Port> {
     // SAFETY: `w` is the word of the port `main` keeps for the program's life, never 0.
-    unsafe { sys::CapRef::from_raw_unchecked(w) }
+    sys::CapRef::from_nonzero(unsafe { core::num::NonZeroUsize::new_unchecked(w) })
 }
 
 struct Doorbell;

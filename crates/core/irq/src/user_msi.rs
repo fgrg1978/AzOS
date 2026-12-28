@@ -8,10 +8,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use azos_percpu::{CpuSet, MASK_WORDS, NR_CPUS};
 use azos_sync::SpinLock;
 
-/// Identities in the window.
 pub const IDS: u32 = 32;
 
-/// The window for the harts the build can name.
 pub type UserMsi = UserMsiOf<MASK_WORDS, NR_CPUS>;
 
 /// The window over `W` words of hart ids below `N`.

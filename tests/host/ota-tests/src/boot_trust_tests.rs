@@ -182,6 +182,7 @@ fn a_silent_loader_is_a_mismatch_where_the_build_requires_it() {
 fn own_kernel_slot_by_content() {
     let holds = |slots: &'static [u8]| move |s: u8| slots.contains(&s);
     assert_eq!(ota_own_kernel_slot_pure(SLOT_B, holds(&[SLOT_A, SLOT_B])), Some(SLOT_B), "the record's slot first");
+    assert_eq!(ota_own_kernel_slot_pure(SLOT_R, holds(&[SLOT_A, SLOT_R])), Some(SLOT_R), "recovery with slot A's image");
     assert_eq!(ota_own_kernel_slot_pure(SLOT_B, holds(&[SLOT_A])), Some(SLOT_A));
     assert_eq!(ota_own_kernel_slot_pure(SLOT_A, holds(&[SLOT_R])), Some(SLOT_R));
     assert_eq!(ota_own_kernel_slot_pure(SLOT_A, holds(&[])), None);

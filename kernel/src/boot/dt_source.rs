@@ -66,11 +66,7 @@ pub(super) unsafe fn select(fw_table: usize) -> (usize, Result<Dtb<'static>, Dam
     }
     let prechecked = super::dt_handoff::take_prechecked(fw_table);
     let bytes = || {
-        #[cfg(target_arch = "aarch64")]
-        let available = crate::entry::aarch64::tree_window(fw_table as u64,
-            crate::entry::aarch64::BOOT_DRAM_BASE.load(Ordering::Relaxed));
-        #[cfg(not(target_arch = "aarch64"))]
-        let available = usize::MAX;
+        let available = crate::entry::this::firmware_tree_window(fw_table);
         let pa = |va| azos_mm::addr::virt_to_phys(va) as u64;
         // SAFETY: the entry ABI supplies the readable tree outside the image.
         unsafe { super::dt_handoff::firmware(fw_table, available,
@@ -106,7 +102,8 @@ pub(super) unsafe fn select(fw_table: usize) -> (usize, Result<Dtb<'static>, Dam
 }
 
 /// Once the console and the records are up: the source, the digest of the hardware the tree describes, and a warning when the
-/// firmware is trusted above the General posture. A firmware whose facts do not go with the image's tree stops the boot here.
+/// firmware is trusted above the General posture. A firmware whose facts do not go with the image's tree stops the boot here, and
+/// so does its tree where the image must carry one.
 pub(super) fn report(tree: Result<Dtb<'_>, Damage>, fw_table: usize) {
     use azos_crypto::measure::{digest_prefix, DEVICE_TREE_RECORD};
     use azos_decision::{record, Rule, Verdict};
@@ -127,6 +124,12 @@ pub(super) fn report(tree: Result<Dtb<'_>, Damage>, fw_table: usize) {
         super::early::halt();
     }
     let Some(source) = in_use() else { return };
+    if !source.boots(azos_limits::DTB_IMAGE_REQUIRED) {
+        record(Rule::MeasuredBoot, Verdict::Refuse, 0, [DEVICE_TREE_RECORD, 0, 0]);
+        azos_records::kerr!("[DTB] FAILED: this security posture does not boot on the {}'s device tree: give DTB_IMAGE_FILE the \
+                             board's (Kconfig DTB_IMAGE_REQUIRED)", source.word());
+        super::early::halt();
+    }
     let mut hash = azos_crypto::sha256::Sha256::new();
     if tree.ok().and_then(|t| azos_dtb::dt_image::identity(t, &mut |piece| hash.update(piece))).is_none() {
         kwarn!("[DTB] the {} tree is damaged: no digest of it", source.word());

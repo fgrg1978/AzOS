@@ -244,6 +244,7 @@ root	kernel/src/boot/ota.rs	OTA boot: binds arch,diagnostics,io,irq-time
 root	kernel/src/boot/seed_hold.rs	early recovery startup: binds boot-security,diagnostics and the trusted console
 root	kernel/src/boot/pci.rs	driver glue: binds arch,irq-time,scheduler
 root	kernel/src/boot/pci_msi.rs	driver glue: binds arch,irq-time,scheduler
+root	kernel/src/boot/pci_allow.rs	driver glue: binds diagnostics,io,scheduler
 root	kernel/src/boot/percpu.rs	scheduler boot: binds arch,io,memory
 root	kernel/src/boot/pagecache.rs	page cache hooks of the file layer over the syscall file map, caps and scheduler: binds caps-ipc,io,scheduler,syscall
 root	kernel/src/boot/pci_errors.rs	driver glue: binds arch,diagnostics,io,scheduler

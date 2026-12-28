@@ -1396,11 +1396,15 @@ impl ReqQueue {
         .map_err(BlockError::from)
     }
 
-    /// Make every write that completed so far durable.
-    pub fn flush<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32) -> Result<(), Failure> {
+    /// Queue a flush: every write that completed so far is durable once [`Self::wait`] answers `Ok`.
+    pub fn start_flush<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32) -> Result<Ticket, Failure> {
         // SAFETY: a flush has no buffer.
-        let t = unsafe { self.submit(hw, &BlockRequest::flush(owner), core::ptr::null_mut())? };
-        match self.wait(hw, t) {
+        unsafe { self.submit(hw, &BlockRequest::flush(owner), core::ptr::null_mut()) }
+    }
+
+    /// [`Self::start_flush`], waited for.
+    pub fn flush<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32) -> Result<(), Failure> {
+        match self.wait(hw, self.start_flush(hw, owner)?) {
             Outcome::Ok => Ok(()),
             o => Err(Failure::Ended(o)),
         }

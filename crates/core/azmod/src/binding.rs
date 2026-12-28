@@ -28,7 +28,6 @@ pub const SLOTS: usize = 2;
 pub const NAME_MAX: usize = 16;
 const HEAD_LEN: usize = 32;
 const SLOT_LEN: usize = 56;
-/// Bytes of the record.
 pub const LEN: usize = HEAD_LEN + SLOTS * SLOT_LEN;
 
 /// Where one slot places the module, and the digest of the text placed there.
@@ -118,7 +117,6 @@ impl Binding {
         b
     }
 
-    /// Module name, with the zero padding stripped.
     pub fn name(&self) -> &[u8] {
         let len = self.name.iter().position(|&b| b == 0).unwrap_or(NAME_MAX);
         &self.name[..len]

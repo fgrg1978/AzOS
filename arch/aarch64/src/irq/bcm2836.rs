@@ -5,6 +5,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(target_arch = "aarch64")]
+use azos_arch_api::qos::{Mapped, Regs};
+
 const LOCAL_PMU_ROUTE_SET: usize = 0x10;
 const LOCAL_PMU_ROUTE_CLR: usize = 0x14;
 /// Core `n`: bits 0..3 send CNTPS, CNTPNS, CNTHP, CNTV to the core's IRQ. QA7 §4.
@@ -176,26 +179,22 @@ pub fn windows() -> [(usize, usize); 2] {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn read32(addr: usize) -> u32 {
-    azos_arch_api::mmio::read32(addr)
+fn window(n: usize) -> Mapped {
+    let (base, len) = windows()[n];
+    // SAFETY: a window [`select`] was given: the boot maps it as device memory before the first access, for good.
+    unsafe { Mapped::new(base, len) }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn write32(addr: usize, val: u32) {
-    azos_arch_api::mmio::write32(addr, val);
+fn local() -> Mapped {
+    window(0)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn local() -> usize {
-    LOCAL.load(Ordering::Relaxed)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn armctrl() -> usize {
-    ARMCTRL.load(Ordering::Relaxed)
+fn armctrl() -> Mapped {
+    window(1)
 }
 
 /// MPIDR `Aff0`. A BCM2837's four Cortex-A53s are cluster 0, cores 0..3.
@@ -209,10 +208,8 @@ fn my_core() -> usize {
 #[cfg(target_arch = "aarch64")]
 pub fn init_distributor() {
     let a = armctrl();
-    unsafe {
-        for off in ARM_DISABLE {
-            write32(a + off, 0xFFFF_FFFF);
-        }
+    for off in ARM_DISABLE {
+        a.write32(off, 0xFFFF_FFFF);
     }
 }
 
@@ -221,11 +218,9 @@ pub fn init_distributor() {
 pub fn init_cpu_interface() {
     let l = local();
     let c = my_core();
-    unsafe {
-        write32(l + LOCAL_TIMER_INT_CTRL0 + 4 * c, 0);
-        write32(l + LOCAL_MAILBOX_INT_CTRL0 + 4 * c, 0);
-        write32(l + LOCAL_MAILBOX0_CLR0 + 16 * c, 0xFFFF_FFFF);
-    }
+    l.write32(LOCAL_TIMER_INT_CTRL0 + 4 * c, 0);
+    l.write32(LOCAL_MAILBOX_INT_CTRL0 + 4 * c, 0);
+    l.write32(LOCAL_MAILBOX0_CLR0 + 16 * c, 0xFFFF_FFFF);
 }
 
 
@@ -247,24 +242,22 @@ fn set_ppi(intid: u32, on: bool) {
     let (reg, bit) = if intid < 16 {
         (LOCAL_MAILBOX_INT_CTRL0 + 4 * c, 0)
     } else if intid == 23 {
-        unsafe { write32(l + if on { LOCAL_PMU_ROUTE_SET } else { LOCAL_PMU_ROUTE_CLR }, 1 << c) };
+        l.write32(if on { LOCAL_PMU_ROUTE_SET } else { LOCAL_PMU_ROUTE_CLR }, 1 << c);
         return;
     } else if let Some(b) = timer_bit(intid) {
         (LOCAL_TIMER_INT_CTRL0 + 4 * c, b)
     } else {
         return;
     };
-    unsafe {
-        let v = read32(l + reg);
-        write32(l + reg, if on { v | 1 << bit } else { v & !(1 << bit) });
-    }
+    let v = l.read32(reg);
+    l.write32(reg, if on { v | 1 << bit } else { v & !(1 << bit) });
 }
 
 
 #[cfg(target_arch = "aarch64")]
 pub fn enable_spi(intid: u32) {
     if let Some((bank, bit)) = armctrl_line(intid) {
-        unsafe { write32(armctrl() + ARM_ENABLE[bank], 1 << bit) };
+        armctrl().write32(ARM_ENABLE[bank], 1 << bit);
     }
 }
 
@@ -272,10 +265,8 @@ pub fn enable_spi(intid: u32) {
 #[cfg(target_arch = "aarch64")]
 pub fn disable_spi(intid: u32) {
     if let Some((bank, bit)) = armctrl_line(intid) {
-        unsafe {
-            write32(armctrl() + ARM_DISABLE[bank], 1 << bit);
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        armctrl().write32(ARM_DISABLE[bank], 1 << bit);
+        crate::sysregs::dsb_sy();
     }
 }
 
@@ -283,7 +274,7 @@ pub fn disable_spi(intid: u32) {
 #[cfg(target_arch = "aarch64")]
 pub fn spi_state(intid: u32) -> (u64, bool, bool) {
     let Some((bank, bit)) = armctrl_line(intid) else { return (0, false, false) };
-    let en = unsafe { read32(armctrl() + ARM_ENABLE[bank]) };
+    let en = armctrl().read32(ARM_ENABLE[bank]);
     (0, false, en & (1 << bit) != 0)
 }
 
@@ -291,10 +282,8 @@ pub fn spi_state(intid: u32) -> (u64, bool, bool) {
 #[cfg(target_arch = "aarch64")]
 pub fn send_sgi(target_affinity: u32, intid: u8) {
     let core = (target_affinity & 0x3) as usize;
-    unsafe {
-        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
-        write32(local() + LOCAL_MAILBOX0_SET0 + 16 * core, 1 << (intid & 0xF));
-    }
+    crate::sysregs::dsb_ishst();
+    local().write32(LOCAL_MAILBOX0_SET0 + 16 * core, 1 << (intid & 0xF));
 }
 
 /// 1023 when nothing is pending. An SGI is acknowledged by clearing its mailbox bit.
@@ -302,22 +291,20 @@ pub fn send_sgi(target_affinity: u32, intid: u8) {
 pub fn iar() -> u32 {
     let l = local();
     let c = my_core();
-    unsafe {
-        let src = read32(l + LOCAL_IRQ_PENDING0 + 4 * c);
-        let mbox = if src & SRC_MAILBOX0 != 0 { read32(l + LOCAL_MAILBOX0_CLR0 + 16 * c) } else { 0 };
-        match decode_source(src, mbox) {
-            Source::Sgi(n) => {
-                write32(l + LOCAL_MAILBOX0_CLR0 + 16 * c, 1 << n);
-                n
-            }
-            Source::Local(i) => i,
-            Source::Cascade => {
-                let a = armctrl();
-                let (b, p1, p2) = (read32(a + ARM_PENDING_BASIC), read32(a + ARM_PENDING1), read32(a + ARM_PENDING2));
-                next_armctrl_line(b, p1, p2).map_or(1023, |h| 32 + h)
-            }
-            Source::None => 1023,
+    let src = l.read32(LOCAL_IRQ_PENDING0 + 4 * c);
+    let mbox = if src & SRC_MAILBOX0 != 0 { l.read32(LOCAL_MAILBOX0_CLR0 + 16 * c) } else { 0 };
+    match decode_source(src, mbox) {
+        Source::Sgi(n) => {
+            l.write32(LOCAL_MAILBOX0_CLR0 + 16 * c, 1 << n);
+            n
         }
+        Source::Local(i) => i,
+        Source::Cascade => {
+            let a = armctrl();
+            let (b, p1, p2) = (a.read32(ARM_PENDING_BASIC), a.read32(ARM_PENDING1), a.read32(ARM_PENDING2));
+            next_armctrl_line(b, p1, p2).map_or(1023, |h| 32 + h)
+        }
+        Source::None => 1023,
     }
 }
 

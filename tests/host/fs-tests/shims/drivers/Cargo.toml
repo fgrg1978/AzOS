@@ -7,5 +7,6 @@ publish = false
 description = "Host stand-in for the driver class crates (azos_drv_block/sys/base), reduced to the block device and kprintln that crates/fs/src/fat32.rs calls. Excluded from workspace."
 
 [dependencies]
+azos_common = { path = "../../../../../crates/core/common" }
 azos_drv_api = { path = "../../../../../crates/drivers/api" }
 azos_limits = { path = "../limits", package = "fs_test_limits" }

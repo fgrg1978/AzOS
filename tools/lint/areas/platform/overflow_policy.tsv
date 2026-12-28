@@ -7,7 +7,8 @@ crates/drivers/dtb/src/dt_image.rs	32
 crates/drivers/dtb/src/dt_interrupts.rs	8
 crates/drivers/dtb/src/dt_memory.rs	18
 crates/drivers/dtb/src/dt_numa.rs	14
+crates/drivers/dtb/src/dt_spi.rs	3
 crates/drivers/dtb/src/dt_thermal.rs	21
 crates/drivers/dtb/src/dt_topology.rs	10
 crates/drivers/dtb/src/fdt.rs	9
-crates/drivers/dtb/src/lib.rs	137
+crates/drivers/dtb/src/lib.rs	134

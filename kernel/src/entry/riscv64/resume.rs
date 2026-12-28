@@ -162,7 +162,7 @@ azos_ktest::ktest_late! {
             // SAFETY: F and D exist; aligned states of 33 words.
             unsafe { fd_load(want.0.as_ptr()) };
             // SAFETY: `frame` lives, and the scheduler reads it through this same pointer.
-            unsafe { (&raw mut (*at).sstatus).write_volatile((*at).sstatus | SSTATUS_FS_DIRTY) };
+            unsafe { (*at).sstatus |= SSTATUS_FS_DIRTY };
             // SAFETY: as the load.
             keep_user_state(|| unsafe { fd_save(off.0.as_mut_ptr()) });
             // SAFETY: as above.

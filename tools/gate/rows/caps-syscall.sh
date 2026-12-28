@@ -537,6 +537,12 @@ host_job mutant_row "caps: a refused chunk stays charged canary" cap-chunk-refus
 host_job mutant_row "caps: a chunk lost with its owner canary" cap-chunk-kept-past-owner
 host_job mutant_row "caps: a table grows past its free slots canary" cap-chunk-grows-first
 host_job mutant_row "caps: two of a transfer share a caveat block canary" cap-chunk-foreign-block
+host_job mutant_row "caps: a lease refused by a full table canary" lease-in-own-slots
+host_job mutant_row "caps: a lease finds no slot past the program's canary" lease-window-short
+host_job mutant_row "caps: a revoke misses the leases past the program's slots canary" lease-slots-unswept
+host_job mutant_row "caps: a lease takes a slot of the program's canary" lease-counted-as-own
+host_job mutant_row "caps: a lease that ended keeps its room canary" lease-end-uncounted
+host_job mutant_row "caps: leases without end canary" lease-past-room-free
 host_job mutant_row "caps: a close with no row of its own canary" forward-no-own-rows
 host_job mutant_row "docs: a handle width that is not the code's canary" layout-doc-slot-width
 host_job mutant_row "caps: a call pays another task's sweep canary" sweep-inline

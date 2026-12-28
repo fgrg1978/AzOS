@@ -9,7 +9,6 @@ use azos_relobj::Isa;
 use crate::binding::text_matches;
 use crate::{admit, load, place, split, stubs, Refusal};
 
-/// Slots of the module window: the running module's and its replacement's.
 pub const SLOTS: usize = crate::binding::SLOTS;
 /// Most grants one module is bound.
 pub const GRANTS_MAX: usize = 4;

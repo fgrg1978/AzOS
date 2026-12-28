@@ -34,7 +34,7 @@ fn fixed_read(file: sys::CapRef<'_, sys::targets::File>) -> bool {
             if c.tag() != tag || c.result() != Ok(count) || c.refused() { return None; }
         }
         // SAFETY: the mapped page is live and the read completed before the unregister.
-        let bytes = unsafe { va.as_ptr().cast::<[u8; 3]>().read_volatile() };
+        let bytes = unsafe { va.as_ptr().cast::<[u8; 3]>().read() };
         Some(bytes == [0, b'B', 0])
     })();
     drop(r);

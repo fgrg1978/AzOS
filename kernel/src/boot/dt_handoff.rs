@@ -36,7 +36,7 @@ pub(super) fn take_prechecked(va: usize) -> Option<CheckedFirmware> {
 /// # Safety
 /// Called once on the boot CPU. The identity mapping retains the exclusive
 /// loader-supplied tree through entry into the relocated kernel.
-#[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(test, feature = "fw-device-tree"))]
 pub(crate) unsafe fn kaslr_seed(va: usize, available: usize, img: u64, img_end: u64) -> Option<u64> {
     let mut slot = BEFORE_SLIDE.try_lock()?;
     // SAFETY: the boot CPU owns the writable loader mapping outside the image.

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Signed application packages: images and a manifest, signed by an author
-//! the topology already names.
+//! Signed application packages: images and a manifest, signed by an author the topology already names.
 //!
 //! The signer table is the `[signer.NAME]` sections of the signed CAPS.TOM.
 //! A package cannot add a signer, and a device with none admits nothing.
@@ -11,17 +10,12 @@
 //! passes. The kernel applies at boot (`crates/core/ota/src/pkg_apply.rs`) and
 //! repeats [`verify`] and [`admit`], including the security epoch floor
 //! ([`Device::epoch_floor`]), which ring 3 cannot read. The staging volume
-//! is an ordinary file system, so the installer's verdict is not trusted.
-//! Rows that pass join the topology before the kernel's own boot admission.
-//! Programs are written after a snapshot, and that boot is a trial the later
-//! boots confirm or roll back ([`apply`]). Admission and refusal are both
-//! decision records ([`receipt`]).
+//! is an ordinary file system, so the installer's verdict is not trusted. Programs are written after a snapshot, and that boot is a
+//! trial the later boots confirm or roll back ([`apply`]).
 //!
-//! Rows may only be `[task.NAME]`. A duplicate name fails admission. Each
-//! image has one row and each row one image that leads it, the file is a `.ELF`
-//! in the volume root, and a `neverallow` rule still applies. An image named
-//! like a deferred row, or that runs under one, is refused unless that row's
-//! `filled_by` names its signer or digest.
+//! Rows may only be `[task.NAME]`, one image leads each, the file is a `.ELF` in the volume root, and a `neverallow` rule still
+//! applies. An image named like a deferred row, or that runs under one, is refused unless that row's `filled_by` names its
+//! signer or digest.
 
 #![no_std]
 #![deny(missing_docs)]

@@ -7,8 +7,8 @@
 //! Canary: the kernel feature `tlb-local-only` (an unmap invalidates its own CPU alone): `late` goes on storing.
 
 use super::*;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
+use sys::mem::Pages;
 use sys::Prot;
 
 /// Address space one worker takes in its life: an address comes back only after the quarantine, and each 2 MiB walked costs a table.
@@ -38,33 +38,51 @@ pub fn round(seeds: &mut Rng, ms: u64) -> bool {
     good && ended
 }
 
-fn word(page: usize, i: usize) -> *mut u64 {
-    (page + i * (sys::page_size() / LOOKS)) as *mut u64
-}
-
 /// Never all ones in its low half, the value the probe waits on.
 fn value(tag: u64, page: usize, i: usize) -> u64 {
     plan::mix(tag ^ page as u64 ^ (i as u64) << 56) & !1
 }
 
-/// # Safety
-/// `page` is a writable mapping of this thread's.
-unsafe fn write(tag: u64, page: usize) {
-    for i in 0..LOOKS {
-        // SAFETY: inside the page.
-        unsafe { word(page, i).write_volatile(value(tag, page, i)) };
+/// The words looked at in page `k` of `map`, and the page's address.
+fn words(map: &Pages, k: usize) -> (usize, impl Iterator<Item = &AtomicU64>) {
+    let page = sys::page_size();
+    let Some(all) = map.shared().and_then(|m| m.cells::<AtomicU64>(k * page, page / 8)) else {
+        bad(b"FAIL no such page in the mapping", &[(b"at", map.base() as u64), (b"page", k as u64)])
+    };
+    (map.base() + k * page, all.iter().step_by(page / 8 / LOOKS))
+}
+
+fn write(tag: u64, map: &Pages, k: usize) {
+    let (page, words) = words(map, k);
+    for (i, w) in words.enumerate() {
+        w.store(value(tag, page, i), Ordering::Relaxed);
     }
 }
 
-/// # Safety
-/// `page` is a readable mapping of this thread's.
-unsafe fn check(what: &[u8], page: usize, want: impl Fn(usize) -> u64) {
-    for i in 0..LOOKS {
-        // SAFETY: inside the page.
-        let got = unsafe { word(page, i).read_volatile() };
-        if got != want(i) {
-            bad(what, &[(b"page", page as u64), (b"word", i as u64), (b"got", got), (b"want", want(i))]);
+fn check(what: &[u8], map: &Pages, k: usize, want: impl Fn(usize, usize) -> u64) {
+    let (page, words) = words(map, k);
+    for (i, w) in words.enumerate() {
+        let (got, want) = (w.load(Ordering::Relaxed), want(page, i));
+        if got != want {
+            bad(what, &[(b"page", page as u64), (b"word", i as u64), (b"got", got), (b"want", want)]);
         }
+    }
+}
+
+/// `map` before page `k`, and from it on.
+fn cut(mut map: Pages, k: usize) -> (Option<Pages>, Option<Pages>) {
+    match map.split_off(k * sys::page_size()) {
+        Some(rest) => (Some(map), Some(rest)),
+        None if k == 0 => (None, Some(map)),
+        None => (Some(map), None),
+    }
+}
+
+fn unmap(map: Option<Pages>) {
+    let Some(map) = map else { return };
+    let (at, bytes) = (map.base() as u64, map.bytes() as u64);
+    if let Err(e) = sys::mem::unmap_pages(map) {
+        bad(b"FAIL unmap", &[(b"rc", e.code() as u64), (b"at", at), (b"bytes", bytes)]);
     }
 }
 
@@ -76,50 +94,39 @@ extern "C" fn worker(_z: u64, _top: u64, me: u64) -> ! {
     while OVER.load(Ordering::Acquire) == 0 && reach < REACH {
         let n = 1 + rng.below(MOST_PAGES) as usize;
         let tag = rng.draw();
-        let Ok(at) = sys::mem::map_anon(n * page, Prot::READ_WRITE) else {
+        let Ok(mut map) = sys::mem::pages(n * page, Prot::READ_WRITE) else {
             REFUSED.fetch_add(1, Ordering::Relaxed);
             sys::yield_now();
             continue;
         };
         reach += n * page;
         MAPS.fetch_add(1, Ordering::Relaxed);
-        let base = at.as_ptr() as usize;
-        SHOWN[me as usize].store(base + rng.below(n as u64) as usize * page, Ordering::Release);
-        for p in (0..n).map(|k| base + k * page) {
-            // SAFETY: pages of the mapping just made.
-            unsafe {
-                check(b"FAIL a new page is not zero", p, |_| 0);
-                write(tag, p);
-            }
+        SHOWN[me as usize].store(map.base() + rng.below(n as u64) as usize * page, Ordering::Release);
+        for k in 0..n {
+            check(b"FAIL a new page is not zero", &map, k, |_, _| 0);
+            write(tag, &map, k);
         }
-        let one = base + rng.below(n as u64) as usize * page;
-        let at_one = NonNull::new(one as *mut u8).unwrap_or(at);
+        let one = rng.below(n as u64) as usize;
         for prot in [Prot::READ, Prot::READ_WRITE] {
-            // SAFETY: the worker owns the page and controls all accesses.
-            if let Err(e) = unsafe { sys::mem::protect(at_one, page, prot) } {
-                bad(b"FAIL protect", &[(b"rc", e.code() as u64), (b"page", one as u64)]);
+            if let Err(e) = sys::mem::protect_pages(&mut map, one * page, page, prot) {
+                bad(b"FAIL protect", &[(b"rc", e.code() as u64), (b"page", (map.base() + one * page) as u64)]);
             }
-            // SAFETY: readable under both.
-            unsafe { check(b"FAIL a page lost its bytes", one, |i| value(tag, one, i)) };
+            check(b"FAIL a page lost its bytes", &map, one, |page, i| value(tag, page, i));
         }
         if rng.below(4) == 0 {
             sys::yield_now();
         }
         // Cut one page out; what is left keeps its bytes.
-        let unmap = |from: usize, bytes: usize| {
-            let Some(p) = NonNull::new(from as *mut u8).filter(|_| bytes != 0) else { return };
-            // SAFETY: the worker returns its own unused range.
-            if let Err(e) = unsafe { sys::mem::unmap_anon(p, bytes) } {
-                bad(b"FAIL unmap", &[(b"rc", e.code() as u64), (b"at", from as u64), (b"bytes", bytes as u64)]);
+        let (low, rest) = cut(map, one);
+        let (one, high) = rest.map_or((None, None), |r| cut(r, 1));
+        unmap(one);
+        for left in [&low, &high].into_iter().flatten() {
+            for k in 0..left.bytes() / page {
+                check(b"FAIL a cut took bytes beside it", left, k, |page, i| value(tag, page, i));
             }
-        };
-        unmap(one, page);
-        for p in (0..n).map(|k| base + k * page).filter(|p| *p != one) {
-            // SAFETY: not the page cut out.
-            unsafe { check(b"FAIL a cut took bytes beside it", p, |i| value(tag, p, i)) };
         }
-        unmap(base, one - base);
-        unmap(one + page, base + n * page - one - page);
+        unmap(low);
+        unmap(high);
     }
     sys::thread_exit(0)
 }
@@ -131,7 +138,7 @@ pub fn churn(seed: u64, ms: u64) -> ! {
     }
     let end = now_ms() + ms;
     let mut looks = 0u64;
-    while now_ms() < end && ALIVE.iter().any(|a| a.load(Ordering::Acquire) != 0) {
+    while now_ms() < end && STACKS.iter().any(|s| !s.is_free()) {
         for at in SHOWN.iter().map(|s| s.load(Ordering::Acquire)).filter(|a| *a != 0) {
             // The kernel reads the word through the page tables the worker is changing. No word is all ones, so it either
             // differs or is not there; a wait that ends well was woken, and nobody wakes it.
@@ -160,7 +167,7 @@ extern "C" fn hammer(_z: u64, _top: u64, page: u64) -> ! {
     loop {
         for i in 0..LOOKS {
             // SAFETY: mapped until the main thread unmaps it, and the fault after that is what the phase looks for.
-            unsafe { word(page as usize, i).write_volatile(u64::MAX) };
+            unsafe { ((page as usize + i * (sys::page_size() / LOOKS)) as *mut u64).write_volatile(u64::MAX) };
         }
         STORES.fetch_add(1, Ordering::Release);
     }
@@ -169,15 +176,13 @@ extern "C" fn hammer(_z: u64, _top: u64, page: u64) -> ! {
 // covers: SYS_MO_UNMAP race
 pub fn late(seed: u64, ms: u64) -> ! {
     let mut rng = Rng::new(seed, 0);
-    let page = sys::page_size();
-    let Ok(at) = sys::mem::map_anon(page, Prot::READ_WRITE) else { bad(b"FAIL late: no page", &[]) };
-    thread(0, hammer, at.as_ptr() as u64);
+    let Ok(map) = sys::mem::pages(sys::page_size(), Prot::READ_WRITE) else { bad(b"FAIL late: no page", &[]) };
+    thread(0, hammer, map.base() as u64);
     if !until(HANG_MS, || STORES.load(Ordering::Acquire) > 1_000) {
         bad(b"FAIL late: the store thread does not run", &[]);
     }
     sys::sleep(rng.below(ms));
-    // SAFETY: the worker has finished with the page.
-    if let Err(e) = unsafe { sys::mem::unmap_anon(at, page) } {
+    if let Err(e) = sys::mem::unmap_pages(map) {
         bad(b"FAIL late: unmap", &[(b"rc", e.code() as u64)]);
     }
     let from = STORES.load(Ordering::Acquire);

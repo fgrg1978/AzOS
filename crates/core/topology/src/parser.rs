@@ -340,6 +340,11 @@ impl DtbSource {
             Self::Firmware => "firmware",
         }
     }
+
+    /// May a kernel run on this tree, where Kconfig `DTB_IMAGE_REQUIRED` asks for the image's or not.
+    pub const fn boots(self, image_required: bool) -> bool {
+        matches!(self, Self::Image) || !image_required
+    }
 }
 
 /// Read only the top-level lines of a CAPS.TOML (those before its first

@@ -19,19 +19,20 @@ mod service;
 
 use alloc::format;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU32;
 use azos_abi::cap::CapPerms;
 use azos_devif::acpi::{AcpiIdl, EVAL_BADGE};
 use azos_devif::acpi_answers;
 use azos_devif::acpi_tables::Tables;
+use azos_drvkit::{Mmio, PortIo, Width, Window};
 use azos_idl::MsgDesc;
 use azos_libsys as sys;
 use azos_srv::sys::Port;
 use azos_srv::{Handler, Idle, Server};
 use azos_ualloc::UserAlloc;
-use events::Registers;
 use firmware::{Firmware, Hardware};
 use service::Service;
-use sys::device::IoPorts;
+use sys::device::{Device, IoPorts};
 
 #[global_allocator]
 static ALLOC: UserAlloc = UserAlloc::new();
@@ -46,15 +47,27 @@ fn put(line: &str) {
 }
 
 struct Pc {
-    /// Where each window of the firmware's memory is mapped.
-    windows: Vec<usize>,
-    configs: Vec<usize>,
+    /// The firmware's memory.
+    windows: Vec<Window>,
+    configs: Vec<Window>,
     ports: Vec<IoPorts>,
 }
 
-impl Pc {
-    fn cell(&self, n: usize, offset: usize) -> usize {
-        self.windows[n] + offset
+/// The width of an access of `bytes`, where the address is aligned to it. Any other is made of bytes.
+fn aligned(w: &Window, offset: usize, bytes: u8) -> Option<Width> {
+    let width = match bytes {
+        2 => Width::W16,
+        4 => Width::W32,
+        8 => Width::W64,
+        _ => return None,
+    };
+    (w.base() + offset).is_multiple_of(width.bytes()).then_some(width)
+}
+
+fn read(w: &Window, offset: usize, bytes: u8) -> u64 {
+    match aligned(w, offset, bytes) {
+        Some(width) => w.load(offset, width),
+        None => (0..usize::from(bytes)).fold(0, |v, i| v | u64::from(w.read8(offset + i)) << (8 * i)),
     }
 }
 
@@ -78,41 +91,19 @@ impl Hardware for Pc {
     }
 
     fn memory_read(&mut self, n: usize, offset: usize, bytes: u8) -> u64 {
-        let at = self.cell(n, offset);
-        // SAFETY: `Firmware` keeps `offset + bytes` inside window `n`, mapped for the task's life; an access that is not aligned is made of bytes.
-        unsafe {
-            match bytes {
-                2 if at % 2 == 0 => u64::from((at as *const u16).read_volatile()),
-                4 if at % 4 == 0 => u64::from((at as *const u32).read_volatile()),
-                8 if at % 8 == 0 => (at as *const u64).read_volatile(),
-                _ => (0..usize::from(bytes)).fold(0, |v, i| v | u64::from(((at + i) as *const u8).read_volatile()) << (8 * i)),
-            }
-        }
+        read(&self.windows[n], offset, bytes)
     }
 
     fn memory_write(&mut self, n: usize, offset: usize, bytes: u8, value: u64) {
-        let at = self.cell(n, offset);
-        // SAFETY: as `memory_read`; the window is mapped writable.
-        unsafe {
-            match bytes {
-                2 if at % 2 == 0 => (at as *mut u16).write_volatile(value as u16),
-                4 if at % 4 == 0 => (at as *mut u32).write_volatile(value as u32),
-                8 if at % 8 == 0 => (at as *mut u64).write_volatile(value),
-                _ => (0..usize::from(bytes)).for_each(|i| ((at + i) as *mut u8).write_volatile((value >> (8 * i)) as u8)),
-            }
+        let w = &self.windows[n];
+        match aligned(w, offset, bytes) {
+            Some(width) => w.store(offset, width, value),
+            None => (0..usize::from(bytes)).for_each(|i| w.write8(offset + i, (value >> (8 * i)) as u8)),
         }
     }
 
     fn config_read(&mut self, n: usize, offset: usize, bytes: u8) -> u32 {
-        let at = self.configs[n] + offset;
-        // SAFETY: `Firmware` keeps `offset + bytes` inside page `n`, mapped for the task's life, and `offset` a multiple of `bytes`.
-        unsafe {
-            match bytes {
-                1 => u32::from((at as *const u8).read_volatile()),
-                2 => u32::from((at as *const u16).read_volatile()),
-                _ => (at as *const u32).read_volatile(),
-            }
-        }
+        read(&self.configs[n], offset, bytes) as u32
     }
 
     fn now_ns(&self) -> u64 {
@@ -130,21 +121,15 @@ impl Hardware for Pc {
     }
 }
 
-/// `first` is the first status port; `half` further on is the first enable port.
-struct Gpe {
-    ports: IoPorts,
-    half: u16,
-}
+/// The ports of the event registers.
+struct Gpe(IoPorts);
 
-impl Registers for Gpe {
-    fn status(&mut self, i: u16) -> u8 {
-        self.ports.inb(self.ports.bounds().0 + i)
+impl PortIo for Gpe {
+    fn inb(&self, port: u16) -> u8 {
+        self.0.inb(port)
     }
-    fn clear(&mut self, i: u16, events: u8) {
-        self.ports.outb(self.ports.bounds().0 + i, events);
-    }
-    fn enable(&mut self, i: u16, events: u8) {
-        self.ports.outb(self.ports.bounds().0 + self.half + i, events);
+    fn outb(&self, port: u16, v: u8) {
+        self.0.outb(port, v)
     }
 }
 
@@ -186,44 +171,44 @@ impl Handler<Port> for Acpid {
     }
 }
 
-/// The kernel's object named `key`, mapped for the task's life with the rights the row has: its address and bytes.
-fn object(key: u32) -> Option<(usize, usize)> {
-    sys::map_region(key).ok().map(|(va, bytes)| (va as usize, bytes))
-}
-
 fn tables() -> Option<Tables<'static>> {
-    let (va, bytes) = object(azos_abi::cap::SHM_ACPI_TABLES)?;
+    let (at, bytes) = sys::map_region(azos_abi::cap::SHM_ACPI_TABLES).ok()?;
     // SAFETY: the kernel's object of `bytes` bytes, mapped read-only for the task's life; the kernel wrote it before any task ran and never again.
-    Tables::open(unsafe { core::slice::from_raw_parts(va as *const u8, bytes) })
+    Tables::open(unsafe { core::slice::from_raw_parts(at, bytes) })
 }
 
 /// Where the kernel waits for answers, if it asked.
-fn asked() -> Option<&'static acpi_answers::Page> {
-    let (va, _) = object(azos_abi::cap::SHM_ACPI_ANSWERS)?;
-    // SAFETY: the kernel's object of one page, page-aligned and mapped for the task's life. Every field is an atomic.
-    let page = unsafe { &*(va as *const acpi_answers::Page) };
-    page.errors_asked().then_some(page)
+fn asked() -> Option<acpi_answers::Page<'static>> {
+    let words = sys::shared_region(azos_abi::cap::SHM_ACPI_ANSWERS).ok()?.cells::<AtomicU32>(0, acpi_answers::WORDS)?;
+    Some(acpi_answers::Page::over(words.first_chunk()?)).filter(|page| page.errors_asked())
+}
+
+/// Window `n` of `dev`, and how many bytes of it are mapped.
+fn window(dev: &Device, access: CapPerms, n: u32) -> Option<(Window, usize)> {
+    let (at, bytes) = sys::device::mmio_map_part(dev, access, n, 0, 0).ok()?;
+    // SAFETY: mapped for the task's life. `Firmware` keeps every access inside the bytes it is told of, and `aligned` picks its width.
+    Some((unsafe { Window::new(at.as_ptr() as usize) }, bytes))
 }
 
 /// Map the windows of `acpi:nvs`. One that does not map ends the list: a window is known by its place in it.
-fn memory(t: &Tables<'static>) -> (Vec<(u64, u64)>, Vec<usize>) {
+fn memory(t: &Tables<'static>) -> (Vec<(u64, u64)>, Vec<Window>) {
     let (mut spans, mut mapped) = (Vec::new(), Vec::new());
     let Ok(dev) = sys::device::open(t.nvs_handle()) else { return (spans, mapped) };
     for (n, (base, size)) in t.windows().enumerate() {
-        let Ok((va, bytes)) = sys::device::mmio_map_part(&dev, CapPerms::RW, n as u32, 0, 0) else { break };
+        let Some((w, bytes)) = window(&dev, CapPerms::RW, n as u32) else { break };
         spans.push((base, size.min(bytes as u64)));
-        mapped.push(va.as_ptr() as usize);
+        mapped.push(w);
     }
     (spans, mapped)
 }
 
-/// Map the configuration pages the row grants. `(function, address)`; one that is not granted is left out.
-fn configs(t: &Tables<'static>) -> (Vec<u8>, Vec<usize>) {
+/// Map the configuration pages the row grants, each with its function; one that is not granted is left out.
+fn configs(t: &Tables<'static>) -> (Vec<u8>, Vec<Window>) {
     t.configs()
         .filter_map(|c| {
             let dev = sys::device::open(c.handle).ok()?;
-            let (va, bytes) = sys::device::mmio_map_part(&dev, CapPerms::READ, 0, 0, 0).ok()?;
-            (bytes >= 4096).then_some((c.devfn, va.as_ptr() as usize))
+            let (w, bytes) = window(&dev, CapPerms::READ, 0)?;
+            (bytes >= 4096).then_some((c.devfn, w))
         })
         .unzip()
 }
@@ -259,7 +244,7 @@ fn main() -> ! {
         if let Ok(ports) = sys::device::ioport_open(ev.first, 2 * ev.half) {
             line = sys::device::irq(ev.line).ok().filter(|&l| sys::device::irq_bind(l, port.cap.as_ref(), FIRED, None).is_ok());
             look = line.is_none();
-            events = svc.take_events(Gpe { ports, half: ev.half }, ev.half);
+            events = svc.take_events(Gpe(ports), ev.first, ev.half);
         }
     }
     put(&format!(

@@ -234,6 +234,14 @@ pub const fn kernel_reserve_pages() -> u64 {
         + crate::units_for(azos_limits::MAX_TASKS as u64, 1 << azos_limits::PAGE_SHIFT)
 }
 
+/// Step 3 with Kconfig `DRIVER_SWAP`: the pages a live update needs while the old server and its successor both run, on top of
+/// `instances`. Only the component manager is updated in place: the one program the kernel itself supervises.
+pub fn live_update_pages(topo: &Topology<'_>, default_pages: u32) -> u64 {
+    topo.tasks().iter().find(|t| t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE)
+        .and_then(|t| Some(t.budget_pages(default_pages)?.max(t.mem_pages_max)))
+        .map_or(0, u64::from)
+}
+
 /// Step 3: does row `t` pay for a COW copy per instance? `can_fork` is the
 /// seccomp answer for an image name, `None` when the build ships no profile
 /// of it; such a row, and the generic `autorun` row, may run any image.

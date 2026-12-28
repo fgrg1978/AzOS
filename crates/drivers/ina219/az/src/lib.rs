@@ -33,9 +33,13 @@ unsafe impl Sync for Shared {}
 
 static CHIP: Shared = Shared(UnsafeCell::new(None));
 
+fn slot<R>(f: impl FnOnce(&mut Option<Chip>) -> R) -> R {
+    // SAFETY: one caller at a time (the module contract), and `f` cannot keep the reference.
+    f(unsafe { &mut *CHIP.0.get() })
+}
+
 fn with<R: Default>(f: impl FnOnce(&mut Chip) -> R) -> R {
-    // SAFETY: one caller at a time (the module contract), and no reference outlives the call.
-    unsafe { &mut *CHIP.0.get() }.as_mut().map(f).unwrap_or_default()
+    slot(|c| c.as_mut().map(f)).unwrap_or_default()
 }
 
 /// Bind the I2C grant and configure the chip for the shunt its row names; without one the module refuses to start. A chip that
@@ -50,8 +54,7 @@ pub unsafe extern "C" fn azmod_entry(grants: *const Grant, n: usize) -> i32 {
     let Some(cal) = bus.row().and_then(|w| Calibration::of_row(&Row::from_words(w))) else { return -2 };
     let mut c = Chip { chip: Ina219::new(cal), bus };
     c.chip.init(&mut c.bus);
-    // SAFETY: the host's entry call is the only one running.
-    unsafe { *CHIP.0.get() = Some(c) };
+    slot(|s| *s = Some(c));
     0
 }
 

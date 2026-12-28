@@ -54,16 +54,20 @@ pub(crate) fn report(level: &str, exts: &[Ext]) {
 /// What a CPU may offer and this kernel never turns on: named at every boot, so a present extension on the `[ISA]` line is not read as a
 /// protection held. `(its [`isa::PROTECTIONS`] row, if the kernel uses that row for nothing, what the line says)`: a CPU without such a row
 /// loses nothing, so it is not named as lacking.
-#[cfg(target_arch = "x86_64")]
-const NOT_USED: &[(Option<&str>, &str)] = &[(None, "shadow stack in ring 0 (cet-shstk guards programs only)")];
-#[cfg(target_arch = "riscv64")]
-const NOT_USED: &[(Option<&str>, &str)] = &[(Some("zicfiss"), "zicfiss (shadow stack)"), (Some("zicfilp"), "zicfilp (landing pads)")];
-#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
-const NOT_USED: &[(Option<&str>, &str)] = &[];
+const NOT_USED: &[(Option<&str>, &str)] = crate::entry::this::UNUSED_PROTECTIONS;
 
+/// How many of [`NOT_USED`] this boot named.
+static TOLD_UNUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Runtime canary `canary=unused-protection-untold`: the boot names none.
 fn say_not_used() {
-    for (_, what) in NOT_USED {
-        let _ = write!(Raw, "[SECURITY] NOT USED by the kernel: {}\n", what);
+    if canary!("unused-protection-untold") {
+        return;
+    }
+    for (told, (_, what)) in NOT_USED.iter().enumerate() {
+        if write!(Raw, "[SECURITY] NOT USED by the kernel: {}\n", what).is_ok() {
+            TOLD_UNUSED.store(told as u64 + 1, Ordering::Release);
+        }
     }
 }
 
@@ -136,6 +140,16 @@ azos_ktest::ktest! {
         let unused = isa::protection_bits(NOT_USED.iter().filter_map(|(row, _)| *row));
         if LACKING.load(Ordering::Acquire) & unused != 0 {
             return Err("a protection the kernel never turns on is named as lacking");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn security_unused_protections_are_told() {
+        if TOLD_UNUSED.load(Ordering::Acquire) != NOT_USED.len() as u64 {
+            return Err("the boot did not name every protection the kernel never turns on");
         }
         Ok(())
     }

@@ -180,6 +180,10 @@ See [image-bound syscall filters](#image-bound-syscall-filters).
   default of the Hardened, Separation and Confidential postures). With no IOMMU
   the boot goes on, says so and records it (`hardening-fallback`, subject 10),
   unless Kconfig `X86_IOMMU_REQUIRED` (default on under Confidential) refuses it.
+  On riscv64 the unit holds each device to its own interrupts where it has memory-resident
+  interrupt files. Behind one that has none, a ring-3 driver gets no interrupt message, and a
+  kernel driver keeps its own with a warning and the same record; with Kconfig
+  `IOMMU_MSI_HELD_ONLY` (default on from Separation) that driver polls.
   See [DMA](#dma).
 - **Availability and side channels.** Memory and scheduling budgets limit
   the resources they account for. Shared caches and other hardware can
@@ -847,14 +851,27 @@ Separation-static and Confidential postures) then decides what may master the
 bus, and without it (the General posture) every function passes and each one
 left mastering is recorded.
 
-The signed topology can name functions the boot leaves unconfined where
-`DEVICE_FAIL_CLOSED` would block them: one `[device_allow.NAME]` row each, by
+The signed topology can name functions that the boot cannot confine and so
+blocks, to let them through: one `[device_allow.NAME]` row each, by
 vendor and device id and by route from the root complex, never by bus address
 alone (a function plugged in later can take that address). The kernel passes
 the function only when the row matches both, the function is not a bridge or
 a root port, and its IOMMU group holds no function the rows do not name. A
 build without Kconfig `TOPOLOGY_DEVICE_ALLOW` takes no such row
 (`device-allow-not-on-certifiable`). Each function let through is recorded.
+
+The topology comes from a volume, after the PCI bring-up. So the bring-up blocks
+such a function first, and the rows are judged once, when the signed topology is
+installed and before any task runs (`kernel/src/boot/pci_allow.rs`). A function
+let through then has its driver probed again; if the driver does not take it, it
+goes back to Block with its bus master off. A row changes nothing for a function
+that a driver already has, nor for one blocked for another reason than having no
+unit or no domain of its own. It cannot serve the controller of the volume the
+topology is read from: that one is needed before the topology is known, and it
+needs a unit that confines it. When a row names a disk controller and the start
+found no disk, the console says so. The measured count of confined and unconfined
+functions is taken before the rows are judged; the rows are in the measurement of
+the topology.
 
 Where a unit confines, and with `DEVICE_FAIL_CLOSED` without one too, the boot
 also clears Bus Master Enable in the

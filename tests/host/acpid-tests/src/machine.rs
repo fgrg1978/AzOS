@@ -3,10 +3,10 @@
 //! A machine that grants two ranges of ports and two windows of memory, and one block of events.
 
 use crate::asm::table;
-use crate::events::Registers;
 use crate::firmware::{Firmware, Hardware};
 use crate::service::{Service, Started};
 use azos_aml::Error;
+use azos_drvkit::PortIo;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -73,17 +73,21 @@ pub struct BlockState {
     pub held: [u8; 2],
 }
 
-impl Registers for Block {
-    fn status(&mut self, i: u16) -> u8 {
-        self.0.borrow().status[usize::from(i)]
+/// The first status port, and how many: as many enable ports follow.
+pub const GPE: (u16, u16) = (0x600, 2);
+
+impl PortIo for Block {
+    fn inb(&self, port: u16) -> u8 {
+        self.0.borrow().status[usize::from(port - GPE.0)]
     }
-    fn clear(&mut self, i: u16, events: u8) {
+    /// A status port clears the events written as 1.
+    fn outb(&self, port: u16, v: u8) {
         let mut s = self.0.borrow_mut();
-        let i = usize::from(i);
-        s.status[i] = s.status[i] & !events | s.held[i];
-    }
-    fn enable(&mut self, i: u16, events: u8) {
-        self.0.borrow_mut().enable[usize::from(i)] = events;
+        let i = usize::from(port - GPE.0);
+        match i.checked_sub(usize::from(GPE.1)) {
+            None => s.status[i] = s.status[i] & !v | s.held[i],
+            Some(i) => s.enable[i] = v,
+        }
     }
 }
 

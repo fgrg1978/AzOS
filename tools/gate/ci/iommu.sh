@@ -33,6 +33,25 @@ iommu_pool_verdict() { # iommu_pool_verdict <log> <flavour> <PASS|CANARY> <trap 
     if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
     bad; echo "      $why — log kept: $log"
 }
+# Two NICs past the pool, blocked in the bring-up; the signed topology names the one at 00:03.0.
+device_allow_verdict() { # device_allow_verdict <log> <PASS|CANARY>
+    local log="$1" expect="$2" why="" f
+    grep -aqE 'KERNEL PANIC|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" && why="the kernel stopped"
+    [ -z "$why" ] && ! grep -aqF '[TOPO] source: signed /fat/CAPS.TOM' "$log" && why="the signed topology was not installed"
+    for f in 00:02.0 00:03.0; do
+        [ -z "$why" ] && ! grep -aqF "[PCI] $f not probed: the IOMMU blocks its DMA" "$log" && why="$f was not blocked in the bring-up"
+    done
+    if [ -z "$why" ] && [ "$expect" = CANARY ]; then
+        grep -aqF '[IOMMU] 00:02.0: signed allowance: let through' "$log" || why="canary did not bite: the NIC no row names was not let through"
+    elif [ -z "$why" ]; then
+        grep -aqF '[IOMMU] 00:03.0: signed allowance: let through' "$log" || why="the named NIC was not let through"
+        [ -z "$why" ] && ! grep -aqE 'HWBUS\] .*pci:1af4:1041 .*bound virtio-net-pci' "$log" && why="its driver did not take it"
+        [ -z "$why" ] && ! grep -aqF '[NET] Stack ready' "$log" && why="the network has no interface from it"
+        [ -z "$why" ] && grep -aqF '[IOMMU] 00:02.0: signed allowance' "$log" && why="the row reached the NIC it does not name"
+    fi
+    if [ -z "$why" ]; then ok; rm -f "${log:?}"; return; fi
+    bad; echo "      $why — log kept: $log"
+}
 # Two NVMe controllers behind the unit: the driver takes the first, which
 # translates and serves the FAT32 volume; the second has no place
 # (NVME_CONTROLLERS=1: `not used: NotBootDisk`), is not touched, and settle blocks it. The canary

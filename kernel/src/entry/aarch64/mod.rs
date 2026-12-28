@@ -10,6 +10,7 @@ pub(crate) mod ext;
 pub(crate) mod irq;
 pub mod fp;
 pub(crate) mod resume;
+pub(crate) mod seam;
 pub(crate) mod smp;
 pub(crate) mod trap;
 

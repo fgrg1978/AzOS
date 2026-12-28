@@ -15,7 +15,7 @@ tests/host/fs-tests/src/envelope_delete.rs	5
 tests/host/fs-tests/src/fat_lows.rs	6
 tests/host/fs-tests/src/hole_write.rs	2
 tests/host/fs-tests/src/l11b.rs	28
-tests/host/fs-tests/src/lib.rs	246
+tests/host/fs-tests/src/lib.rs	207
 tests/host/fs-tests/src/mmap_file.rs	4
 tests/host/fs-tests/src/name_bytes.rs	2
 tests/host/fs-tests/src/page_cache.rs	5
@@ -27,6 +27,8 @@ tests/host/fs-tests/src/sync_all.rs	5
 tests/host/fs-tests/src/tmpfs_rows.rs	12
 tests/host/fs-tests/src/truncate_grow.rs	3
 tests/host/fs-tests/src/usb_volume.rs	7
+tests/host/fs-tests/src/vfs_open_close.rs	21
+tests/host/fs-tests/src/writeback.rs	18
 tests/host/term-tests/src/input_tests.rs	40
 tests/host/term-tests/src/lib.rs	51
 tests/host/term-tests/src/login_tests.rs	21

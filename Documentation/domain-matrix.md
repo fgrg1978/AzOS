@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1234. Domains: 13.
+Options and choices: 1235. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1195 | 313 | 39 | 0 |
-| robot | 1228 | 367 | 6 | 32 |
-| industrial | 1196 | 339 | 38 | 0 |
-| automotive | 1195 | 339 | 39 | 0 |
-| firmware | 1145 | 257 | 89 | 0 |
-| iot-hmi | 1195 | 357 | 39 | 0 |
-| wearable | 1145 | 274 | 89 | 0 |
-| gateway | 1195 | 338 | 39 | 0 |
-| desktop | 1196 | 379 | 38 | 0 |
-| laptop | 1196 | 379 | 38 | 0 |
-| server | 1195 | 381 | 39 | 0 |
-| ia | 1196 | 381 | 38 | 0 |
-| microvm | 1195 | 295 | 39 | 0 |
+| generic | 1196 | 313 | 39 | 0 |
+| robot | 1229 | 367 | 6 | 32 |
+| industrial | 1197 | 339 | 38 | 0 |
+| automotive | 1196 | 339 | 39 | 0 |
+| firmware | 1146 | 257 | 89 | 0 |
+| iot-hmi | 1196 | 357 | 39 | 0 |
+| wearable | 1146 | 274 | 89 | 0 |
+| gateway | 1196 | 338 | 39 | 0 |
+| desktop | 1197 | 379 | 38 | 0 |
+| laptop | 1197 | 379 | 38 | 0 |
+| server | 1196 | 381 | 39 | 0 |
+| ia | 1197 | 381 | 38 | 0 |
+| microvm | 1196 | 295 | 39 | 0 |
 
 ### Domain-specific features
 
@@ -500,7 +500,6 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USERSPACE_MEMPRESS` | MEMPRESS.ELF (userspace/tests/mempress) | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_NTEST` | NTEST.ELF (userspace/tests/ntest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_NTFILES` | NTFILES.ELF (userspace/tests/ntest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_SDKDIR` | SDKDIR.ELF (userspace/tests/sdktest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_SDKTEST` | SDKTEST.ELF (userspace/tests/sdktest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_STRESS` | STRESS.ELF (userspace/tests/stress) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_SYSTEST` | SYSTEST.ELF (userspace/tests/syscall_test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -997,6 +996,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `CPU_IDLE_POWERDOWN` | Non-retentive CPU idle states (power-down) with a resume entry | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ● | ● | ○ |
 | `DTB_FROM_FIRMWARE` | The firmware's | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `DTB_FROM_IMAGE` | The image's | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DTB_IMAGE_REQUIRED` | Refuse to boot on the firmware's device tree | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_LINEAR_HIGH` | riscv64: map RAM above the user half | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1809,6 +1809,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_IOVA_ALLOC` | Give each device bus addresses of its domain's own, not physical ones | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
 | `IOMMU_LAZY_INVALIDATION` | Batch the IOMMU flush of unmaps (the device keeps reaching unmapped pages until the flush) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_MSI_HELD_ONLY` | Poll a kernel driver's device the IOMMU cannot hold to its own interrupts | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
 | `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (the controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |

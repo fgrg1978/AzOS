@@ -236,6 +236,9 @@ config SECURITY_WEAKER_DRIVER_RESTART_PER_BOOT
 config SECURITY_WEAKER_DTB_FROM_IMAGE
     def_bool (ARCH_AARCH64 || ARCH_RISCV64) && !DTB_FROM_IMAGE && DTB_IMAGE_FILE != "" && !SECURITY_GENERAL
 
+config SECURITY_WEAKER_DTB_IMAGE_REQUIRED
+    def_bool (ARCH_AARCH64 || ARCH_RISCV64) && !DTB_IMAGE_REQUIRED && FW_DEVICE_TREE && !BOARD_QEMU && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
 config SECURITY_WEAKER_EFFECT_IRREVERSIBLE_DURABLE
     def_bool !EFFECT_IRREVERSIBLE_DURABLE && USE_ROBOT && EFFECT_WRITE_AHEAD
 
@@ -274,6 +277,9 @@ config SECURITY_WEAKER_HWBUS_AUTOBIND_TOPOLOGY
 
 config SECURITY_WEAKER_IOMMU_IOVA_ALLOC
     def_bool !IOMMU_IOVA_ALLOC && (IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI) && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_IOMMU_MSI_HELD_ONLY
+    def_bool ARCH_RISCV64 && !IOMMU_MSI_HELD_ONLY && IOMMU_RISCV && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
 
 config SECURITY_WEAKER_IORING_BLOCK_OWN_DEADLINE
     def_bool IORING_BLOCK_OWN_DEADLINE && IORING_ASYNC && IPC_DEADLINE_CHAIN && (SECURITY_GENERAL || SECURITY_HARDENED || SECURITY_CONFIDENTIAL)
@@ -816,7 +822,7 @@ choice
       kernel's devices, mapped uncached in every address space.
       auto: on a CPU that X86_MIT_MELTDOWN = probe finds affected.
       always: on every CPU, for a measurement or a test.
-      n: never, and the code is not built.
+      n: never; the build leaves the code out.
       Cost where it is on: a CR3 write on each entry from ring 3 and each
       return, a second root page per address space, a few pages per CPU, one
       page fault for each root slot a program first uses, and no global TLB

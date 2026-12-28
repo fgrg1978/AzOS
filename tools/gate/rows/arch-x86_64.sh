@@ -1756,10 +1756,12 @@ gate_rows_x86_user_guard_require() {
     par "x86_64: probe SMAP keeps an AP without it" x86_boot_row "x86_64: probe SMAP keeps an AP without it" "$cpus" max \
         "[SMP] CPU $last_cpu online: APIC ID|[SMP] $probe_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_SMAP_PROBE=y "" x86-ap-smap-absent
     # The last CPU reads back another SMEP. Required: offline. Optional, the canary: online, and said.
+    # covers: CONFIG_X86_AP_PROTECTION_REQUIRED boot test
     par "x86_64: required protection offlines an AP" x86_boot_row "x86_64: required protection offlines an AP" "$cpus" max \
         "[SMP] CPU $last_cpu refused: a protection register differs|[SMP] $require_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_AP_PROTECTION_REQUIRED=y "" ap-protection-mismatch-last
-    par "x86_64: optional protection keeps an AP" x86_boot_row "x86_64: optional protection keeps an AP" "$cpus" max \
-        "[SMP] CPU $last_cpu online: APIC ID|[SMP] CPU $last_cpu runs on: a protection register differs|[SMP] $probe_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" "" "" ap-protection-mismatch-last
+    # covers: CONFIG_X86_AP_PROTECTION_REQUIRED red
+    par "x86_64: optional protection keeps an AP canary" x86_boot_row "x86_64: optional protection keeps an AP canary" "$cpus" max \
+        "[SMP] CPU $last_cpu online: APIC ID|[SMP] CPU $last_cpu runs on: a protection register differs|[SMP] $probe_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_AP_PROTECTION_REQUIRED=n "" ap-protection-mismatch-last
     X86_TCG="KVM offers a guest no supervisor protection keys" par "x86_64: an AP without the pool lock is offline" x86_boot_row "x86_64: an AP without the pool lock is offline" "$cpus" max \
         "[SMP] CPU $last_cpu refused: the page-table pool lock differs|[SMP] $require_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_PKS_PROBE=y "" ap-ptlock-fail-last
     # L1TF's PTE inversion needs frame 0 reserved: `require` stops a boot whose frame 0 is allocatable (an L1TF-affected

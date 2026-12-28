@@ -8,9 +8,8 @@
 //! For a device write, the CPU must leave every covered line, including neighbouring
 //! bytes, unwritten from handoff through CPU sync. Writing a neighbour can dirty a
 //! stale copy of the line and write it back over the device's data.
-//! riscv64 is Zicbom `cbo.clean` / `cbo.flush`. A U74 with no Zicbom uses SiFive
-//! `Flush64` for both (no clean-only operation; a flush only costs a refill). aarch64 is
-//! `dc cvac` / `dc civac`. x86_64 installs nothing.
+//! riscv64 is Zicbom `cbo.clean` / `cbo.flush`, or SiFive `Flush64` for both on a U74 (no clean-only operation).
+//! aarch64 is `dc cvac` / `dc civac`. x86_64 installs nothing.
 //! On riscv64, boot probes Zicbom first and falls back to the SiFive controller named in the device tree.
 //! `DMA_NONCOHERENT` sets the platform default. A device marked `dma-coherent` skips maintenance.
 

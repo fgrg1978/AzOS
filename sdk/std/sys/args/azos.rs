@@ -3,14 +3,13 @@
 //! The arguments of the startup block (`SYS_SPAWN_EX`'s argv).
 
 pub use super::common::Args;
-use crate::ffi::OsString;
+use crate::sys::os_string;
 
 pub fn args() -> Args {
     let mut v = Vec::new();
     let mut i = 0;
     while let Some(a) = azos_stdrt::start::arg(i) {
-        // SAFETY: arguments are bytes; the encoding of an OsString here is bytes.
-        v.push(unsafe { OsString::from_encoded_bytes_unchecked(a.to_vec()) });
+        v.push(os_string(a.to_vec()));
         i += 1;
     }
     Args::new(v)

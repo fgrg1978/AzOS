@@ -104,6 +104,9 @@ s2-overlap-overwrite-canary = []
 vmclock-epoch-canary = []
 # An SVE instruction in a guest ends its vCPU instead of being undefined there.
 canary-guest-sve-fatal = []
+# `ext/hv/stub.rs`: the guest exit leaves the guest's general registers to the host; the ktest
+# `a64_guest_exit_hides_guest_regs` must fail.
+a64-guest-exit-canary = []
 # An asserted guest timer leaves the physical PPI enabled for the run.
 canary-ppi-not-silenced = []
 # Gate canary for the TLB shootdown: non-broadcast TLBI (see api_impl.rs).

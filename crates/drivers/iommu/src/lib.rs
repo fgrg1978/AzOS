@@ -184,6 +184,14 @@ impl Started {
         }
         self.why.or(Some(Why::UntilEnabled))
     }
+
+    /// It is held for want of a unit that covers it or of a domain of its own, and for nothing else: what a signed allowance
+    /// answers. `covered`: a unit holds it, so a refused attach is that unit's.
+    pub const fn unconfinable(&self, covered: bool) -> bool {
+        matches!(self.mode, DomainMode::Block)
+            && matches!(self.why, Some(Why::PhysicalAddresses | Why::PoolExhausted | Why::Uncovered))
+            && (self.attached.is_ok() || !covered)
+    }
 }
 
 /// Make the domain of a [`Placement::Translate`] function with `domain`, then attach it in [`init_mode`] and note it.

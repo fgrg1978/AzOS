@@ -14,10 +14,11 @@ to hold: the file is there and still contains the needle. An ignore with no guar
 """
 import json, os, re, subprocess, sys, tarfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import third_party_versions as pins
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+import third_party_versions as pins  # noqa: E402
 
-ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
+ROOT = azos_tools.ROOT
 SNAP = "third_party/advisory-db/advisory-db.tar.xz"
 GUARDS = "tools/lint/deny_ignore_guards.tsv"
 CVES = "third_party/known_cves.tsv"

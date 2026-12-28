@@ -50,7 +50,6 @@ pub(crate) fn is_away(cpu: u32) -> bool {
     AWAY.test(cpu as usize)
 }
 
-/// The CPU an interrupt meant for `cpu` lands on now.
 pub(crate) fn landing(cpu: u32) -> u32 {
     if is_away(cpu) { TAKEOVER.load(Ordering::Relaxed) } else { cpu }
 }

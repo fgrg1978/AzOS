@@ -636,6 +636,10 @@ mod qsbr_tests {
     }
 
     /// Every CPU real-time: each Kconfig value has its answer, and a CPU outside the set leaves nothing to decide.
+    /// Mutant `all-rt-answers-crossed`.
+    // covers: CONFIG_SCHED_ALL_RT_REFUSE test
+    // covers: CONFIG_SCHED_ALL_RT_WATCH test
+    // covers: CONFIG_SCHED_ALL_RT_WARN test
     #[test]
     fn every_cpu_real_time_refuse_watch_or_warn() {
         use crate::qsbr_core::{all_rt_plan, AllRt, AllRtPlan};
@@ -653,6 +657,8 @@ mod qsbr_tests {
         assert_eq!(all_rt_plan(AllRt::Warn, 4, 0b1111, all), AllRtPlan::Warn);
         assert_eq!(all_rt_plan(AllRt::Refuse, 1, 0b1, all), AllRtPlan::Kept(0), "one CPU is the system's");
         assert_eq!(all_rt_plan(AllRt::Refuse, 2, 0, |_| false), AllRtPlan::Warn, "no possible CPU");
+        let built = "AllRt::of_kconfig(azos_limits::SCHED_ALL_RT_REFUSE, azos_limits::SCHED_ALL_RT_WATCH);";
+        assert!(include_str!("../../../../crates/core/sync/src/qsbr.rs").contains(built), "the build's answer is not the one read");
     }
 
     /// D10 (b): the build-time RT set is the cluster (cut so a CPU stays

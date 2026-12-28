@@ -74,6 +74,8 @@ fn cancel_child(idx: usize, tid: u32, reason: StopReason) -> bool {
     }
     finish_child(idx, tid, ChildStart::Cancel(reason), |task| {
         task.entry_fn = exit as fn(usize) as usize;
+        // The create answers an error, and the caller may free the word at once.
+        let _ = crate::group::take_clear_tid(idx);
         // A thread its creator gives up ends alone: an exit of its own that is not marked so ends the process.
         if crate::group::lead_of_idx(idx) != 0 {
             crate::group::mark_thread_only(idx);

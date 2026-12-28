@@ -270,12 +270,16 @@ pub struct FakeBuf {
     cpu: *mut u8,
     bus: u64,
     len: usize,
-    log: *const RefCell<Vec<Sync>>,
+    log: Option<&'static RefCell<Vec<Sync>>>,
 }
 
 impl FakeBuf {
     /// No buffer. A driver's state before bring-up.
-    pub const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: core::ptr::null() };
+    pub const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: None };
+
+    fn record(&self, sync: Sync) {
+        self.log.expect("a sync of no buffer").borrow_mut().push(sync);
+    }
 }
 
 impl crate::DmaBuf for FakeBuf {
@@ -290,13 +294,11 @@ impl crate::DmaBuf for FakeBuf {
     }
     unsafe fn sync_for_device(&self, off: usize, len: usize, _dir: crate::Direction) {
         assert!(off + len <= self.len, "sync of {off:#x}+{len:#x} past the {:#x}-byte buffer", self.len);
-        // SAFETY: the log outlives every buffer (`FakeDma` is leaked by `new`).
-        unsafe { &*self.log }.borrow_mut().push(Sync::ForDevice { bus: self.bus, off, len });
+        self.record(Sync::ForDevice { bus: self.bus, off, len });
     }
     unsafe fn sync_for_cpu(&self, off: usize, len: usize, _dir: crate::Direction) {
         assert!(off + len <= self.len, "sync of {off:#x}+{len:#x} past the {:#x}-byte buffer", self.len);
-        // SAFETY: as `sync_for_device`.
-        unsafe { &*self.log }.borrow_mut().push(Sync::ForCpu { bus: self.bus, off, len });
+        self.record(Sync::ForCpu { bus: self.bus, off, len });
     }
 }
 
@@ -307,12 +309,12 @@ pub struct FakeDma {
     out: Cell<usize>,
     cap: usize,
     coherent: bool,
-    log: RefCell<Vec<Sync>>,
+    log: &'static RefCell<Vec<Sync>>,
     freed: RefCell<Vec<u64>>,
 }
 
 impl FakeDma {
-    /// Leaked so each buffer's view of the log stays valid for the test.
+    /// Leaked, as its buffers are, so a test can keep it anywhere.
     pub fn new(bus_base: u64, cap: usize, coherent: bool) -> &'static FakeDma {
         alloc::boxed::Box::leak(alloc::boxed::Box::new(FakeDma {
             bus_base,
@@ -320,7 +322,7 @@ impl FakeDma {
             out: Cell::new(0),
             cap,
             coherent,
-            log: RefCell::new(Vec::new()),
+            log: alloc::boxed::Box::leak(alloc::boxed::Box::new(RefCell::new(Vec::new()))),
             freed: RefCell::new(Vec::new()),
         }))
     }
@@ -349,7 +351,7 @@ impl crate::Dma for FakeDma {
         let bus = self.bus_base + self.next.get();
         self.next.set(self.next.get() + (pages * 4096) as u64);
         self.out.set(self.out.get() + pages * 4096);
-        Ok(FakeBuf { cpu: mem[off..].as_mut_ptr(), bus, len, log: &self.log })
+        Ok(FakeBuf { cpu: mem[off..].as_mut_ptr(), bus, len, log: Some(self.log) })
     }
     fn free(&self, buf: FakeBuf) -> Result<(), crate::DmaError> {
         let mut freed = self.freed.borrow_mut();

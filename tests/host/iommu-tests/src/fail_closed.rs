@@ -161,3 +161,23 @@ fn alias_ids_are_blocked() {
     assert_eq!(mode_of(unit, 0x200), Some(DomainMode::Block));
     assert_eq!(mode_of(unit, 0x300), None);
 }
+
+/// A signed allowance answers for a function held for want of a unit or of a domain of its own, and for no other reason.
+/// **Mutant** `iommu-unconfinable-any-why`: red.
+#[test]
+fn unconfinable_is_no_other_reason() {
+    use azos_iommu::IommuError;
+    let held = |why, attached| Started { placed: Placement::Unconfined, why, mode: DomainMode::Block, attached };
+    let refused = || Err(IommuError::Unsupported("refused"));
+    for why in [Why::PhysicalAddresses, Why::PoolExhausted] {
+        assert!(held(Some(why), Ok(())).unconfinable(true), "{why:?}");
+        assert!(!held(Some(why), refused()).unconfinable(true), "{why:?}: its unit refused the attach");
+    }
+    assert!(held(Some(Why::Uncovered), refused()).unconfinable(false), "no unit takes an order for it");
+    for why in [Why::NoDriver, Why::NoPageTableMemory, Why::RegistryFull, Why::KeptMemory] {
+        assert!(!held(Some(why), Ok(())).unconfinable(true), "{why:?}");
+    }
+    assert!(!held(None, Ok(())).unconfinable(true), "it has a domain");
+    let open = Started { mode: DomainMode::Bypass, ..held(Some(Why::PoolExhausted), Ok(())) };
+    assert!(!open.unconfinable(true), "it is not held");
+}

@@ -12,6 +12,11 @@ use azos_abi::syscall_nr::{
     SYS_IPC_REPLY_ACCEPT,
 };
 
+/// A micro task holds no pipe and keeps no region for good, so `mem::release` refuses none.
+pub(crate) fn is_kept(_: azos_abi::cap::HandleWord) -> bool {
+    false
+}
+
 /// Raw trap: `nr` in a7, `a` in a0..a5, result in a0.
 ///
 /// # Safety
@@ -52,7 +57,6 @@ pub fn exit(code: i32) -> ! {
     loop {}
 }
 
-/// Sleep `ms` milliseconds.
 pub fn sleep(ms: u64) {
     let _ = super::time::sleep_for(ms.saturating_mul(1_000_000));
 }
@@ -231,9 +235,6 @@ pub(crate) unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> is
 }
 pub(crate) unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
     syscall6(nr, a0, a1, a2, 0, 0, 0)
-}
-pub(crate) unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> isize {
-    syscall6(nr, a0, a1, 0, 0, 0, 0)
 }
 pub(crate) unsafe fn syscall1(nr: u64, a0: u64) -> isize {
     syscall6(nr, a0, 0, 0, 0, 0, 0)

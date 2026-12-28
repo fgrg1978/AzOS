@@ -34,6 +34,14 @@ pub fn dsb_ish() {
     unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 
+/// `sy`, not `ish`: a device and a non-coherent DMA master sit outside the inner-shareable domain. Not `nomem`: accesses must not move across it.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn dsb_sy() {
+    // SAFETY: a barrier; it writes no register or memory.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_daif() -> u64 {

@@ -6,7 +6,7 @@
 # path	sites
 crates/drivers/usb/src/dwc2.rs	3
 crates/drivers/usb/src/hw.rs	6
-crates/drivers/usb/src/ring3/bridge.rs	3
+crates/drivers/usb/src/ring3/bridge.rs	2
 crates/drivers/usb/src/ring3/port.rs	3
 crates/drivers/usb/src/usbcore/hc.rs	6
 crates/drivers/usb/src/usbcore/mod.rs	4

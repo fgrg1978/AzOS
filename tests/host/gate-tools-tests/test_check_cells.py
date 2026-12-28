@@ -4,6 +4,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -25,6 +26,13 @@ class CheckCells(unittest.TestCase):
     def test_an_unknown_cell_has_no_arguments(self):
         with self.assertRaises(ValueError):
             cc.args("kernel-generic.ktst-x86_64", {})
+
+    def test_the_command_gives_what_the_module_does(self):
+        def run(*argv):
+            return subprocess.run([sys.executable, ROOT / "tools/build/check_cells.py", *argv], capture_output=True, text=True)
+        self.assertEqual(run("list", "riscv64").stdout.split(), cc.cells(("riscv64",)))
+        self.assertEqual(run("args", "kernel-x86_64").stdout.split(), " ".join(cc.args("kernel-x86_64")).split())
+        self.assertEqual(run("args", "kernel-mips").returncode, 2)
 
 
 if __name__ == "__main__":

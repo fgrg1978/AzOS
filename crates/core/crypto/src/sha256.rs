@@ -15,9 +15,6 @@ pub use blocks::blocks_wide;
 pub(crate) use core_impl::Hasher;
 pub use core_impl::{chained, sha256, Digest, Sha256};
 use core_impl::Block;
-// arch-only: the riscv64 Zbb / Zknh block functions; every other ISA takes the portable code.
-#[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
-use blocks::rv;
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -71,9 +68,9 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[Block]) {
         // arch-only: riscv64 extension arms; other ISAs fall to `_`.
         // SAFETY (both riscv arms): set only by `select_riscv`, after cpu@0 declared the extension and the path passed the self-test.
         #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
-        MODE_ZBB => unsafe { rv::blocks_zbb(state, bytes) },
+        MODE_ZBB => unsafe { blocks::rv::blocks_zbb(state, bytes) },
         #[cfg(all(target_arch = "riscv64", not(feature = "no-bitmanip")))]
-        MODE_ZKNH => unsafe { rv::blocks_zknh(state, bytes) },
+        MODE_ZKNH => unsafe { blocks::rv::blocks_zknh(state, bytes) },
         _ => sha2::compress256(state, blocks),
     }
 }

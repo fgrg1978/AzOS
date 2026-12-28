@@ -33,6 +33,8 @@
 //! driver had its turn, [`iommu_settle`] blocks each function none of them took, treats a bound one whose driver never enabled
 //! its domain as unconfined, and only then says which ones translate. Each function held in Block is recorded as `Rule::DmaGate`.
 //!
+//! The signed topology comes from a volume, so it is read later: `pci_allow` then lets through the unconfined ones it names.
+//!
 //! IOMMU_BYPASS, an explicit choice, puts every function in pass-through.
 //!
 //! On x86_64 where the ACPI table of the units offers interrupt remapping (and X86_INTR_REMAP_NEVER unset), [`iommu_init`] also
@@ -328,7 +330,32 @@ pub(crate) fn unit_required_absent() -> bool {
     azos_pci::needs_absent_unit(azos_limits::DMA_MASTER_NEEDS_IOMMU, up) && refuse_unconfined()
 }
 
-/// A function the unit cannot confine is blocked, whatever the posture. Its one way out is IOMMU_BYPASS, for all of them.
+/// Whether the boot keeps memory or its driver from `rid` for want of a unit or of a domain of its own, and for nothing else.
+#[cfg(feature = "pci")]
+pub(crate) fn unconfinable(rid: u32) -> bool {
+    #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
+    if hw::iommu_up() {
+        return hw::unconfinable(rid);
+    }
+    let _ = rid;
+    unit_required_absent()
+}
+
+/// Let `rid`, which a signed allowance covers, reach memory with nothing to confine it; or hold it again. `false`: its unit did not
+/// take the order. Its bus master bit is the caller's.
+#[cfg(feature = "pci")]
+pub(crate) fn let_through(rid: u32, open: bool) -> bool {
+    #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
+    return hw::let_through(rid, open);
+    #[cfg(not(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi")))]
+    {
+        let _ = (rid, open);
+        true
+    }
+}
+
+/// A function the unit cannot confine is blocked, whatever the posture. Its ways out are IOMMU_BYPASS, for all of them, and a signed
+/// allowance (`pci_allow`), for the one it names.
 #[cfg(feature = "pci")]
 pub(crate) fn refuse_unconfined() -> bool {
     !canary!("iommu-fail-open")
@@ -375,7 +402,8 @@ fn ring3_window_policy(dev: u32) -> bool {
 
 /// How the platform confines the interrupts a PCI function sends. x86_64: `On` once the units refuse compatibility-format
 /// interrupts (`hw::ir`); until then the firmware's offer only says the hardware has remapping, so an IOMMU domain confines
-/// memory and not interrupts. The other ISAs' translated functions do not reach the interrupt controller.
+/// memory and not interrupts. The other ISAs' functions behind a unit reach of the interrupt controller what their domain maps: a
+/// doorbell that holds them to their own interrupts, or, for a kernel driver's alone, the interrupt file ([`hw::msi_window`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64", feature = "pci"))]
 fn interrupt_remapping() -> azos_dma::InterruptRemapping {
     #[cfg(target_arch = "x86_64")]
@@ -969,10 +997,30 @@ mod hw {
         opened.is_ok()
     }
 
+    /// The unit of function `rid` cannot hold it to its own interrupts: told and recorded once a boot.
+    #[cfg(feature = "iommu-riscv")]
+    fn messages_unheld(rid: u32) {
+        static TOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if TOLD.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let kernel = if azos_limits::IOMMU_MSI_HELD_ONLY { "its driver, and every other behind the unit, polls" }
+            else { "a kernel driver's device may raise any interrupt of a hart (Kconfig IOMMU_MSI_HELD_ONLY is off)" };
+        azos_records::kwarn!("[IOMMU] {:#06x}: its unit holds no device to its own interrupts: {}", rid, kernel);
+        crate::boot::isa::record_hardening(azos_decision::Guard::InterruptRemapping, NO_MSI_WINDOW, azos_limits::IOMMU_MSI_HELD_ONLY);
+    }
+
+    /// Why of [`azos_decision::Guard::InterruptRemapping`], after x86_64's 1 and 2.
+    #[cfg(feature = "iommu-riscv")]
+    const NO_MSI_WINDOW: u64 = 3;
+
     /// The window at `at` where function `rid` raises only what [`msi_message`] gives it; `None` from a unit that makes none.
     #[cfg(feature = "iommu-riscv")]
     pub(crate) fn msi_window(rid: u32, at: u64) -> Result<Option<Region>, IommuError> {
         let len = fleet().ok_or(IommuError::Unsupported("no unit"))?.msi_window(rid, at)?;
+        if len.is_none() {
+            messages_unheld(rid);
+        }
         Ok(len.map(|len| Region::doorbell(at, len as usize)))
     }
 
@@ -1360,15 +1408,16 @@ mod hw {
 
         choose_window();
         let fail_closed = super::refuse_unconfined();
-        if fail_closed {
-            allow_rows(cfg, funcs);
-        }
         let mut pool = POOL.iter();
+        let mut wanting = Vec::new();
         for info in funcs.iter().flatten() {
             let rid = info.bdf.requester_id();
             let s = azos_iommu::start_function(&fleet, rid, placement(info, fleet),
                 || if fleet.covers(rid) { install(fleet, rid, pool.next()) } else { Err(Why::Uncovered) },
-                fail_closed && !allowed(rid), &mut |how| attached(rid, how));
+                fail_closed, &mut |how| attached(rid, how));
+            if s.unconfinable(fleet.covers(rid)) {
+                wanting.push(rid);
+            }
             if let Err(e) = s.attached {
                 azos_records::kerr!("[IOMMU] {}: {:?} refused: {:?}", info.bdf, s.mode, e);
                 record_block(rid, if fleet.covers(rid) { Why::AttachRefused } else { Why::Uncovered });
@@ -1400,6 +1449,8 @@ mod hw {
                 },
             }
         }
+
+        *UNCONFINABLE.lock() = wanting;
 
         let mut aliases = [0u32; 8];
         let found = azos_pci::dma_aliases(cfg, funcs, &mut aliases);
@@ -1434,7 +1485,7 @@ mod hw {
             let enabled = POOL.iter().any(|s| s.with(|d| d.dev() == rid && d.enabled()) == Some(true));
             // Canary: a function whose driver gave up keeps what the boot gave it.
             let bound = crate::boot::hwbus::pci_bound(info) || canary!("iommu-fail-open");
-            let settled = azos_iommu::settle(bound, enabled, super::refuse_unconfined() && !allowed(rid));
+            let settled = azos_iommu::settle(bound, enabled, super::refuse_unconfined());
             let result = azos_iommu::settle_function(&fleet, rid, settled, &mut |how| attached(rid, how));
             if let Some(why) = settled.why(bound) {
                 record_block(rid, if result.is_ok() { why } else { Why::AttachRefused });
@@ -1488,43 +1539,24 @@ mod hw {
     #[cfg(feature = "ktest")]
     mod cost;
 
-    /// The requester ids a signed `[device_allow.NAME]` row lets through unconfined, set by [`allow_rows`] before any function is placed.
-    static ALLOWED: SpinLock<([u32; azos_topology::MAX_DEVICE_ALLOW], usize)> =
-        SpinLock::new(([0; azos_topology::MAX_DEVICE_ALLOW], 0));
+    /// The functions [`Started::unconfinable`](azos_iommu::Started::unconfinable) said it of, set once by [`iommu_init`].
+    static UNCONFINABLE: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
 
-    fn allowed(rid: u32) -> bool {
-        let a = ALLOWED.lock();
-        a.0[..a.1].contains(&rid)
+    /// `rid` is in Block for want of a unit or of a domain of its own.
+    pub(super) fn unconfinable(rid: u32) -> bool {
+        let held = fleet().is_some_and(|f| !f.covers(rid)) || ATTACHED.lock().get(rid) == Some(Attached::Block);
+        held && UNCONFINABLE.lock().contains(&rid)
     }
 
-    /// Match the topology's allowances against the functions found: a row covers a function only by its ids and its route,
-    /// and only if it is no bridge, has no hot-plug port on the way and shares its IOMMU group with no unnamed function. One
-    /// that is covered is said and recorded; one a row names and cannot cover is said and stays refused.
-    fn allow_rows<C: azos_pci::ConfigSpace>(cfg: &mut C, funcs: &[Option<azos_pci::FunctionInfo>]) {
-        use azos_pci::allow::{judge, Verdict};
-        let Some(topo) = azos_topology::get() else { return };
-        if topo.device_allows().is_empty() {
-            return;
+    /// [`super::let_through`].
+    pub(super) fn let_through(rid: u32, open: bool) -> bool {
+        let Some(fleet) = fleet() else { return true };
+        let mode = if open { DomainMode::Bypass } else { DomainMode::Block };
+        let done = azos_iommu::attach_noting(&fleet, rid, mode, &mut |how| attached(rid, how)).is_ok();
+        if !open {
+            record_block(rid, if !fleet.covers(rid) { Why::Uncovered } else if done { Why::NotBound } else { Why::AttachRefused });
         }
-        let mut verdicts = [Verdict::Unlisted; azos_pci::MAX_GROUPED];
-        judge(cfg, funcs, false, &|f, route| topo.device_allowed(f.vendor, f.device, route).is_some(), &mut verdicts);
-        let mut set = ([0u32; azos_topology::MAX_DEVICE_ALLOW], 0usize);
-        for (info, verdict) in funcs.iter().zip(verdicts) {
-            let Some(info) = info else { continue };
-            let rid = info.bdf.requester_id();
-            match verdict {
-                Verdict::Unlisted => {}
-                Verdict::Allowed if set.1 < set.0.len() => {
-                    set.0[set.1] = rid;
-                    set.1 += 1;
-                    azos_decision::record_dma_gate(rid, azos_decision::DmaGate::Allowed, 0, 0);
-                    azos_records::kwarn!("[IOMMU] {}: signed allowance: left unconfined where it would be refused", info.bdf);
-                }
-                Verdict::Allowed => {}
-                Verdict::Refused(why) => azos_records::kerr!("[IOMMU] {}: signed allowance does not cover it: {:?}", info.bdf, why),
-            }
-        }
-        *ALLOWED.lock() = set;
+        done
     }
 
     /// Record that function `rid` is held in Block, and why.
@@ -1536,7 +1568,7 @@ mod hw {
     /// interrupt controller or the unit tells who sends a message.
     fn with_windows<const N: usize>(d: IoDomain<N>) -> IoDomain<N> {
         #[cfg(feature = "iommu-riscv")]
-        let d = d.with_doorbells(crate::boot_hooks::msi_doorbell);
+        let d = d.with_doorbells(crate::boot_hooks::msi_doorbell, azos_limits::IOMMU_MSI_HELD_ONLY);
         d
     }
 

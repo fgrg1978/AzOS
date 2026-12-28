@@ -52,8 +52,8 @@ pub fn leaf() -> ! {
         sys::exit(LEAF_BAD)
     }
     for i in 0..BULK_WORDS {
-        // SAFETY: an element of the static. Volatile: the compiler knows what it holds.
-        let got = unsafe { (&raw const BULK[i]).read_volatile() };
+        // The compiler knows what the static holds.
+        let got = *core::hint::black_box(&BULK[i]);
         if got != bulk_word(i) {
             say(b"FAIL life: image", &[(b"word", i as u64), (b"got", got)]);
             sys::exit(LEAF_BAD)
@@ -63,16 +63,18 @@ pub fn leaf() -> ! {
     sys::exit(num(2) as i32)
 }
 
-extern "C" fn turn(_z: u64, _top: u64, i: u64) -> ! {
+static TURNS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn turn(_z: u64, _top: u64, _arg: u64) -> ! {
     loop {
-        ALIVE[i as usize].fetch_add(1, Ordering::Relaxed);
+        TURNS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// End with `code` while two threads run.
 pub fn spin(code: u64) -> ! {
-    thread(0, turn, 2);
-    thread(1, turn, 2);
+    thread(0, turn, 0);
+    thread(1, turn, 0);
     sys::sleep(1);
     sys::exit(code as i32)
 }

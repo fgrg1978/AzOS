@@ -595,6 +595,12 @@ fn package_admission_needs_its_option() {
 /// The kernel judges by this build's options, and the server asks by the same.
 /// Mutants `ssh-passphrase-kernel-unwired`, `ssh-passphrase-server-unwired`, `ssh-remove-kernel-unwired`, `ssh-remove-server-unwired`,
 /// `ssh-admit-kernel-unwired`, `ssh-admit-server-unwired`, `ssh-confirm-without-tools`, `ssh-confirm-server-unmarked`.
+/// Mutants `ssh-tools-kernel-unwired`, `ssh-usb-kernel-unwired`.
+// covers: CONFIG_SSHD_ADMIN_PASSPHRASE test
+// covers: CONFIG_SSHD_ADMIN_PKG_REMOVE test
+// covers: CONFIG_SSHD_ADMIN_PKG_ADMIT test
+// covers: CONFIG_SSHD_ADMIN_TOOLS test
+// covers: CONFIG_SSHD_USB_APPROVE test
 #[test]
 fn ssh_order_options_are_wired() {
     let kernel = include_str!("../../../../crates/core/syscall/src/exec_grant.rs");
@@ -606,5 +612,7 @@ fn ssh_order_options_are_wired() {
     assert!(kernel.contains("ASKS_PASSPHRASE: bool = OVER_SSH.tools && OVER_SSH.orders.passphrase;"));
     let keys = include_str!("../../../../crates/core/syscall/src/keys.rs");
     assert!(keys.contains("confirm_in(crate::exec_grant::ASKS_PASSPHRASE, "));
+    assert!(kernel.contains("    tools: azos_limits::SSHD_ADMIN_TOOLS,\n"));
+    assert!(keys.contains("answer_in(azos_limits::SSHD_USB_APPROVE, "));
     assert!(server.contains("as_order(argv, order_mark)"));
 }

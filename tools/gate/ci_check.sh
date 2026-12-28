@@ -106,6 +106,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/domains-robot.sh" || exit 2
 . "$CI_GATE_SRC/rows/fs-ext4.sh" || exit 2
 . "$CI_GATE_SRC/rows/fs-fat.sh" || exit 2
+. "$CI_GATE_SRC/rows/fs.d/wake_latency.sh" || exit 2
 . "$CI_GATE_SRC/rows/fs.sh" || exit 2
 . "$CI_GATE_SRC/rows/gate.d/formal_tlc.sh" || exit 2
 . "$CI_GATE_SRC/rows/gate.d/programs_compile.sh" || exit 2
@@ -114,6 +115,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/hmi.sh" || exit 2
 . "$CI_GATE_SRC/rows/hv.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.d/drvplace.sh" || exit 2
+. "$CI_GATE_SRC/rows/ipc.d/ring3_drivers.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.d/timer_step.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.sh" || exit 2
 . "$CI_GATE_SRC/rows/irq.sh" || exit 2
@@ -124,6 +126,8 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/net-secure.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-stack.d/first_lease.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-stack.d/loopback_loss.sh" || exit 2
+. "$CI_GATE_SRC/rows/net-stack.d/panic_splice.sh" || exit 2
+. "$CI_GATE_SRC/rows/net-stack.d/peer_pins.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-stack.sh" || exit 2
 . "$CI_GATE_SRC/rows/ota-pkg.sh" || exit 2
 . "$CI_GATE_SRC/rows/pci-virtio.sh" || exit 2
@@ -132,10 +136,13 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/platform.sh" || exit 2
 . "$CI_GATE_SRC/rows/records-debug.sh" || exit 2
 . "$CI_GATE_SRC/rows/records.sh" || exit 2
+. "$CI_GATE_SRC/rows/sched.d/rt_latency.sh" || exit 2
 . "$CI_GATE_SRC/rows/sched.sh" || exit 2
 . "$CI_GATE_SRC/rows/sensors.sh" || exit 2
 . "$CI_GATE_SRC/rows/time.sh" || exit 2
+. "$CI_GATE_SRC/rows/topology.d/device_allow.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/ordinary_recovery.sh" || exit 2
+. "$CI_GATE_SRC/rows/topology.d/signed_topology.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/strict_read.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-hid.sh" || exit 2
@@ -145,6 +152,8 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/userspace.d/agent_power.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.d/file_map_canary.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.d/power_off_x86.sh" || exit 2
+. "$CI_GATE_SRC/rows/userspace.d/process_end.sh" || exit 2
+. "$CI_GATE_SRC/rows/userspace.d/threads.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.sh" || exit 2
 . "$REPO_ROOT/tools/lib/qemu_count.sh"
 . "$REPO_ROOT/tools/lib/rustc_cache.sh"
@@ -8070,6 +8079,7 @@ PY
     gate_rows_aarch64_topology_swapped_sched_tom "$@"
     gate_rows_aarch64_topology_wrong_device "$@"
     gate_rows_linux_at_the_static_level "$@"
+    gate_rows_topology_device_allow "$@"
 
     gate_rows_dma_contig_row "$@"
     kbuild "qemu"
@@ -9886,7 +9896,7 @@ cat RTOUT.TXT"
         [ -f "$elf" ] && printf '%s\n' "$elf"
     }
     if ci_wants "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)" \
-            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)"; then
+            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)" "memory: a page kept per request canary (rv)"; then
         ush_ck="$(ush_display_kernel)"
         if [ -z "$ush_ck" ]; then
             printf "  %-26s" "compositor: window, damage, trusted path (rv)..."; bad; echo "      the ramfb kernel did not build"
@@ -9895,7 +9905,7 @@ cat RTOUT.TXT"
         fi
     else
         ci_skip_rows "compositor: window, damage, trusted path (rv)" "compositor: focus hold on the gui config (rv)" \
-            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)"
+            "memory: programs at rest (rv)" "memory: programs at rest canary (rv)" "memory: a page kept per request canary (rv)"
     fi
 
     # ── console program (make config > Userspace programs) ─────────────────

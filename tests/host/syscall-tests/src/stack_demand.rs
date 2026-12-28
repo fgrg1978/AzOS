@@ -35,7 +35,7 @@ fn all_committed(pt: usize) -> bool {
     (LO..HI).step_by(PAGE_SIZE).all(|va| committed(pt, va))
 }
 
-// covers: CONFIG_MM_STACK_ON_DEMAND test red
+// covers: CONFIG_MM_STACK_ON_DEMAND test
 #[test]
 fn rt_stack_never_on_demand() {
     use pager::{stack_on_demand, DEMAND_PAGING, STACK_ON_DEMAND};

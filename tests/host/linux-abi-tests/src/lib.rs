@@ -664,7 +664,8 @@ mod tests {
 mod wait4_codes {
     use azos_abi::exit_note::{code, BreachKind, ExitNote, FaultKind, LimitKind};
     use azos_abi::ushell::StopReason;
-    use azos_linux_abi::exit_status::{shell_code, signal_of, wait_status};
+    use azos_linux_abi::exit_status::{landing_pad_signal, shell_code, signal_of, wait_status};
+    use azos_linux_abi::Arch;
 
     fn wtermsig(s: i32) -> Option<i32> {
         (((s & 0x7f) + 1) as i8 >> 1 > 0).then_some(s & 0x7f)
@@ -675,6 +676,7 @@ mod wait4_codes {
     fn notes_read_as_the_linux_codes() {
         let forced = ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR };
         let breach = ExitNote::Breach { kind: BreachKind::Syscall, what: 64 };
+        let bti = landing_pad_signal(Arch::native()) == 4;
         for (c, shell, sig) in [
             (code::FAULT_ACCESS, 139, 11),
             (code::FAULT_INSTRUCTION, 132, 4),
@@ -686,7 +688,7 @@ mod wait4_codes {
             (ExitNote::Faulted(FaultKind::TagCheck).code(), 139, 11),
             (ExitNote::Faulted(FaultKind::PointerAuth).code(), 132, 4),
             (ExitNote::Faulted(FaultKind::HardwareError).code(), 135, 7),
-            (ExitNote::Faulted(FaultKind::LandingPad).code(), if cfg!(target_arch = "aarch64") { 132 } else { 139 }, if cfg!(target_arch = "aarch64") { 4 } else { 11 }),
+            (ExitNote::Faulted(FaultKind::LandingPad).code(), if bti { 132 } else { 139 }, if bti { 4 } else { 11 }),
             (forced.code(), 137, 9),
             (code::LIMIT_PAGES, 137, 9),
             (breach.code(), 159, 31),
@@ -695,6 +697,9 @@ mod wait4_codes {
             assert_eq!(wtermsig(wait_status(c)), Some(sig), "{c:#x}");
         }
         assert_eq!(signal_of(ExitNote::Limit(LimitKind::Pages)), Some(9));
+        assert_eq!(landing_pad_signal(Some(Arch::Aarch64)), 4);
+        assert_eq!(landing_pad_signal(Some(Arch::Riscv64)), 11);
+        assert_eq!(landing_pad_signal(None), 11, "x86_64 #CP from a missed ENDBR64 is SIGSEGV");
         assert_eq!(signal_of(ExitNote::Faulted(FaultKind::Access)), Some(11));
         for c in [0, 3, 255] {
             assert_eq!(shell_code(c), c);

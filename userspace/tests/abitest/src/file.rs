@@ -31,11 +31,9 @@ fn whole<E>(mut call: impl FnMut(usize) -> Result<usize, E>) -> bool {
 
 /// `None` when the budget has no room for the buffer.
 fn with_fresh(f: impl FnOnce(&mut [u8]) -> bool) -> Option<bool> {
-    let mem = sys::mem::map_anon(LEN, sys::Prot::READ_WRITE).ok()?;
-    // SAFETY: a fresh mapping of LEN bytes, readable and writable, that only `f` names, until the unmap below.
-    let ok = f(unsafe { core::slice::from_raw_parts_mut(mem.as_ptr(), LEN) });
-    // SAFETY: the temporary buffer borrow ended when f returned.
-    Some(unsafe { sys::mem::unmap_anon(mem, LEN) }.is_ok() && ok)
+    let mut mem = sys::mem::pages(LEN, sys::Prot::READ_WRITE).ok()?;
+    let ok = f(mem.slice()?);
+    Some(sys::mem::unmap_pages(mem).is_ok() && ok)
 }
 
 /// The file grows from memory with a third of its pages missing, then comes back into memory with none there.

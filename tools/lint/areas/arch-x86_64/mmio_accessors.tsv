@@ -17,7 +17,6 @@
 9	arch/x86_64/src/timer.rs	HPET registers: the ISA crate's own clocksource
 2	arch/x86_64/src/user_fp.rs	the per-CPU area
 2	kernel/src/entry/x86_64/boot_hooks.rs	page table entries
-2	kernel/src/entry/x86_64/ext/cpu_init.rs	a stack frame
 4	kernel/src/entry/x86_64/ext/hv.rs	EPT entries
-13	kernel/src/entry/x86_64/ext/limine.rs	the boot loader's request and response structures, in RAM
+7	kernel/src/entry/x86_64/ext/limine.rs	the boot loader's request and response structures, in RAM
 1	arch/x86_64/boot/efi_main.rs	read the PE relocation sentinel in image memory

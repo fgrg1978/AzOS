@@ -217,7 +217,6 @@ pub(crate) fn check_neon_state_is_per_task() {
     let mut made = 0;
     for k in 0..THREADS {
         NEON_BAD[k].store(u64::MAX, AO::Release);
-        T_CTID[k].store(u32::MAX, AO::Release);
         if t_start(neon_thread, k, k as u64) > 0 {
             made += 1;
         }
@@ -368,7 +367,6 @@ pub(crate) fn check_sse_state_is_per_task() {
     let mut made = 0;
     for k in 0..THREADS {
         SSE_BAD[k].store(u64::MAX, AO::Release);
-        T_CTID[k].store(u32::MAX, AO::Release);
         if t_start(sse_thread, k, k as u64) > 0 {
             made += 1;
         }

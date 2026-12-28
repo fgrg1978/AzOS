@@ -92,6 +92,53 @@ syscall_fn!(syscall4, a0, a1, a2, a3);
 syscall_fn!(syscall5, a0, a1, a2, a3, a4);
 syscall_fn!(syscall6, a0, a1, a2, a3, a4, a5);
 
+/// The calls whose only memory is a slice they are given, or none.
+mod sys {
+    use super::*;
+
+    const EINVAL: isize = -22;
+
+    #[inline(always)]
+    pub fn close(fd: usize) -> isize {
+        // SAFETY: `close` names no memory of this process.
+        unsafe { syscall1(SYS_CLOSE, fd) }
+    }
+    #[inline(always)]
+    pub fn sched_yield() -> isize {
+        // SAFETY: no memory is named.
+        unsafe { syscall0(SYS_SCHED_YIELD) }
+    }
+    #[inline(always)]
+    pub fn getpid() -> isize {
+        // SAFETY: no memory is named.
+        unsafe { syscall0(SYS_GETPID) }
+    }
+    #[inline(always)]
+    pub fn socket(domain: usize, ty: usize, proto: usize) -> isize {
+        // SAFETY: no memory is named.
+        unsafe { syscall3(SYS_SOCKET, domain, ty, proto) }
+    }
+    #[inline(always)]
+    pub fn write(fd: usize, buf: &[u8]) -> isize {
+        // SAFETY: the kernel reads at most `buf.len()` bytes of `buf`.
+        unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len()) }
+    }
+    #[inline(always)]
+    pub fn read(fd: usize, buf: &mut [u8]) -> isize {
+        // SAFETY: the kernel writes at most `buf.len()` bytes of `buf`.
+        unsafe { syscall3(SYS_READ, fd, buf.as_mut_ptr() as usize, buf.len()) }
+    }
+    /// `openat(AT_FDCWD, path, flags, mode)`; a `path` that does not end in NUL is refused.
+    #[inline(always)]
+    pub fn open(path: &[u8], flags: usize, mode: usize) -> isize {
+        if path.last() != Some(&0) {
+            return EINVAL;
+        }
+        // SAFETY: the kernel reads `path` up to its NUL, which is inside it.
+        unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, flags, mode) }
+    }
+}
+
 pub struct LinuxAbi;
 
 const FUTEX_WAIT_PRIVATE: usize = 128;
@@ -109,7 +156,7 @@ impl super::bench_core::Threads for LinuxAbi {
         ret as i64
     }
     fn thread_exit() -> ! {
-        loop { unsafe { syscall1(SYS_EXIT, 0); } }
+        exit(0)
     }
     fn futex_wait(w: &core::sync::atomic::AtomicU32, val: u32) -> i64 {
         unsafe { syscall4(SYS_FUTEX, w.as_ptr() as usize, FUTEX_WAIT_PRIVATE, val as usize, 0) as i64 }
@@ -121,7 +168,7 @@ impl super::bench_core::Threads for LinuxAbi {
         // `FUTEX_WAIT` (0), shared: `CLONE_CHILD_CLEARTID`'s wake is shared.
         unsafe { syscall4(SYS_FUTEX, w.as_ptr() as usize, 0, val as usize, 0) as i64 }
     }
-    fn thread_yield() { unsafe { core::hint::black_box(syscall0(SYS_SCHED_YIELD)); } }
+    fn thread_yield() { core::hint::black_box(sys::sched_yield()); }
 }
 
 impl super::bench_core::Sched for LinuxAbi {
@@ -181,7 +228,7 @@ const F_GETFD: usize = 1;
 impl super::bench_core::Handles for LinuxAbi {
     /// A held read-only descriptor on `/init` (`Shell::file_hold`'s file).
     fn handle_setup(&self) -> Result<u64, i64> {
-        let fd = open_ro(b"/init\0");
+        let fd = sys::open(b"/init\0", 0, 0);
         if fd < 0 { Err(fd as i64) } else { Ok(fd as u64) }
     }
     #[inline(always)]
@@ -189,7 +236,7 @@ impl super::bench_core::Handles for LinuxAbi {
         unsafe { syscall3(SYS_FCNTL, fd as usize, F_GETFD, 0) as i64 }
     }
     fn handle_release(&self, fd: u64) {
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        sys::close(fd as usize);
     }
 }
 
@@ -216,17 +263,17 @@ impl Abi for LinuxAbi {
     }
 
     fn null_syscall(&self) {
-        unsafe { core::hint::black_box(syscall0(SYS_GETPID)); }
+        core::hint::black_box(sys::getpid());
     }
 
     #[inline(always)]
     fn yield_now(&self) {
-        unsafe { core::hint::black_box(syscall0(SYS_SCHED_YIELD)); }
+        core::hint::black_box(sys::sched_yield());
     }
 
     fn write(&self, bytes: &[u8]) {
         // fd 2 (stderr) is unbuffered on both sides, so a flush cannot swallow the report at exit.
-        unsafe { syscall3(SYS_WRITE, 2, bytes.as_ptr() as usize, bytes.len()); }
+        sys::write(2, bytes);
     }
 
     fn timer_irqs(&self) -> Option<u64> { proc_timer_irqs() }
@@ -311,12 +358,10 @@ impl Ipc for LinuxAbi {
         let f = fds();
         let out = val.to_ne_bytes();
         let mut inp = [0u8; 8];
-        unsafe {
-            let w = syscall3(SYS_WRITE, f[1] as usize, out.as_ptr() as usize, 8);
-            if w != 8 { return Err(w as i64); }
-            let r = syscall3(SYS_READ, f[2] as usize, inp.as_mut_ptr() as usize, 8);
-            if r != 8 { return Err(r as i64); }
-        }
+        let w = sys::write(f[1] as usize, &out);
+        if w != 8 { return Err(w as i64); }
+        let r = sys::read(f[2] as usize, &mut inp);
+        if r != 8 { return Err(r as i64); }
         Ok(u64::from_ne_bytes(inp))
     }
 
@@ -332,21 +377,21 @@ impl Ipc for LinuxAbi {
                     let mut ev = [0u64; 2];
                     if syscall6(SYS_EPOLL_PWAIT, ep as usize, ev.as_mut_ptr() as usize, 1, usize::MAX, 0, 8) != 1 { break; }
                 }
-                if syscall3(SYS_READ, f[0] as usize, inp.as_mut_ptr() as usize, 8) != 8 { break; }
+                if sys::read(f[0] as usize, &mut inp) != 8 { break; }
                 let v = u64::from_ne_bytes(inp);
                 let out = v.wrapping_add(1).to_ne_bytes();
-                if syscall3(SYS_WRITE, f[3] as usize, out.as_ptr() as usize, 8) != 8 { break; }
+                if sys::write(f[3] as usize, &out) != 8 { break; }
                 if v == IPC_SENTINEL { break; }
                 if v == super::ipc_proto::port::PORT_SETUP && ep < 0 {
                     ep = syscall1(SYS_EPOLL_CREATE1, 0);
                     // EPOLLIN, the data word unused.
                     let ev = [1u64, 0u64];
                     if ep >= 0 && syscall4(SYS_EPOLL_CTL, ep as usize, EPOLL_CTL_ADD, f[0] as usize, ev.as_ptr() as usize) < 0 {
-                        syscall1(SYS_CLOSE, ep as usize);
+                        sys::close(ep as usize);
                         ep = -1;
                     }
                 } else if v == super::ipc_proto::port::PORT_END && ep >= 0 {
-                    syscall1(SYS_CLOSE, ep as usize);
+                    sys::close(ep as usize);
                     ep = -1;
                 }
             }
@@ -444,7 +489,7 @@ impl Proc for LinuxAbi {
             let r = unsafe { syscall4(SYS_WAIT4, pid as usize, 0, WNOHANG, 0) };
             if r == pid { return Ok(()); }
             if r < 0 { return Err(r as i64); }
-            unsafe { syscall0(SYS_SCHED_YIELD); }
+            sys::sched_yield();
         }
         Err(-2002)
     }
@@ -551,18 +596,16 @@ impl Shell for LinuxAbi {
     }
 
     fn pipe_rw(&self, r: u64, w: u64, buf: &mut [u8]) -> Result<(), i64> {
-        let n = unsafe { syscall3(SYS_WRITE, w as usize, buf.as_ptr() as usize, buf.len()) };
+        let n = sys::write(w as usize, buf);
         if n != buf.len() as isize { return Err(n as i64); }
-        let m = unsafe { syscall3(SYS_READ, r as usize, buf.as_mut_ptr() as usize, buf.len()) };
+        let m = sys::read(r as usize, buf);
         if m != buf.len() as isize { return Err(m as i64); }
         Ok(())
     }
 
     fn pipe_close(&self, r: u64, w: u64) {
-        unsafe {
-            syscall1(SYS_CLOSE, r as usize);
-            syscall1(SYS_CLOSE, w as usize);
-        }
+        sys::close(r as usize);
+        sys::close(w as usize);
     }
 
     fn fd_read(&self, fd: u64, buf: &mut [u8]) -> isize {
@@ -570,18 +613,18 @@ impl Shell for LinuxAbi {
     }
 
     fn fd_write(&self, fd: u64, buf: &[u8]) -> isize {
-        unsafe { syscall3(SYS_WRITE, fd as usize, buf.as_ptr() as usize, buf.len()) }
+        sys::write(fd as usize, buf)
     }
 
-    fn fd_close(&self, fd: u64) { unsafe { syscall1(SYS_CLOSE, fd as usize) }; }
+    fn fd_close(&self, fd: u64) { sys::close(fd as usize); }
 
     fn file_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, b"/init\0".as_ptr() as usize, 0, 0) };
+        let fd = sys::open(b"/init\0", 0, 0);
         if fd < 0 {
             return Err(fd as i64);
         }
-        let n = unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        let n = sys::read(fd as usize, buf);
+        sys::close(fd as usize);
         if n != buf.len() as isize {
             return Err(n as i64);
         }
@@ -593,29 +636,27 @@ impl Shell for LinuxAbi {
         if d < 0 {
             return Some(Err(d as i64));
         }
-        unsafe { syscall1(SYS_CLOSE, d as usize) };
+        sys::close(d as usize);
         Some(Ok(()))
     }
 
     fn file_hold(&self) -> Result<u64, i64> {
-        let fd = open_ro(b"/init\0");
+        let fd = sys::open(b"/init\0", 0, 0);
         if fd < 0 { Err(fd as i64) } else { Ok(fd as u64) }
     }
 
     fn file_release(&self, fd: u64) {
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        sys::close(fd as usize);
     }
 
     fn tmp_setup(&self) -> Result<(), i64> {
         // O_RDWR | O_CREAT | O_TRUNC, 0644: the initramfs root is RAM.
-        let fd = unsafe {
-            syscall4(SYS_OPENAT, AT_FDCWD as usize, TMP_PATH.as_ptr() as usize, 0o1102, 0o644)
-        };
+        let fd = sys::open(TMP_PATH, 0o1102, 0o644);
         if fd < 0 {
             return Err(fd as i64);
         }
-        let n = unsafe { syscall3(SYS_WRITE, fd as usize, [0x5Au8; 64].as_ptr() as usize, 64) };
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        let n = sys::write(fd as usize, &[0x5Au8; 64]);
+        sys::close(fd as usize);
         if n != 64 {
             return Err(n as i64);
         }
@@ -637,15 +678,13 @@ impl Shell for LinuxAbi {
 
     fn disk_write_close(&self, data: &[u8], fsync: bool) -> Result<(), i64> {
         // O_RDWR | O_CREAT | O_TRUNC, 0644.
-        let fd = unsafe {
-            syscall4(SYS_OPENAT, AT_FDCWD as usize, DISK_PATH.as_ptr() as usize, 0o1102, 0o644)
-        };
+        let fd = sys::open(DISK_PATH, 0o1102, 0o644);
         if fd < 0 {
             return Err(fd as i64);
         }
-        let n = unsafe { syscall3(SYS_WRITE, fd as usize, data.as_ptr() as usize, data.len()) };
+        let n = sys::write(fd as usize, data);
         let s = if fsync { unsafe { syscall1(SYS_FSYNC, fd as usize) } } else { 0 };
-        let c = unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        let c = sys::close(fd as usize);
         if n != data.len() as isize { return Err(n as i64); }
         if s != 0 { return Err(s as i64); }
         if c != 0 { return Err(c as i64); }
@@ -653,12 +692,12 @@ impl Shell for LinuxAbi {
     }
 
     fn tmp_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, TMP_PATH.as_ptr() as usize, 0, 0) };
+        let fd = sys::open(TMP_PATH, 0, 0);
         if fd < 0 {
             return Err(fd as i64);
         }
-        let n = unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        let n = sys::read(fd as usize, buf);
+        sys::close(fd as usize);
         if n != buf.len() as isize {
             return Err(n as i64);
         }
@@ -670,14 +709,6 @@ pub const SYS_OPENAT: usize = nr(56, 257);
 const SYS_MKDIRAT: usize = nr(34, 258);
 const SYS_MOUNT: usize = nr(40, 165);
 const SYS_FSYNC: usize = nr(82, 74);
-
-/// `openat(AT_FDCWD, path, O_RDONLY)`; `path` ends in NUL.
-#[inline(always)]
-fn open_ro(path: &[u8]) -> isize {
-    debug_assert_eq!(path.last(), Some(&0));
-    // SAFETY: a NUL-terminated path the kernel only reads.
-    unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0) }
-}
 
 /// `mkdirat(dir)`, then `mount(src, dir, fstype, 0, data)`, returning `mount`'s result. Every argument ends in NUL; an empty `data` is none.
 fn mount_at(src: &[u8], dir: &[u8], fstype: &[u8], data: &[u8]) -> isize {
@@ -694,10 +725,10 @@ const PROC_INTERRUPTS_MAX: usize = 16 * 1024;
 
 /// [`Abi::timer_irqs`]: [`super::idle::timer_irqs`] of one whole read of `/proc/interrupts`, `/proc` mounted first when the initramfs has none.
 fn proc_timer_irqs() -> Option<u64> {
-    let mut fd = open_ro(b"/proc/interrupts\0");
+    let mut fd = sys::open(b"/proc/interrupts\0", 0, 0);
     if fd < 0 {
         mount_at(b"proc\0", b"/proc\0", b"proc\0", b"");
-        fd = open_ro(b"/proc/interrupts\0");
+        fd = sys::open(b"/proc/interrupts\0", 0, 0);
     }
     if fd < 0 { return None; }
     let mut buf = [0u8; PROC_INTERRUPTS_MAX];
@@ -745,31 +776,31 @@ impl super::bench_core::Uaccess for LinuxAbi {
 
     fn ua_file_setup(&self) -> Result<(), i64> {
         // O_RDWR | O_CREAT | O_TRUNC, 0644: the initramfs root is RAM.
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, UA_PATH.as_ptr() as usize, 0o1102, 0o644) };
+        let fd = sys::open(UA_PATH, 0o1102, 0o644);
         if fd < 0 {
             return Err(fd as i64);
         }
         let chunk = [0x5Au8; 4096];
         let mut done = 0;
         while done < super::bench_core::UA_FILE_BYTES {
-            let n = unsafe { syscall3(SYS_WRITE, fd as usize, chunk.as_ptr() as usize, chunk.len()) };
+            let n = sys::write(fd as usize, &chunk);
             if n != chunk.len() as isize {
-                unsafe { syscall1(SYS_CLOSE, fd as usize) };
+                sys::close(fd as usize);
                 return Err(n as i64);
             }
             done += chunk.len();
         }
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        sys::close(fd as usize);
         Ok(())
     }
 
     fn ua_read(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, UA_PATH.as_ptr() as usize, 0, 0) };
+        let fd = sys::open(UA_PATH, 0, 0);
         if fd < 0 {
             return Err(fd as i64);
         }
-        let n = unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        let n = sys::read(fd as usize, buf);
+        sys::close(fd as usize);
         if n != buf.len() as isize {
             return Err(n as i64);
         }
@@ -777,16 +808,16 @@ impl super::bench_core::Uaccess for LinuxAbi {
     }
 
     fn ua_big_open(&self, data: &[u8]) -> Result<u64, i64> {
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, UA_BIG_PATH.as_ptr() as usize, O_REWRITE, 0o644) };
+        let fd = sys::open(UA_BIG_PATH, O_REWRITE, 0o644);
         if fd < 0 {
             return Err(fd as i64);
         }
         let mut done = 0;
         while done < data.len() {
             let left = &data[done..];
-            let n = unsafe { syscall3(SYS_WRITE, fd as usize, left.as_ptr() as usize, left.len()) };
+            let n = sys::write(fd as usize, left);
             if n <= 0 {
-                unsafe { syscall1(SYS_CLOSE, fd as usize) };
+                sys::close(fd as usize);
                 return Err(if n < 0 { n as i64 } else { -5 });
             }
             done += n as usize;
@@ -808,10 +839,10 @@ impl super::bench_core::Uaccess for LinuxAbi {
     }
 
     fn ua_big_close(&self, h: u64) {
-        unsafe { syscall1(SYS_CLOSE, h as usize) };
-        let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, UA_BIG_PATH.as_ptr() as usize, O_REWRITE, 0o644) };
+        sys::close(h as usize);
+        let fd = sys::open(UA_BIG_PATH, O_REWRITE, 0o644);
         if fd >= 0 {
-            unsafe { syscall1(SYS_CLOSE, fd as usize) };
+            sys::close(fd as usize);
         }
     }
 }
@@ -1142,7 +1173,7 @@ const IFF_UP_RUNNING: u16 = 0x41;
 /// Bring `lo` up. A minimal initramfs leaves it down, and bind to `127.0.0.1` then fails with `EADDRNOTAVAIL`.
 /// `struct ifreq` is 40 bytes: name in the first 16, flags as a `short` at offset 16.
 fn bring_lo_up() -> bool {
-    let fd = unsafe { syscall3(SYS_SOCKET, 2, 2, 0) };
+    let fd = sys::socket(2, 2, 0);
     if fd < 0 { return false; }
     let mut ifr = [0u8; 40];
     ifr[0] = b'l';
@@ -1177,7 +1208,7 @@ impl Net for LinuxAbi {
         // `lo` starts down. The child brings it up too, and that is harmless.
         bring_lo_up();
 
-        let fd = unsafe { syscall3(SYS_SOCKET, 2, 2, 0) };   // AF_INET, SOCK_DGRAM
+        let fd = sys::socket(2, 2, 0);   // AF_INET, SOCK_DGRAM
         if fd < 0 { return Err(-2000 + fd as i64); }
         let local = sockaddr_in([127, 0, 0, 1], local_port);
         let peer = sockaddr_in([127, 0, 0, 1], peer_port);
@@ -1208,7 +1239,7 @@ impl Net for LinuxAbi {
                          NET_PAYLOAD, MSG_DONTWAIT, 0, 0)
             };
             if n > 0 { return Some(n as usize); }
-            unsafe { syscall0(SYS_SCHED_YIELD) };
+            sys::sched_yield();
         }
         None
     }
@@ -1236,13 +1267,13 @@ impl Net for LinuxAbi {
     }
 
     fn tcp_open(&self, port: u16) -> Result<(), i64> {
-        let fd = unsafe { syscall3(SYS_SOCKET, 2, 1, 0) };   // AF_INET, SOCK_STREAM
+        let fd = sys::socket(2, 1, 0);   // AF_INET, SOCK_STREAM
         if fd < 0 { return Err(-2000 + fd as i64); }
         let peer = sockaddr_in(super::bench_core::TCP_HOST_IP, port);
         // Blocking connect, as AzOS's.
         let rc = unsafe { syscall3(SYS_CONNECT, fd as usize, peer.as_ptr() as usize, 16) };
         if rc < 0 {
-            unsafe { syscall1(SYS_CLOSE, fd as usize) };
+            sys::close(fd as usize);
             return Err(-4000 + rc as i64);
         }
         unsafe { *TCP.0.get() = (fd, true) };
@@ -1280,7 +1311,7 @@ impl Net for LinuxAbi {
     fn tcp_close(&self) {
         let (fd, ok) = unsafe { *TCP.0.get() };
         if !ok { return; }
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        sys::close(fd as usize);
         unsafe { *TCP.0.get() = (-1, false) };
     }
 
@@ -1302,7 +1333,7 @@ impl Net for LinuxAbi {
                 }
                 served += 1;
             } else {
-                unsafe { syscall0(SYS_SCHED_YIELD) };
+                sys::sched_yield();
             }
         }
     }
@@ -1310,7 +1341,7 @@ impl Net for LinuxAbi {
     /// AzOS twin: UDP to `255.255.255.255:9` through the NIC. No init, so `eth0` is brought up as 10.0.2.15 (QEMU user net, AzOS's address) and bound with `SO_BINDTODEVICE` (limited broadcast needs a device when there is no default route).
     /// `SO_BROADCAST` is required to send there. No NIC: the first ioctl fails and the lane prints no number.
     fn egress_setup(&self) -> Result<(), i64> {
-        let fd = unsafe { syscall3(SYS_SOCKET, 2, 2, 0) };   // AF_INET, SOCK_DGRAM
+        let fd = sys::socket(2, 2, 0);   // AF_INET, SOCK_DGRAM
         if fd < 0 { return Err(-2000 + fd as i64); }
         let mut ifr = [0u8; 40];
         ifr[..4].copy_from_slice(b"eth0");
@@ -1529,8 +1560,7 @@ impl Xsk {
         use super::bench_core::NICQ_SLOTS as N;
         let step = |code: i64, r: isize| if r < 0 { Err(code + r as i64) } else { Ok(r as usize) };
         // The socket's own ioctls do not reach the device.
-        // SAFETY: no memory is passed.
-        let ctl = step(-2000, unsafe { syscall3(SYS_SOCKET, 2, 2, 0) })?;
+        let ctl = step(-2000, sys::socket(2, 2, 0))?;
         let ask = |request: usize, flags: u16| {
             let mut ifr = [0u8; 40];
             ifr[..4].copy_from_slice(b"eth1");
@@ -1546,8 +1576,7 @@ impl Xsk {
         let mac = [hw[18], hw[19], hw[20], hw[21], hw[22], hw[23]];
         ask(SIOCSIFFLAGS, IFF_UP_RUNNING)?;
 
-        // SAFETY: no memory is passed.
-        let fd = step(-3000, unsafe { syscall3(SYS_SOCKET, AF_XDP, SOCK_RAW, 0) })?;
+        let fd = step(-3000, sys::socket(AF_XDP, SOCK_RAW, 0))?;
         let len = 2 * N * UMEM_FRAME;
         // SAFETY: a new mapping where the kernel chooses.
         let umem = step(-4000, unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, usize::MAX, 0) })?;
@@ -2075,7 +2104,7 @@ impl Uring {
             syscall2(SYS_MUNMAP, self.sqes, self.sqes_len);
             syscall2(SYS_MUNMAP, self.cq, self.cq_len);
             syscall2(SYS_MUNMAP, self.sq, self.sq_len);
-            syscall1(SYS_CLOSE, self.fd);
+            sys::close(self.fd);
         }
     }
 }
@@ -2137,7 +2166,7 @@ pub fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     let mut twin_bad = 0u32;
     let t_chan = batch(chan_pairs, || {
         if unsafe { syscall3(SYS_WRITE, wr as usize, msg, 8) } != 8 { twin_bad += 1; }
-        if unsafe { syscall3(SYS_READ, rd as usize, buf.as_mut_ptr() as usize, 8) } != 8 { twin_bad += 1; }
+        if sys::read(rd as usize, &mut buf) != 8 { twin_bad += 1; }
     });
     let t_tmr = batch(N_IORING_OPS, || {
         let rc = unsafe {
@@ -2199,10 +2228,8 @@ pub fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     put_u(abi, be[2] as u64);
     abi.write(b"\n");
 
-    unsafe {
-        syscall1(SYS_CLOSE, rd as usize);
-        syscall1(SYS_CLOSE, wr as usize);
-    }
+    sys::close(rd as usize);
+    sys::close(wr as usize);
     ring.destroy();
 }
 
@@ -2286,20 +2313,20 @@ pub fn ioring_recv_lanes(abi: &impl Abi, floor_ns: u64) {
         abi.write(b"\n");
     };
     bring_lo_up();
-    let fd = unsafe { syscall3(SYS_SOCKET, 2, 2, 0) }; // AF_INET, SOCK_DGRAM
+    let fd = sys::socket(2, 2, 0); // AF_INET, SOCK_DGRAM
     if fd < 0 {
         return fail(b"(socket)", fd as i64);
     }
     let local = sockaddr_in([127, 0, 0, 1], RECV_LANE_PORT);
     let rb = unsafe { syscall3(SYS_BIND, fd as usize, local.as_ptr() as usize, 16) };
     if rb < 0 {
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        sys::close(fd as usize);
         return fail(b"(bind)", rb as i64);
     }
     let ring = match Uring::setup() {
         Ok(r) => r,
         Err(rc) => {
-            unsafe { syscall1(SYS_CLOSE, fd as usize) };
+            sys::close(fd as usize);
             return fail(b"(create)", rc as i64);
         }
     };
@@ -2345,7 +2372,7 @@ pub fn ioring_recv_lanes(abi: &impl Abi, floor_ns: u64) {
             report(abi, &label[..len], t, iters * n as u64, floor_ns);
         }
     }
-    unsafe { syscall1(SYS_CLOSE, fd as usize) };
+    sys::close(fd as usize);
     ring.destroy();
 }
 
@@ -2384,7 +2411,7 @@ pub fn timerfd_periodic(first_ns: u64, period_ns: u64) -> i64 {
     };
     let rc = unsafe { syscall4(SYS_TIMERFD_SETTIME, fd as usize, TIMER_ABSTIME, &spec as *const Itimerspec as usize, 0) };
     if rc < 0 {
-        unsafe { syscall1(SYS_CLOSE, fd as usize) };
+        sys::close(fd as usize);
         return rc as i64;
     }
     fd as i64
@@ -2405,7 +2432,7 @@ pub fn timerfd_wait(fd: i64) -> Option<u64> {
 }
 
 pub fn timerfd_close(fd: i64) {
-    unsafe { syscall1(SYS_CLOSE, fd as usize) };
+    sys::close(fd as usize);
 }
 
 /// `sched_setattr`: the only way into `SCHED_DEADLINE` (glibc has no wrapper). Needs `CAP_SYS_NICE`. Admission can refuse with `EBUSY`.
@@ -2463,15 +2490,12 @@ pub fn twin_config(abi: &impl Abi) {
     let mut buf = [0u8; 96];
     for (key, path) in TWIN_ITEMS {
         let mut n = 0usize;
-        // SAFETY: `path` is NUL-terminated and `buf` is the buffer the read is given with its length.
-        unsafe {
-            let fd = syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0);
-            if fd >= 0 {
-                let r = syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len());
-                syscall1(SYS_CLOSE, fd as usize);
-                if r > 0 {
-                    n = r as usize;
-                }
+        let fd = sys::open(path, 0, 0);
+        if fd >= 0 {
+            let r = sys::read(fd as usize, &mut buf);
+            sys::close(fd as usize);
+            if r > 0 {
+                n = r as usize;
             }
         }
         abi.write(b"[VSBENCH] linux twin ");
@@ -2499,68 +2523,26 @@ pub fn set_other() {
     let _ = unsafe { syscall3(SYS_SCHED_SETATTR, 0, other.as_ptr() as usize, 0) };
 }
 
-const CGROUP_DIR: &[u8] = b"/sys/fs/cgroup";
-/// `cpu.max` period, microseconds: `cap_pct` percent of one CPU is `cap_pct * 1000` of it.
-const CPU_MAX_PERIOD_US: u32 = 100_000;
 const O_WRONLY: usize = 1;
 const EEXIST: isize = -17;
 const EBUSY: isize = -16;
-const AT_CLKTCK: u64 = 17;
-
-fn append(buf: &mut [u8], at: &mut usize, s: &[u8]) {
-    buf[*at..*at + s.len()].copy_from_slice(s);
-    *at += s.len();
-}
-
-fn append_dec(buf: &mut [u8], at: &mut usize, mut v: u64) {
-    let mut d = [0u8; 20];
-    let mut i = d.len();
-    loop {
-        i -= 1;
-        d[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 { break; }
-    }
-    append(buf, at, &d[i..]);
-}
-
-/// `/sys/fs/cgroup[/vsb<g>][/<file>]`, NUL-terminated.
-fn cg_path(buf: &mut [u8; 96], g: Option<u8>, file: &[u8]) {
-    let mut n = 0;
-    append(buf, &mut n, CGROUP_DIR);
-    if let Some(g) = g {
-        append(buf, &mut n, b"/vsb");
-        append_dec(buf, &mut n, g as u64);
-    }
-    if !file.is_empty() {
-        append(buf, &mut n, b"/");
-        append(buf, &mut n, file);
-    }
-    buf[n] = 0;
-}
 
 fn file_write(path: &[u8], data: &[u8]) -> Result<(), i64> {
-    let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, O_WRONLY, 0) };
+    let fd = sys::open(path, O_WRONLY, 0);
     if fd < 0 { return Err(fd as i64); }
-    let n = unsafe { syscall3(SYS_WRITE, fd as usize, data.as_ptr() as usize, data.len()) };
-    unsafe { syscall1(SYS_CLOSE, fd as usize) };
+    let n = sys::write(fd as usize, data);
+    sys::close(fd as usize);
     if n != data.len() as isize { return Err(n as i64); }
     Ok(())
 }
 
 fn file_read(path: &[u8], buf: &mut [u8]) -> Result<usize, i64> {
-    let fd = unsafe { syscall4(SYS_OPENAT, AT_FDCWD as usize, path.as_ptr() as usize, 0, 0) };
+    let fd = sys::open(path, 0, 0);
     if fd < 0 { return Err(fd as i64); }
-    let n = unsafe { syscall3(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) };
-    unsafe { syscall1(SYS_CLOSE, fd as usize) };
+    let n = sys::read(fd as usize, buf);
+    sys::close(fd as usize);
     if n < 0 { return Err(n as i64); }
     Ok(n as usize)
-}
-
-/// The text of a group file or `/proc` file up to its first newline.
-fn first_line(buf: &[u8], n: usize) -> &[u8] {
-    let s = &buf[..n];
-    &s[..s.iter().position(|&b| b == b'\n').unwrap_or(s.len())]
 }
 
 fn mkdir_ok(path: &[u8]) -> Result<(), i64> {
@@ -2575,81 +2557,4 @@ fn mount_ok(src: &[u8], dir: &[u8], fstype: &[u8]) -> Result<(), i64> {
     Ok(())
 }
 
-/// The cgroup v2 `cpu` controller: `cpu.weight` and `cpu.max` of the groups the bench makes.
-impl super::bench_core::Domains for LinuxAbi {
-    fn domain_prepare(&self) -> Result<(), i64> {
-        mkdir_ok(b"/sys\0")?;
-        mkdir_ok(b"/sys/fs\0")?;
-        mkdir_ok(b"/sys/fs/cgroup\0")?;
-        mkdir_ok(b"/proc\0")?;
-        mount_ok(b"cgroup2\0", b"/sys/fs/cgroup\0", b"cgroup2\0")?;
-        mount_ok(b"proc\0", b"/proc\0", b"proc\0")?;
-        let mut p = [0u8; 96];
-        cg_path(&mut p, None, b"cgroup.subtree_control");
-        file_write(&p, b"+cpu")
-    }
-
-    fn domain_group(&self, g: u8, weight: u32, cap_pct: u32) -> Result<(), i64> {
-        let mut p = [0u8; 96];
-        cg_path(&mut p, Some(g), b"");
-        mkdir_ok(&p)?;
-        let mut v = [0u8; 32];
-        let mut n = 0;
-        append_dec(&mut v, &mut n, weight as u64);
-        cg_path(&mut p, Some(g), b"cpu.weight");
-        file_write(&p, &v[..n])?;
-        n = 0;
-        if cap_pct == 0 { append(&mut v, &mut n, b"max"); } else { append_dec(&mut v, &mut n, cap_pct as u64 * 1000); }
-        append(&mut v, &mut n, b" ");
-        append_dec(&mut v, &mut n, CPU_MAX_PERIOD_US as u64);
-        cg_path(&mut p, Some(g), b"cpu.max");
-        file_write(&p, &v[..n])
-    }
-
-    fn domain_enter(&self, g: u8) -> Result<(), i64> {
-        let mut p = [0u8; 96];
-        cg_path(&mut p, Some(g), b"cgroup.procs");
-        file_write(&p, b"0")
-    }
-
-    fn domain_id(&self) -> Option<u64> {
-        let mut b = [0u8; 128];
-        let n = file_read(b"/proc/self/cgroup\0", &mut b).ok()?;
-        let line = first_line(&b, n);
-        if line.is_empty() { return None; }
-        Some(line.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3)))
-    }
-
-    fn domain_config(&self) {
-        self.write(b"[VSBENCH] linux domain-config: kernel=");
-        let mut b = [0u8; 256];
-        match file_read(b"/proc/version\0", &mut b) {
-            Ok(n) => self.write(first_line(&b, n)),
-            Err(_) => self.write(b"unknown"),
-        }
-        self.write(b" HZ=");
-        let mut a = [0u8; 512];
-        let hz = file_read(b"/proc/self/auxv\0", &mut a).ok().and_then(|n| {
-            a[..n].chunks_exact(16).find_map(|c| {
-                let k = u64::from_ne_bytes(c[..8].try_into().unwrap());
-                (k == AT_CLKTCK).then(|| u64::from_ne_bytes(c[8..].try_into().unwrap()))
-            })
-        });
-        match hz { Some(h) => crate::put_u(self, h), None => self.write(b"unknown") }
-        self.write(b" cgroup2.controllers=");
-        let mut r = [0u8; 64];
-        let mut p = [0u8; 96];
-        cg_path(&mut p, None, b"cgroup.controllers");
-        match file_read(&p, &mut r) {
-            Ok(n) => self.write(first_line(&r, n)),
-            Err(_) => self.write(b"absent"),
-        }
-        self.write(b" cpu.max.burst=");
-        cg_path(&mut p, Some(0), b"cpu.max.burst");
-        match file_read(&p, &mut r) {
-            Ok(n) => self.write(first_line(&r, n)),
-            Err(_) => self.write(b"absent"),
-        }
-        self.write(b"\n");
-    }
-}
+mod cgroup;

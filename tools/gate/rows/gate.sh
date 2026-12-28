@@ -626,6 +626,7 @@ host_job tools_test_row "userspace: supervisor restart window, table order" test
 host_job tools_test_row "platform: raspi3b RAM line follows the ceiling" test_fw_ram_markers.py
 host_job tools_test_row "reclaim: boot refusal stops polling" test_reclaim_row.py
 host_job tools_test_row "mm: host group row refuses a red run" test_host_group_row.py
+host_job tools_test_row "mm: granule ipctest verdicts" test_granule_ipctest.py
 host_job tools_test_row "gate: server and desktop cells assemble and have their rows" test_skeleton_cells.py
 host_job tools_test_row "gate: stack chain follows the syscall table" test_stack_chain_tables.py
 host_job tools_test_row "gate: qemu launchers, accelerator tag" test_qemu_x86.py
@@ -1214,15 +1215,20 @@ gate_rows_ktest_hardened_rv() {
     # `ktest hardened bad free canary, posture off` (records.sh) arms it on the plain cell, where the halt is off and the test says so: the halts row is not vacuous.
     # The test runner has no signed slot, no link key and arms canary=: relaxed by hand, as gate_hardened_defconfig does.
     ktest_row_hardened() { KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" KCFG_GREP="CONFIG_SECURITY_HARDENED=y" ktest_row_cfgline "$@"; }
-    local isa
+    # The kernel turns neither Zicfiss nor Zicfilp on, whatever the CPU has: the riscv64 boot names both.
+    local isa told
     for isa in rv arm; do
-        par "ktest hardened ($isa)" ktest_row_hardened "ktest hardened ($isa)" "$isa" "" ""
+        told=""
+        [ "$isa" = arm ] || told=$'\\[SECURITY\\] NOT USED by the kernel: zicfiss \\(shadow stack\\)\n\\[SECURITY\\] NOT USED by the kernel: zicfilp \\(landing pads\\)'
+        par "ktest hardened ($isa)" ktest_row_hardened "ktest hardened ($isa)" "$isa" "" "" "" "$told"
         par "ktest hardened bad free halts ($isa)" ktest_row_hardened "ktest hardened bad free halts ($isa)" "$isa" "" \
             "mm_refused_free_halts" "canary=pmm-expect-halt" "$KTEST_HALT_RE"
     done
     # QEMU's default riscv64 CPU has neither Zicfiss nor Zicfilp: the canary names them as lacking at Hardened, which they never are.
     par "ktest unused protection lacking canary (rv)" ktest_row_hardened "ktest unused protection lacking canary (rv)" rv "" \
         "security_unused_protection_never_lacking" "canary=unused-protection-lacking"
+    par "ktest unused protection untold canary (rv)" ktest_row_hardened "ktest unused protection untold canary (rv)" rv "" \
+        "security_unused_protections_are_told" "canary=unused-protection-untold"
     # A policy set by hand below what Hardened starts with: the boot names it beside the ones the
     # cell relaxes, and leaves one record with their number. FW_MEM_VET changes nothing else on QEMU's memory map. The other ktest rows are the
     # other half of the test: General with nothing set by hand, no record.
@@ -1303,8 +1309,12 @@ gate_rows_ktest_hardened_x86() {
     par "ktest cpu gap record canary (x86)" x86_ktest_row_hardened "ktest cpu gap record canary (x86)" "" \
         "security_cpu_gaps_recorded_once" "canary=cpu-gap-record-skip"
     # The whole suite with ring 3 on roots without the kernel, on a CPU that does not need it. A page left in is the canary.
-    x86_ktest_row_isolated() { KCFG_TAG=isolated KCFG_LINE='CONFIG_X86_ISOLATE_KERNEL_ALWAYS=y' x86_ktest_row_cfgline "$@"; }
+    x86_ktest_row_isolated() {
+        KCFG_TAG=isolated KCFG_LINE='CONFIG_X86_ISOLATE_KERNEL_ALWAYS=y' x86_ktest_row_cfgline "$@"
+    }
+    # covers: CONFIG_X86_ISOLATE_KERNEL_ALWAYS test
     par "ktest isolated kernel (x86)" x86_ktest_row_isolated "ktest isolated kernel (x86)" "" ""
+    # covers: CONFIG_X86_ISOLATE_KERNEL_ALWAYS red
     par "ktest isolated kernel leak canary (x86)" x86_ktest_row_isolated "ktest isolated kernel leak canary (x86)" "" \
         "x86_ring3_root_lacks_kernel" "canary=x86-isolate-leak"
     par "ktest NMI flood register canary (x86)" x86_ktest_row_isolated "ktest NMI flood register canary (x86)" "" \

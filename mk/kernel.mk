@@ -84,6 +84,18 @@ efi-disk: $(if $(PKG_VOLUME_ON),pkg-volume)
 	    { echo "[EFI] BOOTX64.EFI does not fit on $(SYSTEM_VOLUME) (X86_SYS_KIB, mk/system.mk)" >&2; exit 1; }
 	python3 tools/image/make_parted_disk.py --gpt --esp $(X86_EFI_SECOND) $(PKG_VOLUME_ARGS) $(X86_EFI_DISK).vol $(X86_EFI_DISK)
 
+# A USB image a person starts recovery from on a UEFI machine, for `dd` onto a stick: the volume of `make build` with the
+# recovery slot alone. Its GUIDs come from its content, so they are not those of the machine's disk.
+RECOVERY_MEDIUM := $(OUT_BUILD)/recovery-medium.img
+.PHONY: recovery-medium
+recovery-medium:
+	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),:,echo "[RECOVERY] a recovery medium needs the kernel's own EFI application that knows its slot (X86_BOOT_EFI)" >&2; exit 1)
+	cp $(SYSTEM_VOLUME) $(RECOVERY_MEDIUM).vol
+	@$(call recovery_slot,$(SYSTEM_KCONFIG),$(X86_EFI_PAYLOAD),$(RECOVERY_MEDIUM).vol) --starts
+	mmd -i $(RECOVERY_MEDIUM).vol ::EFI ::EFI/BOOT
+	mcopy -i $(RECOVERY_MEDIUM).vol $(X86_EFI_IMG) ::EFI/BOOT/BOOTX64.EFI
+	python3 tools/image/make_parted_disk.py --gpt --esp $(RECOVERY_MEDIUM).vol $(RECOVERY_MEDIUM)
+
 # The disk of a system with a package volume (Kconfig PKG_VOLUME) that no firmware boots: the system volume and that one.
 .PHONY: system-disk pkg-volume
 system-disk: pkg-volume

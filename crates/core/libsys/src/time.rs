@@ -7,10 +7,8 @@ use azos_abi::syscall_nr::{sleep_args, SLEEP_RELATIVE, SYS_SLEEP_UNTIL};
 
 use super::syscall3;
 
-/// What a sleep did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sleep {
-    /// The caller blocked until the deadline.
     Slept,
     /// The deadline had already passed; the caller did not block.
     Overrun,
@@ -22,7 +20,6 @@ pub fn sleep_until(deadline_ns: u64) -> Result<Sleep, SleepError> {
     slept(sleep(deadline_ns, 0))
 }
 
-/// Block for `ns` nanoseconds from now.
 #[inline(always)]
 pub fn sleep_for(ns: u64) -> Result<Sleep, SleepError> {
     slept(sleep(ns, SLEEP_RELATIVE))

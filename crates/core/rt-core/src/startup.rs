@@ -3,7 +3,6 @@
 //! The startup block `SYS_SPAWN_EX` leaves (the second argument register of the entry), read once before `main`, and the roles the spawner lent by name, never by a number. A lookup is bounded by the counted roles and makes no trap.
 
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
 use core::sync::atomic::AtomicU64;
 
 use crate::pipe_end::PipeEnd;
@@ -11,18 +10,34 @@ use azos_abi::call_error::TableError;
 use azos_abi::cap::{ty, CapError, CapHandle, CapRef, CapTarget, HandleWord};
 pub use azos_abi::ushell::{Role, RoleEntry, Shape, StartupBlock};
 use azos_abi::ushell::{role_entry, STARTUP_BLOCK_SIZE, STARTUP_ROLES};
+use azos_abi::version::Header;
 
 const ROLE_WORDS: usize = azos_abi::ushell::ROLE_GRANT as usize + azos_abi::ushell::ROLE_GRANTS as usize;
 
 #[repr(C)]
 struct State {
     present: bool,
-    block: MaybeUninit<StartupBlock>,
+    block: StartupBlock,
     roles: [RoleEntry; STARTUP_ROLES],
     /// The pipe end the role of the same index was lent as.
     pipes: [HandleWord; STARTUP_ROLES],
     places: [AtomicU64; ROLE_WORDS],
 }
+
+/// Names nothing, and no reader takes it for a block.
+const NO_BLOCK: StartupBlock = StartupBlock {
+    version: Header { major: 0, minor: 0, size: 0 },
+    magic: 0,
+    flags: 0,
+    argc: 0,
+    nroles: 0,
+    argv: 0,
+    argv_bytes: 0,
+    pers_bytes: 0,
+    pers: 0,
+    roles: 0,
+    vdso_base: 0,
+};
 
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
@@ -46,7 +61,7 @@ unsafe impl Sync for Cell {}
 #[export_name = "azos_startup_state_1"]
 static STATE: Cell = Cell(UnsafeCell::new(State {
     present: false,
-    block: MaybeUninit::uninit(),
+    block: NO_BLOCK,
     roles: [RoleEntry::EMPTY; STARTUP_ROLES],
     pipes: [0; STARTUP_ROLES],
     places: [const { AtomicU64::new(0) }; ROLE_WORDS],
@@ -59,8 +74,7 @@ extern "Rust" {
 
 impl State {
     fn block(&self) -> Option<StartupBlock> {
-        // SAFETY: init sets present only with an initialized block.
-        self.present.then(|| unsafe { self.block.assume_init() })
+        self.present.then_some(self.block)
     }
 }
 
@@ -131,7 +145,7 @@ pub unsafe fn init(a1: usize, mut adopt: impl FnMut(HandleWord, Role) -> Option<
         }
     }
     // SAFETY: before `main`; see `Cell`.
-    unsafe { *SHARED_STATE.0.get() = State { present: true, block: MaybeUninit::new(sb), roles: entries, pipes, places: [const { AtomicU64::new(0) }; ROLE_WORDS] } };
+    unsafe { *SHARED_STATE.0.get() = State { present: true, block: sb, roles: entries, pipes, places: [const { AtomicU64::new(0) }; ROLE_WORDS] } };
     Ok(true)
 }
 
@@ -142,6 +156,13 @@ unsafe fn blob(ptr: u64, len: u32) -> &'static [u8] {
         return &[];
     }
     unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) }
+}
+
+/// The arguments' bytes and the personality's.
+fn tails() -> (&'static [u8], &'static [u8]) {
+    let Some(b) = state().block() else { return (&[], &[]) };
+    // SAFETY: `init` checked both tails against the startup region.
+    unsafe { (blob(b.argv, b.argv_bytes), blob(b.pers, b.pers_bytes)) }
 }
 
 /// Number of arguments (0 without a startup block).
@@ -156,14 +177,12 @@ pub fn arg(i: usize) -> Option<&'static [u8]> {
 
 /// NUL-separated startup arguments, including their terminators.
 pub fn argv_blob() -> &'static [u8] {
-    // SAFETY: `init` checked the argument tail against the startup region.
-    state().block().map_or(&[], |b| unsafe { blob(b.argv, b.argv_bytes) })
+    tails().0
 }
 
 /// Opaque startup bytes reserved for a compatibility runtime.
 pub fn personality_blob() -> &'static [u8] {
-    // SAFETY: `init` checked the personality tail against the startup region.
-    state().block().map_or(&[], |b| unsafe { blob(b.pers, b.pers_bytes) })
+    tails().1
 }
 
 /// The startup block's counted roles, `None` without a block.

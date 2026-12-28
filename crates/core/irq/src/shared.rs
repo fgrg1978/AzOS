@@ -98,7 +98,6 @@ pub fn move_lines<C: IrqChip>(chip: &C, from: u32, to: u32, back: bool) -> Moves
     out
 }
 
-/// The CPU `line` is routed to.
 pub fn cpu_of(line: u32) -> Option<u32> {
     ROUTES.lock_irqsave().iter().flatten().find(|r| r.line == line).map(|r| r.cpu)
 }

@@ -5,6 +5,7 @@
 // An admitted GPIO or PWM call hits the probe. Console and I2C hit an MMIO `todo!()`. An admitted socket fails the copy with -1. A contained one answers `Again` before copying.
 
 use super::harness::{serial, UserHandle};
+use crate::denial_record::DENIAL_BUCKETS;
 use crate::ipc_handlers::*;
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;

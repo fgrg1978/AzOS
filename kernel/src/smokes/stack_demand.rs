@@ -14,7 +14,7 @@ use super::zero_run::{charged, end, image};
 fn launch(locked: bool, sched: Option<(u32, u8)>) -> Result<(spawn::SpawnPrepared, SpaceRef), &'static str> {
     let mem = process::MemSpec { limit: 0, locked, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, ceiling: 0, partition: 0, wide_va: false };
     let child = spawn::spawn_prepare(spawn::ElfImage::Bytes(&image()), azos_sched::filter::SyscallFilter::disabled(), "stack-demand",
-        sched, mem, azos_abi::personality::PersonalityId::NATIVE, false, -1, false)
+        sched, mem, azos_abi::personality::PersonalityId::NATIVE, false, -1, false, azos_sched::row_gate::Seat::Own)
         .map_err(|_| "the program was not launched")?;
     match scheduler::task_aspace(child.tid()) {
         Some(space) => Ok((child, space)),
@@ -31,6 +31,7 @@ fn bounds(child: &spawn::SpawnPrepared) -> (usize, usize) {
 const ON_DEMAND: bool = pager::stack_on_demand(false, false);
 
 // Canary `stack-whole`: the stack is taken at launch.
+// covers: CONFIG_MM_STACK_ON_DEMAND test
 azos_ktest::ktest_late! {
     fn fair_stack_waits_for_touches() {
         if !ON_DEMAND {

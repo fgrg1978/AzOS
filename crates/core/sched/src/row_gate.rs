@@ -63,8 +63,24 @@ pub mod copies {
     }
 }
 
+/// Which place of its row a spawn takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    /// One of the row's `instances`.
+    Own,
+    /// The successor of a live update, beside the instance it replaces. The boot admission counted its memory
+    /// (`azos_topology::boot_admission::live_update_pages`). Only the kernel's supervisor asks for it.
+    Successor,
+}
+
 /// Take one instance of `row` (index + 1) under `cap`. `true` for row 0. `false` when `cap` are already live.
 pub fn row_claim(row: u16, cap: u16) -> bool {
+    row_claim_seat(row, cap, Seat::Own)
+}
+
+/// [`row_claim`] for `seat`. At most one instance is ever past `cap`: with one there, another successor is refused.
+pub fn row_claim_seat(row: u16, cap: u16, seat: Seat) -> bool {
+    let most = u32::from(cap) + u32::from(seat == Seat::Successor);
     let i = row as usize;
     if i == 0 || i > ROW_SLOTS {
         return true;
@@ -72,7 +88,7 @@ pub fn row_claim(row: u16, cap: u16) -> bool {
     let live = &ROW_LIVE[i - 1];
     let mut cur = live.load(Ordering::Relaxed);
     loop {
-        if cur & COUNT >= cap as u32 {
+        if cur & COUNT >= most {
             return false;
         }
         match live.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {

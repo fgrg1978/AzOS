@@ -5,6 +5,7 @@ build	export_kernel_consts.py	placed	-
 build	gen_abi_tables.py	placed	-
 build	syscall_defs.py	placed	-
 lint	abi_numbers_lint.py	placed	-
+lint	abi_scan.py	placed	-
 lint	abi_snapshot.py	placed	-
 lint	abi_snapshot.tsv	placed	-
 lint	abi_thaws.py	placed	-

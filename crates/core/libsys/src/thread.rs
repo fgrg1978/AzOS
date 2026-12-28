@@ -1,20 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
 use azos_abi::call_error::ThreadError;
 use azos_abi::cap::{targets::Thread, Cap};
 use azos_abi::syscall_nr::SYS_THREAD_CREATE;
+use azos_rt_core::futex;
 
 use super::{syscall5, ThreadEntry};
 
-/// `N` bytes for the frames of one thread. In a static, a `Claim` hands it out once.
+/// `N` bytes for the frames of one thread at a time. A static of it starts one thread after another ([`start`]); in a
+/// `Claim` it is handed out once ([`create`]).
 #[repr(C, align(16))]
-pub struct Stack<const N: usize>([u8; N]);
+pub struct Stack<const N: usize> {
+    frames: [AtomicU8; N],
+    /// Not 0 while a thread has the frames. The kernel clears the word of a [`start`] as its thread ends.
+    taken: AtomicU32,
+}
 
 impl<const N: usize> Stack<N> {
     pub const fn new() -> Self {
         const { assert!(N != 0 && N.is_multiple_of(16), "a stack's top is 16-byte aligned") };
-        Self([0; N])
+        Self { frames: [const { AtomicU8::new(0) }; N], taken: AtomicU32::new(0) }
+    }
+
+    /// The thread of the last [`start`] has ended, or none was started.
+    pub fn is_free(&self) -> bool {
+        self.taken.load(Ordering::Acquire) == 0
     }
 }
 
@@ -22,9 +35,36 @@ impl<const N: usize> Stack<N> {
 /// the thread's for good, sharing this process. `Again` at the most threads of a process, or of multi-thread processes, this kernel is
 /// built for. `Cap(NoSpace)` does not start the thread.
 pub fn create<const N: usize>(entry: ThreadEntry, stack: &'static mut Stack<N>, arg: u64) -> Result<Cap<Thread>, ThreadError> {
-    let top = stack.0.as_mut_ptr_range().end as usize;
-    // SAFETY: `stack` is given up for good, its top is 16-byte aligned, and there is no word to clear nor thread pointer.
-    unsafe { create_with_tls(entry, top, arg, core::ptr::null_mut(), 0) }
+    let stack: &'static Stack<N> = stack;
+    run(entry, stack, arg, core::ptr::null_mut())
+}
+
+/// [`create`] on a stack that comes back when the thread ends. `Again` too while a thread has it, and the call is not made.
+pub fn start<const N: usize>(entry: ThreadEntry, stack: &'static Stack<N>, arg: u64) -> Result<Cap<Thread>, ThreadError> {
+    run(entry, stack, arg, stack.taken.as_ptr())
+}
+
+/// Sleep until the thread of a [`start`] ends, at most `timeout_ns`: [`Stack::is_free`]. It may answer early.
+pub fn join<const N: usize>(stack: &Stack<N>, timeout_ns: u64) -> bool {
+    let seen = stack.taken.load(Ordering::Acquire);
+    if seen != 0 {
+        let _ = futex::wait(&stack.taken, seen, timeout_ns);
+    }
+    stack.is_free()
+}
+
+fn run<const N: usize>(entry: ThreadEntry, stack: &'static Stack<N>, arg: u64, ended: *mut u32) -> Result<Cap<Thread>, ThreadError> {
+    if stack.taken.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return Err(ThreadError::Again);
+    }
+    let top = stack.frames.as_ptr_range().end as usize;
+    // SAFETY: the word was free, so no thread has the frames, which are a static's, and their top is 16-byte aligned; `ended` is null or
+    // that word; there is no thread pointer.
+    let made = unsafe { create_with_tls(entry, top, arg, ended, 0) };
+    if made.is_err() {
+        stack.taken.store(0, Ordering::Release);
+    }
+    made
 }
 
 /// [`create`] on any stack. Exit clears `ctid` (if not null) and wakes one futex waiter. `tls` sets `tp` / `TPIDR_EL0` / the FS base

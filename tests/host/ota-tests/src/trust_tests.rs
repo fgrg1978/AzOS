@@ -683,6 +683,7 @@ mod chain {
     /// record says that no recovery system starts, and its signature on that image, or on a new one, is worth nothing at any later
     /// boot. Recovery signed again first needs no word. A build with `KEY_RETIRE_NEEDS_RECOVERY` refuses it whoever agrees.
     /// **Mutants** `key-retire-agreed-ignored`, `key-retire-agreed-over-choice`: red.
+    // covers: CONFIG_KEY_RETIRE_NEEDS_RECOVERY test
     #[test]
     fn agreed_loss_retires_signer() {
         use crate::trust::{replay_held, without_recovery, RecoveryRule, RECOVERY_UNCHECKED};
@@ -953,6 +954,7 @@ for arch in ("RISCV64", "AARCH64", "X86_64"):
     /// says that there is no recovery. With `KEY_RETIRE_JUDGED_EACH_BOOT` the replay stops there and the key signs again.
     /// **Mutants** `key-retire-later-damage-undoes`, `key-retire-each-boot-ignored`, `key-retire-each-boot-unwired`,
     /// `key-retire-later-damage-untold`, `key-retire-later-damage-unasked`, `key-retire-later-damage-missed`: red.
+    // covers: CONFIG_KEY_RETIRE_JUDGED_EACH_BOOT test
     #[test]
     fn later_damage_keeps_key_retired() {
         use crate::trust::{replay_held, without_recovery, RecoveryFiles, RECOVERY_UNCHECKED};

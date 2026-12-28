@@ -443,6 +443,7 @@ fn expanded(name: &str, lines: &[&str]) -> String {
     std::fs::read_to_string(crate::mapping::expand(name, &l)).unwrap()
 }
 
+// covers: CONFIG_A64_MIT_MELTDOWN_PROBE test
 #[test]
 fn each_bug_is_a_never_probe_require_choice_defaulting_to_probe() {
     let cfg = expanded("mit-default.config", &[]);
@@ -465,12 +466,46 @@ fn a_choice_reaches_the_policy_the_boot_reads() {
     assert!(!cfg.contains("CONFIG_A64_MIT_SSB_PROBE=y"), "one member of a choice at a time");
 }
 
+/// Mutant `a64-meltdown-answers-crossed`.
+// covers: CONFIG_A64_MIT_MELTDOWN_NEVER test
+// covers: CONFIG_A64_MIT_MELTDOWN_REQUIRE test
 #[test]
 fn arch_api_reads_the_same_symbols_the_kconfig_declares() {
     let isa = read("arch/api/src/isa.rs");
     for (bug, konst) in BUGS {
         let want = format!("pub const {konst}: ExtPolicy = ext_policy!(A64_MIT_{bug}_NEVER, A64_MIT_{bug}_REQUIRE);");
         assert!(isa.contains(&want), "{want}");
+    }
+}
+
+/// The two choices of the other ISAs whose answer a boot reads by `ext_policy!`: the default, and what each answer reads as.
+/// Mutants `x86-isolate-answers-crossed`, `x86-isolate-off-by-default`, `rv-ipi-imsic-answers-crossed`, `rv-ipi-imsic-on-by-default`.
+// covers: CONFIG_X86_ISOLATE_KERNEL_NEVER test
+// covers: CONFIG_X86_ISOLATE_KERNEL_AUTO test
+// covers: CONFIG_RV_IPI_IMSIC_NEVER test
+// covers: CONFIG_RV_IPI_IMSIC_PROBE test
+// covers: CONFIG_RV_IPI_IMSIC_REQUIRE test
+#[test]
+fn choice_answers_reach_boot() {
+    let isa = read("arch/api/src/isa.rs");
+    for (arch, option, konst, answers, by_default) in [
+        ("X86_64", "X86_ISOLATE_KERNEL", "ISOLATE_KERNEL", ["NEVER", "AUTO", "ALWAYS"], ExtPolicy::Probe),
+        ("RISCV64", "RV_IPI_IMSIC", "IPI_IMSIC", ["NEVER", "PROBE", "REQUIRE"], ExtPolicy::Never),
+    ] {
+        let [never, _, require] = answers;
+        let wired = format!("pub const {konst}: ExtPolicy = ext_policy!({option}_{never}, {option}_{require});");
+        assert!(isa.contains(&wired), "{wired}");
+        let boots_with = |answer: &str| {
+            let lines = [format!("CONFIG_ARCH_{arch}=y"), format!("CONFIG_{option}_{answer}=y")];
+            let given = if answer.is_empty() { 1 } else { 2 };
+            let lines: Vec<&str> = lines[..given].iter().map(String::as_str).collect();
+            let cfg = std::fs::read_to_string(crate::mapping::expand(&format!("answer-{option}-{answer}.config"), &lines)).unwrap();
+            let on = |a: &str| cfg.lines().any(|l| l == format!("CONFIG_{option}_{a}=y"));
+            assert_eq!(answers.iter().filter(|a| on(a)).count(), 1, "{option} {answer}: one answer");
+            ExtPolicy::from_kconfig(on(never), on(require))
+        };
+        assert_eq!(boots_with(""), by_default, "{option}: the default");
+        assert_eq!(answers.map(boots_with), [ExtPolicy::Never, ExtPolicy::Probe, ExtPolicy::Require], "{option}");
     }
 }
 

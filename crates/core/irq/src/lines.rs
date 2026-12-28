@@ -62,7 +62,6 @@ pub struct IrqBinding {
     pub irq: u32,
     /// Task that bound the line: the handler.
     pub owner_task: u32,
-    /// Packed port reference (`objref::PORT`).
     pub port: u32,
     /// Epoch of the slot `port` was taken under.
     pub epoch: u32,
@@ -170,12 +169,10 @@ impl Entry {
         if self.active { DESCS.read(self.irq) } else { None }
     }
 
-    /// Delivered and not yet acknowledged.
     pub fn in_service(&self) -> bool {
         DESCS.line_state(self.irq).in_service
     }
 
-    /// The binding whole.
     pub fn view(&self) -> IrqBinding {
         let mut b = IrqBinding {
             active: self.active, serial: self.serial, pending_cpu: self.pending_cpu, irq: self.irq, home: self.home,
@@ -292,7 +289,6 @@ impl BindingTable {
         Some(w * 64 + word.trailing_zeros() as usize)
     }
 
-    /// The binding of wired line `irq`.
     pub fn wired(&self, irq: u32) -> Option<&Entry> {
         self.wired.get(wired_index(irq)?).filter(|e| e.active)
     }
@@ -301,7 +297,6 @@ impl BindingTable {
         self.wired.get_mut(wired_index(irq)?).filter(|e| e.active)
     }
 
-    /// The message-signalled bindings.
     pub fn msis_mut(&mut self) -> impl Iterator<Item = &mut MsiEntry> {
         self.msis.iter_mut().filter(|m| m.active)
     }
@@ -314,7 +309,6 @@ impl BindingTable {
         }
     }
 
-    /// The binding that names `irq`, whole.
     pub fn find_view(&self, irq: u32) -> Option<IrqBinding> {
         match wired_index(irq) {
             Some(i) => self.wired.get(i).filter(|e| e.active).map(Entry::view),
@@ -322,7 +316,6 @@ impl BindingTable {
         }
     }
 
-    /// How many bindings name `irq`.
     pub fn count_of(&self, irq: u32) -> usize {
         match wired_index(irq) {
             Some(i) => usize::from(self.wired[i].active),
@@ -338,7 +331,6 @@ impl BindingTable {
         }
     }
 
-    /// Table index `i`.
     pub fn slot_mut(&mut self, i: usize) -> Slot<'_> {
         if i < WIRED_LINES { Slot::Wired(&mut self.wired[i]) } else { Slot::Msi(&mut self.msis[i - WIRED_LINES]) }
     }
@@ -353,7 +345,6 @@ impl BindingTable {
         self.last_serial
     }
 
-    /// The serial of the binding at table index `i`, if there is one.
     pub fn serial(&self, i: usize) -> Option<u64> {
         let (active, serial) = if i < WIRED_LINES {
             (self.wired[i].active, self.wired[i].serial)
@@ -367,7 +358,6 @@ impl BindingTable {
         self.wired.iter().filter(|e| e.active).count() + self.msis.iter().filter(|m| m.active).count()
     }
 
-    /// The binding at table index `i` as a value.
     pub fn view(&self, i: usize) -> IrqBinding {
         if i < WIRED_LINES { self.wired[i].view() } else { self.msis[i - WIRED_LINES].view() }
     }
@@ -728,7 +718,6 @@ pub fn store_with_wrap(
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ack {
-    /// No task binds the line.
     NotBound,
     /// Deliver again from now on: the line was unmasked, where the ACK is one that unmasks.
     Unmask,
@@ -1128,7 +1117,6 @@ pub fn msi_ops() -> Option<MsiOps> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Moved {
-    /// Controller lines routed onto the new CPU.
     pub lines: usize,
     /// MSI vectors enabled on the new CPU. Owners are told through [`take_moved`].
     pub msis: usize,
@@ -1252,7 +1240,6 @@ pub fn take_moved(out: &mut [(u32, u32, u64, u32, u32, u64)], at: &mut usize) ->
     n
 }
 
-/// CPU `irq` is routed to. `None` when no task binds it.
 pub fn irq_binding_cpu(irq: u32) -> Option<u32> {
     IRQ_BINDINGS.lock_irqsave().find_view(irq).map(|b| b.cpu)
 }
