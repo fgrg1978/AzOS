@@ -519,16 +519,16 @@ pub mod row_gate;
 #[path = "../../../../userspace/tests/ipctest/src/window.rs"]
 mod ipctest_window;
 /// The shipped seccomp profiles, which decide the rows boot admission counts as forking.
-#[cfg(all(test, feature = "ipc-endpoint-canary"))]
+#[cfg(test)]
 #[expect(dead_code, reason = "the whole filter source is compiled in; admission tests use only the shipped profiles")]
 #[path = "../../../../crates/core/sched/src/filter.rs"]
 mod filter;
-#[cfg(all(test, feature = "ipc-endpoint-canary"))]
+#[cfg(test)]
 mod task {
     pub use crate::filter::SyscallFilter;
 }
 /// `seccomp.rs`'s two TCB accessors; the admission tests activate no profile.
-#[cfg(all(test, feature = "ipc-endpoint-canary"))]
+#[cfg(test)]
 mod scheduler {
     use crate::filter::SyscallFilter;
     pub fn current_syscall_filter() -> SyscallFilter {
@@ -536,7 +536,7 @@ mod scheduler {
     }
     pub fn set_current_syscall_filter(_: SyscallFilter) {}
 }
-#[cfg(all(test, feature = "ipc-endpoint-canary"))]
+#[cfg(test)]
 #[expect(dead_code, reason = "the whole seccomp source is compiled in; admission tests use only the profile tables")]
 #[path = "../../../../crates/core/caps/src/seccomp.rs"]
 mod seccomp;
@@ -594,7 +594,7 @@ pub(crate) mod host_machine {
                 b.add(hwbus::Device::dt("dma@4000000", b"vendor,dmamaster\0", 0x400_0000, 0x1000, 0).with_dma_coherent(true), &mut q).unwrap();
                 b.add(
                     hwbus::Device::pci(hwbus::PciId { bus: 0, device: 3, function: 0, vendor: 0x1af4, device_id: 0x1000, class: 0x02_0000 })
-                        .with_io_bar(0x300, 0x20),
+                        .with_io_bar(0x2C0, 0x20),
                     &mut q,
                 )
                 .unwrap();

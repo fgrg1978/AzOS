@@ -125,6 +125,8 @@ update-canary-floor-one-copy = []
 update-canary-anchor-ignored = []
 update-canary-anchor-lost-open = []
 update-canary-anchor-first = []
+# The start of another kernel binds an anchor at zeros to the files of the volume it started from.
+update-canary-anchor-zero-bound = []
 trust-canary-unreadable-absent = []
 # The two mirrors of the key chain (`src/trust.rs`): a record goes into one, the first is not read back before the
 # second is written, one left behind stays so at boot.

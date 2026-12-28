@@ -698,9 +698,9 @@ mod aarch64_layout {
         let off = crate::aarch64_mmu::KERNEL_VA_OFFSET;
         let link_va = off | 0x4008_0000;
         let bytes = 12 * MIB;
-        let (plan, delta) = a64::run_plan(link_va, 0x8_0000, bytes, None);
+        let plan = a64::run_plan(link_va, 0x8_0000, bytes, None);
         if POLICY != ExtPolicy::Require {
-            let p = plan.expect("without entropy a probe or n build stays unslid");
+            let (p, delta) = plan.expect("without entropy a probe or n build stays unslid");
             if p.bits == 0 {
                 assert_eq!(p.image_va, off | 0x8_0000, "unslid: the linear map of the load address");
             }
@@ -708,16 +708,13 @@ mod aarch64_layout {
             assert_eq!(link_va.wrapping_add(delta), p.image_va, "the relocation moves the link VA to the run VA");
         } else {
             assert_eq!(plan, Err(Cause::NoEntropy));
-            assert_eq!(link_va.wrapping_add(delta), off | 0x8_0000, "the refusal still prints from the home");
         }
         // Loaded at the link address, the distance is the plan's own.
-        let (plan, delta) = a64::run_plan(link_va, 0x4008_0000, bytes, Some(0x1234_5678_9abc_def0));
-        let p = plan.expect("a seed gives a plan under every policy");
+        let (p, delta) = a64::run_plan(link_va, 0x4008_0000, bytes, Some(0x1234_5678_9abc_def0)).expect("a seed gives a plan under every policy");
         assert_eq!(delta, p.delta);
         assert_eq!(link_va.wrapping_add(delta), p.image_va);
         // With a seed, a slid image still keeps the load address's phase.
-        let (plan, _) = a64::run_plan(link_va, 0x8_0000, bytes, Some(0x1234_5678_9abc_def0));
-        let p = plan.expect("a seed gives a plan under every policy");
+        let (p, _) = a64::run_plan(link_va, 0x8_0000, bytes, Some(0x1234_5678_9abc_def0)).expect("a seed gives a plan under every policy");
         assert_eq!(p.image_va % a64::LAYOUT.align, 0x8_0000 % a64::LAYOUT.align);
     }
 

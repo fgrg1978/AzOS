@@ -65,7 +65,7 @@ pub const fn first_block(image_va: u64, image_pa: u64) -> (usize, u64) {
     (((image_va & !mask) - IMAGE_REGION_BASE) as usize >> 21, image_pa & !mask)
 }
 
-/// No NX and no user bit, like the rest of the boot map. Panic-free: the boot runs this before relocations. An entry past the table is skipped.
+/// No NX and no user bit, like the rest of the boot map. Panic-free: the boot runs this while a slid word names an address that is not mapped yet. An entry past the table is skipped.
 #[inline(always)]
 pub fn fill_image_pd(pd: &mut [u64; 512], first: usize, pa_block: u64, blocks: u64) -> u64 {
     const P: u64 = 1;

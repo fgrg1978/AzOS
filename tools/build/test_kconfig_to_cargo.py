@@ -989,7 +989,8 @@ def test_isa_level_and_require_reach_the_codegen() -> None:
         _expand(["CONFIG_ARCH_AARCH64=y", NO_SLIDE], t, "a.config")
         # No `require`, so no target feature; BTI and PAuth are `probe`, whose
         # landing pads and signed returns are no-ops on a core without them.
-        assert _isa(t / "a.config", "--rustflags") == BP.strip() == _isa(t / "a.config", "--user-rustflags").replace(LOC, "")
+        assert _isa(t / "a.config", "--rustflags") == BP.strip()
+        assert _isa(t / "a.config", "--user-rustflags").startswith(BP.strip() + LOC)
         rpi = [l for l in (DEFCONFIGS_DIR / "robot-sbc-aarch64-dev+qemu+linux+gui.config").read_text().splitlines()
                if "BOARD_" not in l] + ["CONFIG_BOARD_RPI5=y"]
         out = _expand(rpi, t, "rpi5.config")
@@ -1058,7 +1059,7 @@ def test_cfi_pads_follow_each_isas_extension_choices() -> None:
         t = Path(td)
         _expand(["CONFIG_ARCH_AARCH64=y", NO_SLIDE, "CONFIG_A64_BTI_NEVER=y"], t, "a.config")
         for which in ("--rustflags", "--user-rustflags"):
-            assert _isa(t / "a.config", which) == "-Z branch-protection=pac-ret", which
+            assert "-Z branch-protection=pac-ret" in _isa(t / "a.config", which), which
         for pol in ("PROBE", "REQUIRE"):
             _expand(["CONFIG_ARCH_X86_64=y", f"CONFIG_X86_CET_IBT_{pol}=y"], t, f"x{pol}.config")
             assert KCF in _isa(t / f"x{pol}.config", "--rustflags"), pol
@@ -1187,7 +1188,7 @@ def test_used_disk_rule_follows_the_level() -> None:
         t = Path(td)
         for level, default in (("GENERAL", "SEPARATE"), ("HARDENED", "SEPARATE"), ("SEPARATION_STATIC", "NEVER")):
             for by_hand in [None, *values]:
-                lines = [f"CONFIG_SECURITY_{level}=y", "CONFIG_BLK_INSTALL_TARGET=y"]
+                lines = [f"CONFIG_SECURITY_{level}=y", "CONFIG_USB_MSC_MEDIUM_CHANGE=y", "CONFIG_BLK_INSTALL_TARGET=y"]
                 lines += [f"CONFIG_BLK_INSTALL_USED_{by_hand}=y"] if by_hand else []
                 got = _expand(lines, t, "u.config")
                 want = by_hand or default
@@ -1684,7 +1685,7 @@ def test_presets_set_the_axes_and_certifiable_forces_signing() -> None:
         t = Path(td)
         r = _expand(["CONFIG_PRESET_ROBOT=y"], t, "r.config")
         for want in ("CONFIG_USE_ROBOT=y", "CONFIG_RT_HARD=y", "CONFIG_HWCLASS_SBC=y",
-                     "CONFIG_SECURITY_GENERAL=y", "CONFIG_VIRT_NONE=y",
+                     "CONFIG_SECURITY_HARDENED=y", "CONFIG_VIRT_NONE=y",
                      "CONFIG_DECISION_REFUSALS_DURABLE=y"):
             assert want in r, f"PRESET_ROBOT: {want} missing"
         s = _expand(["CONFIG_PRESET_SERVER=y", "CONFIG_ARCH_X86_64=y"], t, "s.config")
@@ -1935,6 +1936,32 @@ def test_select_applies_a_selection_through_kconfig() -> None:
         assert r.returncode == 1 and "CONFIG_BOARD_QEMU=y, a choice member" in r.stderr, r
 
 
+def test_select_keeps_what_it_switches_off() -> None:
+    """`CONFIG_X=n` in a selection holds in the configuration written, or the selection is an error: also when the base does not have
+    the symbol and another token of the selection would turn it on by default, and when that token sets it."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        _expand(["CONFIG_BOARD_QEMU=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "g.config")
+
+        def sel(tokens: str) -> tuple[int, str, list[str]]:
+            r = subprocess.run([sys.executable, str(TOOLS_DIR / "kconfig_to_cargo.py"), "--select", tokens,
+                                "--out", str(t / "s.config"), str(t / "g.config")], capture_output=True, text=True)
+            return r.returncode, r.stderr, (t / "s.config").read_text().splitlines() if r.returncode == 0 else []
+
+        assert not [line for line in (t / "g.config").read_text().splitlines() if "CONFIG_NET_HW_TIMESTAMP" in line]
+        assert "CONFIG_NET_HW_TIMESTAMP=y" in sel("pci,e1000e,igc")[2], "the default this test switches off is gone"
+        rc, err, lines = sel("pci,e1000e,igc,CONFIG_NET_HW_TIMESTAMP=n")
+        assert rc == 0 and "# CONFIG_NET_HW_TIMESTAMP is not set" in lines, (rc, err)
+        rc, err, _ = sel("CONFIG_VIRT_HOSTED=y,CONFIG_HV=n")
+        assert rc == 1 and "CONFIG_HV=n does not hold" in err, (rc, err)
+        rc, err, _ = sel("CONFIG_NO_SUCH_OPTION=n")
+        assert rc == 1 and "CONFIG_NO_SUCH_OPTION=n switches nothing off" in err, (rc, err)
+        rc, err, _ = sel("CONFIG_BOARD_QEMU=y,CONFIG_BOARD_VF2=y")
+        assert rc == 1 and "CONFIG_BOARD_QEMU=y does not hold" in err, (rc, err)
+
+
 def test_without_boot_slots_nothing_judges_by_an_untrusted_floor() -> None:
     """BOOT_SLOTS off: BOOTMETA's epoch floor is never raised, so what judges an
     epoch by it is not offered without a floor that rises: LIVEPATCH and the
@@ -2031,11 +2058,11 @@ SELF_TEST_FEATURES = ("ktest", "chaos", "revoke-chain-canary", "wake-preempt-can
 def _self_tests_in(lines: list[str]) -> list[str]:
     sys.path.insert(0, str(TOOLS_DIR))
     import kconfig_to_cargo as k2c
-    out = []
+    out, owned = [], set(k2c.KCONFIG_TO_CARGO_FEATURE.values())
     for line in lines:
         feats = line.split("--features ", 1)[1].split()[0].split(",") if "--features " in line else []
         out += [f"{line.split(':', 1)[0]}: {f}" for f in feats
-                if f in SELF_TEST_FEATURES or k2c.TEST_HOOK_RE.search(f.rsplit("/", 1)[-1])]
+                if f in SELF_TEST_FEATURES or f not in owned and k2c.TEST_HOOK_RE.search(f.rsplit("/", 1)[-1])]
     return out
 
 
@@ -2165,66 +2192,8 @@ def test_a_missing_generated_kconfig_names_its_generator() -> None:
 # ---------------------------------------------------------------------------
 
 def _run_all_tests() -> int:
-    """Run all test_* functions and report results."""
-    tests = [
-        test_a_module_has_every_kernel_defence,
-        test_kernel_lto_choice_reaches_cargo,
-        test_camera_needs_no_robot,
-        test_camera_feature_chain,
-        test_thermal_without_energy,
-        test_kernel_features_parseable,
-        test_no_phantom_features,
-        test_all_emitted_features_are_valid,
-        test_target_triples_are_valid,
-        test_a53_target_only_where_asked,
-        test_expected_features_present_and_absent,
-        test_missing_dot_config_emits_nothing,
-        test_aarch64_target_selection,
-        test_no_config_emits_small_mem,
-        test_embedded_ram_size_comes_through,
-        test_fleet_ram_size_holds_the_heap,
-        test_limits_that_do_not_fit_the_ram_are_refused,
-        test_the_ota_crate_embeds_a_key_only_a_dev_build_may_trust,
-        test_default_target_is_riscv64,
-        test_domain_defaults_to_generic_and_robot_type_is_wired,
-        test_threat_profile_implies_never_forces,
-        test_access_defaults_are_secure_and_dev_relaxes_them,
-        test_a_canary_is_refused_outside_a_dev_build,
-        test_companion_link_fails_closed_outside_dev,
-        test_driver_switches_follow_their_board,
-        test_the_vf2_drives_no_iommu,
-        test_the_rpi5_drives_no_smmuv3,
-        test_no_defconfig_enables_unimplemented_options,
-        test_page_size_reaches_the_build,
-        test_isa_level_and_require_reach_the_codegen,
-        test_ring3_images_drop_panic_locations_and_the_kernel_keeps_them,
-        test_aarch64_user_relro_ends_on_the_configured_granule,
-        test_x86_64_level_and_require_reach_the_codegen,
-        test_profile_defconfigs_generic_robot_variants_robot,
-        test_generic_drops_only_the_domain_feature,
-        test_refusal_receipts_follow_their_symbol,
-        test_virtio_input_follows_its_symbol,
-        test_virtio_snd_follows_its_symbol,
-        test_ps2_is_x86_only_and_follows_the_domain,
-        test_iot_hmi_implies_display,
-        test_gateway_raises_network_defaults_on_edge,
-        test_industrial_preset_starts_with_the_physical_access_threat_model,
-        test_microkernel_implies_ring3_placement,
-        test_presets_set_the_axes_and_certifiable_forces_signing,
-        test_driver_placement_reaches_the_build,
-        test_a_safety_read_driver_is_never_placed_in_ring3,
-        test_the_safety_read_list_has_one_home_and_every_entry_a_reason,
-        test_scheduler_options_follow_their_symbols,
-        test_kaslr_links_position_independent,
-        test_select_applies_a_selection_through_kconfig,
-        test_without_boot_slots_nothing_judges_by_an_untrusted_floor,
-        test_driver_swap_is_off_by_default_and_needs_the_recovery_console,
-        test_a_release_without_slots_says_who_vouches_for_the_image,
-        test_a_non_dev_image_carries_no_demo_grants,
-        test_defconfig_features_match_the_golden_file,
-        test_a_missing_generated_kconfig_names_its_generator,
-        test_no_defconfig_builds_a_self_test,
-    ]
+    """Run every test_* function of this file and report results."""
+    tests = [f for name, f in globals().items() if name.startswith("test_") and callable(f)]
 
     passed = 0
     failed = 0

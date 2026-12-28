@@ -632,6 +632,36 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
     assert_eq!(unlinkat(root, x), eacces(), "its tree is the subtree and nothing wider");
 }
 
+/// The system of another disk is mounted at `/repair` while the kernel repairs it, and no tree changes it: not one on `/`, not
+/// one on the mount itself. Each refusal comes before the file system is asked, and reading is as anywhere.
+/// **Mutant** `repair-mount-writable`: red.
+#[test]
+fn programs_never_write_the_repair() {
+    let _g = serial();
+    let _u = Uninstall;
+    for (tid, top, under) in [(0x7A00_00B3, "/", "repair/"), (0x7A00_00B4, "/repair", "")] {
+        let page = ring3(tid);
+        let root = dir(tid, top, DirRights::ALL);
+        let at = |name: &str| format!("{under}{name}").into_bytes();
+        let _ = (calls(), seen());
+        let (a, b) = paths(page, &at("BOOTMETA.A"), &at("BOOTMETA.B"));
+        for refused in [mkdirat(root, a), unlinkat(root, a), rmdirat(root, a), renameat(root, a, b), truncateat(root, a)] {
+            assert_eq!(refused, eacces(), "{top}");
+        }
+        for flags in [WRITE | CREATE, WRITE | TRUNCATE, READ_WRITE] {
+            let (n, _) = paths(page, &at("EFI/BOOT/BOOTX64.EFI"), b"");
+            assert_eq!(super::sys_file_openat_typed(root, n, flags), ecapperms(), "{top}");
+        }
+        assert_eq!(calls(), Vec::<String>::new());
+        let (n, _) = paths(page, &at("BOOTMETA.A"), b"");
+        assert_eq!(super::sys_file_openat_typed(root, n, READ), FS_ANSWER, "{top}");
+    }
+    let page = ring3(0x7A00_00B5);
+    let root = dir(0x7A00_00B5, "/", DirRights::ALL);
+    let (mount, other) = paths(page, b"repair", b"repairs/X");
+    assert_eq!((renameat(root, mount, other), unlinkat(root, other)), (eacces(), FS_ANSWER), "the mount itself, and no other name");
+}
+
 /// **A WRITE directory admits creating, truncating and writing; the
 /// filesystem is handed the capability's root and the joined path**, the one
 /// the write authority was asked about. A name that climbs out is `Invalid`

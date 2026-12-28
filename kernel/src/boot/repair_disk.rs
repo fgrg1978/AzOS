@@ -12,7 +12,7 @@ use azos_decision::{Rule, Verdict};
 use azos_drv_api::block::{DiskName, DiskTag, FlushError, SECTOR};
 use azos_drv_block::install::{self, Blank, Target};
 use azos_fs::usbvol;
-use azos_ota::repair::Refused;
+use azos_ota::repair::{record_detail, Refused};
 use azos_ota::RepairRefusal;
 use azos_topology::REPAIR_PATH;
 
@@ -83,7 +83,8 @@ fn one(disk: &Blank) -> bool {
             return true;
         }
     };
-    if let Err(untold) = install_target::show_repair(&asked) {
+    let floor_untold = floor_untold();
+    if let Err(untold) = install_target::show_repair(&asked, floor_untold) {
         install::answer(asked.question, false, 0);
         return untold == Untold::NoScreen;
     }
@@ -93,14 +94,22 @@ fn one(disk: &Blank) -> bool {
     }
     match install::repair_due(me, azos_time::now_ms()) {
         None => return true,
-        Some(Err(_)) => told(&asked.name, Err(RepairRefusal::Changed.into())),
+        Some(Err(_)) => told(&asked.name, Err(RepairRefusal::Changed.into()), floor_untold),
         Some(Ok(target)) => {
             let ended = mounted(target);
             install::repair_over(me);
-            told(&asked.name, ended);
+            told(&asked.name, ended, floor_untold);
         }
     }
     true
+}
+
+/// This image keeps a floor in the TPM, and the TPM does not say it in this start. The person who is asked is told.
+fn floor_untold() -> bool {
+    #[cfg(feature = "tpm")]
+    return super::tpm::floor_lost();
+    #[cfg(not(feature = "tpm"))]
+    false
 }
 
 struct Written(Target);
@@ -153,7 +162,7 @@ fn mounted(target: Target) -> Result<u32, Refused> {
 /// The reason as the person reads it, 40 letters at most.
 const fn words(why: RepairRefusal) -> &'static str {
     match why {
-        RepairRefusal::NotRefused | RepairRefusal::NotRecovery | RepairRefusal::FloorLowered => "this is no start of a recovery medium",
+        RepairRefusal::NotRefused | RepairRefusal::NotRecovery | RepairRefusal::FloorLowered | RepairRefusal::Medium => "this is no start of a recovery medium",
         RepairRefusal::Storage => "the disk did not keep what was written",
         RepairRefusal::OtherKey => "no system signed by this medium's key",
         RepairRefusal::RecordLost => "its record is lost, and no TPM knows it",
@@ -185,18 +194,18 @@ const _: () = assert!(trusted_screen::fit(&ALL) && trusted_screen::fit(&DONE) &&
 const OTHER_DISK: u32 = 16;
 
 /// Record it, and leave it on the screen for a while.
-fn told(name: &DiskName, ended: Result<u32, Refused>) {
+fn told(name: &DiskName, ended: Result<u32, Refused>, floor_untold: bool) {
     let id = name.record_id();
     let tag = install::number(name).map_or(DiskTag(0), DiskTag);
     let (head, lines) = match ended {
         Ok(epoch) => {
-            azos_decision::record(Rule::BootMetaRepair, Verdict::Admit, OTHER_DISK, [id, u64::from(epoch), 0]);
+            azos_decision::record(Rule::BootMetaRepair, Verdict::Admit, OTHER_DISK, [id, u64::from(epoch), record_detail(None, floor_untold)]);
             azos_records::kprintln!("[REPAIR] {}, {}, in the records {}: its system was repaired, epoch {}. It starts without the medium",
                 name.path, name.id, id, epoch);
             (Text::<40>::of(format_args!("Disk {tag}")), DONE)
         }
         Err(Refused { why, set }) => {
-            azos_decision::record(Rule::BootMetaRepair, Verdict::Refuse, OTHER_DISK + why as u32, [id, 0, set.map_or(0, |r| r.code())]);
+            azos_decision::record(Rule::BootMetaRepair, Verdict::Refuse, OTHER_DISK + why as u32, [id, 0, record_detail(set, floor_untold)]);
             azos_records::kwarn!("[REPAIR] {}, {}, in the records {}: NOT repaired: {}{}",
                 name.path, name.id, id, words(why), Detail(set));
             let after = if why == RepairRefusal::Storage { AGAIN } else { AS_BEFORE };

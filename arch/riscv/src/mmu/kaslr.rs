@@ -130,7 +130,7 @@ pub const fn vpn1(va: u64) -> usize {
     ((va >> 21) & 0x1FF) as usize
 }
 
-/// Panic-free: boot runs this before relocations are applied.
+/// Panic-free: boot runs this while a slid word names an address that is not mapped yet.
 pub fn fill_boot_root(
     root: &mut [u64; 512],
     l1: &mut [u64; 512],

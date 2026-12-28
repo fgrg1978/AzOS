@@ -159,25 +159,25 @@ fn a_port_grant_over_a_bus_masters_io_bar_needs_the_policy() {
         });
         n
     };
-    for spec in ["768.32", "799.1", "767.2", "780.1"] {
+    for spec in ["704.32", "735.1", "703.2", "716.1"] {
         assert!(ioport_grant_in(tid, spec, CapPerms::RW, 1024, nowhere).is_none(), "{spec}: over the BAR");
     }
     crate::assert_recorded(refusals(tid), 4, "each refusal is recorded");
-    for spec in ["800.8", "700.68"] {
+    for spec in ["736.8", "640.64"] {
         assert!(ioport_grant_in(tid, spec, CapPerms::RW, 1024, nowhere).is_some(), "{spec}: beside it");
     }
     crate::mmio_cap::set_writable_master_policy(|_| true);
-    assert!(ioport_grant_in(tid, "768.32", CapPerms::RW, 1024, nowhere).is_some(), "the policy admits it");
+    assert!(ioport_grant_in(tid, "704.32", CapPerms::RW, 1024, nowhere).is_some(), "the policy admits it");
     assert!(
         ioport_grant_in(tid, "512.32", CapPerms::RW, 1024, nowhere).is_none(),
         "a function a kernel driver owns is refused whatever the policy says"
     );
     // Every master the range touches is asked: the policy says yes for the
-    // function at 0x300 only, and the range holds the one at 0x340 too.
+    // function at 0x2C0 only, and the range holds the one at 0x340 too.
     let first = handle("pci:1af4:1000");
     crate::mmio_cap::set_writable_master_policy(|h| h == hwbus::resolve("pci:1af4:1000").unwrap());
-    assert!(ioport_grant_in(tid, "768.32", CapPerms::RW, 1024, nowhere).is_some(), "the one the policy admits");
-    assert!(ioport_grant_in(tid, "768.96", CapPerms::RW, 1024, nowhere).is_none(), "a second master in the range");
+    assert!(ioport_grant_in(tid, "704.32", CapPerms::RW, 1024, nowhere).is_some(), "the one the policy admits");
+    assert!(ioport_grant_in(tid, "704.160", CapPerms::RW, 1024, nowhere).is_none(), "a second master in the range");
     let _ = first;
     // The legacy ISA DMA controllers' ports have no BAR: the same policy asks.
     crate::mmio_cap::set_writable_master_policy(|_| false);
@@ -190,7 +190,7 @@ fn a_port_grant_over_a_bus_masters_io_bar_needs_the_policy() {
     crate::mmio_cap::set_writable_master_policy(|_| false);
     crate::assert_recorded(refusals(tid), 5 + 1 + 4, "each refusal is recorded");
     // The open of ports a kernel driver took after the grant is refused and recorded too.
-    crate::ioport_cap::record_open_refusal(tid, handle("pci:1af4:1000"), 0x300, 0x31f);
+    crate::ioport_cap::record_open_refusal(tid, handle("pci:1af4:1000"), 0x2c0, 0x2df);
     crate::assert_recorded(refusals(tid), 5 + 1 + 4 + 1, "the open-time refusal is recorded");
 }
 

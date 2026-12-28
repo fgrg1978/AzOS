@@ -87,6 +87,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/arch-hal.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-riscv64.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.d/acpi_service.sh" || exit 2
+. "$CI_GATE_SRC/rows/arch-x86_64.d/early_boot.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.d/intr_remap.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.d/machine_check.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.d/meltdown.sh" || exit 2
@@ -109,6 +110,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/fs-fat.sh" || exit 2
 . "$CI_GATE_SRC/rows/fs.d/wake_latency.sh" || exit 2
 . "$CI_GATE_SRC/rows/fs.sh" || exit 2
+. "$CI_GATE_SRC/rows/gate.d/early_boot.sh" || exit 2
 . "$CI_GATE_SRC/rows/gate.d/formal_tlc.sh" || exit 2
 . "$CI_GATE_SRC/rows/gate.d/programs_compile.sh" || exit 2
 . "$CI_GATE_SRC/rows/gate.sh" || exit 2
@@ -145,9 +147,11 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/sensors.sh" || exit 2
 . "$CI_GATE_SRC/rows/time.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/device_allow.sh" || exit 2
+. "$CI_GATE_SRC/rows/topology.d/golden_tool.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/ordinary_recovery.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/signed_topology.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/strict_read.sh" || exit 2
+. "$CI_GATE_SRC/rows/topology.d/test_image_suite.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-hid.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-net.sh" || exit 2
@@ -3685,6 +3689,7 @@ gate_rows_tools_test_rows "$@"
 gate_rows_provision_floor_tools_test "$@"
 gate_rows_shell_row_tools_test "$@"
 gate_rows_dhcp_capture_judge "$@"
+gate_rows_golden_tools_test "$@"
 
 gate_rows_hyp_h_1_secondary_pe_text_write_faults_arm "$@"
 
@@ -4454,6 +4459,7 @@ kbuild "qemu"
 a64_kbuild "qemu" || true
 
 gate_rows_spectre_v1_disasm_row "$@"
+gate_rows_early_boot "$@"
 
 gate_rows_riscv64_guard_fault_row "$@"
 # Leave $KERNEL on the ordinary qemu build: every scenario below rebuilds for
@@ -4994,6 +5000,7 @@ gate_rows_trap_expected_kernel_fault_model_crypto_ota "$@"
 gate_rows_boot_checks_canaries "$@"
 gate_rows_personality_native_arm_a_disabled_one_compiled_out "$@"
 gate_rows_topology_test_image_rows "$@"
+gate_rows_topology_test_image_suite "$@"
 gate_rows_trap_a_refusal_in_the_personality_s_words "$@"
 gate_rows_personality_the_scheduler_stores_the_state_dispatches_on_the_abi "$@"
 gate_rows_linux_identity_calls_one_body_over_memory_only "$@"
@@ -7622,6 +7629,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_direct_row "$@"
     gate_rows_x86_64_kernel_simd_free "$@"
     gate_rows_x86_64_kernel_direct_calls "$@"
+    gate_rows_x86_early_boot "$@"
     gate_rows_x86_64_kernel_simd_free_robot "$@"
     gate_rows_preset_stack_rows "$@"
     gate_rows_x86_vkbd_row "$@"

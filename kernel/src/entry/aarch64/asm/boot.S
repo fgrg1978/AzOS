@@ -164,7 +164,37 @@ clear_bss_done:
 .endif
 
 .if {kaslr}
-    // RELA targets are left zero, so the walk runs even when the delta is 0. Operands stay physical `adrp`/`add`.
+    // The linker leaves every relocated word zero. Each gets its address where the image runs now, so Rust that runs before the slide may load one.
+    // Not before the MMU: a stale cache line could hide a word written uncached. `aarch64_early_mmu_init` loads none (tools/gate/early_boot.py).
+    adrp    x0, __rela_start
+    add     x0, x0, :lo12:__rela_start
+    adrp    x1, __rela_end
+    add     x1, x1, :lo12:__rela_end
+    adrp    x3, _kernel_end
+    add     x3, x3, :lo12:_kernel_end
+    ldr     x2, _kernel_link_pa_word
+    movz    x4, #(({kernel_va_offset} >> 48) & 0xffff), lsl #48
+    movk    x4, #(({kernel_va_offset} >> 32) & 0xffff), lsl #32
+    orr     x2, x2, x4
+    sub     x2, x22, x2              // run address minus link address
+    mov     x4, #{r_relative}
+relocate_in_place:
+    cmp     x0, x1
+    b.hs    relocated_in_place
+    ldp     x5, x6, [x0], #16        // r_offset, r_info
+    ldr     x7, [x0], #8             // r_addend
+    cmp     x6, x4
+    b.ne    relocate_in_place        // left for the walk to refuse, as a word outside the image
+    add     x5, x5, x2
+    cmp     x5, x22
+    b.lo    relocate_in_place
+    cmp     x5, x3
+    b.hs    relocate_in_place
+    add     x7, x7, x2
+    str     x7, [x5]
+    b       relocate_in_place
+relocated_in_place:
+    // Operands stay physical `adrp`/`add`.
     mov     x0, x19                  // device tree (physical, 0 = none)
     adrp    x1, _start
     add     x1, x1, :lo12:_start     // image start

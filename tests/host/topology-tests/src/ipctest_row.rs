@@ -7,8 +7,6 @@
 use crate::row_gate;
 use azos_abi::cap::CapPerms;
 use azos_topology::{default_minimal, MaybeStr};
-#[cfg(all(feature = "ipc-endpoint-canary", not(feature = "vsbench-row")))]
-use azos_topology::TaskSpec;
 
 const IPCTEST: &[u8] = b"IPCTEST.ELF";
 const ON: bool = cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row");
@@ -94,17 +92,16 @@ fn ipctests_budget_holds_its_window() {
 #[cfg(all(feature = "ipc-endpoint-canary", not(feature = "vsbench-row")))]
 #[test]
 fn qemu_topology_with_ipctest_admitted() {
-    use crate::seccomp::{profile_can_fork, profile_named};
-    use azos_topology::boot_admission::{kernel_reserve_pages, may_fork};
+    use crate::memory_admission_tests::forks_as_booted;
+    use azos_topology::boot_admission::kernel_reserve_pages;
     host_needs!(azos_limits::USERSPACE_IPCTEST, "CONFIG_USERSPACE_IPCTEST=y");
     let topo = default_minimal();
-    let forks = |t: &TaskSpec<'_>| may_fork(t, |n| profile_named(n).map(profile_can_fork));
     let r = topo
-        .memory_admission(qemu_free_pages(), kernel_reserve_pages(), azos_topology::RING3_DEFAULT_PAGES, &forks)
+        .memory_admission(qemu_free_pages(), kernel_reserve_pages(), azos_topology::RING3_DEFAULT_PAGES, &forks_as_booted)
         .expect("the QEMU topology is refused with the IPCTEST.ELF row");
     let row = topo.find_task(&MaybeStr::from_bytes(IPCTEST)).unwrap();
     let ipctest = row.instance_count() as u64 * row.mem_pages as u64;
-    assert!(!forks(row), "IPCTEST.ELF is counted as forking");
+    assert!(!forks_as_booted(row), "IPCTEST.ELF is counted as forking");
     assert!(r.ceiling_pages >= ipctest);
 }
 

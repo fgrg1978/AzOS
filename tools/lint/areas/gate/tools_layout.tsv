@@ -64,6 +64,7 @@ gate	check_compile.sh	placed	-
 gate	compile_plan.py	placed	-
 gate	validate_env.sh	placed	-
 gate	image_header.py	placed	-
+gate	early_boot.py	placed	-
 gate	kaslr_boot_row.sh	placed	-
 gate	land_bisect.sh	placed	-
 gate	layers.tsv	placed	-

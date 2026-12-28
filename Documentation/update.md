@@ -72,7 +72,9 @@ In a start of that medium no row of the topology reaches another disk: its volum
 closed. The kernel asks once about each disk with a FAT32 partition, as for an installer's disk
 ([storage.md](storage.md)): on the trusted screen or the board's UART, with a code typed on an accepted keyboard with Ctrl and
 Alt held. No program and no session over the network can ask or answer. Any machine with a slot signed by a key the medium
-trusts can be repaired by whoever is in front of it. After a yes the kernel mounts that one partition at `/repair` and:
+trusts can be repaired by whoever is in front of it. When this image keeps a floor in the TPM and the TPM does not say it in
+this start, the question says so, in the place of the disk's name on the screen, and the record of the repair keeps it. After a
+yes the kernel mounts that one partition at `/repair`, where no program can change anything, whatever tree it holds, and:
 
 1. judges the disk. Its floors are the highest of its boot record, of the TPM (the epoch floor, and the
    floors its anchor vouches for in the disk's `FLOORS.A/.B`) and of the medium's own record. With a lost record and no TPM that
@@ -102,7 +104,13 @@ packages of the disk are not written.
 | 14 | The partition cannot be mounted, or takes no writes: its check found damage |
 | 15 | The yes was too old, or it is another disk now |
 
-The end stays on the trusted screen for a minute and is a `boot-meta-repair` record.
+The end stays on the trusted screen for a minute and is a `boot-meta-repair` record. A repair that goes on without the TPM's
+floors is one of a build whose `TPM_ABSENT` and `OTA_FLOOR_UNREADABLE` take updates then ("Rollback floor and its backends" below).
+
+The medium never has the TPM vouch for its own floors. A start of it leaves an anchor at zeros as it is, a floor raised in it
+stays in the medium's record, and `ota bootmeta repair` is refused there (`Medium`): the anchor would vouch for the medium's
+`FLOORS.A/.B`, and the machine's own disk would count as an old copy. A start is a medium's when the application carries
+recovery's kernel and the volume has no slot A or B.
 
 Source: `tools/sign/recovery_slot.py`, `tools/sign/repair_set.py`, `mk/kernel.mk` (`recovery-slot`, `recovery-medium`),
 `crates/core/ota/src/repair.rs`, `kernel/src/boot/repair_disk.rs`.
@@ -296,8 +304,9 @@ file, not the image U-Boot already loaded from the slot the plain `BOOTMETA`
 named. See "Secure boot and signed artefacts" in [security.md](security.md).
 
 A slot that verifies must also clear both floors (`ota_boot_floor_pure`): its
-signed `fw_version` against `min_fw_version`, and, when it holds a signed set,
-the set's epoch against `min_sec_epoch` as the backend lifts it. Below either, it
+signed `fw_version` against `min_fw_version`, and its signed set's epoch
+against `min_sec_epoch` as the backend lifts it. A slot with no set, such as one an image
+delivers or a kernel-only install writes, has epoch 0 and clears no floor but 0. Below either, it
 is refused as a bad signature is (`BelowFloor`); the recovery slot is exempt.
 
 **The recovery role.** Because of that exemption the signature says which of the two a kernel is. The recovery slot
@@ -343,7 +352,9 @@ active slot is on trial (it is not `last_good`), and while this boot is
 unconfirmed unless its attempts are exhausted. In the safe mode of an exhausted
 slot that is its own `last_good`, the install is the way out; a safe mode
 entered because `last_good` is in `bad_slots` leaves the active slot on trial,
-and the receive refuses there.
+and the receive refuses there. With `SECURE_BOOT_ENFORCED` it is also refused while the epoch
+floor is not 0 (`NoEpoch`), since a kernel alone has no epoch and its slot would not start: such a
+machine takes a signed set, or is repaired from a recovery medium.
 
 ## Safe mode
 
@@ -396,7 +407,7 @@ leaves in the sealed log are in "Break-glass repair" in
 |---|---|
 | log tail | reads the tail of the sealed security log |
 | boot record | reads BOOTMETA |
-| install | receives a kernel image through the kernel-only install above, with its guards: the image is verified against the firmware key, which signs updates (the key set under `KEY_ROTATION`), and must clear the floors, as from `ota recv`. In a safe mode entered because `last_good` is in `bad_slots`, where `ota recv` refuses, this verb is the one that installs, and only a signed image |
+| install | receives a kernel image through the kernel-only install above, with its guards: the image is verified against the firmware key, which signs updates (the key set under `KEY_ROTATION`), and must clear the floors, as from `ota recv`. In a safe mode entered because `last_good` is in `bad_slots`, where `ota recv` refuses, this verb is the one that installs, and only a signed image. With `SECURE_BOOT_ENFORCED` and an epoch floor other than 0 it is refused as `ota recv` is |
 | rollback | `OTA_OP_ROLLBACK`, with its answers: 1 when the active slot already is `last_good`, `Denied` when that slot is in `bad_slots` or below a floor |
 | reboot | an orderly reboot: the boot's mark is voided, so it spends no attempt, and the next boot enters safe mode again unless an install or a rollback moved the record |
 
@@ -1189,7 +1200,8 @@ file's.
   values: it writes the file that is not in force for an anchor that starts again at zeros, extends a spare index
   (`0x01500108`) by those floors, undefines the old index, defines it again with the same extend, and drops
   the spare one (`Sealed::chain_rebind`). A cut at any step leaves the old value or the new one, and a file for it. Files
-  the old value does not vouch for are lost floors, as above, and the repair binds the index.
+  the old value does not vouch for are lost floors, as above, and the repair binds the index. An anchor still at zeros
+  vouches for no file: the first raise binds it, not the start.
   When the TPM does not let the index be bound again (an owner password, or an index the platform made
   undeletable), it goes on vouching for the floors it held: they hold, an older volume is refused, updates are
   taken, and the boot records `hardening-fallback` subject 4, second number 2. The TPM is asked first

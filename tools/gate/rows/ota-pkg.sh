@@ -297,6 +297,9 @@ host_job host_canary_row "ota: an unreadable sidecar is no signature canary" ota
 host_job host_canary_row "ota: boot floor canary" ota-tests update-canary-boot-floor an_older_signed_slot_put_back_is_refused_at_boot
 host_job host_canary_row "ota: hardware floor canary" ota-tests update-canary-boot-floor boot_meta_lifts_hardware_floor --test=boot_storage
 host_job host_canary_row "ota: release key canary" ota-tests update-canary-release-key a_release_build_refuses_the_test_and_the_development_key
+host_job mutant_row "ota: slot of no epoch canary" boot-floor-no-epoch
+host_job host_feature_row "ota: kernel alone over an epoch floor" ota-tests secure-boot-enforced kernel_alone_needs_zero_floor
+host_job mutant_row "ota: kernel alone unasked canary" kernel-alone-unasked
 host_job host_feature_row "ota: enforced boot refuses unsigned" ota-tests secure-boot-enforced enforced_boot_refuses_unsigned
 host_job host_canary_row "ota: require-sig canary" ota-tests secure-boot-enforced,update-canary-require-sig-off enforced_boot_refuses_unsigned
 # One update key signs kernel images, livepatches and microcode: each kind has its
@@ -400,6 +403,9 @@ host_job host_canary_row "ota: floor in one copy canary" ota-tests update-canary
 host_job host_canary_row "ota: anchored floors ignored canary" ota-tests update-canary-anchor-ignored old_record_keeps_held_floors --test=boot_storage
 host_job host_canary_row "ota: anchored floors lost canary" ota-tests update-canary-anchor-lost-open replaced_floor_files_are_lost
 host_job host_canary_row "ota: anchor before file canary" ota-tests update-canary-anchor-first cut_raise_keeps_a_floor
+host_job host_canary_row "ota: zero anchor bound canary" ota-tests update-canary-anchor-zero-bound zero_anchor_waits_for_raise
+host_job mutant_row "ota: medium repairs its record canary" medium-repairs-its-record
+host_job mutant_row "ota: medium's floor anchored canary" medium-raise-anchored
 host_job host_canary_row "ota: bootmeta refused canary" ota-tests update-canary-meta-refused-open refused_bootmeta_fails_closed
 host_job host_canary_row "ota: bootmeta unknown key canary" ota-tests update-canary-bootmeta-unknown-key bootmeta_unknown_key_skipped
 host_job host_canary_row "ota: bootmeta kept lines canary" ota-tests update-canary-kept-dropped unknown_key_survives_rewrite
@@ -411,6 +417,7 @@ host_job host_canary_row "ota: refused A/B slot canary" ota-tests update-canary-
 host_job host_canary_row "ota: refused recovery boots canary" ota-tests update-canary-refused-slot refused_recovery_still_boots
 host_job host_canary_row "ota: repair floor canary" ota-tests update-canary-repair-floor recovery_cannot_lower_a_floor
 host_job host_canary_row "ota: loader before record canary" ota-tests update-canary-repair-loader-first cut_at_each_write_starts
+host_job mutant_row "ota: repair floor unsaid canary" repair-floor-unsaid
 host_job host_canary_row "ota: refused update canary" ota-tests update-canary-refused-floors recovery_cannot_apply_an_update
 host_job host_canary_row "ota: header malformed canary" ota-tests update-canary-header-malformed ota_header_malformed_proof_refused
 host_job host_canary_row "ota: header proof canary" ota-tests update-canary-proof-accepted ota_header_with_proof_refused

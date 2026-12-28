@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Slide the kernel image inside a window that does not overlap the linear map.
-//! Panic-free and pointer-based: this runs before relocations, so a panic would jump through an address that is not valid yet.
+//! Panic-free and pointer-based: once the walk has slid the words, a panic would load an address that is not mapped yet.
 
 use crate::isa::ExtPolicy;
 
@@ -16,10 +16,10 @@ pub const SEED_HW: u64 = 1;
 /// The device tree's `/chosen/kaslr-seed` fed the slide.
 pub const SEED_DT: u64 = 2;
 
-// `#[inline(always)]` on everything the boot calls before relocations: a GOT slot still holds zero.
+// `#[inline(always)]` on everything the boot calls: a GOT slot the walk has slid names an address that is not mapped yet.
 
 /// The word the slide drew on, kept for the placements the kernel makes later. Each ISA has its own static of it:
-/// before relocations only a static of the running crate is reached PC-relative.
+/// before the jump only a static of the running crate is reached PC-relative.
 pub struct BootSeed(core::sync::atomic::AtomicU64);
 
 impl BootSeed {

@@ -219,7 +219,7 @@ does not reach it yet.
 | `KMEM_DEFAULT_KIB` | machine | 96 | 96 | 96 | 96 | 32 | 96 | 32 | 96 | 384 | 384 | 384 | 384 | 96 |
 | `KMEM_DEFAULT_PAGES_DIV` | program | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 |
 | `KMUTEX_PARK_BUCKETS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 32 | 32 | 32 | 32 |
-| `LAUNCH_NAMES_MAX` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 128 | 32 | 32 |
+| `LAUNCH_NAMES_MAX` | machine | 64 | 64 | 64 | 64 | 32 | 64 | 32 | 64 | 64 | 64 | 128 | 64 | 64 |
 | `LAUNCH_PACKAGES_MAX` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 64 | 64 | 256 | 64 | 32 |
 | `LINUX_SIGINFO_SLOTS` | program |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `LOCKED_HUGE_MAX_MIB` | program | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 |

@@ -303,6 +303,25 @@ fn lost_record_needs_the_tpm() {
     assert_eq!((starts(&m, 7), meta_of(&m).min_fw_version, meta_of(&m).good), (SLOT_B, 6, 1), "no new volume");
 }
 
+/// Where this build goes on without the TPM's floors, the person who is asked reads so and the record says it, whatever the end.
+/// Mutants `repair-floor-unsaid`, `repair-floor-unrecorded`.
+#[test]
+fn untold_floor_is_said() {
+    let [screen, serial] = floor_warning(true).expect("nobody is told");
+    assert!(screen.len() <= 40 && screen.contains("not known"), "{screen}");
+    assert!(serial.contains("the TPM does not say which versions are too old"));
+    assert_eq!(floor_warning(false), None);
+    let ends = [None, Some(Refusal::Truncated), Some(Refusal::Io(Io::Dir)), Some(Refusal::LoaderSlot)];
+    for set in ends {
+        let code = set.map_or(0, |r| r.code());
+        assert_eq!((record_detail(set, false), record_detail(set, true)), (code, code + FLOOR_UNTOLD));
+    }
+    // Both ends are recorded by the state the question was asked in.
+    let repair = include_str!("../../../../kernel/src/boot/repair_disk.rs");
+    assert!(repair.contains("show_repair(&asked, floor_untold)") && repair.contains("super::tpm::floor_lost()"));
+    assert_eq!(repair.matches("floor_untold)]);").count(), 2);
+}
+
 /// Each reason, and nothing written with it.
 /// Mutants `repair-any-owner`, `repair-old-floors`, `repair-key-records`, `repair-other-kernel`.
 #[test]

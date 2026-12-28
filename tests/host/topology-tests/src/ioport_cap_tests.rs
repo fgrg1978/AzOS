@@ -74,7 +74,7 @@ fn arrival_takes_ports_and_line() {
     static ASKED: AtomicU32 = AtomicU32::new(0);
     ASKED.store(0, SeqCst);
     crate::mmio_cap::set_writable_master_policy(|_| ASKED.fetch_add(1, SeqCst) == 0);
-    let late = ioport_grant_in(one, "768.4", CapPerms::RW, 1024, |_, _| None);
+    let late = ioport_grant_in(one, "704.4", CapPerms::RW, 1024, |_, _| None);
     crate::mmio_cap::set_writable_master_policy(|_| false);
     assert!(late.is_none(), "a master the policy refuses came between the look and the grant");
     crate::cap_store::reset(one);
@@ -177,8 +177,8 @@ fn firmware_ports_get_every_check() {
     kernel.insert(0xCF8, 0xCFF);
     let reserved = |f, l| kernel.first_in(f, l);
     crate::mmio_cap::set_writable_master_policy(|_| true);
-    // SMI_CMD; the PCI pair; the 8237 pages; a function's BAR at 0x300, from both sides.
-    for ports in [(0xB0, 0xB3), (0xCF8, 0xCFF), (0xCFC, 0xCFD), (0x80, 0x83), (0x31C, 0x323), (0x2F8, 0x303)] {
+    // SMI_CMD; the PCI pair; the 8237 pages; a function's BAR at 0x2C0, from both sides.
+    for ports in [(0xB0, 0xB3), (0xCF8, 0xCFF), (0xCFC, 0xCFD), (0x80, 0x83), (0x2DC, 0x2E3), (0x2B8, 0x2C3)] {
         assert!(ioport_grant_firmware(tid, ports, CapPerms::RW, 0, 0x1_0000, reserved).is_none(), "{ports:x?}");
     }
     assert!(ioport_grant_firmware(tid, (0x620, 0x62F), CapPerms::RW, 0, 0x1_0000, reserved).is_some(), "the control");
@@ -211,6 +211,7 @@ fn firmware_line_has_no_number() {
 fn child_ports_free_and_refused() {
     use crate::ioport_cap::ioport_grant_in;
     let _g = crate::harness::serial();
+    crate::host_machine::machine();
     crate::mmio_cap::set_writable_master_policy(|_| false);
     let row = azos_topology::builder::test_rows::TEST_ROWS.iter().find(|r| r.image == b"ABICHILD.ELF").expect("the child's row");
     let asked: Vec<_> = row.gated.iter().filter_map(|g| g.cap.target.as_str().strip_prefix("ioport.")).collect();

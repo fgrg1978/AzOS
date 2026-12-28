@@ -21,6 +21,7 @@ global_asm!(
     boot_gib = const azos_arch::mmu::BOOT_MAP_GIB,
     // Position-independent. `long_entry` relocates before it jumps.
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
+    r_relative = const azos_arch_api::kaslr::R_X86_64_RELATIVE,
     com1 = const azos_arch::cpu::COM1,
     // Cargo feature x86-early-trap-canary: the early IDT's first load faults.
     early_trap_canary = const cfg!(feature = "x86-early-trap-canary") as u32,

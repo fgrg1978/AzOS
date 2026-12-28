@@ -344,7 +344,7 @@ fn anchor_mods(mods: &[pure::ModFloor]) {
 pub fn ota_load_held_floors() {
     let _own = ota_own_boot_meta();
     let held = floor_anchor::load(&mut FloorFiles);
-    if held.is_ok() && floor_anchor::moved() {
+    if matches!(&held, Ok(Some(set)) if !set.lines().is_empty()) && floor_anchor::moved() {
         azos_records::kwarn!("[OTA] the TPM's anchor stays with an earlier loader or kernel: its floors hold, and the next raise or start binds it");
     }
     *HELD_FLOORS.lock() = held;
@@ -367,6 +367,7 @@ fn anchor_floor(name: &[u8], to: u32) {
 
 /// Have the anchor vouch, in one extend, for the floors `each` gives: ones this boot verified, never what BOOTMETA says,
 /// since a forged volume must not pin them. With BOOTMETA owned. A failure leaves BOOTMETA's floors alone until the next raise.
+/// The files of a recovery medium are never the ones it vouches for ([`from_medium`]).
 fn anchor_floors(each: impl FnOnce(&mut dyn FnMut(&[u8], u32))) {
     let Ok(Some(mut set)) = *HELD_FLOORS.lock() else { return };
     let mut rose = false;
@@ -375,7 +376,7 @@ fn anchor_floors(each: impl FnOnce(&mut dyn FnMut(&[u8], u32))) {
         None => azos_records::kerr!("[OTA] FLOORS.A/.B have no room for {}: BOOTMETA's floor holds alone",
             core::str::from_utf8(name).unwrap_or("?")),
     });
-    if rose {
+    if rose && !from_medium() {
         commit_held_floors(&set);
     }
 }
@@ -447,7 +448,7 @@ pub fn ota_leave_without_floor(unseeded: bool) -> pure::Leave {
     let mut meta = ota_read_boot_meta();
     let mark = UNCONFIRMED.load(Ordering::Acquire);
     let count = (mark != 0 && mark >> 32 == u64::from(running)).then_some(mark as u32);
-    let leave = pure::ota_leave_pure(&meta, running, count, unseeded, usable);
+    let leave = pure::ota_leave_pure(&meta, running, count, unseeded, usable, REQUIRE_SIG);
     if let pure::Leave::Back(slot) = leave {
         (meta.active_slot, meta.boot_count) = (slot, 0);
         meta.undone = Some(if unseeded { pure::Undone::Seed } else { pure::Undone::Floor });
@@ -521,10 +522,20 @@ fn known_floors(stored: &BootMeta) -> Option<KnownFloors> {
     })
 }
 
+/// Does this start run from a recovery medium? The entry carries recovery's kernel and its volume has no other slot. A machine
+/// that starts this way from its own disk keeps slot A there.
+fn from_medium() -> bool {
+    own_kernel() && running_slot() == Some(SLOT_R)
+        && [SLOT_A, SLOT_B].iter().all(|&s| azos_fs::vfs_stat(ota_slot_path(s)).is_none())
+}
+
 /// Rewrite a refused BOOTMETA from the signed recovery image. Both files and the plain one, this build's format, every floor at what the boot can still read ([`pure::ota_repair_allowed_pure`]). The record, read back.
 pub fn ota_repair_boot_meta() -> Result<BootMeta, RepairRefusal> {
     let _own = ota_own_boot_meta();
     let refused = ota_read_boot_meta().refused;
+    if from_medium() {
+        return Err(RepairRefusal::Medium);
+    }
     let stored = Some(read_boot_meta_stored()).filter(|m| !m.refused).unwrap_or(BootMeta::default());
     let known = known_floors(&stored).ok_or(RepairRefusal::Storage)?;
     let mut meta = pure::ota_repair_meta_pure(&known);
@@ -982,8 +993,12 @@ fn recv_allowed(meta: &BootMeta, fallback: bool) -> Result<u8, RecvRefusal> {
     if install_never_runs() {
         return Err(RecvRefusal::OwnKernel);
     }
-    ota_recv_allowed_pure(
-        meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed), running_slot(), fallback)
+    let free = ota_recv_allowed_pure(
+        meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed), running_slot(), fallback)?;
+    if !pure::ota_kernel_alone_starts_pure(REQUIRE_SIG, meta.min_sec_epoch) {
+        return Err(RecvRefusal::NoEpoch);
+    }
+    Ok(free)
 }
 
 fn install_never_runs() -> bool {

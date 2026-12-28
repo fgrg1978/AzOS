@@ -4,7 +4,7 @@
 //! a streamed write, a proxy close, or a flush independently.
 
 use azos_fs_tests::tmpfs::TmpFs;
-use azos_ota_tests::{floor, floor_anchor, key_floor, pure, update};
+use azos_ota_tests::{boot_trust::REQUIRE_SIG, floor, floor_anchor, key_floor, pure, update};
 use pure::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, Once};
@@ -1080,7 +1080,7 @@ fn undone_update_is_told_once() {
 #[test]
 fn lost_floor_way_out() {
     let trial = BootMeta { active_slot: SLOT_B, last_good: SLOT_A, authenticated_fw_version_a: 3, min_fw_version: 3, ..BootMeta::default() };
-    let leave = |m: &BootMeta, usable| ota_leave_pure(m, SLOT_B, Some(2), false, usable);
+    let leave = |m: &BootMeta, usable| ota_leave_pure(m, SLOT_B, Some(2), false, usable, true);
     assert_eq!(leave(&trial, true), Leave::Back(SLOT_A));
     assert_eq!(leave(&trial, false), Leave::Recovery(SLOT_B), "no image there");
     let mut bad = trial;
@@ -1090,13 +1090,13 @@ fn lost_floor_way_out() {
     for (m, why) in [(&bad, "unsigned"), (&old, "below the floor"), (&from_recovery, "recovery installed it")] {
         assert_eq!(leave(m, true), Leave::Recovery(SLOT_B), "{why}");
     }
-    assert_eq!(ota_leave_pure(&from_recovery, SLOT_B, Some(2), true, true), Leave::Recovery(SLOT_B));
-    assert_eq!(ota_leave_pure(&bad, SLOT_B, Some(2), true, true), Leave::Stay);
-    assert_eq!(ota_leave_pure(&trial, SLOT_B, None, false, true), Leave::Back(SLOT_A), "a start nobody counted is not repeated");
+    assert_eq!(ota_leave_pure(&from_recovery, SLOT_B, Some(2), true, true, true), Leave::Recovery(SLOT_B));
+    assert_eq!(ota_leave_pure(&bad, SLOT_B, Some(2), true, true, true), Leave::Stay);
+    assert_eq!(ota_leave_pure(&trial, SLOT_B, None, false, true, true), Leave::Back(SLOT_A), "a start nobody counted is not repeated");
     let rolled_back = BootMeta { active_slot: SLOT_A, ..trial };
-    assert_eq!(ota_leave_pure(&rolled_back, SLOT_B, None, false, true), Leave::Again, "the record names another slot already");
+    assert_eq!(ota_leave_pure(&rolled_back, SLOT_B, None, false, true, true), Leave::Again, "the record names another slot already");
     let lost = BootMeta { refused: true, ..trial };
-    assert_eq!(ota_leave_pure(&lost, SLOT_B, Some(1), false, true), Leave::Recovery(SLOT_B));
+    assert_eq!(ota_leave_pure(&lost, SLOT_B, Some(1), false, true, true), Leave::Recovery(SLOT_B));
 }
 
 /// A confirmed recovery system is its own last good slot. `ota rollback` there names an installed system all the same: one
@@ -1109,21 +1109,21 @@ fn recovery_rolls_back_to_installed() {
         active_slot: SLOT_R, last_good: SLOT_R, min_fw_version: 5,
         authenticated_fw_version_a: 6, authenticated_fw_version_b: 5, ..BootMeta::default()
     };
-    assert_eq!(ota_way_back_pure(&r, [true; 2]), Ok(SLOT_B), "6 never raised the floor: it was not confirmed");
-    assert_eq!(ota_way_back_pure(&r, [true, false]), Ok(SLOT_A));
-    assert_eq!(ota_way_back_pure(&r, [false; 2]), Err(Already(SLOT_R)));
+    assert_eq!(ota_way_back_pure(&r, [true; 2], true), Ok(SLOT_B), "6 never raised the floor: it was not confirmed");
+    assert_eq!(ota_way_back_pure(&r, [true, false], true), Ok(SLOT_A));
+    assert_eq!(ota_way_back_pure(&r, [false; 2], true), Err(Already(SLOT_R)));
     let mut bad = r;
     bad.mark_slot_bad(SLOT_B);
-    assert_eq!(ota_way_back_pure(&bad, [true; 2]), Ok(SLOT_A));
+    assert_eq!(ota_way_back_pure(&bad, [true; 2], true), Ok(SLOT_A));
     let above = BootMeta { min_fw_version: 7, ..r };
-    assert_eq!(ota_way_back_pure(&above, [true; 2]), Err(Already(SLOT_R)), "each would be refused at its start");
+    assert_eq!(ota_way_back_pure(&above, [true; 2], true), Err(Already(SLOT_R)), "each would be refused at its start");
     // Everywhere else the last good slot is the only one.
     let a = BootMeta { active_slot: SLOT_A, last_good: SLOT_A, ..r };
-    assert_eq!(ota_way_back_pure(&a, [true; 2]), Err(Already(SLOT_A)));
+    assert_eq!(ota_way_back_pure(&a, [true; 2], true), Err(Already(SLOT_A)));
     let unconfirmed = BootMeta { last_good: SLOT_A, ..r };
-    assert_eq!(ota_way_back_pure(&unconfirmed, [false; 2]), Ok(SLOT_A), "its signature is checked at its start");
-    assert_eq!(ota_way_back_pure(&BootMeta { last_good: SLOT_B, ..bad }, [true; 2]), Err(Bad(SLOT_B)));
-    assert_eq!(ota_way_back_pure(&BootMeta { last_good: SLOT_B, min_fw_version: 6, ..r }, [true; 2]), Err(BelowFloor(SLOT_B)));
+    assert_eq!(ota_way_back_pure(&unconfirmed, [false; 2], true), Ok(SLOT_A), "its signature is checked at its start");
+    assert_eq!(ota_way_back_pure(&BootMeta { last_good: SLOT_B, ..bad }, [true; 2], true), Err(Bad(SLOT_B)));
+    assert_eq!(ota_way_back_pure(&BootMeta { last_good: SLOT_B, min_fw_version: 6, ..r }, [true; 2], true), Err(BelowFloor(SLOT_B)));
 }
 
 /// A start that must end leaves for recovery only from the slot its loader named, and once.
@@ -1528,6 +1528,23 @@ fn boot_meta_lifts_hardware_floor() {
     assert_eq!(ota_boot_floor_pure(SLOT_B, 1, hardware, 0, validation.meta.min_sec_epoch), Ok(()));
 }
 
+/// A kernel alone has no epoch: where the start is enforced and the volume has an epoch floor, it is refused before anything is
+/// written and again at the commit. **Mutant** `kernel-alone-unasked`: red.
+#[cfg(feature = "secure-boot-enforced")]
+#[test]
+fn kernel_alone_needs_zero_floor() {
+    let _guard = reset();
+    assert_ne!(slots::ota_read_boot_meta().min_sec_epoch, 0);
+    assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::NoEpoch));
+    assert_eq!(commit_install(SLOT_B, 9, Some(9), 10, 20), Err(RecvRefusal::NoEpoch));
+    floor::install(&BACKEND, 0);
+    let mut meta = slots::ota_read_boot_meta();
+    meta.min_sec_epoch = 0;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B));
+    assert_eq!(commit_install(SLOT_B, 9, Some(9), 10, 20), Ok(()));
+}
+
 /// Slot A confirmed at the version its signature binds, with a module floor and an issue date, the anchor installed.
 fn anchored(fw: u32) -> BootMeta {
     let mut meta = slots::ota_read_boot_meta();
@@ -1745,6 +1762,49 @@ fn update_hides_no_old_volume() {
     assert_eq!(slots::ota_repair_boot_meta().unwrap().min_fw_version, 3);
     updated();
     assert!(!slots::ota_read_boot_meta().refused, "the next kernel goes on from the repaired floors");
+}
+
+/// A start of a recovery medium: its application carries recovery's kernel, and its volume has no other slot nor floor file.
+#[cfg(not(feature = "key-rotation"))]
+fn recovery_medium() {
+    own_kernel(b"", b"");
+    for path in [OTA_SLOT_A_PATH, OTA_SLOT_B_PATH].into_iter().chain(OTA_FLOOR_PATHS) {
+        let _ = vfs_unlink(path);
+    }
+    slots::fs_replace_file(OTA_SLOT_R_PATH, EMBEDDED).unwrap();
+    updated();
+    slots::ota_boot_validate();
+}
+
+/// Neither a floor raised in a start of a recovery medium nor the order that repairs its record moves the TPM's anchor to the
+/// medium's files. A machine that starts recovery from its own disk, with slot A there, is repaired as before.
+/// **Canary:** `update-canary-anchor-zero-bound`. **Mutants** `medium-repairs-its-record`, `medium-raise-anchored`: red.
+#[cfg(not(feature = "key-rotation"))]
+#[test]
+fn medium_never_moves_the_anchor() {
+    let _guard = reset();
+    with_anchor();
+    switched_to(SLOT_R);
+    recovery_medium();
+    assert!(slots::ota_raise_mod_floor(b"ADC", 4));
+    assert_eq!(*NV.lock().unwrap(), Some([0; 32]), "the machine's disk would count as an old copy");
+    assert_eq!(slots::ota_repair_boot_meta(), Err(RepairRefusal::Medium));
+
+    slots::fs_replace_file(OTA_SLOT_A_PATH, b"the machine's own").unwrap();
+    assert!(slots::ota_raise_mod_floor(b"ADC", 5));
+    let anchor = *NV.lock().unwrap();
+    assert_ne!(anchor, Some([0; 32]));
+    recovery_medium();
+    assert!(slots::ota_read_boot_meta().refused, "the medium has none of the files the anchor vouches for");
+    let before = volume();
+    assert_eq!(slots::ota_repair_boot_meta(), Err(RepairRefusal::Medium));
+    assert_eq!((*NV.lock().unwrap(), volume() == before), (anchor, true));
+
+    slots::fs_replace_file(OTA_SLOT_A_PATH, b"the machine's own").unwrap();
+    let repaired = slots::ota_repair_boot_meta();
+    let _ = vfs_unlink(OTA_SLOT_R_PATH);
+    assert_eq!(repaired.map(|m| m.mod_floor(b"ADC")), Ok(Some(5)));
+    assert_ne!(*NV.lock().unwrap(), anchor);
 }
 
 /// The anchor takes what this boot verified, never BOOTMETA's word: a forged floor goes away with the forged file.

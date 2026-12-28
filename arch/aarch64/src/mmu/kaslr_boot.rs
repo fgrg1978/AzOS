@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Once, on the boot CPU, after the identity map and before the upper-half jump.
-//! Pointer words still hold link-time values, so this path takes physical addresses from `boot.S` and must not panic.
+//! `boot.S` gave every relocated word the physical address it has now. `relocate_image` moves them to the upper half, which is not mapped
+//! yet: nothing after it may load one, so no `panic!` here (it loads its `Location`).
 
 use azos_arch_api::kaslr::{self as shared, Failure, SEED_DT, SEED_HW};
 
@@ -54,7 +55,7 @@ fn seed(dt: Option<u64>) -> (Option<u64>, u64) {
 /// `img`/`img_end` are `_start` and `_kernel_end` as the loader placed them. The slide is from `KERNEL_VA_OFFSET | img`, not from the link address.
 ///
 /// # Safety
-/// Boot CPU, EL1, identity map live, before any relocation and before the upper-half jump.
+/// Boot CPU, EL1, identity map live, before the image has been slid and before the upper-half jump.
 pub unsafe fn boot(
     dt: Option<u64>,
     img: u64,
@@ -66,8 +67,11 @@ pub unsafe fn boot(
     let (entropy, sources) = seed(dt);
     let bytes = img_end.wrapping_sub(img);
     let link_va = KERNEL_VA_OFFSET | link_pa;
-    let (plan, delta) = run_plan(link_va, img, bytes, entropy);
-    // Delta 0 still walks: a RELA target is left zero and must become its link-time value. The walk also runs before a refusal is reported.
+    // Refused before the walk: the refusal's text may be reached through a relocated word.
+    let (plan, delta) = match run_plan(link_va, img, bytes, entropy) {
+        Ok(p) => p,
+        Err(c) => return Err(Failure::Refused(c)),
+    };
     // SAFETY: `rela..rela_end` lies inside the image (checked), which the
     // identity map maps writable and the caller owns; nothing else runs.
     let applied = unsafe {
@@ -76,10 +80,6 @@ pub unsafe fn boot(
     if let Err(e) = applied {
         return Err(Failure::Relocation(e));
     }
-    let plan = match plan {
-        Ok(p) => p,
-        Err(c) => return Err(Failure::Refused(c)),
-    };
     // `boot.S` and every secondary read the bias after the walk.
     set_image_bias(plan.image_va.wrapping_sub(img), plan.bits, sources);
     BOOT_SEED.keep(entropy);

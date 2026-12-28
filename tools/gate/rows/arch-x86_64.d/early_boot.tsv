@@ -1,0 +1,5 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+x86_64 kernel: relocated before Rust	n1	arch/x86_64/boot/linker-x86_64.ld arch/x86_64/src/mmu/** arch/api/src/kaslr.rs config/kernel/Kconfig.hardening kernel/build.rs kernel/src/entry/x86_64/** tools/gate/early_boot.py tools/gate/rows/gate.d/early_boot.sh tools/gate/rows/arch-x86_64.d/early_boot.sh arch/x86_64/** kernel/src/entry/**

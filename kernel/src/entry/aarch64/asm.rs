@@ -20,6 +20,7 @@ global_asm!(
     sctlr_canary = const cfg!(feature = "el0-state-canary") as u8,
     // Position-independent. boot.S relocates before the jump to the upper half.
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
+    r_relative = const azos_arch_api::kaslr::R_AARCH64_RELATIVE,
     // boot.S rounds the image down to this DRAM gigabyte.
     boot_window_shift = const azos_arch::mmu::BOOT_WINDOW.trailing_zeros(),
     // The split monitor holds TCR2_EL1. The hypervisor stub leaves it alone.

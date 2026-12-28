@@ -702,7 +702,7 @@ def hook_symbols(hook: str, feats: dict[str, list[str]], sym_of: dict[str, str])
 def _symbol_kinds(syms: list[str]) -> dict[str, str]:
     """{CONFIG_<SYM>: "choice" | "derived" | "set"} for `syms`: a choice member,
     a symbol with no prompt (another symbol derives it, so a line naming it is
-    dropped by olddefconfig), or one a line sets."""
+    dropped by olddefconfig), or one a line sets. A symbol Kconfig does not know is left out."""
     import kconfiglib
     old = os.getcwd()
     os.chdir(REPO_ROOT)
@@ -730,8 +730,8 @@ def select(base: str, tokens: list[str], out: str) -> list[str]:
     symbol owns (its `# cargo-feature:` tag) is that symbol set to y in a copy
     of `base`, expanded by olddefconfig, so the dependencies decide as they do
     for a defconfig and the constants crates/core/limits generates agree with
-    the features; a symbol the expansion cannot keep at y is an error, never a
-    feature built against a configuration that says otherwise. A test hook
+    the features; a symbol the expansion cannot keep at the value asked for, y or n, is
+    an error, never a feature built against a configuration that says otherwise. A test hook
     (TEST_HOOK_RE) has no symbol: it is returned, for the caller to add to
     the configuration's own features, and the features a symbol owns that it
     turns on (`hook_symbols`) are their symbols set to y as above, so the
@@ -759,7 +759,8 @@ def select(base: str, tokens: list[str], out: str) -> list[str]:
         m = _SELECT_LINE_RE.match(t)
         if m:
             asked[m.group(1)] = m.group(2)
-            if cfg.get(m.group(1), "n") != m.group(2):
+            # Without a line, a symbol the base does not have takes its default when another token gives it its dependencies.
+            if cfg.get(m.group(1)) != m.group(2):
                 lines[m.group(1)] = m.group(2)
         elif t in sym_of:
             if cfg.get(sym_of[t]) != "y":
@@ -773,6 +774,11 @@ def select(base: str, tokens: list[str], out: str) -> list[str]:
                               f"give it one (a `# cargo-feature: {t}` tag), it is not named by hand")
         else:
             raise SelectError(f"`{t}` is not a feature of kernel/Cargo.toml")
+    absent = [s for s, v in asked.items() if v == "n" and s not in cfg]
+    defined = _symbol_kinds(absent) if absent else {}
+    unknown = [s for s in absent if s not in defined]
+    if unknown:
+        raise SelectError(f"{', '.join(unknown)}=n switches nothing off: no Kconfig file defines it")
     needs: dict[str, str] = {}
     for h in hooks:
         for sym in hook_symbols(h, feats, sym_of):
@@ -810,11 +816,11 @@ def select(base: str, tokens: list[str], out: str) -> list[str]:
             os.unlink(tmp)
             raise SelectError(f"olddefconfig failed on {base} + {' '.join(lines)}: {r.stderr.strip()}")
         got = read_dot_config(tmp) or {}
-        lost = [f"{k}={v}" for k, v in lines.items() if got.get(k, "n") != v]
+        lost = [f"{k}={v}" for k, v in {**lines, **asked}.items() if got.get(k, "n") != v]
         if lost:
             os.unlink(tmp)
             raise SelectError(f"{', '.join(lost)} does not hold on {base} (olddefconfig "
-                              f"drops it: a dependency is not met, or another symbol derives it)")
+                              f"drops it: a dependency is not met, or another symbol sets it)")
     else:
         got = cfg
     # The invariant the lines above serve, checked on what the build reads: no

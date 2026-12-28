@@ -1226,7 +1226,9 @@ topology to the entries it enables. `tools/lint/topo_golden.py` emits the
 built-in topology as `CAPS.TOM` and `SCHED.TOM` for every kernel build the gate
 makes and compares their digests with the table recorded beside it: a change to
 how rows are declared that does not change what they declare leaves every digest
-as it was.
+as it was. An ISA none of whose builds emitted is an error, and no table is
+written from it. The builds need the ISA's image tables
+(`make ARCH=<isa> check-inputs`).
 
 Source: `crates/core/topology/src/builder.rs`, `crates/core/topology/src/builder/test_rows.rs`, `crates/core/topology/Cargo.toml`.
 

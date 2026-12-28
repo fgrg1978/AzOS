@@ -148,13 +148,15 @@ pub fn is_minted_root(resource: u32) -> bool {
 
 /// Where the path of the tree `resource` ends in `path`, when the tree covers `path` now, for a change when `write`. With
 /// `FS_PKG_DIR_RESERVED`, a change under [`PKG_STAGE_ROOT`] is covered only by a tree the topology granted there or deeper.
+/// No tree covers one of the system under repair ([`REPAIR_ROOT`]).
 /// Canary `minted-pkg-write-canary`: a minted tree at that path covers it too.
 pub fn covers(resource: u32, path: &[u8], strict: bool, write: bool) -> Option<usize> {
     let installers = |root: &[u8]| {
         fat_tree_covers_path(PKG_STAGE_ROOT, root) && (!is_minted_resource(resource) || cfg!(feature = "minted-pkg-write-canary"))
     };
     with_root(resource, |root| {
-        let covered = tree_covers_path(root, path, strict) && !(write && reserved_change(path) && !installers(root));
+        let covered = tree_covers_path(root, path, strict)
+            && !(write && (fat_tree_covers_path(REPAIR_ROOT, path) || reserved_change(path) && !installers(root)));
         covered.then(|| head_len(root, path))
     })?
 }
@@ -219,6 +221,9 @@ pub fn scratch_covers(resource: u32, path: &[u8]) -> bool {
 
 /// Installer subtree. Its row grants a tree rooted exactly here.
 pub const PKG_STAGE_ROOT: &[u8] = b"/fat/PKG";
+
+/// Where the partition of another disk is while its system is repaired (`azos_topology::REPAIR_PATH`): only the kernel changes it.
+pub const REPAIR_ROOT: &[u8] = b"/repair";
 
 /// FAT 8.3 fold: ASCII case and a trailing dot with an empty extension (`pkg`, `Pkg` and `PKG.` match).
 fn same_fat_name(a: &[u8], b: &[u8]) -> bool {

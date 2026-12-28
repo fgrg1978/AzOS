@@ -376,6 +376,7 @@ host_job opt_host_row "exec: four digest slots" syscall-tests \
 host_job opt_host_row "exec: sixteen digest slots" syscall-tests CONFIG_EXEC_DIGEST_SLOTS=16 exec_limits_
 host_job host_value_row "exec: hardcoded digest slots canary" syscall-tests EXEC_DIGEST_SLOTS=4 \
     exec-limits-hardcoded-canary exec_limits_fifth_digest
+host_job opt_host_row "irq: an absent line binds nothing" syscall-tests CONFIG_IRQ_DESC_MAX=256 absent_line_binds_nothing
 host_job opt_host_row "exec: two bounce slots" syscall-tests CONFIG_EXEC_BOUNCE_SLOTS=2 exec_bounce_pool
 host_job opt_host_row "exec: one bounce slot" syscall-tests CONFIG_EXEC_BOUNCE_SLOTS=1 exec_bounce_pool
 host_job host_value_row "exec: single bounce slot canary" syscall-tests EXEC_BOUNCE_SLOTS=2 \
@@ -697,6 +698,7 @@ gate_rows_fs_fat_pkg_not_reserved() {
 host_job opt_host_row "fs: /fat/PKG not reserved" syscall-tests CONFIG_FS_PKG_DIR_RESERVED=n only_a_tree_rooted_at_the_installers_subtree_changes_it
 host_job host_canary_row "fs: /fat/PKG reserved canary" syscall-tests reserved-subtree-canary \
     only_a_tree_rooted_at_the_installers_subtree_changes_it
+host_job mutant_row "fs: repair mount writable canary" repair-mount-writable
 } # gate rows
 
 # gate-slot: lazy_host_row 140

@@ -179,18 +179,23 @@ pub(super) enum Untold {
     NoScreen,
 }
 
-/// Put `disk`, with the number of its question, before the person: may the system on it be repaired?
 #[cfg(feature = "blk-repair-target")]
-pub(super) fn show_repair(disk: &Blank) -> Result<(), Untold> {
+const _: () = assert!(match azos_ota::repair::floor_warning(true) { Some([line, _]) => trusted_screen::fit(&[line]), None => false }, "a line is cut on the screen");
+
+/// Put `disk`, with the number of its question, before the person: may the system on it be repaired? `floor_untold`: the TPM does
+/// not say its floors, which takes the line of the disk's name on the screen. The number in the heading is that name's.
+#[cfg(feature = "blk-repair-target")]
+pub(super) fn show_repair(disk: &Blank, floor_untold: bool) -> Result<(), Untold> {
     let (path, id, mb) = (disk.name.path, disk.name.id, disk.sectors / 2048);
     let tag = DiskTag(install::number(&disk.name).ok_or(Untold::Later)?);
     let heading = Text::<40>::of(format_args!("Repair the system on disk {tag}?"));
     let place = Text::<40>::of(format_args!("{path}, {mb} MB"));
-    let which = Text::<40>::of(format_args!("{id}"));
+    let [warning, note] = azos_ota::repair::floor_warning(floor_untold).unwrap_or([""; 2]);
+    let which = if floor_untold { Text::<40>::of(format_args!("{warning}")) } else { Text::of(format_args!("{id}")) };
     let mut drawn = true;
     let up = ask(About::Repair(*disk), |code| {
-        let line = Text::<320>::of(format_args!(
-            "\n[TRUSTED] Repair the system on the disk {path}, {id}, {mb} MB, called {tag}, with the one of this medium? The files of people stay. To say yes, type {} on an accepted keyboard with Ctrl and Alt held.\n",
+        let line = Text::<400>::of(format_args!(
+            "\n[TRUSTED] Repair the system on the disk {path}, {id}, {mb} MB, called {tag}, with the one of this medium? The files of people stay.{note} To say yes, type {} on an accepted keyboard with Ctrl and Alt held.\n",
             core::str::from_utf8(code).unwrap_or("?"),
         ));
         let shown = trusted_screen::show(

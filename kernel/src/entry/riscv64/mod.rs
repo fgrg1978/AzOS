@@ -31,7 +31,7 @@ use azos_arch::trap::{TrapFrame, INTERRUPT_BIT, TRAP_ECALL_FROM_U};
 #[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn riscv64_early_kaslr(dtb: usize, img: u64, img_end: u64, rela: u64, rela_end: u64) {
-    // SAFETY: boot.S supplies physical addresses before any relocation.
+    // SAFETY: boot.S supplies physical addresses before the slide.
     unsafe {
         let identity_end = azos_arch::mmu::kaslr::BOOT_GIGAPAGES << 30;
         let available = identity_end.saturating_sub(dtb).min(2 << 20);

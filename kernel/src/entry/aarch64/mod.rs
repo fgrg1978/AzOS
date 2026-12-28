@@ -155,7 +155,7 @@ pub(crate) fn tree_window(dtb: u64, dram_base: u64) -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aarch64_early_kaslr(dtb: u64, img: u64, img_end: u64, rela: u64, rela_end: u64, link_pa: u64, dram_base: u64) {
     let dtb_bytes = tree_window(dtb, dram_base);
-    // SAFETY: boot CPU, EL1, identity map live, before any relocation and the jump to the upper half.
+    // SAFETY: boot CPU, EL1, identity map live, before the slide and the jump to the upper half.
     if let Err(f) = unsafe {
         let seed = crate::boot::dt_handoff::kaslr_seed(dtb as usize, dtb_bytes, img, img_end);
         azos_arch::mmu::kaslr_boot::boot(seed, img, img_end, rela, rela_end, link_pa)

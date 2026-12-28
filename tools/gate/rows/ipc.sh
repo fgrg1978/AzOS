@@ -2390,7 +2390,7 @@ ring_abitest() { # <label> <ISA>
     printf "  %-26s" "${1}..."
     gate_config "server-server-${isa}-dev+qemu" "$cfg" CONFIG_IORING_REGBUFS=y || { bad; return; }
     ram="$(kconf_val "$cfg" RAM_SIZE)M"
-    sel="sqpoll-bench,ipc-endpoint-canary,CONFIG_IORING_SQPOLL=y"
+    sel="sqpoll-bench,azos_topology/ipc-endpoint-canary,CONFIG_IORING_SQPOLL=y"
     case "$isa" in
         riscv64) src="$AZOS_OUT/build/disk-abitest.img"
             KCONFIG_CONFIG="$cfg" kbuild "qemu,$sel" && cp "$KERNEL" "$base.kernel" ;;

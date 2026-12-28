@@ -194,10 +194,14 @@ pub type Held = Result<Option<FloorSet>, Lost>;
 
 /// Read the floors at boot, and write again a file that is not the one the anchor vouches for. Floors the anchor of an
 /// earlier loader or kernel vouches for are the ones in force, and it is bound to this one; when that fails they still hold,
-/// and the next raise or boot tries again.
-/// **Canary:** `update-canary-anchor-lost-open` takes lost floors for none.
+/// and the next raise or boot tries again. An anchor at zeros vouches for no file, so only a raise binds it: a start of a
+/// recovery medium would bind it to the medium's files, and the machine's own disk would count as an old copy.
+/// **Canaries:** `update-canary-anchor-lost-open` takes lost floors for none; `update-canary-anchor-zero-bound` binds zeros.
 pub fn load(home: &mut impl Home) -> Held {
     let Some(anchor) = home.anchor() else { return Ok(None) };
+    if anchor == [0; 32] && !cfg!(feature = "update-canary-anchor-zero-bound") {
+        return Ok(Some(FloorSet::EMPTY));
+    }
     let set = if anchor == [0; 32] { FloorSet::EMPTY } else { in_force(home, &anchor)? };
     if home.moved() {
         commit(home, &set);

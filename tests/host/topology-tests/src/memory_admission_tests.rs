@@ -12,6 +12,12 @@ const SCHED: &[u8] = b"[class.best_effort]\ncpu_budget_min_pct = 10\ncpu_budget_
 /// written before the fork predicate existed still pin.
 const FORKS: fn(&TaskSpec<'_>) -> bool = |_| true;
 
+/// The rows a boot counts as forking: the ones whose shipped profile lets them.
+pub(crate) fn forks_as_booted(t: &TaskSpec<'_>) -> bool {
+    use crate::seccomp::{profile_can_fork, profile_named};
+    azos_topology::boot_admission::may_fork(t, |n| profile_named(n).map(profile_can_fork))
+}
+
 fn topo<'a>(caps: &'a [u8]) -> Topology<'a> {
     let mut t = Topology::empty();
     parse_sched(SCHED, &mut t).unwrap();
@@ -178,14 +184,14 @@ fn pipelines_size_the_dma_pool_above_the_floor() {
 }
 
 /// The built-in topology: every ring-3 row gets a budget, the kernel rows
-/// none, and it fits the edge profile's RAM with room to spare.
+/// none, and with the copies a boot counts it fits the edge profile's RAM with room to spare.
 #[test]
 fn the_default_topology_is_admitted() {
     let t = default_minimal();
     let autorun = t.find_task(&MaybeStr::from_bytes(b"autorun")).unwrap();
     assert_eq!(autorun.mem_pages as usize, azos_limits::AUTORUN_MEM_PAGES);
     let default = azos_limits::RING3_MEM_PAGES_DEFAULT as u32;
-    let r = t.memory_admission(u64::MAX, 0, default, &FORKS).unwrap();
+    let r = t.memory_admission(u64::MAX, 0, default, &forks_as_booted).unwrap();
     use azos_topology::builder::{COMPCLI_ROW, REFLEX_ROW};
     let board = [azos_limits::USERSPACE_GPIODRV, REFLEX_ROW, COMPCLI_ROW].into_iter().filter(|&b| b).count();
     assert!(r.rows as usize >= 1 + board, "autorun + the board images this configuration ships");

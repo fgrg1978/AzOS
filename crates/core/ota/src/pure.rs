@@ -726,13 +726,18 @@ pub enum NoWayBack {
 }
 
 /// The slot a rollback names, if its floors admit it: the last confirmed one. From a confirmed recovery system it is A or B,
-/// where the signature holds (`verified`), and of two the older: a newer one was never confirmed.
-pub fn ota_way_back_pure(meta: &BootMeta, verified: [bool; 2]) -> Result<u8, NoWayBack> {
+/// where the signature holds (`verified`), and of two the older: a newer one was never confirmed. A slot of unknown epoch is
+/// admitted where its start would be: only a build that enforces signatures (`enforced`) refuses it.
+pub fn ota_way_back_pure(meta: &BootMeta, verified: [bool; 2], enforced: bool) -> Result<u8, NoWayBack> {
     let fit = |slot| {
         if meta.slot_is_bad(slot) {
             return Err(NoWayBack::Bad(slot));
         }
-        ota_boot_floor_pure(slot, meta.slot_auth_version(slot), meta.slot_sec_epoch(slot), meta.min_fw_version, meta.min_sec_epoch)
+        let epoch = match meta.slot_sec_epoch(slot) {
+            0 if !enforced => meta.min_sec_epoch,
+            known => known,
+        };
+        ota_boot_floor_pure(slot, meta.slot_auth_version(slot), epoch, meta.min_fw_version, meta.min_sec_epoch)
             .map(|()| slot)
             .map_err(|_| NoWayBack::BelowFloor(slot))
     };
@@ -760,9 +765,9 @@ pub enum Leave {
 
 /// `count`: the number of this start in the record, `None` where nothing counts the next one. `unseeded`: the floor is not
 /// lost, but there is no seed to read it with, in recovery neither. `usable`: the last confirmed slot has an image.
-pub fn ota_leave_pure(meta: &BootMeta, running: u8, count: Option<u32>, unseeded: bool, usable: bool) -> Leave {
+pub fn ota_leave_pure(meta: &BootMeta, running: u8, count: Option<u32>, unseeded: bool, usable: bool, enforced: bool) -> Leave {
     let on_trial = meta.last_good != running;
-    match ota_way_back_pure(meta, [false; 2]) {
+    match ota_way_back_pure(meta, [false; 2], enforced) {
         _ if !meta.refused && (meta.active_slot != running || count == Some(1)) => Leave::Again,
         Ok(back) if !meta.refused && on_trial && usable && back != SLOT_R => Leave::Back(back),
         _ if unseeded && !(on_trial && meta.last_good == SLOT_R) => Leave::Stay,
@@ -991,6 +996,15 @@ pub enum RecvRefusal {
     Busy,
     /// The hardware floor is lost and this build then takes no update (`floor::OnLoss`), or none before a person's yes.
     FloorUnknown,
+    /// A kernel alone has no epoch and this volume has an epoch floor: it takes a signed set.
+    NoEpoch,
+}
+
+/// Would a kernel installed alone start? Its slot has no epoch, which [`ota_boot_floor_pure`] refuses over a floor where the
+/// start is judged at all (`enforced`).
+#[must_use]
+pub const fn ota_kernel_alone_starts_pure(enforced: bool, min_sec_epoch: u32) -> bool {
+    !enforced || min_sec_epoch == 0
 }
 
 /// The slot the kernel-only receive may replace ([`ota_free_slot_pure`]). Same guards as the system switch, except floors. Safe mode
@@ -1130,7 +1144,7 @@ pub fn ota_loader_slot_pure(cmdline: &[u8]) -> Option<u8> {
 pub enum BootFloorRefusal {
     /// The kernel's signed `fw_version` is below `min_fw_version`.
     FwBelowFloor { fw_version: u32, floor: u32 },
-    /// The slot's signed set has an epoch below `min_sec_epoch`.
+    /// The slot's signed set has an epoch below `min_sec_epoch`, or it has none (0).
     EpochBelowFloor { epoch: u32, floor: u32 },
 }
 
@@ -1144,8 +1158,8 @@ pub struct KnownFloors {
     pub mod_key_epoch: u32,
 }
 
-/// Why a repair was not made. The first four are of this volume's BOOTMETA and write nothing; the others, and `Storage`, are
-/// of the system of another disk ([`crate::repair`]).
+/// Why a repair was not made. The first four and `Medium` are of this volume's BOOTMETA and write nothing; the others, and
+/// `Storage`, are of the system of another disk ([`crate::repair`]), whose records add 16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairRefusal {
     /// BOOTMETA is not refused: an ordinary write keeps it.
@@ -1178,6 +1192,9 @@ pub enum RepairRefusal {
     Volume = 14,
     /// The disk is not the one the person was asked about any more, or the yes was too old.
     Changed = 15,
+    /// This start is a recovery medium's: the TPM would vouch for the medium's floors, and the machine's own disk would count as
+    /// an old copy.
+    Medium = 32,
 }
 
 /// The record a recovery boot writes over a refused BOOTMETA: this format, recovery active and last good, floors at
@@ -1216,7 +1233,7 @@ pub fn ota_repair_allowed_pure(refused: bool, running: Option<u8>, meta: &BootMe
 }
 
 /// Anti-rollback floors at boot of a verified slot. A volume writer can put an older signed image back without
-/// installing it. Recovery is exempt.
+/// installing it. A slot of unknown epoch (0) clears no epoch floor but 0. Recovery is exempt.
 pub fn ota_boot_floor_pure(
     slot: u8,
     fw_version: u32,
@@ -1230,7 +1247,7 @@ pub fn ota_boot_floor_pure(
     if !ota_check_rollback_pure(fw_version, min_fw_version) {
         return Err(BootFloorRefusal::FwBelowFloor { fw_version, floor: min_fw_version });
     }
-    if slot_epoch != 0 && !ota_check_rollback_pure(slot_epoch, min_sec_epoch) {
+    if !ota_check_rollback_pure(slot_epoch, min_sec_epoch) {
         return Err(BootFloorRefusal::EpochBelowFloor { epoch: slot_epoch, floor: min_sec_epoch });
     }
     Ok(())

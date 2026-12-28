@@ -4,10 +4,11 @@
 use azos_abi::cap::{CapKind, CapPerms};
 
 /// Endpoints a row serves that carry no IDL interface: raw message
-/// endpoints (demo and bench servers), and the RPC proxy faces.
+/// endpoints (demo and bench servers, the native tests' meeting point), and the RPC proxy faces.
 const NO_INTERFACE: &[&str] = &[
     "endpoint.demo",
     "endpoint.bench",
+    "endpoint.ntest",
     "endpoint.rpc-decisions",
 ];
 

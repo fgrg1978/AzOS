@@ -94,7 +94,7 @@ pub fn ota_rollback() -> Rollback {
     let _own = azos_ota::ota_own_boot_meta();
     let mut meta = azos_ota::ota_read_boot_meta();
     // Moving the record first would strand a slot the boot then refuses.
-    let back = match azos_ota::ota_way_back_pure(&meta, verified) {
+    let back = match azos_ota::ota_way_back_pure(&meta, verified, azos_ota::REQUIRE_SIG) {
         Ok(slot) => slot,
         Err(NoWayBack::Already(slot)) => return Rollback::Already(slot),
         Err(NoWayBack::Bad(slot)) => return Rollback::BadSlot(slot, meta.bad_slots),

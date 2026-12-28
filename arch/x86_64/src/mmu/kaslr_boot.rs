@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Once, on the boot CPU, while the PC is still the image's physical address.
-//! Pointer words still hold zero, so this path takes addresses from `boot.S` and must not panic.
+//! `boot.S` gave every relocated word its link address, which the boot map reaches. `relocate_image` slides them to where nothing is mapped
+//! yet: nothing after it may load one, so no `panic!` here (it loads its `Location`).
 
 use azos_arch_api::kaslr::{self as shared, Failure, SEED_HW};
 
@@ -62,7 +63,7 @@ fn hw_word() -> Option<u64> {
 /// Hang the image page directory after the relocations. `pdpt_hi` is the top 2 GiB, `pd_img` an empty directory, both physical.
 ///
 /// # Safety
-/// Boot CPU, long mode on the boot map, PC at the physical address, before any relocation. `pdpt_hi` and `pd_img` are the boot stage's writable tables.
+/// Boot CPU, long mode on the boot map, PC at the physical address, before the image has been slid. `pdpt_hi` and `pd_img` are the boot stage's writable tables.
 pub unsafe fn boot(
     img: u64,
     img_end: u64,
@@ -75,20 +76,18 @@ pub unsafe fn boot(
     let sources = if entropy.is_some() { SEED_HW } else { 0 };
     let bytes = img_end.wrapping_sub(img);
     let link_va = KERNEL_VA_OFFSET.wrapping_add(img);
-    let plan = shared::plan(&LAYOUT, link_va, img, bytes, entropy);
-    // Delta 0 still walks: a RELA target is left zero and must become its link-time value. The walk also runs before a refusal is reported.
-    let delta = match &plan { Ok(p) => p.delta, Err(_) => 0 };
-    // SAFETY: `rela..rela_end` lies inside the image (checked), which the boot
-    // map maps writable at its physical address; nothing else runs.
-    let applied =
-        unsafe { shared::relocate_image(img, img_end, rela, rela_end, link_va, delta, shared::R_X86_64_RELATIVE) };
-    if let Err(e) = applied {
-        return Err(Failure::Relocation(e));
-    }
-    let plan = match plan {
+    // Refused before the walk: the refusal's text may be reached through a relocated word.
+    let plan = match shared::plan(&LAYOUT, link_va, img, bytes, entropy) {
         Ok(p) => p,
         Err(c) => return Err(Failure::Refused(c)),
     };
+    // SAFETY: `rela..rela_end` lies inside the image (checked), which the boot
+    // map maps writable at its physical address; nothing else runs.
+    let applied =
+        unsafe { shared::relocate_image(img, img_end, rela, rela_end, link_va, plan.delta, shared::R_X86_64_RELATIVE) };
+    if let Err(e) = applied {
+        return Err(Failure::Relocation(e));
+    }
     BOOT_SEED.keep(entropy);
     if plan.bits == 0 {
         // `probe` with no seed: the image stays at its link address.

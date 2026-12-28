@@ -3933,6 +3933,11 @@ a64-guest-reg-left	arch/aarch64/src/ext/hv/stub.rs	x28, x29, x30\n	x28, x29\n	re
 x86-kernel-page-one-pcid	arch/x86_64/src/tlb.rs	if pages != 0 && pcid && !global =>	if pages != 0 && pcid && !global && false =>	arch-tests	kernel_page_leaves_every_pcid	-
 x86-empty-request-flushes	arch/x86_64/src/tlb.rs	if pages != 0 && pcid && !global =>	if pcid && !global =>	arch-tests	kernel_page_leaves_every_pcid	-
 rv-relocates-after-rust	kernel/src/entry/riscv64/asm/boot.S	    sd      t6, 0(t5)\n		regression-tests	rv_relocates_before_rust	-
+a64-relocates-after-rust	kernel/src/entry/aarch64/asm/boot.S	    str     x7, [x5]\n		regression-tests	a64_relocates_before_rust	-
+a64-relocates-to-link-address	kernel/src/entry/aarch64/asm/boot.S	    add     x7, x7, x2\n		regression-tests	a64_relocates_before_rust	-
+x86-relocates-after-rust	kernel/src/entry/x86_64/asm/boot.S	    movq %r9, (%r8)\n		regression-tests	x86_relocates_before_rust	-
+a64-refusal-after-walk	arch/aarch64/src/mmu/kaslr_boot.rs	        Err(c) => return Err(Failure::Refused(c)),\n	        Err(c) => { let _ = unsafe { shared::relocate_image(img, img_end, rela, rela_end, link_va, img.wrapping_sub(link_pa), shared::R_AARCH64_RELATIVE) }; return Err(Failure::Refused(c)) }\n	regression-tests	kaslr_refusal_precedes_the_walk	-
+x86-refusal-after-walk	arch/x86_64/src/mmu/kaslr_boot.rs	        Err(c) => return Err(Failure::Refused(c)),\n	        Err(c) => { let _ = unsafe { shared::relocate_image(img, img_end, rela, rela_end, link_va, 0, shared::R_X86_64_RELATIVE) }; return Err(Failure::Refused(c)) }\n	regression-tests	kaslr_refusal_precedes_the_walk	-
 rv-fs-on-full-entry	kernel/src/entry/riscv64/asm/trap_entry.S	    li   t4, SSTATUS_OFF_USER\n	    li   t4, SSTATUS_OFF_KERNEL\n	regression-tests	rv_trap_turns_fs_off	-
 rv-fs-on-lean-entry	kernel/src/entry/riscv64/asm/trap_entry.S	    csrc sstatus, t1\n		regression-tests	rv_trap_turns_fs_off	-
 rv-fs-lean-skip-flipped	kernel/src/entry/riscv64/asm/trap_entry.S	    beqz t2, .Llean_fs_off\n	    bnez t2, .Llean_fs_off\n	regression-tests	rv_trap_turns_fs_off	-
@@ -5750,3 +5755,15 @@ ntest-child-wait-blocks	userspace/tests/ntest/src/ipc.rs	sys::ipc::accept_msg_po
 ipctest-server-wait-blocks	userspace/tests/ipctest/src/peers.rs	sys::ipc::accept_msg_poll_taking(req, caps)	sys::ipc::accept_msg_taking(req, caps)	topology-tests	guest_waits_keep_their_deadline	-
 absent-line-answers-invalid	crates/core/syscall/src/handlers.rs	        BindError::NoMsi | BindError::NoLine => Status::NoDevice.to_syscall_ret(),	        BindError::NoMsi => Status::NoDevice.to_syscall_ret(),\n        BindError::NoLine => Status::Invalid.to_syscall_ret(),	syscall-tests	absent_line_binds_nothing	kconfig:CONFIG_IRQ_DESC_MAX=256
 irq-remove-of-nothing-succeeds	crates/core/syscall/src/handlers.rs	    if azos_ipc::irq_bind::irq_remove(&azos_irq::CHIP, irq, tid) {	    if azos_ipc::irq_bind::irq_remove(&azos_irq::CHIP, irq, tid) || true {	syscall-tests	absent_line_binds_nothing	kconfig:CONFIG_IRQ_DESC_MAX=256
+medium-repairs-its-record	crates/core/ota/src/slots.rs	    if from_medium() {\n        return Err(RepairRefusal::Medium);\n    }\n		ota-tests	medium_never_moves_the_anchor	--test=boot_storage
+medium-raise-anchored	crates/core/ota/src/slots.rs	    if rose && !from_medium() {	    if rose {	ota-tests	medium_never_moves_the_anchor	--test=boot_storage
+medium-any-recovery	crates/core/ota/src/slots.rs	.all(|&s| azos_fs::vfs_stat(ota_slot_path(s)).is_none())	.all(|&s| azos_fs::vfs_stat(ota_slot_path(s)).is_none() || true)	ota-tests	medium_never_moves_the_anchor	--test=boot_storage
+boot-floor-no-epoch	crates/core/ota/src/pure.rs	    if !ota_check_rollback_pure(slot_epoch, min_sec_epoch) {	    if slot_epoch != 0 && !ota_check_rollback_pure(slot_epoch, min_sec_epoch) {	ota-tests	unknown_epoch_clears_no_floor	--lib
+kernel-alone-any-floor	crates/core/ota/src/pure.rs	    !enforced || min_sec_epoch == 0	    !enforced || min_sec_epoch != u32::MAX	ota-tests	unknown_epoch_clears_no_floor	--lib
+kernel-alone-unasked	crates/core/ota/src/slots.rs	pure::ota_kernel_alone_starts_pure(REQUIRE_SIG, meta.min_sec_epoch)	pure::ota_kernel_alone_starts_pure(REQUIRE_SIG, 0)	ota-tests	kernel_alone_needs_zero_floor	--features secure-boot-enforced --test=boot_storage
+repair-floor-unsaid	crates/core/ota/src/repair.rs	    if !untold {	    if !untold || true {	ota-tests	untold_floor_is_said	--lib
+repair-floor-unrecorded	crates/core/ota/src/repair.rs	| if floor_untold { FLOOR_UNTOLD } else { 0 }	| if floor_untold { 0 } else { 0 }	ota-tests	untold_floor_is_said	--lib
+repair-mount-writable	crates/core/caps/src/file_cap.rs	fat_tree_covers_path(REPAIR_ROOT, path) || 		syscall-tests	programs_never_write_the_repair	-
+launch-names-table-halved	crates/core/ipc/src/launch_cap.rs	pub const MAX_LAUNCH_NAMES: usize = azos_limits::LAUNCH_NAMES_MAX;	pub const MAX_LAUNCH_NAMES: usize = azos_limits::LAUNCH_NAMES_MAX / 2;	topology-tests	the_launch_names_fit_the_kernels_table	--features ipc-endpoint-canary
+ipctest-window-past-ram	crates/core/topology/src/builder/image_budgets.rs	const IPC_WINDOW_PAGES: u32 = (256 << 10)	const IPC_WINDOW_PAGES: u32 = (64 << 20)	topology-tests	the_default_topology_is_admitted	kconfig:CONFIG_USERSPACE_IPCTEST=y --features ipc-endpoint-canary
+way-back-strict-when-lenient	crates/core/ota/src/pure.rs	            0 if !enforced => meta.min_sec_epoch,	            0 if !enforced => 0,	ota-tests	unknown_epoch_clears_no_floor	--lib

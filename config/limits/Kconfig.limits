@@ -226,12 +226,14 @@ config LAUNCH_PACKAGES_MAX
 config LAUNCH_NAMES_MAX
     int "Images the launch grants held at once can name"
     range 1 1024
+    default 32   if HWCLASS_EMBEDDED
     default 128  if HWCLASS_SERVER
-    default 32
+    default 64
     help
       The same for the grants on one image (`TOOLBOX.ELF`). A package whose
       program the component manager would start gets no grant for it when the
-      topology already names this many images.
+      topology already names this many images. A test image names about ten
+      more than the product it tests.
 
 config MAX_SOCKETS
     int "Maximum total sockets (TCP + UDP)"

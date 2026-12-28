@@ -23,6 +23,25 @@ const LOADER_DIR: &[u8] = b"/fat/EFI/BOOT";
 const KEY_RECORDS: [&[u8]; 2] = [b"/fat/KEYSET.A", b"/fat/KEYSET.B"];
 const MOUNT: &[u8] = b"/fat";
 
+/// What the person who is asked about a disk reads as well when the TPM does not say its floors: on the screen, and on the serial
+/// line. Whether the repair then goes on is Kconfig `TPM_ABSENT` and `OTA_FLOOR_UNREADABLE` ([`Medium::floor_unknown`]).
+#[must_use]
+pub const fn floor_warning(untold: bool) -> Option<[&'static str; 2]> {
+    if !untold {
+        return None;
+    }
+    Some(["WARNING: the rollback floor is not known", " WARNING: the TPM does not say which versions are too old, and this one may be."])
+}
+
+/// In the last number of the record: the person was told that the floors are not known. [`Refusal::code`] is below it.
+pub const FLOOR_UNTOLD: u64 = 1 << 32;
+
+/// The last number of the record of a repair.
+#[must_use]
+pub fn record_detail(set: Option<Refusal>, floor_untold: bool) -> u64 {
+    set.map_or(0, |r| r.code()) | if floor_untold { FLOOR_UNTOLD } else { 0 }
+}
+
 /// The file of `slot`'s kernel with the extension `ext`.
 fn beside_kernel(slot: u8, ext: [u8; 3]) -> [u8; 15] {
     let mut path = *b"/fat/KERN_R.xxx";

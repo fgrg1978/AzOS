@@ -589,6 +589,7 @@
 	OtherSystem	13
 	Volume	14
 	Changed	15
+	Medium	32
 @	clocksource subject	arch/x86_64/src/irq/encode.rs	pub enum Clocksource {	 =
 	Tsc	0
 	Hpet	1

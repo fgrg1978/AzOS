@@ -4,7 +4,7 @@ use crate::cap::{targets, Cap, CapError};
 use crate::cap_seed::{seed_names_import, seed_one_cap_outcome, SeedOutcome};
 use crate::cap_store::{self, CapXfer};
 use crate::endpoint;
-use azos_abi::cap::{CapHandle, CapKind, CapPerms};
+use azos_abi::cap::{CapKind, CapPerms};
 
 /// The name server's endpoint is spelled in two crates that cannot see
 /// each other (the topology's and the seeder's): one test pins them.

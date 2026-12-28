@@ -79,6 +79,42 @@ fn rv_relocates_before_rust() {
     assert!(found.is_sorted(), "{walk:?}");
 }
 
+/// The identity map comes first: a word written with the MMU off may hide under a stale cache line.
+#[test]
+fn a64_relocates_before_rust() {
+    let f = "kernel/src/entry/aarch64/asm/boot.S";
+    let before = between(f, "//", "bl      aarch64_early_mmu_init", "bl      aarch64_early_kaslr");
+    assert!(before[1..].iter().all(|l| !l.starts_with("bl ") && !l.starts_with("blr")), "Rust runs before the relocations: {before:?}");
+    assert!(at(&before, "sub     x2, x22, x2") < at(&before, "relocate_in_place:"), "the words get their link address: {before:?}");
+    let walk = between(f, "//", "relocate_in_place:", "relocated_in_place:");
+    let want = ["ldp     x5, x6, [x0], #16", "ldr     x7, [x0], #8", "cmp     x6, x4", "add     x5, x5, x2", "cmp     x5, x22", "cmp     x5, x3",
+        "add     x7, x7, x2", "str     x7, [x5]", "b       relocate_in_place"];
+    let found: Vec<usize> = want.iter().map(|w| at(&walk, w)).collect();
+    assert!(found.is_sorted(), "{walk:?}");
+}
+
+#[test]
+fn x86_relocates_before_rust() {
+    let f = "kernel/src/entry/x86_64/asm/boot.S";
+    let before = between(f, "//", "long_entry:", "call x86_64_early_kaslr");
+    let calls: Vec<&String> = before.iter().filter(|l| l.starts_with("call")).collect();
+    assert_eq!(calls, ["call early_idt_load"], "Rust runs before the relocations");
+    let walk = between(f, "//", "relocate_in_place:", "relocated_in_place:");
+    let want = ["movq (%rax), %r8", "subq %rdi, %r8", "cmpq %rdx, %r8", "cmpq %rsi, %r8", "cmpq $R_RELATIVE, 8(%rax)", "movq 16(%rax), %r9",
+        "movq %r9, (%r8)", "jmp relocate_in_place"];
+    let found: Vec<usize> = want.iter().map(|w| at(&walk, w)).collect();
+    assert!(found.is_sorted(), "{walk:?}");
+}
+
+/// After the walk a relocated word names the upper half, which is not mapped until the jump: the refusal would fault, not print.
+#[test]
+fn kaslr_refusal_precedes_the_walk() {
+    for f in ["arch/aarch64/src/mmu/kaslr_boot.rs", "arch/x86_64/src/mmu/kaslr_boot.rs"] {
+        let boot = between(f, "//", "pub unsafe fn boot(", "BOOT_SEED.keep(entropy);");
+        assert!(at(&boot, "return Err(Failure::Refused(c))") < at(&boot, "shared::relocate_image("), "{f}: {boot:?}");
+    }
+}
+
 /// `tp` is the hart id, and a switch never changes hart. `context.tp` is saved, never restored.
 #[test]
 fn riscv64_context_switch_keeps_the_harts_tp() {

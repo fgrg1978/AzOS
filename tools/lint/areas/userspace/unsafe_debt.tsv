@@ -14,7 +14,7 @@ crates/core/libsys/src/input_map.rs	1
 crates/core/libsys/src/ipc.rs	6
 crates/core/libsys/src/lib.rs	35
 crates/core/libsys/src/lock.rs	4
-crates/core/libsys/src/mem.rs	8
+crates/core/libsys/src/mem.rs	19
 crates/core/libsys/src/module.rs	2
 crates/core/libsys/src/pi_word.rs	1
 crates/core/libsys/src/pipe.rs	3
@@ -27,7 +27,7 @@ crates/core/libsys/src/time.rs	1
 crates/core/rt-core/src/checked.rs	6
 crates/core/rt-core/src/futex.rs	2
 crates/core/rt-core/src/page.rs	1
-crates/core/stdrt/src/alloc.rs	2
+crates/core/stdrt/src/alloc.rs	7
 crates/core/stdrt/src/console.rs	2
 crates/core/stdrt/src/entropy.rs	1
 crates/core/stdrt/src/fs.rs	2

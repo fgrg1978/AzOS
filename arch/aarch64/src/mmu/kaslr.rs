@@ -31,12 +31,13 @@ pub const IMAGE_REGION_BASE: u64 = LAYOUT.window_start;
 pub const LINEAR_MAP_BYTES: u64 = LAYOUT.window_bytes;
 const _: () = assert!(IMAGE_REGION_BASE == KERNEL_VA_OFFSET + LINEAR_MAP_BYTES);
 
-/// A refused `require` still returns the distance to the home, so the message's pointers move.
-pub const fn run_plan(link_va: u64, img_pa: u64, bytes: u64, entropy: Option<u64>) -> (Result<azos_arch_api::kaslr::Plan, azos_arch_api::kaslr::Cause>, u64) {
-    let home_va = KERNEL_VA_OFFSET | img_pa;
-    let plan = azos_arch_api::kaslr::plan(&LAYOUT, home_va, img_pa, bytes, entropy);
-    let run_va = match &plan { Ok(p) => p.image_va, Err(_) => home_va };
-    (plan, run_va.wrapping_sub(link_va))
+/// The plan, and the distance from the link address to where it runs the image.
+#[inline(always)]
+pub const fn run_plan(link_va: u64, img_pa: u64, bytes: u64, entropy: Option<u64>) -> Result<(azos_arch_api::kaslr::Plan, u64), azos_arch_api::kaslr::Cause> {
+    match azos_arch_api::kaslr::plan(&LAYOUT, KERNEL_VA_OFFSET | img_pa, img_pa, bytes, entropy) {
+        Ok(p) => Ok((p, p.image_va.wrapping_sub(link_va))),
+        Err(c) => Err(c),
+    }
 }
 
 /// Run VA minus PA. `boot.S` loads this with `ldr` before the upper-half jump, and so does every secondary.

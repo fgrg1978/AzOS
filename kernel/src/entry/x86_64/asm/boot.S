@@ -10,6 +10,7 @@
 .equ COM1, {com1}
 .equ DEBUG_EXIT, 0xF4
 .equ KVA, {kva}
+.equ R_RELATIVE, {r_relative}
 .equ DMB, {dmb}
 .equ BOOT_GIB, {boot_gib}
 .equ DMB_ROOT_SLOT, ((DMB >> 39) & 511)
@@ -217,8 +218,30 @@ refuse_baseline:
 long_entry:
     call early_idt_load
 .if {kaslr}
-    // Still on the 1:1 map, RIP-relative. The RELA walk runs even at delta 0: the linker left those targets zero.
-    leaq _text_start(%rip), %rdi     // image (physical)
+    // The linker leaves every relocated word zero. Each gets its link address, which the boot map already reaches, so Rust that
+    // runs before the slide may load one. Still on the 1:1 map, RIP-relative.
+    leaq __rela_start(%rip), %rax
+    leaq __rela_end(%rip), %rcx
+    leaq _text_start(%rip), %rdx     // image (physical)
+    leaq _kernel_end(%rip), %rsi
+    movabsq $KVA, %rdi
+relocate_in_place:
+    cmpq %rcx, %rax
+    jae relocated_in_place
+    movq (%rax), %r8                 // r_offset
+    subq %rdi, %r8
+    cmpq %rdx, %r8                   // a word outside the image is left for the walk to refuse
+    jb 1f
+    cmpq %rsi, %r8
+    jae 1f
+    cmpq $R_RELATIVE, 8(%rax)        // r_info; any other kind too
+    jne 1f
+    movq 16(%rax), %r9               // r_addend
+    movq %r9, (%r8)
+1:  addq $24, %rax
+    jmp relocate_in_place
+relocated_in_place:
+    leaq _text_start(%rip), %rdi
     leaq _kernel_end(%rip), %rsi
     leaq __rela_start(%rip), %rdx
     leaq __rela_end(%rip), %rcx

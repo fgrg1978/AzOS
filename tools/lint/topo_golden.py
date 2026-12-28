@@ -35,9 +35,13 @@ makes) are emitted once.
     python3 tools/lint/topo_golden.py --self-test
 
 --update writes the table, --check compares and exits 1 on any difference (a
-row added, removed, changed, or one that stopped building). --dump keeps the
+row added, removed, changed, or one that stopped building). An ISA with no row that
+emitted is an error in both, and --update then leaves the table as it was: the
+build is broken, which says nothing about a topology. --dump keeps the
 emitted files, one directory per emission, to diff two checkouts byte by byte.
-Both build topo_emit with cargo: run them through tools/build/build_slot.sh.
+Both build topo_emit with cargo: run them through tools/build/build_slot.sh, after
+`make ARCH=<isa> check-inputs` of each ISA. The rows' budgets come from the image
+tables it writes, so compare two checkouts on the same tables.
 """
 
 import glob
@@ -48,7 +52,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
-import azos_tools  # noqa: E402,F401
+import azos_tools  # noqa: E402
 import check_neverallow as cn  # noqa: E402
 from out_dir import out_root  # noqa: E402
 
@@ -65,7 +69,6 @@ CALL_ISA = {"kbuild": "riscv64", "a64_kbuild": "aarch64", "x86_kbuild": "x86_64"
 CALL_RE = re.compile(r'(?<![\w-])(kbuild|a64_kbuild|x86_kbuild)[ \t]+"([^"]*)"')
 SELECT_RE = re.compile(r'X86_64_SELECT="([^"]*)"')
 DEFC_RE = re.compile(r"^GATE_((?:LX_)?(?:ROBOT_)?)DEFC_(RV|A64|X86)=(\S+)$", re.M)
-GATE_SOURCES = ("tools/gate/ci/ci_check.sh.in", "tools/gate/ci/area/*.sh", "tools/gate/rows/*.sh")
 EXTRA_LINES = "CONFIG_BOOT_SELFTESTS=y\nCONFIG_BOARD_IO=y\n"
 TOPOLOGY_SRC = os.path.join(ROOT, "crates", "core", "topology")
 
@@ -81,18 +84,17 @@ def split_tokens(text):
 def gate_selections():
     """`({(isa, select string)}, skipped)`: every literal kernel build of the gate."""
     found, skipped = set(), 0
-    for pattern in GATE_SOURCES:
-        for path in sorted(glob.glob(os.path.join(ROOT, pattern))):
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-            hits = [(CALL_ISA[m.group(1)], m.group(2)) for m in CALL_RE.finditer(text)]
-            hits += [("x86_64", m.group(1)) for m in SELECT_RE.finditer(text)]
-            for isa, raw in hits:
-                toks, partial = split_tokens(raw)
-                if partial:
-                    skipped += 1
-                    continue
-                found.add((isa, ",".join(sorted(set(toks)))))
+    for path in azos_tools.gate_sources(ROOT):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+            text = fh.read()
+        hits = [(CALL_ISA[m.group(1)], m.group(2)) for m in CALL_RE.finditer(text)]
+        hits += [("x86_64", m.group(1)) for m in SELECT_RE.finditer(text)]
+        for isa, raw in hits:
+            toks, partial = split_tokens(raw)
+            if partial:
+                skipped += 1
+                continue
+            found.add((isa, ",".join(sorted(set(toks)))))
     return found, skipped
 
 
@@ -166,6 +168,11 @@ def diff_rows(golden, now):
             what = [name for name, x, y in (("CAPS.TOM", a[4:6], b[4:6]), ("SCHED.TOM", a[6:8], b[6:8])) if x != y]
             out.append(f"{'/'.join(k)}: {' and '.join(what)} differ (bytes {a[5]}/{a[7]} -> {b[5]}/{b[7]})")
     return out
+
+
+def isas_not_emitted(rows):
+    """The ISAs of which no row emitted."""
+    return [isa for isa in ISAS if {r[4] for r in rows if r[0] == isa} == {UNBUILDABLE}]
 
 
 def read_table(path):
@@ -276,11 +283,20 @@ class Matrix:
         return self
 
 
+def why(stderr):
+    """The line of a failed build that names the cause: a build script's panic, an error, or the last one."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()] or ["no output"]
+    panics = [lines[i + 1] for i, line in enumerate(lines[:-1]) if "panicked at" in line]
+    errors = [line for line in lines if line.startswith("error") and "could not compile" not in line]
+    return (panics + errors + lines[-1:])[0][:200]
+
+
 def emit(isa, features, cfg_path, dump):
     """`(caps, sched)` bytes of the topology under this configuration, or None when topo_emit does not build or exits 1."""
     host = os.path.join(ROOT, "tests", "host", "topology-tests")
     feats = " ".join(["emit-target-" + isa] + [f if f == "dev-key" else "azos_topology/" + f for f in features])
-    env = dict(os.environ, KCONFIG_CONFIG=os.path.abspath(cfg_path), CARGO_TARGET_DIR=os.path.join(TARGET, isa))
+    env = dict(os.environ, KCONFIG_CONFIG=os.path.abspath(cfg_path), CARGO_TARGET_DIR=os.path.join(TARGET, isa),
+               AZOS_OUT=out_root())
     out = os.path.join(WORK, "emit", hashlib.sha1((isa + feats + cfg_path).encode()).hexdigest()[:12])
     os.makedirs(out, exist_ok=True)
     caps, sched = os.path.join(out, "CAPS.TOM"), os.path.join(out, "SCHED.TOM")
@@ -291,7 +307,7 @@ def emit(isa, features, cfg_path, dump):
                         caps, sched, "--counter", "1"], cwd=host, env=env, capture_output=True, text=True)
     if r.returncode or not (os.path.isfile(caps) and os.path.isfile(sched)):
         print(f"topo_golden: {isa} [{feats}] did not emit (rc {r.returncode}): "
-              f"{(r.stderr.strip().splitlines() or ['no output'])[-1][:200]}", file=sys.stderr)
+              f"{why(r.stderr)}", file=sys.stderr)
         return None
     with open(caps, "rb") as a, open(sched, "rb") as b:
         data = (a.read(), b.read())
@@ -363,21 +379,30 @@ def main():
             print(f"{isa}/{cell}/{select or 'plain'}: {','.join(features)}")
         print(f"topo_golden: {len(matrix.rows)} rows, {emissions} emissions")
         return 0
-    rows = table_of(matrix, dump)
+    return settle(table_of(matrix, dump), "--update" in argv, only, TABLE)
+
+
+def settle(rows, update, only, table):
+    """Write `rows` to `table`, or hold them to it: the exit code."""
     broken = [r for r in rows if r[4] == UNBUILDABLE]
     for r in broken:
         print(f"topo_golden: {'/'.join(row_key(r))} did not emit (recorded as {UNBUILDABLE})")
-    if "--update" in argv:
-        if only:
-            keep = [r for r in read_table(TABLE) if only not in "/".join(row_key(r))] if os.path.exists(TABLE) else []
-            rows = keep + rows
-        write_table(TABLE, rows)
-        print(f"topo_golden: {len(rows)} rows written to {os.path.relpath(TABLE, ROOT)}")
-        return 0
-    if not os.path.exists(TABLE):
-        print(f"topo_golden: FAIL {os.path.relpath(TABLE, ROOT)} does not exist: run --update on the checkout whose topology is the reference")
+    name = os.path.relpath(table, ROOT)
+    missing = isas_not_emitted(rows)
+    if missing:
+        print(f"topo_golden: FAIL no row of {', '.join(missing)} emitted: {name} is not {'written' if update else 'compared'}")
         return 1
-    golden = read_table(TABLE)
+    if update:
+        if only:
+            keep = [r for r in read_table(table) if only not in "/".join(row_key(r))] if os.path.exists(table) else []
+            rows = keep + rows
+        write_table(table, rows)
+        print(f"topo_golden: {len(rows)} rows written to {name}, {len(broken)} of them {UNBUILDABLE}")
+        return 0
+    if not os.path.exists(table):
+        print(f"topo_golden: FAIL {name} does not exist: run --update on the checkout whose topology is the reference")
+        return 1
+    golden = read_table(table)
     if only:
         golden = [r for r in golden if only in "/".join(row_key(r))]
     diffs = diff_rows(golden, rows)
@@ -385,7 +410,7 @@ def main():
         print(f"topo_golden: FAIL {line}")
     if diffs:
         return 1
-    print(f"topo_golden: ok ({len(rows)} rows, {emissions} emissions)")
+    print(f"topo_golden: ok ({len(rows)} rows)")
     return 0
 
 

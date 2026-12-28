@@ -145,8 +145,25 @@ fn an_older_signed_slot_put_back_is_refused_at_boot() {
         Err(BootFloorRefusal::EpochBelowFloor { epoch: 2, floor: 4 })
     );
     assert_eq!(ota_boot_floor_pure(SLOT_B, 5, 4, 5, 4), Ok(()), "at the floor is allowed");
-    assert_eq!(ota_boot_floor_pure(SLOT_A, 6, 0, 5, 4), Ok(()), "a kernel-only slot carries no epoch");
     assert_eq!(ota_boot_floor_pure(SLOT_R, 0, 0, 5, 4), Ok(()), "the recovery slot is exempt");
+}
+
+/// A slot of unknown epoch, such as one with its kernel put there alone, clears no epoch floor, at its start or as the way back
+/// of a rollback. Where the start is enforced such an install is refused before it is written.
+/// **Mutants** `boot-floor-no-epoch`, `kernel-alone-any-floor`: red.
+#[test]
+fn unknown_epoch_clears_no_floor() {
+    for slot in [SLOT_A, SLOT_B] {
+        assert_eq!(ota_boot_floor_pure(slot, 6, 0, 5, 4), Err(BootFloorRefusal::EpochBelowFloor { epoch: 0, floor: 4 }));
+        assert_eq!(ota_boot_floor_pure(slot, 6, 0, 5, 0), Ok(()));
+    }
+    let updated = |min_sec_epoch| BootMeta { active_slot: SLOT_B, last_good: SLOT_A, sec_epoch_b: 4, min_sec_epoch, ..BootMeta::default() };
+    assert_eq!(ota_way_back_pure(&updated(0), [true; 2], true), Ok(SLOT_A));
+    assert_eq!(ota_way_back_pure(&updated(4), [true; 2], true), Err(NoWayBack::BelowFloor(SLOT_A)));
+    assert_eq!(ota_way_back_pure(&updated(4), [true; 2], false), Ok(SLOT_A), "its start is admitted too");
+    for (enforced, floor, starts) in [(true, 4, false), (true, 0, true), (false, 4, true)] {
+        assert_eq!(ota_kernel_alone_starts_pure(enforced, floor), starts, "enforced {enforced}, floor {floor}");
+    }
 }
 
 #[test]

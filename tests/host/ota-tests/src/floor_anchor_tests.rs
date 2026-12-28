@@ -229,6 +229,21 @@ fn another_kernel_refuses_old_files() {
     assert_eq!(home.floor(FW), Ok(5));
 }
 
+/// An anchor at zeros vouches for no file: a start of another kernel, such as a recovery medium's, leaves it so, and the first
+/// raise binds it. **Canary:** `update-canary-anchor-zero-bound`.
+#[test]
+fn zero_anchor_waits_for_raise() {
+    let mut home = Fake::new();
+    home.moved = true;
+    for _ in 0..2 {
+        assert_eq!(home.floor(FW), Ok(0));
+        assert_eq!((home.nv, home.moved), ([0; 32], true), "a start vouched for its own volume");
+        assert!(home.files.iter().all(Vec::is_empty));
+    }
+    assert_eq!(commit(&mut home, &set(&[(FW, 4)])), Some(true));
+    assert_eq!((home.floor(FW), home.moved), (Ok(4), false));
+}
+
 /// The TPM bound the index and its answer was lost: the same boot and the next one both find the floors.
 #[test]
 fn unanswered_renewal_is_found_again() {

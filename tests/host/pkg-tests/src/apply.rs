@@ -1166,6 +1166,21 @@ fn a_topology_without_a_manager_denies_the_grant() {
     assert_eq!((g[0].verdict, g[0].n[2]), (Verdict::Deny as u8, pkg_apply::LAUNCH_GRANT | pkg_apply::GrantDenied::NoManager as u64));
 }
 
+/// One more row, whose grants name `count` images no other row names.
+fn hold_names(t: &mut Topology<'static>, count: usize) {
+    let grants: Vec<azos_topology::CapSpec> = (0..count)
+        .map(|i| azos_topology::CapSpec {
+            kind: CapKind::Node,
+            perms: CapPerms::EXEC,
+            target: MaybeStr::from_bytes(format!("NAME{i}.ELF").leak().as_bytes()),
+            transfer: false,
+            actuator: false,
+            ops: 0,
+        })
+        .collect();
+    t.push_task(MaybeStr::from_bytes(b"HOLD.ELF"), MaybeStr::from_bytes(b"best_effort"), 20, &grants).unwrap();
+}
+
 /// The kernel interns a bounded number of image names for launch grants: a
 /// row whose name would be one too many is denied, not granted a capability
 /// that cannot be minted.
@@ -1186,13 +1201,9 @@ fn a_row_whose_name_the_launch_table_cannot_intern_is_denied() {
         }
         n.len()
     };
-    let mut i = 0;
-    while named(&t) < pkg_apply::LAUNCH_NAMES_MAX {
-        let name: &'static str = Box::leak(format!("NAME{i}.ELF").into_boxed_str());
-        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(name.as_bytes()), transfer: false, actuator: false, ops: 0 };
-        t.push_task(MaybeStr::from_bytes(format!("HOLD{i}.ELF").leak().as_bytes()), MaybeStr::from_bytes(b"best_effort"), 20, &[grant]).unwrap();
-        i += 1;
-    }
+    let free = pkg_apply::LAUNCH_NAMES_MAX - named(&t);
+    hold_names(&mut t, free);
+    assert_eq!(named(&t), pkg_apply::LAUNCH_NAMES_MAX);
     let before = manager_caps(&t);
     let mut log = Log::default();
     apply(&mut v, &mut t, &boot(0), &mut log);
@@ -1224,13 +1235,9 @@ fn package_grants_do_not_count_against_the_image_names() {
         }
         n.len()
     };
-    let mut i = 0;
-    while names(&t) < pkg_apply::LAUNCH_NAMES_MAX - 1 {
-        let name: &'static str = Box::leak(format!("NAME{i}.ELF").into_boxed_str());
-        let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(name.as_bytes()), transfer: false, actuator: false, ops: 0 };
-        t.push_task(MaybeStr::from_bytes(format!("HOLD{i}.ELF").leak().as_bytes()), MaybeStr::from_bytes(b"best_effort"), 20, &[grant]).unwrap();
-        i += 1;
-    }
+    let free = pkg_apply::LAUNCH_NAMES_MAX - 1 - names(&t);
+    hold_names(&mut t, free);
+    assert_eq!(names(&t), pkg_apply::LAUNCH_NAMES_MAX - 1);
     for i in 0..8 {
         let target: &'static str = Box::leak(format!("pkg.{:064x}", i + 1).into_boxed_str());
         let grant = azos_topology::CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(target.as_bytes()), transfer: false, actuator: false, ops: 0 };
