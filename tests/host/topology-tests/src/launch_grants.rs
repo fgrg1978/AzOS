@@ -324,10 +324,12 @@ fn ntfiles_row_is_narrow() {
 /// found no FAT32 tree.
 ///
 /// Mutant: `ntfiles-fat-tree-rw-only`.
+#[cfg(feature = "ipc-endpoint-canary")]
 #[test]
 fn ntfiles_trees_hold_their_classes() {
+    host_needs!(azos_limits::USERSPACE_NTFILES, "CONFIG_USERSPACE_NTFILES=y");
     let topo = default_minimal();
-    let Some(row) = topo.tasks().iter().position(|t| t.name.as_str() == "NTFILES.ELF") else { return };
+    let row = topo.tasks().iter().position(|t| t.name.as_str() == "NTFILES.ELF").expect("the NTFILES.ELF row");
     let task = &topo.tasks()[row];
     let trees: Vec<_> = topo.caps_of(task).iter().filter(|c| c.dir_rights().is_some()).collect();
     assert_eq!(trees.len(), 2, "the RAM tree and the FAT32 one");

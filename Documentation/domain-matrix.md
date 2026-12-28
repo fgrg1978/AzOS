@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1228. Domains: 13.
+Options and choices: 1232. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1189 | 313 | 39 | 0 |
-| robot | 1222 | 366 | 6 | 32 |
-| industrial | 1190 | 339 | 38 | 0 |
-| automotive | 1189 | 339 | 39 | 0 |
-| firmware | 1139 | 256 | 89 | 0 |
-| iot-hmi | 1189 | 356 | 39 | 0 |
-| wearable | 1139 | 273 | 89 | 0 |
-| gateway | 1189 | 337 | 39 | 0 |
-| desktop | 1190 | 379 | 38 | 0 |
-| laptop | 1190 | 379 | 38 | 0 |
-| server | 1189 | 381 | 39 | 0 |
-| ia | 1190 | 381 | 38 | 0 |
-| microvm | 1189 | 294 | 39 | 0 |
+| generic | 1193 | 313 | 39 | 0 |
+| robot | 1226 | 366 | 6 | 32 |
+| industrial | 1194 | 339 | 38 | 0 |
+| automotive | 1193 | 339 | 39 | 0 |
+| firmware | 1143 | 256 | 89 | 0 |
+| iot-hmi | 1193 | 356 | 39 | 0 |
+| wearable | 1143 | 273 | 89 | 0 |
+| gateway | 1193 | 337 | 39 | 0 |
+| desktop | 1194 | 379 | 38 | 0 |
+| laptop | 1194 | 379 | 38 | 0 |
+| server | 1193 | 381 | 39 | 0 |
+| ia | 1194 | 381 | 38 | 0 |
+| microvm | 1193 | 294 | 39 | 0 |
 
 ### Domain-specific features
 
@@ -1972,6 +1972,9 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `ENTROPY_CPU_SOURCE_CREDIT` | credit: mix and credit (trust the CPU) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `ENTROPY_CPU_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_CPU_SOURCE_OFF` | off: never read the CPU's entropy instruction | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_CPU_TEST_LATE_AFTER` | only from the third wait: after the start has given up on the seed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_CPU_TEST_LATE_FLOOR` | only from the second wait for a seed: the minute a TPM floor waits | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_CPU_TEST_LATE_NO` | at boot, as always | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_DT_SEED_CREDIT` | Mix and credit the boot loader's seed | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `ENTROPY_DT_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_DT_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -2006,6 +2009,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | choice `DRV_VIRTIO_RNG_PLACEMENT` | virtio entropy device (virtio-rng): placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
 | choice | Device-tree rng-seed as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
 | choice | EFI firmware seed as a pool seed source | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice `ENTROPY_CPU_TEST_LATE` | Gate test: when the CPU's entropy instruction first gives a seed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice `ENTROPY_JITTER_SOURCE` | Execution-time jitter at early boot | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
 | choice `ENTROPY_RING3_FEED` | Entropy fed by a ring-3 driver: credit | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
 | choice `ENTROPY_SEED_SOURCE` | Persisted entropy seed at boot | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |

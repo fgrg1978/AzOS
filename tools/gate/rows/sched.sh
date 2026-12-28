@@ -1785,7 +1785,7 @@ gate_rows_ktest_17_cpus_canary_x86() {
     # they are not required: `# rcu: grace period held by CPU` names the CPU that held the grace period and its progress word.
     par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" \
         "+timer_record_on_the_last_cpu fair_slice_ends_by_timer schedctl_moves_a_fair_caller_into_rt schedctl_moves_a_fair_caller_into_dl" "canary=timer-record-16"
-    X86_TCG="unverified: the ticks are counted against a clock that the host can hold back" par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
+    par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
 # gate-slot: ktest_leak_note_rv 50
@@ -2385,7 +2385,8 @@ gate_rows_sched_rt_row() {
         if [ "$expect" = PASS ]; then
             for c in $phases; do
                 if ! grep -aq "^\[RTUTIL\] $c PASS " "$clean"; then
-                    bad; grep -a "^\[RTUTIL\] $c \|^\[RTUTIL\] task [a-z0-9]* $c .* misses=[1-9]" "$clean" | sed -n 1,6p | sed 's/^/      /'
+                    bad; grep -a "^\[RTUTIL\] $c \|^\[RTUTIL\] event [a-z0-9_]* $c " "$clean" | sed 's/^/      /'
+                    grep -a "^\[RTUTIL\] task [a-z0-9_]* $c .* misses=[1-9]\|^\[RTUTIL\] task [a-z0-9_]* $c .* demoted_us=[0-9]" "$clean" | sed -n 1,6p | sed 's/^/      /'
                     echo "      log kept: $log"; return
                 fi
             done

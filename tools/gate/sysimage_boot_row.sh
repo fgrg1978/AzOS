@@ -30,6 +30,9 @@
 #           process shares, printed beside those of its static build and fewer.
 # std-tampered: the flipped byte is STDIMG.ELF's. The boot refuses that file and
 #           the installer by name; SYSIMG.ELF stays sealed and the shell runs.
+# std-missing: STDIMG.ELF is deleted from a copy of the volume. The boot refuses it as missing and records that, SYSIMG.ELF
+#           stays sealed, the component manager names the package installer it could not start, `why list` typed at the shell
+#           is refused by name and the shell prompts again. With `SYSIMG_APPEND=canary=sysimage-unrecorded` nothing is recorded.
 # places:   `shared`, booted twice. In each boot every client has its window where the
 #           boot placed the image; between the boots each image moved, and the clients' own code did
 #           not always move by one distance. A third boot settles a draw that came twice. A kernel booted with
@@ -50,9 +53,9 @@
 set -u
 
 isa="${1:-}"; kernel="${2:-}"; volume="${3:-}"; mode="${4:-}"
-usage="usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered|places|late-seed|memory|cats>"
+usage="usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered|std-missing|places|late-seed|memory|cats>"
 case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "$usage" >&2; exit 2 ;; esac
-case "$mode" in shared|tampered|std|std-tampered|places|late-seed|memory|cats) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$mode" in shared|tampered|std|std-tampered|std-missing|places|late-seed|memory|cats) ;; *) echo "$usage" >&2; exit 2 ;; esac
 image=SYSIMG.ELF
 which=0
 [ "${mode#std}" = "$mode" ] || { image=STDIMG.ELF; which=1; }
@@ -130,6 +133,9 @@ open(p, "wb").write(d)
 EOF
     mcopy -o -i "$disk" "$logdir/$image" "::$image"
 fi
+if [ "$mode" = std-missing ]; then
+    mdel -i "$disk" "::$image" || { echo "sysimage row: the volume has no $image"; exit 1; }
+fi
 
 blk=(-drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0)
 if [ "$mode" = late-seed ]; then : "${SYSIMG_APPEND:=canary=entropy-cpu-late}"; else blk+=(-device virtio-rng-device); fi
@@ -144,7 +150,7 @@ esac
 log="$logdir/$isa-$mode.log"
 [ -n "${SYSIMG_APPEND:-}" ] && args+=(-append "$SYSIMG_APPEND")
 keys=/dev/null
-types() { [ "$mode" = std ] || [ "$mode" = cats ]; }
+types() { [ "$mode" = std ] || [ "$mode" = std-missing ] || [ "$mode" = cats ]; }
 if types; then
     keys="$(mktemp -d "$logdir/keys.XXXXXX")/fifo"
     mkfifo "$keys" || { echo "sysimage row: mkfifo failed"; exit 1; }
@@ -194,6 +200,13 @@ while [ "$i" -lt $((wait_s * 2)) ]; do
                 typed=1
             fi ;;
         cats) [ "$(prompts)" -ge 1 ] && grep -aq '\[compmgr\] settled ' "$log" && break ;;
+        std-missing)
+            if [ "$typed" = 1 ]; then
+                [ "$(prompts)" -ge 2 ] && break
+            elif [ "$(prompts)" -ge 1 ] && grep -aq '\[compmgr\] spawn-refused PKGD\.ELF ' "$log"; then
+                type_line "why list"
+                typed=1
+            fi ;;
     esac
     grep -aqE 'EXCEPTION\]|\[FATAL\]|PANIC' "$log" 2>/dev/null && break
     sleep 0.5
@@ -222,6 +235,17 @@ if [ "$mode" = late-seed ]; then
         grep -aq "\[SYSIMG\] /fat/$f sealed" "$log" || say "$f was not sealed at boot"
     done
     grep -aqE '\[compmgr\] start PKGD\.ELF tid=[1-9]' "$log" || say "the package installer did not start"
+elif [ "$mode" = std-missing ]; then
+    grep -aq "\[SYSIMG\] /fat/$image REFUSED: the file is missing or unreadable; its clients are refused" "$log" || say "the missing image was not refused as missing"
+    grep -aqE 'refusal recorded \(BootChain stage [0-9]+, receipt [1-9]' "$log" || say "the refusal left no decision record"
+    grep -aq '\[SYSIMG\] /fat/SYSIMG.ELF sealed' "$log" || say "the other image was not sealed"
+    [ -z "$(windows)" ] || say "a client mapped the missing image"
+    grep -aqE '\[compmgr\] spawn-refused PKGD\.ELF tid=0 code=-[1-9]' "$log" || say "the component manager did not name the package installer it could not start"
+    grep -aq '\[pkgd\] AzOS package installer' "$log" && say "a client of the missing image ran"
+    [ "$typed" = 1 ] || say "nothing was typed: no prompt, or the installer was not refused"
+    grep -aqE 'sh: why: [a-z]' "$log" || say "the shell did not name the program it could not start"
+    [ "$(prompts)" -ge 2 ] || say "the shell did not prompt again after the refusal"
+    grep -aq 'Killing user task' "$log" && say "a program faulted: $(grep -a 'PAGE FAULT\] CPU' "$log" | sed -n 1p)"
 elif [ "$mode" = cats ]; then
     [ "$(said "$job_re")" -eq 2 ] || say "the two pipelines did not start"
     [ "$(said "$free_re")" -eq 3 ] || say "the free pages were not read three times"

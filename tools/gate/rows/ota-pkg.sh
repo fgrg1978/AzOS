@@ -801,40 +801,58 @@ gate_rows_x86_floor_anchor_row() {
     #   3: the same again: the index is this kernel's;
     #   4: the first kernel's factory disk written back whole. The index is of another kernel again, and says the disk is old.
     # First boot: not run when this was written.
-    x86_floor_update_row() {
-        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n made="$ROW_DIR/make.log"
-        local other=CONFIG_OTA_BOOT_GOOD_DELAY_S=11 payload efi key vol="$ROW_DIR/disk.img@@1M" want
-        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
-            CONFIG_OTA_FLOOR_UNREADABLE_REFUSE=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 \
-            CONFIG_OTA_BOOT_GOOD_DELAY_S=10 || return
+    # Of a system that efi_tpm_system built, its kernel as first.efi, BOOTMETA.1 (on factory.img) and BOOTMETA.2 for slot A at
+    # versions 1 and 2, and a second kernel with one more configuration line signed at version 2: second.efi, .bin and .sig.
+    # It sets `index`, the floor anchor's NV index. Return 1: the row has its verdict.
+    efi_two_kernels() { # efi_two_kernels <configuration line of the second kernel>
+        local other="$1" made="$ROW_DIR/make.log" payload efi key n
         for n in 1 2; do
             printf 'format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=%s\nauth_fw_version_a=%s\n' "$n" "$n" >"$ROW_DIR/BOOTMETA.$n"
         done
         mcopy -o -i "$ROW_DIR/factory.img@@1M" "$ROW_DIR/BOOTMETA.1" ::BOOTMETA 2>/dev/null \
-            || { bad; echo "      the volume takes no BOOTMETA"; return; }
+            || { bad; echo "      the volume takes no BOOTMETA"; return 1; }
         index="$(sed -n 's/^pub const FLOOR_ANCHOR_INDEX: u32 = \(0x[0-9A-Fa-f_]*\);.*/\1/p' "$REPO_ROOT/crates/drivers/tpm/src/tpm.rs" | tr -d _)"
-        [ -n "$index" ] || { bad; echo "      no FLOOR_ANCHOR_INDEX in crates/drivers/tpm/src/tpm.rs"; return; }
+        [ -n "$index" ] || { bad; echo "      no FLOOR_ANCHOR_INDEX in crates/drivers/tpm/src/tpm.rs"; return 1; }
         payload="$("${mk[@]}" -s print-X86_EFI_PAYLOAD)" && efi="$("${mk[@]}" -s print-X86_EFI_IMG)" \
             && key="$("${mk[@]}" -s print-TEST_PRIV_KEY)" && cp "$efi" "$ROW_DIR/first.efi" \
-            || { bad; echo "      the first build left no EFI application: $made"; return; }
+            || { bad; echo "      the first build left no EFI application: $made"; return 1; }
         printf '%s\n' "$other" >>"$ROW_DIR/efi-tpm.config"
-        "${mk[@]}" olddefconfig >>"$made" 2>&1 && grep -qxF "$other" "$ROW_DIR/efi-tpm.config" \
-            && "${mk[@]}" build >>"$made" 2>&1 || { bad; echo "      the second kernel did not build: $made"; return; }
-        cmp -s "$efi" "$ROW_DIR/first.efi" && { bad; echo "      the two kernels are the same"; return; }
+        "${mk[@]}" olddefconfig >>"$made" 2>&1
+        grep -qxF "$other" "$ROW_DIR/efi-tpm.config" || { bad; echo "      the second kernel's configuration lost $other: $made"; return 1; }
+        "${mk[@]}" build >>"$made" 2>&1 || { bad; echo "      the second kernel did not build: $made"; return 1; }
+        cmp -s "$efi" "$ROW_DIR/first.efi" && { bad; echo "      the two kernels are the same"; return 1; }
         cp "$efi" "$ROW_DIR/second.efi" && cp "$payload" "$ROW_DIR/second.bin" \
             && (cd "$REPO_ROOT" && python3 tools/sign/sign_ota.py "$ROW_DIR/second.bin" --fw-version 2 --priv "$key" --out "$ROW_DIR/second.sig") >>"$made" 2>&1 \
-            || { bad; echo "      the second kernel was not signed: $made"; return; }
+            || { bad; echo "      the second kernel was not signed: $made"; return 1; }
         cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+    }
+    # disk.img takes the second kernel and BOOTMETA.2, as an update leaves them.
+    efi_take_second() {
+        local vol="$ROW_DIR/disk.img@@1M"
+        mdel -i "$vol" ::BOOTMETA.A ::BOOTMETA.B 2>/dev/null
+        mcopy -o -i "$vol" "$ROW_DIR/BOOTMETA.2" ::BOOTMETA 2>/dev/null \
+            && mcopy -o -i "$vol" "$ROW_DIR/second.bin" ::KERN_A.BIN 2>/dev/null \
+            && mcopy -o -i "$vol" "$ROW_DIR/second.sig" ::KERN_A.SIG 2>/dev/null \
+            && mcopy -o -i "$vol" "$ROW_DIR/second.efi" ::EFI/BOOT/BOOTX64.EFI 2>/dev/null
+    }
+    # Both FLOORS files of disk.img hold the kernel floor <n>.
+    efi_floor_files() { # efi_floor_files <n>
+        local vol="$ROW_DIR/disk.img@@1M"
+        mcopy -o -i "$vol" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
+            && mcopy -o -i "$vol" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
+            && cmp -s "$ROW_DIR/floors.a" "$ROW_DIR/floors.b" && grep -aqF "min_fw_version=$1" "$ROW_DIR/floors.a"
+    }
+    x86_floor_update_row() {
+        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n want
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
+            CONFIG_OTA_FLOOR_UNREADABLE_REFUSE=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 \
+            CONFIG_OTA_BOOT_GOOD_DELAY_S=10 || return
+        efi_two_kernels CONFIG_OTA_BOOT_GOOD_DELAY_S=11 || return
         par_ready
         for n in 1 2 3 4; do
             log="$ROW_DIR/boot$n.log"; want=2; [ "$n" = 1 ] && want=1
             if [ "$n" = 2 ]; then
-                mdel -i "$vol" ::BOOTMETA.A ::BOOTMETA.B 2>/dev/null
-                mcopy -o -i "$vol" "$ROW_DIR/BOOTMETA.2" ::BOOTMETA 2>/dev/null \
-                    && mcopy -o -i "$vol" "$ROW_DIR/second.bin" ::KERN_A.BIN 2>/dev/null \
-                    && mcopy -o -i "$vol" "$ROW_DIR/second.sig" ::KERN_A.SIG 2>/dev/null \
-                    && mcopy -o -i "$vol" "$ROW_DIR/second.efi" ::EFI/BOOT/BOOTX64.EFI 2>/dev/null \
-                    || { why="the disk does not take the second kernel"; break; }
+                efi_take_second || { why="the disk does not take the second kernel"; break; }
             fi
             [ "$n" = 4 ] && cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
             efi_tpm_boot "$n" '\[OTA\] Boot marked good|vouches for:|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 || return
@@ -854,14 +872,70 @@ gate_rows_x86_floor_anchor_row() {
             fi
             [ "$n" != 2 ] || grep -aqF 'defined again over the same floors' "$log" || { why="boot 2: the index was not defined again"; break; }
             grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot $n was not confirmed"; break; }
-            mcopy -o -i "$vol" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
-                && mcopy -o -i "$vol" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
-                && cmp -s "$ROW_DIR/floors.a" "$ROW_DIR/floors.b" && grep -aqF "min_fw_version=$want" "$ROW_DIR/floors.a" \
-                || { why="boot $n left no floor of $want in both files"; break; }
+            efi_floor_files "$want" || { why="boot $n left no floor of $want in both files"; break; }
         done
         efi_tpm_verdict
     }
     par -s "x86_64: TPM's floors follow a new kernel" x86_floor_update_row "x86_64: TPM's floors follow a new kernel"
+    # A kernel update on a machine that does not start without its floor (OTA_FLOOR_UNREADABLE_HALT), whose only credited source
+    # of random numbers is the CPU's instruction. The index is of the earlier kernel, so only a seeded pool reads it
+    # (kernel/src/boot/entropy.rs `finish_entropy_boot`). The second kernel's instruction gives nothing in the first wait
+    # (Kconfig ENTROPY_CPU_TEST_LATE_FLOOR): the start says it waits, the seed comes in the floor's minute, and the boot goes on
+    # by itself, defines the index again and is confirmed at floor 2.
+    # The canary: the instruction gives nothing in that minute either (ENTROPY_CPU_TEST_LATE_AFTER). The start must not be
+    # confirmed, and the check must fail on the seed.
+    # Not secure boot enforced: that build arms no test of the seed's sources. First boot: not run when this was written.
+    # covers: CONFIG_ENTROPY_CPU_TEST_LATE_FLOOR test
+    # covers: CONFIG_ENTROPY_CPU_TEST_LATE_AFTER test red
+    x86_floor_seed_row() { # x86_floor_seed_row <label> <FLOOR|AFTER>
+        local label="$1" late="$2" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n wait_ms held seeded_ms
+        efi_tpm_system '# CONFIG_SECURE_BOOT_ENFORCED is not set' CONFIG_BUILD_TYPE_DEV=y CONFIG_OTA_SIG_MANDATORY=y \
+            CONFIG_OTA_FLOOR_TPM_NV=y CONFIG_OTA_FLOOR_UNREADABLE_HALT=y \
+            CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 CONFIG_ENTROPY_CPU_SOURCE_CREDIT=y \
+            CONFIG_ENTROPY_TPM_SOURCE_MIX=y CONFIG_ENTROPY_SEED_SOURCE_MIX=y CONFIG_OTA_BOOT_GOOD_DELAY_S=10 || return
+        efi_two_kernels "CONFIG_ENTROPY_CPU_TEST_LATE_$late=y" || return
+        wait_ms="$(sed -n 's/^CONFIG_ENTROPY_UNSEEDED_WAIT_MS=//p' "$ROW_DIR/efi-tpm.config")"
+        par_ready
+        for n in 1 2; do
+            log="$ROW_DIR/boot$n.log"
+            [ "$n" = 2 ] && { efi_take_second || { why="the disk does not take the second kernel"; break; }; }
+            efi_tpm_boot "$n" '\[OTA\] Boot marked good|\[OTA\] (WAITING|HALTED)|starting again|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 || return
+            [ -z "$why" ] || break
+            held="$(grep -acF "[ENTROPY] test: the CPU's instruction sits out this wait" "$log")"
+            if [ "$n" = 1 ]; then
+                [ "$held" = 0 ] || { why="boot 1: the first kernel held its CPU source"; break; }
+                grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot 1 was not confirmed"; break; }
+                continue
+            fi
+            if [ "$late" = AFTER ]; then
+                [ "$held" -ge 2 ] || { why="boot 2: the canary kernel held its CPU source in $held waits, not 2"; break; }
+            else
+                [ "$held" = 1 ] || { why="boot 2: the CPU source sat out $held waits, not 1"; break; }
+            fi
+            grep -aqF "[TPM] the rollback floor is read with random numbers, and there are none yet: waiting for them" "$log" \
+                || { why="boot 2 did not say that the floor waits for random numbers"; break; }
+            seeded_ms="$(sed -n 's/.*\[ENTROPY\] pool seeded after \([0-9]*\) ms of waiting.*/\1/p' "$log" | sed -n 1p)"
+            [ -n "$seeded_ms" ] || { why="boot 2: the pool was not seeded in the floor's minute"; break; }
+            [ "$seeded_ms" -ge "${wait_ms:-0}" ] || { why="boot 2 was seeded after $seeded_ms ms, inside the first wait of $wait_ms ms"; break; }
+            grep -aqE '\[OTA\] (WAITING|HALTED)|and takes no update' "$log" && { why="boot 2 was seeded and still stopped: $(grep -aE '\[OTA\] (WAITING|HALTED)|and takes no update' "$log" | sed -n 1p)"; break; }
+            grep -aF "[TPM] OTA floor anchor: NV index $index" "$log" | grep -qF ', of an earlier loader or kernel' \
+                || { why="boot 2: the index was not taken for the first kernel's"; break; }
+            grep -aqF 'defined again over the same floors' "$log" || { why="boot 2: the index was not defined again"; break; }
+            grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot 2 was not confirmed"; break; }
+            efi_floor_files 2 || why="boot 2 left no floor of 2 in both files"
+        done
+        if [ "$late" = AFTER ]; then
+            case "$why" in
+                "boot 2: the pool was not seeded in the floor's minute") why="" ;;
+                "") why="the canary kernel's late seed was not caught" ;;
+                *) why="canary: $why" ;;
+            esac
+            [ -z "$why" ] && grep -aqF '[OTA] Boot marked good' "$ROW_DIR/boot2.log" && why="the canary kernel was confirmed without its floor"
+        fi
+        efi_tpm_verdict
+    }
+    par -s "x86_64: a late seed after an update starts by itself" x86_floor_seed_row "x86_64: a late seed after an update starts by itself" FLOOR
+    par -s "x86_64: a late seed after an update, too late canary" x86_floor_seed_row "x86_64: a late seed after an update, too late canary" AFTER
     # A machine that does not start without its floor (Kconfig OTA_FLOOR_UNREADABLE_HALT, kernel/src/boot/floor_loss.rs), in
     # three boots of one disk: 1 with its TPM, 2 with the TPM taken out, 3 with it back. The image carries its own kernel, so
     # no loader could start the recovery slot instead: boot 2 says why and stops there, before the network.

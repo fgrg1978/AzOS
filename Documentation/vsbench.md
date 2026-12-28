@@ -290,6 +290,14 @@ are the slower ones and those the branch lost.
 start of every system call: `syscall-floor`, `clock [call]` and `ipc-roundtrip` must be over their limit and
 `clock [rdtm]` and `clock [vdso]`, which do not enter the kernel, must not. The gate runs both, per ISA.
 
+`tools/bench/vsbench_alarm.sh time <isa>` boots the same kernel three times (`ALARM_RUNS`) without `-icount`. Each
+lane's time is the median of its `ns/op` over the boots and its spread the largest less the smallest;
+`bench_alarm.py time` holds them to `tools/bench/base/<isa>-time.tsv`. A median over the base's by more than the
+larger of the two spreads (at least 3 ns) is red, and so is a lane one boot missed or one with no base. A gain is
+printed, not red, and so is a run whose spread is over twice its base's: the limit then grew with the run's noise.
+Lanes that wait are not timed. `bash tools/bench/vsbench_alarm.sh time-boot <isa>` gives the logs for
+`bench_alarm.py record-time <isa> --commit <sha> --reason "<why>" <log> <log> <log>`.
+
 ## Running it
 
 ```sh

@@ -729,9 +729,9 @@ spawn-lends-by-default	crates/core/syscall/src/domain_cap.rs	    if !lend {\n   
 spawn-lends-any-row	crates/core/syscall/src/domain_cap.rs	own_row == child_row) || launch_lends()	own_row == child_row) || launch_lends() || true	syscall-tests	child_lending_is_checked	-
 abitest-child-not-lent	userspace/tests/abitest/src/lent_wait.rs	env.spawn(CODE, true)	env.spawn(CODE, false)	syscall-tests	lent_wait_check_holds	-
 abitest-label-after-close	userspace/tests/abitest/src/lent_wait.rs	    let after = env.label(held);	    env.close(held);\n    let after = env.label(held);	syscall-tests	lent_wait_check_holds	-
-ntfiles-holds-the-volume	crates/core/topology/src/builder/test_rows.rs	const NTFILES_FAT_TREE: &[u8] = b"/fat/NTEST.D";	const NTFILES_FAT_TREE: &[u8] = b"/fat";	topology-tests	ntfiles_row_is_narrow	-
-ntfiles-dials-any-port	crates/core/topology/src/builder/test_rows.rs	net_grant(b"connect>*:7340-7342+listen:7340-7341")	net_grant(b"connect+listen")	topology-tests	ntfiles_row_is_narrow	-
-ntfiles-fat-tree-rw-only	crates/core/topology/src/builder/test_rows.rs	CapSpec::folder(NTFILES_FAT_TREE, DirRights::WORK)	CapSpec::folder(NTFILES_FAT_TREE, DirRights::READ.union(DirRights::MODIFY))	topology-tests	ntfiles_trees_hold_their_classes	-
+ntfiles-holds-the-volume	crates/core/topology/src/builder/test_rows.rs	const NTFILES_FAT_TREE: &[u8] = b"/fat/NTEST.D";	const NTFILES_FAT_TREE: &[u8] = b"/fat";	topology-tests	ntfiles_row_is_narrow	kconfig:CONFIG_USERSPACE_NTFILES=y --features ipc-endpoint-canary
+ntfiles-dials-any-port	crates/core/topology/src/builder/test_rows.rs	net_grant(b"connect>*:7340-7342+listen:7340-7341")	net_grant(b"connect+listen")	topology-tests	ntfiles_row_is_narrow	kconfig:CONFIG_USERSPACE_NTFILES=y --features ipc-endpoint-canary
+ntfiles-fat-tree-rw-only	crates/core/topology/src/builder/test_rows.rs	CapSpec::folder(NTFILES_FAT_TREE, DirRights::WORK)	CapSpec::folder(NTFILES_FAT_TREE, DirRights::READ.union(DirRights::MODIFY))	topology-tests	ntfiles_trees_hold_their_classes	kconfig:CONFIG_USERSPACE_NTFILES=y --features ipc-endpoint-canary
 autorun-makes-own-scratch-alone	crates/core/topology/src/builder.rs	scratch_of(topo, row).into_iter().chain(topo.tasks().iter().filter(starts)	scratch_of(topo, row).into_iter().chain(topo.tasks()[..0].iter().filter(starts)	topology-tests	started_rows_have_scratch	-
 autorun-lends-no-child	crates/core/topology/src/builder.rs	transfer: image == TASK_ABICHILD_IMAGE,	transfer: image.is_empty(),	topology-tests	only_abichild_is_lent	-
 launch-transfer-unminted	crates/core/ipc/src/launch_cap.rs	p if p == CapPerms::EXEC.union(CapPerms::DELEGATE)	p if p == CapPerms::NONE	topology-tests	lending_launch_grant_is_minted	-
@@ -744,6 +744,8 @@ port-remove-line-words-ignored	crates/core/syscall/src/invoke.rs	 || (flags != 0
 clear-keeps-erased-logins	crates/core/topology/src/types.rs	        *erased_logins_len = 0;\n	        let _ = erased_logins_len;\n	topology-tests	clear_forgets_erased_logins	-
 path-copy-unbilled	crates/core/mm/src/path_reserve.rs	        if !try_charge_bytes(key, path.len()) {	        if false {	mm-tests	copy_outlives_its_unit	-
 path-copy-refusal-recorded	crates/core/mm/src/path_reserve.rs	    TRY_CHARGE_HOOK.set(try_charge);	    TRY_CHARGE_HOOK.set(charge);	mm-tests	copy_outlives_its_unit	-
+kept-bill-paid-always	crates/core/mm/src/space_bill.rs	        used >= self.pages\n	        let _ = used;\n        true\n	mm-tests	kept_bill_is_paid_only_in_full	-
+kept-bill-paid-one-short	crates/core/mm/src/space_bill.rs	used >= self.pages	used + 1 >= self.pages	mm-tests	kept_bill_is_paid_only_in_full	-
 dtb-dropped-hart-block	crates/drivers/dtb/src/lib.rs	        [info.cboz_block_size, info.cbom_block_size] = blocks.unwrap_or([0; 2]);\n	        let _ = blocks;\n	dtb-tests	dropped_hart_leaves_block_sizes	-
 vtd-segment-cut	crates/drivers/iommu/src/vtd.rs	u16::try_from(rid).map_err(|_| IommuError::Unsupported("vt-d: the requester is on a PCI segment above 0"))?	rid as u16	iommu-tests	other_segments_are_refused	-
 db-no-ist	arch/x86_64/src/trap/idt.rs	        DB => IST_DEBUG,\n		arch-stub-tests	kernel_gates_put_df_nmi_mc_on_ist_and_only_int3_and_into_in_ring3_reach	-
@@ -4674,6 +4676,8 @@ recovery-role-by-slot-name	crates/core/ota/src/slots.rs	running_slot() == Some(S
 recovery-role-any-slot	crates/core/ota/src/slots.rs	running_slot() == Some(SLOT_R) && RECOVERY_JUDGED.load(Ordering::Acquire)	RECOVERY_JUDGED.load(Ordering::Acquire)	ota-tests	recovery_rules_need_judged_role	--test=boot_storage
 recovery-role-unasked	kernel/src/boot/ota.rs	    azos_ota::ota_note_judged(boot_trust.is_bootable());\n	    azos_ota::ota_note_judged(true);\n	tpm-tests	lost_floor_stops_or_asks	--lib
 floor-seed-wait-short	crates/core/crypto/src/seed_policy.rs	&& wait(FLOOR_SEED_WAIT_MS))	&& wait(ms))	crypto-tests	unread_floor_waits_longer	--test=seed_profiles
+held-waits-never	crates/core/crypto/src/seed_policy.rs	n.checked_sub(1)).is_ok()	n.checked_sub(1)).is_ok() && false	crypto-tests	held_source_seeds_in_the_floor_minute	--test=seed_profiles
+held-waits-one-short	crates/core/crypto/src/seed_policy.rs	n.checked_sub(1)).is_ok()	n.checked_sub(2)).is_ok()	crypto-tests	held_source_seeds_in_the_floor_minute	--test=seed_profiles
 floor-seed-wait-for-all	crates/core/crypto/src/seed_policy.rs	(ends && floor_needs_seed())	((ends || true) && floor_needs_seed())	crypto-tests	unread_floor_waits_longer	--test=seed_profiles
 floor-seed-wait-unasked	crates/core/crypto/src/seed_policy.rs	(ends && floor_needs_seed())	(ends && (floor_needs_seed() || true))	crypto-tests	unread_floor_waits_longer	--test=seed_profiles
 floor-seed-wait-uncalled	kernel/src/boot/entropy.rs	azos_limits::OTA_FLOOR_UNREADABLE_HALT, floor_needs_seed, wait_for_seed)	false, floor_needs_seed, wait_for_seed)	tpm-tests	lost_floor_stops_or_asks	--lib
@@ -4734,7 +4738,7 @@ halt-entry-no-message	crates/core/recovery/src/panicmsg.rs	fatal kernel halt, no
 watchdog-zero-is-hardware	crates/core/time/src/watchdog.rs	            Some(ms) if ms != 0 => Armed::Hardware(ms),	            Some(ms) => Armed::Hardware(ms),	time-tests	decision_names_what_is_armed	-
 watchdog-zero-hides-armed	crates/drivers/wdt/src/lib.rs	chain(starfive_ms).filter(|&ms| ms != 0).min()	chain(starfive_ms).min()	time-tests	boot_line_reads_the_decision	-
 wdt-boot-line-blind	crates/core/actuation/src/watchdog.rs	    match azos_time::watchdog() {	    match if azos_wdt::wdt_has_hardware() { Armed::Hardware(wdt_ms) } else { Armed::None } {	time-tests	boot_line_reads_the_decision	-
-tick-unsaturated	crates/core/time/src/lib.rs	    program(busy_event(now(), None), false, false);	    program(now() + tick_period(), false, false);	time-tests	no_tick_entry_can_wrap	-
+tick-unsaturated	crates/core/time/src/lib.rs	    program(busy_event(now(), None), false, false);	    program(timer_arm::Event::alone(now() + tick_period()), false, false);	time-tests	no_tick_entry_can_wrap	-
 watchdog-view-missing	crates/core/syscall/src/power.rs	        if u64::from(sel) == POLICY_STATE_WATCHDOG {	        if false {	syscall-tests	power_view_tells_the_watchdog	-
 watchdog-shown-as-hardware	userspace/services/power/src/policy.rs	        _ => "watchdog none ",	        _ => "watchdog hardware ",	power-tests	watchdog_kind_is_named	-
 journal-freezes-early-tai	crates/core/decision/src/journal.rs	    p.set_clock(crate::ticks_to_tai_ns(p.clock_ns));	    p.clock_ns = crate::ticks_to_ns(p.clock_ns);	decisions-tests	early_record_gains_its_leaps	--test early_tai
@@ -5378,7 +5382,7 @@ rv-sie-rmw	arch/riscv/src/cpu/mod.rs	        core::arch::asm!("csrrci {}, sstatu
 rv-satp-public	arch/riscv/src/cpu/mod.rs	pub(crate) fn write_satp(val: usize) {	pub fn write_satp(val: usize) {	arch-api-tests	the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate	-
 a64-ttbr0-public	arch/aarch64/src/sysregs.rs	pub(crate) fn write_ttbr0_el1(root_phys: usize, asid: u16) {	pub fn write_ttbr0_el1(root_phys: usize, asid: u16) {	arch-api-tests	the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate	-
 x86-cr3-public	arch/x86_64/src/mmu.rs	    pub(crate) fn write_cr3(v: u64) {	    pub fn write_cr3(v: u64) {	arch-api-tests	the_mask_writes_sie_alone_and_roots_stay_in_the_arch_crate	-
-usb-hello-ignores-nothing	crates/drivers/usb/src/ring3/port.rs	if self.view.nothing_to_serve() || !self.sleep(&parks, None) {	if !self.sleep(&parks, None) {	usb-tests	unarmed_hello_is_told_nothing_to_serve	-
+usb-hello-ignores-nothing	crates/drivers/usb/src/ring3/port.rs	if self.view.nothing_to_serve() || !self.sleep(&parks, None, by) {	if !self.sleep(&parks, None, by) {	usb-tests	unarmed_hello_is_told_nothing_to_serve	-
 usb-unarmed-not-said	crates/drivers/usb/src/ring3/bridge.rs	            view.say_nothing_to_serve();	            let _ = view;	usb-tests	unarmed_hello_is_told_nothing_to_serve	-
 usb-armed-taken-for-unarmed	crates/drivers/usb/src/ring3/bridge.rs	let unarmed = self.windows.iter().all(|w| w.is_none());	let unarmed = true;	usb-tests	unarmed_hello_is_told_nothing_to_serve	-
 shared-check-mtime-freshness	mk/lints.mk	$(if $(CHECK_SHARED),-Zchecksum-freshness -Zprofile-rustflags	$(if $(CHECK_SHARED),-Zprofile-rustflags	gate-tools-tests	test_a_unit_older_than_the_commit_is_never_fresh	-
@@ -5400,3 +5404,15 @@ fuzz-mcp-array-depth-unbounded	userspace/lib/mcp/src/json.rs	            b'[' =>
 fuzz-ext4-dirent-past-block	userspace/lib/ext4/src/dir.rs	if rec < REC_MIN || rec % 4 != 0 || at + rec > span || 	if rec < REC_MIN || rec % 4 != 0 || 	ext4-tests	ext4_seeds_reach_their_names	-
 fuzz-http-body-past-length	userspace/lib/tls/src/http.rs	    if cap > buf.len() || first.len() > cap {	    if cap > buf.len() {	tls-tests	tls_seeds_reach_their_names	-
 mcp-float-written-as-int	userspace/lib/mcp/src/json.rs	                if !out[at..].contains('.') {	                if false {	mcp-tests	float_keeps_its_kind	-
+test-clock-sleep-still	tests/host/drivers-tests/src/clint.rs	        advance_to_ns(end);\n        left -= slice;	        let _ = end;\n        left -= slice;	drivers-tests	a_sleep_moves_the_clock_by_its_span	-
+test-clock-sleeps-add-up	tests/host/drivers-tests/src/clint.rs	        std::thread::sleep(slice);\n        advance_to_ns(end);	        std::thread::sleep(slice);\n        let _ = end;\n        NS.fetch_add(span_ns(slice), Ordering::SeqCst);	drivers-tests	parallel_sleeps_do_not_add_up	-
+test-clock-frozen-thread-shared	tests/host/drivers-tests/src/clint.rs	    if let Some(t) = VIRTUAL.with(|v| v.get()) {	    if let Some(t) = VIRTUAL.with(|v| v.get()).filter(|_| false) {	drivers-tests	a_frozen_thread_sees_only_its_own_time	-
+test-clock-wait-still	tests/host/drivers-tests/src/clint.rs	        advance_to_ns(end);\n    }\n    r	        let _ = end;\n    }\n    r	drivers-tests	a_timed_out_wait_moves_the_clock	-
+test-clock-host-read	tests/host/drivers-tests/src/kit_tests.rs	        let t0 = crate::clint::Instant::now();	        let t0 = std::time::Instant::now();	drivers-tests	no_test_reads_the_host_clock	-
+usb-ring3-hello-unbounded	crates/drivers/usb/src/ring3/port.rs	        self.sys.now_us() < by && (until.is_some() || parks.get() < REPLY_PARKS)	        until.map_or(parks.get() < REPLY_PARKS, |_| self.sys.now_us() < by)	usb-tests	rung_but_unanswered_hello_ends	-
+preset-boot-sshd-always	tools/gate/rows/arch-hal.sh	        grep -qx 'CONFIG_SSHD=y' "$cfg" && services="$services SSHD.ELF"	        services="$services SSHD.ELF"	gate-tools-tests	test_a_server_without_ssh_boots_and_starts_no_ssh_server	-
+preset-boot-sshd-off-unseen	tools/gate/rows/arch-hal.sh	if [ "$verdict" = pass ] && ! grep -qx 'CONFIG_SSHD=y' "$cfg" && tr	if false && [ "$verdict" = pass ] && ! grep -qx 'CONFIG_SSHD=y' "$cfg" && tr	gate-tools-tests	test_a_server_without_ssh_boots_and_starts_no_ssh_server	-
+preset-cell-off-line-raw	tools/gate/rows/arch-hal.sh	in *=n) printf '# %s is not set\\n' "${1%=n}" ;;	in *=n) printf '%s\\n' "$1" ;;	gate-tools-tests	test_an_option_off_is_written_as_kconfig_writes_it	-
+preset-boot-nossh-row-dropped	tools/gate/rows/arch-hal.sh	        par -s "preset boot: server $pb_isa (nossh)"	        : par -s "preset boot: server $pb_isa (nossh)"	gate-tools-tests	test_the_server_without_ssh_is_a_row_on_every_isa	-
+tick-due-follows-sleeper	crates/core/time/src/timer_arm.rs	{ next_event(now, None, Cap::Busy, period, 0, 0) }	{ next_event(now, nearest, Cap::Busy, period, 0, 0) }	time-tests	the_tick_instant_ignores_sleepers	-
+tick-due-unrecorded	crates/core/time/src/lib.rs	        due.store(event.tick, Ordering::Relaxed);	        due.store(event.at, Ordering::Relaxed);	time-tests	every_arm_records_the_tick	-

@@ -1098,7 +1098,7 @@ fn no_card_ends_init_after_the_first_unanswered_app_command() {
     let m = Arc::new(Mock::new(Cfg { no_card: true, ..Cfg::sdhc() }));
     *CUR.lock().unwrap() = Some(m.clone());
     dwmshc::irq_off_on(&*m);
-    let t = std::time::Instant::now();
+    let t = crate::clint::Instant::now();
     assert!(!dwmshc::init_on(&*m));
     assert!(t.elapsed() < std::time::Duration::from_millis(500), "no one-second ACMD41 loop for an empty socket");
     assert_eq!(idx_of(&m), vec![0, 8, 55], "CMD0, CMD8 (no answer is fine), CMD55 (no answer: not an SD card)");
@@ -1117,7 +1117,7 @@ fn an_unpowered_card_is_given_a_second_and_then_refused() {
     m.with(|i| i.never_ready = true);
     *CUR.lock().unwrap() = Some(m.clone());
     dwmshc::irq_off_on(&*m);
-    let t = std::time::Instant::now();
+    let t = crate::clint::Instant::now();
     assert!(!dwmshc::init_on(&*m));
     let e = t.elapsed();
     assert!(e >= std::time::Duration::from_millis(900) && e < std::time::Duration::from_secs(3), "{e:?}");
@@ -1367,7 +1367,7 @@ fn a_command_that_never_completes_gives_up_at_its_deadline() {
     let (_g, m) = setup(Cfg::sdhc());
     m.with(|i| { i.fault = Fault::Silent; i.ctrl_resets = 0; });
     let mut b = vec![0u8; 512];
-    let t = std::time::Instant::now();
+    let t = crate::clint::Instant::now();
     assert!(dwmshc::read_on(&*m, 3, 1, &mut b).is_err());
     let e = t.elapsed();
     assert!(e < std::time::Duration::from_secs(2), "the command deadline (100 ms), not the transfer's: {e:?}");
@@ -1476,7 +1476,7 @@ fn after_an_error_in_interrupt_mode_the_next_request_still_completes_by_interrup
     });
     let data = pattern(1, 0x7A);
     m.with(|i| i.card[3 * 512..4 * 512].copy_from_slice(&data));
-    let t = std::time::Instant::now();
+    let t = crate::clint::Instant::now();
     dwmshc::read_on(&*m, 3, 1, &mut b).expect("by interrupt");
     assert_eq!(b, data);
     assert!(t.elapsed() < std::time::Duration::from_millis(80), "not by the 100 ms deadline");

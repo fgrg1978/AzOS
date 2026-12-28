@@ -540,166 +540,6 @@ par "aarch64 ring-3 RTC" rtc3_row a64 "aarch64 ring-3 RTC" fed
 par "aarch64 ring-3 RTC, driver absent" rtc3_row a64 "aarch64 ring-3 RTC, driver absent" absent
 } # gate rows
 
-# gate-slot: drvplace_row 10
-gate_rows_drvplace_row() {
-# ── DRVPLACE: driver placement and the `restart` row key ──────────
-#
-# `drvplace_row` boots the drivers disk (a copy of the `.pristine` image on
-# riscv64; rebuilt on aarch64) on a kernel built with `<features>` and reads
-# one verdict. Kinds:
-#   ina-kernel   `ring3-drv-smoke` with `ina219-kernel` (Kconfig
-#                DRV_INA219_PLACEMENT = kernel): `[DRV1] ina219 PASS` with
-#                the same simulated readings (7400 mV, 1500 mA) as the ring-3
-#                row, and `(kernel tid=`: the kernel host answered, the
-#                topology declared no INADRV.ELF and no ring-3 task owned
-#                `endpoint.powermon` (`placement_check`).
-#   ina-wrong    the ring-3 placement with `canary=ina219-wrong-value`: the
-#                reply of the ring-3 host carries a voltage one mV off
-#                (`kernel/src/powermon.rs`). Must fail on `bus voltage is not
-#                the simulated 7400 mV`: the readings of the two placements
-#                are compared against the same constants.
-#   ina-idle     the ring-3 placement with `canary=ina219-idle-busy`: the
-#                smoke calls the host through the window it measures the
-#                host's idle wakes over. Must fail on `idle, the ring-3 host
-#                woke more than`: the wake bound sees calls in its window.
-#                (The entry bound's canary, a driver loop that spins while
-#                it still serves, is ina_drv's `serve-spin-canary`, built by hand with
-#                `INA_DRV_FEATURES`; see ring3_drv_smoke.rs `ring3_idle`.)
-#   restart      `restart-smoke`: BUZZDRV.ELF `restart = no` (CAPS.TOML format
-#                2), read by the component manager (its reading of the key,
-#                `always` included, is host-tested in
-#                `tests/host/compmgr-tests`). The buzzer killed must stay
-#                down.
-#   restart-canary  `restart-canary` (the manager is shown every row as
-#                `on-failure`): must print `FAIL buzzer restarted under
-#                restart = no`.
-#   swap-lost    `canary=swap-flip-kill` on a DRIVER_SWAP kernel: the
-#                manager's successor is stopped inside the flip; both tasks
-#                end, the manager is restarted and the buzzer answers
-#                (`drv_supervisor/swap_lost.rs`).
-#   buzz-kernel  `ring3-drv-smoke` with `buzzer-kernel` (Kconfig
-#                DRV_BUZZER_PLACEMENT = kernel): `[DRV1] buzzer PASS` with the
-#                same PWM checks as the ring-3 row, from `(kernel tid=` (the
-#                row says `place = "kernel"` and the driver runs there:
-#                `buzzer_placement_check`), and the kernel
-#                ELF carries the tree's buzzer source marker
-#                (tools/lint/chip_source_check.py; the ring-3 ELFs are checked by
-#                the Makefile when built). Canaries by hand:
-#                gpio_drv.elf -> "carries no marker"; the chip source edited
-#                after the build -> "carries marker <old>"; buzz_drv without
-#                its marker print -> `make build/buzz_drv.elf` fails.
-drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
-    local label="$1" isa="$2" feats="$3" kind="$4"
-    printf "  %-26s" "${label}..."
-    local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
-    local log="$CI_LOG_DIR/${tag}.log" img="$CI_LOG_DIR/${tag}.img" kimg=""
-    mkdir -p "$CI_LOG_DIR"; rm -f "$log" "$img"
-    local until="DRV1\] ina219 (PASS|FAIL)" canary_arg=""
-    case "$kind" in
-        ina-wrong) canary_arg="canary=ina219-wrong-value" ;;
-        ina-idle) canary_arg="canary=ina219-idle-busy" ;;
-        restart) until="\[RESTART\] (PASS|FAIL)" ;;
-        restart-canary) until="\[RESTART\] (PASS|FAIL)" ;;
-        swap-lost) until="\[SWAPLOST\] (PASS|FAIL)"; canary_arg="canary=swap-flip-kill" ;;
-    esac
-    local src_why=""
-    if [ "$isa" = "rv" ]; then
-        if ! kbuild "$feats"; then
-            bad; echo "      riscv64 kernel ($feats) did not build"; return
-        fi
-        if [ "$kind" = buzz-kernel ]; then
-            src_why="$(python3 tools/lint/chip_source_check.py buzzer "$KERNEL" 2>&1)"
-        fi
-        row_disk $AZOS_OUT/build/disk-drv.img "$img"
-        par_ready
-        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
-            -global virtio-mmio.force-legacy=false \
-            -drive file="$img",if=none,format=raw,id=hd0 \
-            -device virtio-blk-device,drive=hd0 ${canary_arg:+-append "$canary_arg"} >"$log" 2>&1 &
-    else
-        if ! a64_kbuild "$feats"; then
-            bad; echo "      aarch64 kernel ($feats) did not build"; return
-        fi
-        if [ "$kind" = buzz-kernel ]; then
-            src_why="$(python3 tools/lint/chip_source_check.py buzzer "$A64_KERNEL" 2>&1)"
-        fi
-        row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$img" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return; }
-        kimg="$CI_LOG_DIR/${tag}-kernel.img"
-        cp "$A64_IMG" "$kimg"
-        par_ready
-        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
-            -kernel "$kimg" \
-            -global virtio-mmio.force-legacy=false \
-            -drive file="$img",if=none,format=raw,id=hd0 \
-            -device virtio-blk-device,drive=hd0 ${canary_arg:+-append "$canary_arg"} >"$log" 2>&1 &
-    fi
-    local pid=$! i=0
-    while [ "$i" -lt 480 ]; do
-        grep -aqE "$until" "$log" 2>/dev/null && break
-        grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
-        kill -0 "$pid" 2>/dev/null || break
-        i=$((i + 1)); sleep 0.5
-    done
-    sleep 1
-    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-    rm -f "$img"; [ -n "$kimg" ] && rm -f "$kimg"
-
-    if grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null; then
-        bad; echo "      kernel panic or fatal exception:"
-        grep -aiE -m3 "panic|\[FATAL\]|AARCH64-TRAP" "$log" | sed 's|^|        |'
-        echo "      log kept: $log"; return
-    fi
-    local why=""
-    case "$kind" in
-        ina-kernel)
-            grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA [0-9]+ mAh \(kernel tid=" "$log" \
-                || why="no '[DRV1] ina219 PASS 7400 mV 1500 mA .. (kernel tid=' line"
-            grep -aqF "[DRV1] ina219 FAIL" "$log" && why="an ina219 FAIL line"
-            ;;
-        ina-wrong)
-            grep -aqF "[DRV1] ina219 FAIL: bus voltage is not the simulated 7400 mV" "$log" \
-                || why="the canary did not fail on the wrong voltage"
-            ;;
-        ina-idle)
-            grep -aqF "[DRV1] ina219 FAIL: idle, the ring-3 host woke more than" "$log" \
-                || why="the canary did not fail on the idle wake-ups"
-            ;;
-        restart)
-            grep -aqF "[RESTART] PASS" "$log" || why="no [RESTART] PASS"
-            grep -aqF "[RESTART] FAIL" "$log" && why="a [RESTART] FAIL line"
-            ;;
-        restart-canary)
-            grep -aqF "[RESTART] FAIL buzzer restarted under restart = no" "$log" \
-                || why="the canary did not fail on the restarted buzzer"
-            ;;
-        swap-lost)
-            grep -aqF "[SWAPLOST] PASS" "$log" || why="no [SWAPLOST] PASS"
-            grep -aqF "[SWAPLOST] FAIL" "$log" && why="a [SWAPLOST] FAIL line"
-            grep -aqF "died as it took over; a restart is due" "$log" || why="${why:-no lost flip with a restart due}"
-            ;;
-        buzz-kernel)
-            grep -aqE "\[DRV1\] buzzer PASS .*\(kernel tid=" "$log" \
-                || why="no '[DRV1] buzzer PASS ... (kernel tid=' line"
-            grep -aqF "[DRV1] buzzer FAIL" "$log" && why="a buzzer FAIL line"
-            grep -aqF "[DRV1] ina219 FAIL" "$log" && why="an ina219 FAIL line"
-            [ -n "$src_why" ] && why="$src_why"
-            ;;
-    esac
-    if [ -z "$why" ]; then
-        ok
-        # The read path's cost in this placement (wall clock under TCG;
-        # informational, the instruction counts are an -icount boot's).
-        grep -a "ina219 read path" "$log" | tr -d '\r' | sed -n '1s|^|      |p'
-        rm -f "$log"
-    else
-        bad; echo "      $why"
-        grep -aE "\[DRV1\] (ina219|buzzer)|\[RESTART\]|\[SWAPLOST\]|\[INA219\]|\[BUZZER\]|\[SUP\]" "$log" | tr -d '\r' \
-            | sed -n '1,12p' | sed 's|^|        |'
-        echo "      log kept: $log"
-    fi
-}
-} # gate rows
-
 # gate-slot: drvaz_row 10
 gate_rows_drvaz_row() {
 drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|wx|rollback>
@@ -2752,7 +2592,7 @@ gate_rows_ntest_rv() {
 # line, which states how many checks passed: a check added, gone or no longer reached changes the count, and the count
 # changes in the rv, arm and x86 rows in the same commit as the check.
 make_disk "$AZOS_OUT/build/disk-ntest.img"
-par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 162 ok, 0 failed" 420 \
+par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 167 ok, 0 failed" 420 \
     -smp 4 -global virtio-mmio.force-legacy=false \
     -drive file=$AZOS_OUT/build/disk-ntest.img,if=none,format=raw,id=hd0 \
     -device virtio-blk-device,drive=hd0
@@ -2824,16 +2664,16 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     fi
     ok; rm -f "${log:?}"
 }
-par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 162 0
-par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 162 1 \
+par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 167 0
+par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 167 1 \
     call-timeout-strands-caps "ipc: the capability it moved is back in the caller"
-par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 162 + \
+par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 167 + \
     "" "memory: a clone and its source never see each other's stores"
-par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 162 + \
+par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 167 + \
     "" "sched: an admitted rt thread reads back as rt (fair is Busy)"
-par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 162 + \
+par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 167 + \
     "" "sched: rt threads fill every cpu at the first call"
-par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 162 + \
+par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 167 + \
     rt-ended-owes-nothing "sched: the share of an rt thread that spent its budget and ended is Busy, and free within a period"
 } # gate rows
 
@@ -2841,7 +2681,7 @@ par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest:
 gate_rows_x86_ntest_row() {
 # ntest on x86_64: the verdict of the arm row.
 x86_ntest_row() {
-    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 162 ok, 0 failed"
+    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 167 ok, 0 failed"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/x86-ntest.log" kimg="$CI_LOG_DIR/kernel-x86-ntest" disk="$CI_LOG_DIR/disk-x86-ntest.img"

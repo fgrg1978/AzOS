@@ -116,6 +116,7 @@ crate::fn set_next_tick_tickless	fn set_next_tick_tickless(hart: u32, nearest_de
 crate::fn set_tick_stop_hook	fn set_tick_stop_hook(f: fn() -> bool)
 crate::fn set_watchdog	fn set_watchdog(armed: watchdog::Armed)
 crate::fn slept_until	fn slept_until() -> u64
+crate::fn tick_due	fn tick_due() -> u64
 crate::fn tick_period	fn tick_period() -> u64
 crate::fn tick_restart	fn tick_restart()
 crate::fn tick_stopped	fn tick_stopped() -> bool
@@ -167,6 +168,9 @@ timer_arm::enum Cap	enum Cap
 timer_arm::enum Cap/Busy	
 timer_arm::enum Cap/IdleCeiling	
 timer_arm::enum Cap/IdleKeepalive	
+timer_arm::field Event.at	u64
+timer_arm::field Event.tick	u64
+timer_arm::fn Event::alone	const fn alone(at: u64) -> Self
 timer_arm::fn RampEnd::bound	fn bound(&self, cpu: usize, next: u64, now: impl FnOnce() -> u64, period: impl FnOnce() -> u64) -> u64
 timer_arm::fn RampEnd::get	fn get(&self) -> u64
 timer_arm::fn RampEnd::leaves	fn leaves(&self, from: usize, to: usize) -> bool
@@ -176,8 +180,10 @@ timer_arm::fn earlier_than_programmed	fn earlier_than_programmed(programmed: u64
 timer_arm::fn keepalive_us	const fn keepalive_us(timeout_ms: u32) -> Option<u64>
 timer_arm::fn must_write	fn must_write(programmed: u64, next: u64, fired: bool) -> bool
 timer_arm::fn next_event	fn next_event(now: u64, nearest: Option<u64>, cap: Cap, period: u64, keepalive: u64, ceiling: u64) -> u64
+timer_arm::fn next_tick_event	fn next_tick_event(now: u64, nearest: Option<u64>, cap: Cap, period: u64, keepalive: u64, ceiling: u64) -> Event
 timer_arm::fn overdue	fn overdue(programmed: u64, now: u64) -> u64
 timer_arm::fn watchdog_floor_ms	const fn watchdog_floor_ms(sched_hz: u64, hard_floor_ms: u32) -> u32
+timer_arm::struct Event	struct Event
 timer_arm::struct RampEnd	struct RampEnd @opaque
 watchdog::enum Armed	enum Armed
 watchdog::enum Armed/Hardware(u32)	

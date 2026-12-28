@@ -675,6 +675,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/tests/ipctest/src/revoke.rs"),
         src!("userspace/tests/ipctest/src/runner.rs"),
         src!("userspace/tests/ipctest/src/window.rs"),
+        src!("userspace/tests/ipctest/src/write_notice.rs"),
     ]),
     ("MEMPRESS.ELF", Lang::Rust, &[src!("userspace/tests/mempress/src/main.rs")]),
     ("STRESS.ELF", Lang::Rust, &[

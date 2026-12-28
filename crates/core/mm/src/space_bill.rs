@@ -16,6 +16,13 @@ pub struct Left {
     pub table_bytes: u64,
 }
 
+impl Left {
+    /// Does a Domain charged `used` pages pay on for these, which a refused teardown kept?
+    pub const fn paid_by(self, used: u32) -> bool {
+        used >= self.pages
+    }
+}
+
 pub struct SpaceBill {
     /// Frames charged, reserved ones and page tables included, and [`TAKEN`].
     pages: AtomicU64,

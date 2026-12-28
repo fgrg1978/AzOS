@@ -499,6 +499,20 @@ fn unarmed_hello_is_told_nothing_to_serve() {
     assert_eq!(f.kernel.borrow().rig.hw.clock().now_us(), before, "the driver waited for an ack the kernel never gives");
 }
 
+/// The kernel keeps ringing the driver's door and never acks the hello: the driver gives up after the kernel's worst busy time,
+/// not after a number of timed-out parks, which never come. Mutant `usb-ring3-hello-unbounded`.
+#[test]
+fn rung_but_unanswered_hello_ends() {
+    let mut f = Fixture::new(Config::default());
+    f.kernel.borrow_mut().rung_parks = 100_000;
+    let before = f.kernel.borrow().rig.hw.clock().now_us();
+    assert!(!f.restart(), "a hello the kernel never acked was taken as acked");
+    let k = f.kernel.borrow();
+    assert!(k.rung_parks > 0, "the hello waited through every ring: it is not bounded by time");
+    let waited = k.rig.hw.clock().now_us() - before;
+    assert!(waited >= azos_usb::xhci::STOP_WORST_US, "gave up after {waited} us, before the kernel's worst busy time");
+}
+
 /// The kernel never answers the close: it may still be stopping the pipe.
 #[test]
 fn silent_close_keeps_window() {

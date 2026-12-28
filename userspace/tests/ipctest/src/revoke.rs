@@ -25,7 +25,7 @@ const SURVIVED: i32 = 9;
 const REVOKE_RETRIES: usize = 8;
 
 /// The next call for this server within [`WAIT_MS`], answered with nothing once `take` has read it.
-fn serve_one(caps: u8, take: impl FnOnce(&MsgDesc)) {
+pub(super) fn serve_one(caps: u8, take: impl FnOnce(&MsgDesc)) {
     let mut req = MsgDesc::default();
     if let Some(call) = peers::next_msg(&mut req, caps) {
         take(&req);

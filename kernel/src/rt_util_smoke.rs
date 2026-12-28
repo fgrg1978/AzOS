@@ -82,8 +82,10 @@
 //!
 //!
 //! Lines: one `[RTUTIL] task ...` per task (jobs, misses, worst lateness,
-//! worst response, CBS overruns), one `[RTUTIL] <phase> PASS|FAIL ...` per
-//! phase, and `[RTUTIL] done` at the end.
+//! worst response, CBS overruns, its first miss, demotion and longest gap),
+//! one `[RTUTIL] event ...` per phase (whether those first misses and
+//! demotions fell within one period, and the longest gap of any task), one
+//! `[RTUTIL] <phase> PASS|FAIL ...` per phase, and `[RTUTIL] done` at the end.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -140,14 +142,26 @@ struct JobStats {
     /// while it had work), and their sum in ticks.
     gaps: AtomicU32,
     gap_sum: AtomicU64,
+    /// The longest of those gaps and the instant it ended: one event that hit every task shows as gaps at one instant.
+    top_gap: AtomicU64,
+    top_gap_at: AtomicU64,
+    /// Release of the first job that missed, and the first instant a declared task found itself no longer declared
+    /// ([`NONE`]: never).
+    first_miss: AtomicU64,
+    demoted_at: AtomicU64,
+    /// Set once the declaration was admitted: only then is a lost declaration a demotion.
+    declared: AtomicBool,
     done: AtomicBool,
 }
+const NONE: u64 = u64::MAX;
 impl JobStats {
     const fn new() -> Self {
         Self {
             jobs: AtomicU32::new(0), misses: AtomicU32::new(0), worst: AtomicU64::new(0),
             resp: AtomicU64::new(0), overruns: AtomicU32::new(0), gaps: AtomicU32::new(0),
-            gap_sum: AtomicU64::new(0), done: AtomicBool::new(false),
+            gap_sum: AtomicU64::new(0), top_gap: AtomicU64::new(0), top_gap_at: AtomicU64::new(0),
+            first_miss: AtomicU64::new(NONE), demoted_at: AtomicU64::new(NONE), declared: AtomicBool::new(false),
+            done: AtomicBool::new(false),
         }
     }
     fn reset(&self) {
@@ -158,6 +172,11 @@ impl JobStats {
         self.overruns.store(0, Ordering::Relaxed);
         self.gaps.store(0, Ordering::Relaxed);
         self.gap_sum.store(0, Ordering::Relaxed);
+        self.top_gap.store(0, Ordering::Relaxed);
+        self.top_gap_at.store(0, Ordering::Relaxed);
+        self.first_miss.store(NONE, Ordering::Relaxed);
+        self.demoted_at.store(NONE, Ordering::Relaxed);
+        self.declared.store(false, Ordering::Relaxed);
         self.done.store(false, Ordering::Release);
     }
     fn record(&self, release: u64, finish: u64, due: u64) {
@@ -166,6 +185,18 @@ impl JobStats {
         if finish > due {
             self.misses.fetch_add(1, Ordering::Relaxed);
             self.worst.fetch_max(finish - due, Ordering::Relaxed);
+            if self.first_miss.load(Ordering::Relaxed) == NONE {
+                self.first_miss.store(release, Ordering::Relaxed);
+            }
+        }
+    }
+    /// Only the task itself writes its gaps.
+    fn gap(&self, d: u64, at: u64) {
+        self.gaps.fetch_add(1, Ordering::Relaxed);
+        self.gap_sum.fetch_add(d, Ordering::Relaxed);
+        if d > self.top_gap.load(Ordering::Relaxed) {
+            self.top_gap.store(d, Ordering::Relaxed);
+            self.top_gap_at.store(at, Ordering::Relaxed);
         }
     }
 }
@@ -229,8 +260,7 @@ fn burn(ticks: u64, st: &JobStats) {
         if d < gap {
             ran += d;
         } else {
-            st.gaps.fetch_add(1, Ordering::Relaxed);
-            st.gap_sum.fetch_add(d, Ordering::Relaxed);
+            st.gap(d, t);
         }
         last = t;
     }
@@ -244,10 +274,15 @@ fn periodic_task(slot: usize) {
     let s = spec(slot).expect("rtu slot");
     let (period, deadline) = (us(s.t_us), us(s.d_us));
     let mut release = s.offset;
+    let me = self_idx();
+    let st = &STATS[slot];
     while release < s.end {
         block_until(release);
-        burn(s.work, &STATS[slot]);
-        STATS[slot].record(release, now(), release + deadline);
+        burn(s.work, st);
+        st.record(release, now(), release + deadline);
+        if st.declared.load(Ordering::Acquire) && st.demoted_at.load(Ordering::Relaxed) == NONE && rt::task_declared(me).is_none() {
+            st.demoted_at.store(now(), Ordering::Relaxed);
+        }
         release += period;
     }
     // Read while the reservation is still held (exit releases it).
@@ -304,23 +339,71 @@ fn collect(phase: &str, n: usize, counted: impl Fn(usize) -> bool, end: u64) -> 
             block_until(now() + ms(5));
         }
     }
+    let t0 = end.saturating_sub(ms(PHASE_MS));
     let (mut jobs, mut misses) = (0u32, 0u32);
+    let mut ev = Event::new();
     for slot in 0..n {
         let s = spec(slot).expect("rtu slot");
         let st = &STATS[slot];
         let (j, m) = (st.jobs.load(Ordering::Relaxed), st.misses.load(Ordering::Relaxed));
+        let (miss, demoted) = (st.first_miss.load(Ordering::Relaxed), st.demoted_at.load(Ordering::Relaxed));
+        let (top, top_at) = (st.top_gap.load(Ordering::Relaxed), st.top_gap_at.load(Ordering::Relaxed));
         kprintln!(
-            "[RTUTIL] task {} {} {} hart={} prio={} q_us={} t_us={} d_us={} jobs={} misses={} worst_late_ns={} max_resp_ns={} overruns={} gaps={} gap_us={}{}",
+            "[RTUTIL] task {} {} {} hart={} prio={} q_us={} t_us={} d_us={} jobs={} misses={} worst_late_ns={} max_resp_ns={} overruns={} gaps={} gap_us={} first_miss_us={} demoted_us={} top_gap_us={} top_gap_end_us={}{}",
             isa(), phase, NAMES[slot], s.hart, s.prio, s.q_us, s.t_us, s.d_us, j, m,
             ns(st.worst.load(Ordering::Relaxed)), ns(st.resp.load(Ordering::Relaxed)),
             st.overruns.load(Ordering::Relaxed), st.gaps.load(Ordering::Relaxed),
-            ns(st.gap_sum.load(Ordering::Relaxed)) / 1_000, if counted(slot) { "" } else { " (not counted)" });
+            ns(st.gap_sum.load(Ordering::Relaxed)) / 1_000, At(miss, t0), At(demoted, t0), ns(top) / 1_000,
+            At(if top == 0 { NONE } else { top_at }, t0), if counted(slot) { "" } else { " (not counted)" });
+        ev.add(slot, us(s.t_us), miss, demoted, top, top_at);
         if counted(slot) {
             jobs += j;
             misses += m;
         }
     }
+    let (from, to) = ev.span();
+    kprintln!(
+        "[RTUTIL] event {} {} missed={} demoted={} from_us={} to_us={} one_period={} top_gap_us={} top_gap_end_us={} top_gap_task={}",
+        isa(), phase, ev.missed, ev.demoted, At(from, t0), At(to, t0), if ev.one_period() { "yes" } else { "no" },
+        ns(ev.top) / 1_000, At(if ev.top == 0 { NONE } else { ev.top_at }, t0), ev.top_slot.map_or("-", |k| NAMES[k]));
     (jobs, misses)
+}
+
+/// An instant as microseconds after `t0`, the phase's first release; `-` for [`NONE`].
+struct At(u64, u64);
+impl core::fmt::Display for At {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == NONE { f.write_str("-") } else { write!(f, "{}", ns(self.0.saturating_sub(self.1)) / 1_000) }
+    }
+}
+
+/// What hit the tasks of a phase: the first misses and demotions, and the longest gap any task saw.
+struct Event { missed: u32, demoted: u32, from: u64, to: u64, period: u64, top: u64, top_at: u64, top_slot: Option<usize> }
+impl Event {
+    const fn new() -> Self {
+        Self { missed: 0, demoted: 0, from: NONE, to: 0, period: 0, top: 0, top_at: 0, top_slot: None }
+    }
+    fn add(&mut self, slot: usize, period: u64, miss: u64, demoted: u64, top: u64, top_at: u64) {
+        self.period = self.period.max(period);
+        self.missed += u32::from(miss != NONE);
+        self.demoted += u32::from(demoted != NONE);
+        for t in [miss, demoted] {
+            if t != NONE {
+                self.from = self.from.min(t);
+                self.to = self.to.max(t);
+            }
+        }
+        if top > self.top {
+            (self.top, self.top_at, self.top_slot) = (top, top_at, Some(slot));
+        }
+    }
+    fn span(&self) -> (u64, u64) {
+        if self.from == NONE { (NONE, NONE) } else { (self.from, self.to) }
+    }
+    /// Every first miss and demotion of the phase came within one of its longest periods: one event, not one per task.
+    fn one_period(&self) -> bool {
+        self.missed + self.demoted > 1 && self.to - self.from < self.period
+    }
 }
 
 /// `set` with its last budget sized to fill `hart`'s band up to
@@ -477,11 +560,19 @@ fn fair_hog(slot: usize) {
 /// A declared task that never stops, to the end of the phase.
 fn runaway_task(slot: usize) {
     let s = spec(slot).expect("rtu slot");
+    let (me, st) = (self_idx(), &STATS[slot]);
     block_until(s.offset);
+    let mut look = now();
     while now() < s.end {
         core::hint::spin_loop();
+        if now() >= look && st.demoted_at.load(Ordering::Relaxed) == NONE {
+            look = now() + ms(1);
+            if st.declared.load(Ordering::Acquire) && rt::task_declared(me).is_none() {
+                st.demoted_at.store(now(), Ordering::Relaxed);
+            }
+        }
     }
-    STATS[slot].done.store(true, Ordering::Release);
+    st.done.store(true, Ordering::Release);
 }
 
 /// A task at `s.prio`, declared through [`rt::declare`]. Its index, or the refusal.
@@ -490,7 +581,10 @@ fn start_declared(slot: usize, body: fn(usize), s: Spec) -> Result<usize, rt_cor
     set_spec(slot, Some(s));
     let idx = azos_sched::task_create_affinity(NAMES[slot], body, slot, s.prio, s.hart as i8);
     match rt::declare(idx, s.prio, s.q_us, s.t_us) {
-        Ok(_) => Ok(idx),
+        Ok(_) => {
+            STATS[slot].declared.store(true, Ordering::Release);
+            Ok(idx)
+        }
         Err(e) => {
             kprintln!("[RTUTIL] {} declaration refused: {}", NAMES[slot], e.name());
             Err(e)

@@ -1334,7 +1334,7 @@ fn run(hw: &Ahci<Mock>, cmd: &HwCmd<'_>) -> (HwStatus, Vec<u8>) {
 fn finish(hw: &Ahci<Mock>, tags: &[u8]) -> Vec<HwStatus> {
     let mut got: Vec<Option<HwStatus>> = vec![None; tags.len()];
     let mut out = [HwDone { tag: 0, status: HwStatus::Ok, again: false }; HW_TAGS_MAX];
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clint::Instant::now();
     while got.iter().any(|g| g.is_none()) {
         let n = hw.reap(&mut out);
         for d in &out[..n] {
@@ -1343,8 +1343,8 @@ fn finish(hw: &Ahci<Mock>, tags: &[u8]) -> Vec<HwStatus> {
             got[i] = Some(d.status);
         }
         assert!(t0.elapsed().as_secs() < 5, "the commands never ended: {got:?}");
-        if !hw.wait(t0.elapsed().as_nanos() as u64 + 10_000_000) {
-            std::hint::spin_loop();
+        if !hw.wait(crate::clint::now_ns() + 10_000_000) {
+            crate::clint::yield_now();
         }
     }
     got.into_iter().map(|g| g.unwrap()).collect()
@@ -2588,10 +2588,10 @@ fn a_command_two_ncq_errors_stopped_fails() {
 /// No command may complete during that wait.
 fn reap_for(hw: &Ahci<Mock>, ms: u64) {
     let mut out = [HwDone { tag: 0, status: HwStatus::Ok, again: false }; HW_TAGS_MAX];
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clint::Instant::now();
     while t0.elapsed().as_millis() < ms as u128 {
         assert_eq!(hw.reap(&mut out), 0, "a command ended early: {:?}", out[0]);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        crate::clint::sleep(std::time::Duration::from_millis(1));
     }
 }
 

@@ -788,15 +788,18 @@ preset_disk_row() { # preset_disk_row <preset> <isa> <nvme|sata> [off]
     local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}" PRESET_BOOT_ALL=1
     preset_boot_row "$1" "$2"
 }
-preset_cell_lines() { # preset_cell_lines <config> <make log> "<CONFIG_X=y>...": those lines on top of it; PRESET_WHY says why not
+preset_cell_kconfig_line() { # CONFIG_X=n is Kconfig's `# CONFIG_X is not set`
+    case "$1" in *=n) printf '# %s is not set\n' "${1%=n}" ;; *) printf '%s\n' "$1" ;; esac
+}
+preset_cell_lines() { # preset_cell_lines <config> <make log> "<CONFIG_X=y|n>...": those lines on top of it; PRESET_WHY says why not
     local cfg="$1" mlog="$2" line
     [ -n "$3" ] || return 0
-    for line in $3; do printf '%s\n' "$line" >>"$cfg"; done
+    for line in $3; do preset_cell_kconfig_line "$line" >>"$cfg"; done
     if ! env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" olddefconfig </dev/null >"$mlog" 2>&1; then
         PRESET_WHY="make olddefconfig after $3 failed (log kept: $mlog)"; return 1
     fi
     for line in $3; do
-        grep -qx -- "$line" "$cfg" || { PRESET_WHY="$line did not stay in $cfg"; return 1; }
+        grep -qxF -- "$(preset_cell_kconfig_line "$line")" "$cfg" || { PRESET_WHY="$line did not stay in $cfg"; return 1; }
     done
 }
 # The preset's cell with config lines on top (`make olddefconfig` after them), e.g. the release posture on a QEMU cell.
@@ -938,12 +941,16 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     # The shell answers whether or not the services came up. One the kernel refused is a warning of its own (`not-started`).
     if [ "$verdict" = pass ] && [ -z "$sweep" ] && [ "$unit" = on ] && [ "${4:-}" != canary ]; then
         local service services=""
-        case "$preset" in desktop|ia|laptop) services="PKGD.ELF" ;; server) services="PKGD.ELF SSHD.ELF" ;; esac
+        case "$preset" in desktop|ia|laptop|server) services="PKGD.ELF" ;; esac
+        grep -qx 'CONFIG_SSHD=y' "$cfg" && services="$services SSHD.ELF"
         for service in $services; do
             preset_boot_wait "\[compmgr\] start $service tid=[1-9]" 60 || { verdict="$service did not start"; break; }
         done
         [ -z "$services" ] || [ "$verdict" != pass ] || preset_boot_wait '\[compmgr\] settled ' 60 ||
             verdict="the component manager did not settle"
+        if [ "$verdict" = pass ] && ! grep -qx 'CONFIG_SSHD=y' "$cfg" && tr -d '\r\0' <"$log" | grep -aqE '\[compmgr\] start SSHD\.ELF '; then
+            verdict="SSHD.ELF started with CONFIG_SSHD off"
+        fi
     fi
     if [ "$verdict" = pass ] && [ -n "${PRESET_BOOT_AFTER:-}" ]; then
         verdict="$("$PRESET_BOOT_AFTER")" || verdict="${verdict:-the check at the prompt failed}"
@@ -1013,6 +1020,12 @@ gate_rows_preset_boot_pb_preset_pb_isa() {
 gate_rows_preset_boot_robot_pb_isa_hardened() {
 # The robot's release posture on its QEMU cell: a released robot is Hardened (config/axes/Kconfig.security).
         par -s "preset boot: robot $pb_isa (hardened)" preset_lines_row robot "$pb_isa" hardened CONFIG_SECURITY_HARDENED=y
+} # gate rows
+
+# gate-slot: preset_boot_server_pb_isa_nossh 10
+gate_rows_preset_boot_server_pb_isa_nossh() {
+# A server built without its SSH door: it builds and boots to the shell, and nothing starts SSHD.ELF.
+        par -s "preset boot: server $pb_isa (nossh)" preset_lines_row server "$pb_isa" nossh CONFIG_SSHD=n
 } # gate rows
 
 # gate-slot: preset_disk_pd_preset_pd_isa 10

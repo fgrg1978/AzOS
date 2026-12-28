@@ -72,7 +72,7 @@ struct Fake {
     last_call: AtomicBool,
     /// The next start never completes. After `STALL_BUDGET_MS`, `reap` reports `HwStatus::Timeout` and the device is dead.
     stall: AtomicBool,
-    stuck: Mutex<Vec<(u8, std::time::Instant)>>,
+    stuck: Mutex<Vec<(u8, crate::clint::Instant)>>,
     fail_write: AtomicBool,
     /// The next read ends `HwStatus::Medium`, with no data.
     fail_read_medium: AtomicBool,
@@ -350,9 +350,9 @@ impl HwQueue for Fake {
         let meet = self.meet.load(Ordering::SeqCst);
         if meet > 0 {
             self.inside.fetch_add(1, Ordering::SeqCst);
-            let since = std::time::Instant::now();
+            let since = crate::clint::Instant::now();
             while self.inside.load(Ordering::SeqCst) < meet && since.elapsed() < std::time::Duration::from_secs(2) {
-                std::thread::yield_now();
+                crate::clint::yield_now();
             }
             if self.inside.load(Ordering::SeqCst) >= meet {
                 self.met.store(true, Ordering::SeqCst);
@@ -418,7 +418,7 @@ impl HwQueue for Fake {
         g.in_flight_max = g.in_flight_max.max(busy);
         g.slots[tag as usize] = Some(Slot { cmd: started, status, data });
         if self.stall.swap(false, Ordering::SeqCst) {
-            self.stuck.lock().unwrap().push((tag, std::time::Instant::now()));
+            self.stuck.lock().unwrap().push((tag, crate::clint::Instant::now()));
         } else {
             g.finished.push(tag);
         }
@@ -431,7 +431,7 @@ impl HwQueue for Fake {
         }
         let us = self.reap_us.load(Ordering::SeqCst);
         if us > 0 {
-            std::thread::sleep(std::time::Duration::from_micros(us as u64));
+            crate::clint::sleep(std::time::Duration::from_micros(us as u64));
         }
         let mut g = self.inner.lock().unwrap();
         let tags: Vec<u8> = g.finished.drain(..).collect();
@@ -475,7 +475,7 @@ impl HwQueue for Fake {
         match self.wait_ms.load(Ordering::SeqCst) {
             0 => false,
             ms => {
-                std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                crate::clint::sleep(std::time::Duration::from_millis(ms as u64));
                 true
             }
         }
@@ -1234,7 +1234,7 @@ fn discard_ranges_go_one_at_a_time_or_together() {
         hw.hold.store(true, Ordering::SeqCst);
         std::thread::scope(|sc| {
             sc.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                crate::clint::sleep(std::time::Duration::from_millis(50));
                 hw.thaw();
             });
             q.discard(&hw, 7, 0, &ranges, together).unwrap();
@@ -2762,7 +2762,8 @@ pub(crate) mod sleep_model {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
-    use std::time::{Duration, Instant};
+    use crate::clint::Instant;
+    use std::time::Duration;
 
     pub static WAKES: AtomicBool = AtomicBool::new(true);
     /// The block ignores the deadline. Only a wake ends it, or `GIVE_UP_MS`.
@@ -2801,7 +2802,7 @@ pub(crate) mod sleep_model {
                 stamps.remove(&tid);
                 return true;
             }
-            g = CV.wait_timeout(g, left).unwrap().0;
+            g = crate::clint::wait_timeout(&CV, g, left).unwrap().0;
             if g.as_ref().is_some_and(|m| m.get(&tid) == Some(&true)) {
                 g.as_mut().unwrap().remove(&tid);
                 return true;
@@ -2836,7 +2837,7 @@ fn reaper_and_sleeper(hold_ms: u64) -> std::time::Duration {
     let (q, hw) = (queue(), &*Box::leak(Box::new(Fake::new(256, 8, 4))));
     hw.hold.store(true, Ordering::SeqCst);
     hw.wait_ms.store(5, Ordering::SeqCst);
-    let started = std::time::Instant::now();
+    let started = crate::clint::Instant::now();
     let reaper = std::thread::spawn(move || {
         azos_sync::waitqueue::set_caller_tid(101);
         CPU.with(|c| c.set(0));
@@ -2844,15 +2845,15 @@ fn reaper_and_sleeper(hold_ms: u64) -> std::time::Duration {
         q.write(hw, 10, 0, 1, 0, &b).unwrap();
     });
     // The reaper is in the device before the sleeper arrives.
-    std::thread::sleep(std::time::Duration::from_millis(2));
+    crate::clint::sleep(std::time::Duration::from_millis(2));
     let sleeper = std::thread::spawn(move || {
         azos_sync::waitqueue::set_caller_tid(102);
         CPU.with(|c| c.set(1));
         let b = pattern(8, 1, 2);
         q.write(hw, 11, 8, 1, 0, &b).unwrap();
-        std::time::Instant::now()
+        crate::clint::Instant::now()
     });
-    std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    crate::clint::sleep(std::time::Duration::from_millis(hold_ms));
     hw.thaw();
     reaper.join().unwrap();
     sleeper.join().unwrap().duration_since(started)

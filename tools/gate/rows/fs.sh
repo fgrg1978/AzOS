@@ -1783,8 +1783,10 @@ gate_rows_mem_quota_lets_real_work_through() {
 
 # gate-slot: mm_canary_exit_frees_a_live_root_refused 10
 gate_rows_mm_canary_exit_frees_a_live_root_refused() {
-    QEMU_FAIL_RE='\[FATAL\]' \
-        par_row qemu_run "mm: canary (exit frees a live root) refused" "MM] page-table root 0x[0-9a-f]* still live on harts \[[0-9, ]*\] ([0-9]* in all): teardown refused" 90 \
+    # The refused teardown keeps the frames, and the bill read after it: the exiting task's Domain still pays for them
+    # (crates/core/sched/src/scheduler/lifecycle.rs `say_kept_bill`). A Domain charged less is `[MM] FAILED`.
+    QEMU_FAIL_RE='\[FATAL\]|\[MM\] FAILED' \
+        par_row qemu_run "mm: canary (exit frees a live root) refused" "MM] exit teardown refused: Domain [0-9]* pays on for [1-9][0-9]* pages and [0-9]* bytes of page tables" 90 \
         -smp 4 -global virtio-mmio.force-legacy=false \
         -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0

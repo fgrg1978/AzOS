@@ -72,6 +72,8 @@ host_job host_canary_row "fs: an open keeps its unit canary" syscall-tests opena
 host_job mutant_row "fs: a path without memory loses its unit canary" path-copy-refused-is-lost
 host_job mutant_row "fs: a path copy outside the ledger canary" path-copy-unbilled
 host_job mutant_row "fs: a refused path copy leaves a record canary" path-copy-refusal-recorded
+host_job mutant_row "mm: a kept bill paid by anyone canary" kept-bill-paid-always
+host_job mutant_row "mm: a kept bill paid one page short canary" kept-bill-paid-one-short
 host_job host_canary_row "fs: a call leases a unit less than its paths canary" syscall-tests path-lease-one-canary names_whole_to_the_ceiling
 } # gate rows
 
@@ -284,6 +286,7 @@ host_job mutant_row "exec: a set program sought by its file canary" exec-set-by-
 host_job mutant_row "exec: a set file over a shipped name canary" exec-set-file-over-shipped
 host_job mutant_row "exec: a program of the set keeps calls canary" exec-set-keeps-calls
 host_job mutant_row "exec: a program of the set gains calls canary" exec-set-gains-calls
+host_job mutant_row "exec: a program of the set keeps ops canary" exec-set-ops-kept
 } # gate rows
 
 # gate-slot: opt_s_canary_row 330

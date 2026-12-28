@@ -230,10 +230,21 @@ pub(crate) fn sys_cap_derive(src_raw: u64, rights: u64, badge: u64, expiry_ns: u
     }
 }
 
+/// Runtime canary `write-notice-skip` (set by the kernel at boot). Read only in a `canary-runtime` build.
+static WRITE_NOTICE_SKIP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the runtime canary `write-notice-skip`: a revoke tells nobody of the write mappings it takes.
+pub fn canary_write_notice_skip() {
+    WRITE_NOTICE_SKIP.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// A revoke of a `Cap<Shm>` with `WRITE` first tells the Domains whose write mappings it will take, and waits until they have
 /// unmapped, the revoker is asked to stop, or `MM_WRITE_REVOKE_NOTICE_MS` passed.
 fn notice_writers(tid: u32, handle: CapHandle) {
     use azos_ipc::memobj;
+    if cfg!(feature = "canary-runtime") && WRITE_NOTICE_SKIP.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Some(Some((kind, perms, resource))) = azos_caps::cap_store::with_table(tid, |t| t.peek_stored(handle)) else { return };
     if kind != ty::SHM || !perms.contains(CapPerms::WRITE) {
         return;

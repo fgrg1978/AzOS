@@ -349,6 +349,24 @@ config ENTROPY_UNSEEDED_WAIT_MS
       bytes are credited, and assessed, credit-enabled jitter can earn
       credit. Zero makes the decision after one question to the TPM.
 
+choice ENTROPY_CPU_TEST_LATE
+    prompt "Gate test: when the CPU's entropy instruction first gives a seed"
+    depends on BUILD_TYPE_DEV && !SECURE_BOOT_ENFORCED && ENTROPY_CPU_SOURCE_CREDIT
+    default ENTROPY_CPU_TEST_LATE_NO
+    help
+      For the gate's rows of a seed that comes late (tools/gate/rows/ota-pkg.sh
+      `x86_floor_seed_row`), on firmware whose command line arms no runtime
+      canary. Every other source keeps its own option: a row that wants the
+      CPU's instruction to be the only one sets them to mix-only.
+
+    config ENTROPY_CPU_TEST_LATE_NO
+        bool "at boot, as always"
+    config ENTROPY_CPU_TEST_LATE_FLOOR
+        bool "only from the second wait for a seed: the minute a TPM floor waits"
+    config ENTROPY_CPU_TEST_LATE_AFTER
+        bool "only from the third wait: after the start has given up on the seed"
+endchoice
+
 config ENTROPY_JITTER_ASSESSED
     bool "Board has an SP 800-90B assessment for execution-time jitter"
     default n

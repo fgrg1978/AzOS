@@ -652,9 +652,24 @@ unsafe fn release_address_space_at_exit(idx: usize) {
     // Taken while the space is one, given back once its frames are free. An exec already gave back the bill of `exec_old`.
     let left = space.map(|s| s.bill().take());
     let [refused, old_refused] = reclaim_stale_spaces(space, exec_old, azos_mm::pmm::Books::of(Some(task.domain())));
+    let kept = left.filter(|_| refused.is_some());
     super::space_bill::torn_down(task.domain(), left, refused.is_some());
+    if let Some(kept) = kept {
+        say_kept_bill(task.domain(), kept);
+    }
     if let Some(held) = old_refused {
         super::space_bill::charge_again(|| task.domain(), held);
+    }
+}
+
+/// A refused teardown keeps the frames of `kept`: the Domain `key` must pay on for them. Read after the bill was settled.
+fn say_kept_bill(key: crate::domain::Key, kept: azos_mm::space_bill::Left) {
+    let (used, limit) = crate::domain::used_limit(key);
+    let d = crate::domain::index(key);
+    azos_records::kwarn!("[MM] exit teardown refused: Domain {} pays on for {} pages and {} bytes of page tables ({} of {} pages charged)",
+        d, kept.pages, kept.table_bytes, used, limit);
+    if !kept.paid_by(used) {
+        azos_records::kerr!("[MM] FAILED: Domain {} is charged {} pages, fewer than the {} its refused teardown kept", d, used, kept.pages);
     }
 }
 

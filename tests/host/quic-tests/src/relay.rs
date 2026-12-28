@@ -75,8 +75,10 @@ impl Node {
         let mut buf = [0u8; 2048];
         while !want.is_subset(got) && Instant::now() < end {
             if let Ok((len, from)) = self.rpcsrv.recv_from(&mut buf) {
-                assert_eq!(from, self.relay_at, "a datagram that did not come from the relay");
-                got.insert(buf[..len].to_vec());
+                // Loopback ports are the whole host's: another test's datagram may land here, and counts for nothing.
+                if from == self.relay_at {
+                    got.insert(buf[..len].to_vec());
+                }
             }
         }
     }

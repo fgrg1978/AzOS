@@ -163,6 +163,8 @@ host_job mutant_row "nic mac: unfinished reset canary" nic-mac-reset-unfinished
 gate_rows_unseeded_keygen_canary() {
 host_job host_canary_row "crypto: unseeded keygen canary" crypto-tests unseeded-keygen-allowed-canary unseeded_keygen_stays_refused
 host_job host_canary_row "keys: unseeded keygen canary" syscall-tests unseeded-keygen-allowed-canary a_backend_without_a_root_is_not_ready
+host_job mutant_row "entropy: held source never held canary" held-waits-never
+host_job mutant_row "entropy: held source one wait short canary" held-waits-one-short
 } # gate rows
 
 # gate-slot: host_cfg_row 870
@@ -508,12 +510,12 @@ gate_rows_sshd_row() {
         cfg="$(sshd_cfg "$1")" || return 1
         case "$2" in
             keys|kept|flood|noin|silent|alone|cat|catroot) ;;
-            admin) needs=CONFIG_SSHD_ADMIN_TOOLS=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\n' ;;
+            admin|reboot) needs=CONFIG_SSHD_ADMIN_TOOLS=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\n' ;;
             adminoff) needs='# CONFIG_SSHD_ADMIN_TOOLS is not set'; more='CONFIG_SSHD_ADMIN_TOOLS=n\n' ;;
             order|orderwrong) needs=CONFIG_SSHD_ADMIN_PASSPHRASE=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\nCONFIG_SSHD_ADMIN_PASSPHRASE=y\n' ;;
             usb|usbwrong) needs=CONFIG_SSHD_USB_APPROVE=y
                 more='CONFIG_DRV_PCI=y\nCONFIG_USB_HOST=y\nCONFIG_USB_XHCI=y\nCONFIG_USB_STORAGE=y\nCONFIG_USB_STORAGE_VOLUME=y\nCONFIG_USB_ADMIT_WITHOUT_ROWS=n\nCONFIG_USB_APPROVE=y\nCONFIG_SSHD_USB_APPROVE=y\n' ;;
-            oldcopy|oldboth) needs=CONFIG_TPM_TIS_MMIO_DT=y; more='CONFIG_TPM=y\nCONFIG_TPM_TIS_MMIO_DT=y\n' ;;
+            oldcopy|oldboth|tpmonce|tpmnever) needs=CONFIG_TPM_TIS_MMIO_DT=y; more='CONFIG_TPM=y\nCONFIG_TPM_TIS_MMIO_DT=y\n' ;;
             *) printf '%s\n' "$cfg"; return ;;
         esac
         out="${cfg%.config}-$2.config"
@@ -550,7 +552,7 @@ sys.exit("nobody refused the connection")
     # `usb` has a stick that waits: its user leaves it for later at the console and allows it in a session, with the
     # passphrase; `usbwrong` is `usb` with another passphrase, so nothing may mount.
     # `admin` turns the machine off over SSH as its first user, who administers it; `adminoff` is `admin` in a build without
-    # SSHD_ADMIN_TOOLS, so the order is refused and the machine runs on. `order` gives one that needs the passphrase, and
+    # SSHD_ADMIN_TOOLS, so the order is refused and the machine runs on. `reboot` is `admin` with `power reboot`. `order` gives one that needs the passphrase, and
     # `orderwrong` types another.
     # `preset` is a server from its first boot: the port refuses while there is no user, and while the user has no key; the key
     # logs in and another does not; with the key removed its session ends and the port refuses again. `early` is `preset` with
@@ -559,7 +561,9 @@ sys.exit("nobody refused the connection")
     # `packagewrong` types another.
     # `oldset` is the first boot of a machine with a TPM: k1 is set and logs in, the caller's sk_snapshot keeps a copy of the
     # disk, and k1 is removed. `oldback` boots that copy: k1 must not log in, and k2 set then must, so the network lives.
-    ssh_keys_script() { # ssh_keys_script <log> <pid> <port> <device code> <dir with k1 and k2> <keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|preset|early|same|package|packagewrong|oldset|oldback>: fd 8 is the console
+    # `tpmset` sets k1 on a machine with a TPM. `tpmback` boots it again with the first answer of the TPM's count lost: the boot
+    # asks again, k1 logs in and the boot's record admits it. `tpmshut` loses every answer: the port stays closed.
+    ssh_keys_script() { # ssh_keys_script <log> <pid> <port> <device code> <dir with k1 and k2> <keys|kept|flood|noin|silent|alone|admin|adminoff|reboot|order|orderwrong|usb|usbwrong|preset|early|same|package|packagewrong|oldset|oldback|tpmset|tpmback|tpmshut>: fd 8 is the console
         local log="$1" pid="$2" port="$3" code="$4" dir="$5" mode="$6" from=1 end=$(( $(date +%s) + 400 )) act=remove told='Removed\.'
         sk_since() { sed -n "$from,\$p" "$log" | LC_ALL=C tr -d '\r'; }
         sk_wait() { # sk_wait <ERE>: until the guest prints it after what was typed last
@@ -628,14 +632,18 @@ sys.exit("nobody refused the connection")
             tr -d '\r' <"$ROW_DIR/ssh.log" | grep -aE '^cat: ' >/dev/null && return 0
             SK_WHY="cat said: $(tr -d '\r' <"$ROW_DIR/ssh.log" | tr '\n' ' ')"; return 1
         }
-        sk_off() { # the first key's user turns the machine off
-            "${client[@]}" -i "$dir/k1" gate@127.0.0.1 'power shutdown' </dev/null >"$ROW_DIR/ssh.log" 2>&1
-            if grep -aq 'not permitted' "$ROW_DIR/ssh.log"; then
-                sleep 5; SK_WHY="power shutdown refused"
-                kill -0 "$pid" 2>/dev/null && ! grep -aq '\[POWER\] shutdown by' "$log" || SK_WHY="power shutdown refused, and the machine went off"
+        sk_power() { # sk_power <shutdown|reboot>: the first key's user orders it, in a session with the passphrase where the build asks for one
+            "${client[@]}" -i "$dir/k1" gate@127.0.0.1 "power $1" </dev/null >"$ROW_DIR/ssh.log" 2>&1
+            if grep -aqF 'that asks for your passphrase' "$ROW_DIR/ssh.log"; then
+                sleep 3; sk_open k1 || return
+                printf 'power %s\r' "$1" >&9; sk_shown '^your passphrase: ' || return
+                printf '%s\r' 'the gate row' >&9
+            elif grep -aq 'not permitted' "$ROW_DIR/ssh.log"; then
+                sleep 5; SK_WHY="power $1 refused"
+                kill -0 "$pid" 2>/dev/null && ! grep -aq "\[POWER\] $1 by" "$log" || SK_WHY="power $1 refused, and the machine went off"
                 return 1
             fi
-            sk_wait '\[POWER\] shutdown by tid'
+            sk_wait "\[POWER\] $1 by tid"
         }
         sk_order_alone() { # sk_order_alone <order> <ERE of its answer>: a client's command line is asked for no passphrase, and starts no such order
             "${client[@]}" -i "$dir/k1" gate@127.0.0.1 "$1" </dev/null >"$ROW_DIR/ssh.log" 2>&1
@@ -691,6 +699,11 @@ sys.exit("nobody refused the connection")
         sk_closed() { # nobody has a key, and nothing answers at the port
             local got
             got="$(port_refuses "$port")" || { SK_WHY="with no key, $got"; return 1; }
+        }
+        sk_record() { # sk_record <admit|refuse>: the boot's record of the SSH key's count, read over SSH with k1
+            "${client[@]}" -i "$dir/k1" gate@127.0.0.1 'why list -r hardening-fallback -s 28' </dev/null >"$ROW_DIR/ssh.log" 2>&1
+            tr -d '\r' <"$ROW_DIR/ssh.log" | grep -aqE " hardening-fallback $1 guard=28 isa=[0-2]" && return 0
+            SK_WHY="no $1 record of the SSH key's count: $(tr -d '\r' <"$ROW_DIR/ssh.log" | tr '\n' ' ')"; return 1
         }
         sk_add() { # sk_add <key>: the first one, set at the console, opens the port
             sk_key "$(cat "$dir/$1.pub")" 'logs you in over SSH' && sk_wait '\[sshd\] listening on port 22, 1 authorized key'
@@ -774,12 +787,16 @@ for i in range(3):
                 && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' && sk_add k1 && sk_in k1 && sk_cat
             return
         fi
-        if [ "$mode" = admin ] || [ "$mode" = adminoff ]; then
+        if [ "$mode" = admin ] || [ "$mode" = adminoff ] || [ "$mode" = reboot ]; then
+            local what=shutdown
+            [ "$mode" != reboot ] || what=reboot
             sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_sak \
                 && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
                 && sk_key "$(cat "$dir/k1.pub")" 'logs you in over SSH' && sk_wait '\[sshd\] listening on port 22, 1 authorized key' \
-                && sk_in k1 && sk_off
-            return
+                && sk_in k1 && sk_power "$what"
+            local rc=$?
+            sk_drop
+            return "$rc"
         fi
         if [ "$mode" = order ] || [ "$mode" = orderwrong ]; then
             local pass='the gate row'
@@ -833,6 +850,25 @@ for i in range(3):
                 && sk_add k1 && sk_in k1 && sleep "$(( 10#0$(sed -n 's/^CONFIG_FS_WRITEBACK_MAX_AGE_MS=//p' "$cfg") / 500 + 5 ))" \
                 && { sk_snapshot || { SK_WHY="no copy of the disk"; false; }; } \
                 && sk_key remove 'Removed\.' && sk_wait '\[sshd\] no key is enrolled' && sk_closed
+            return
+        fi
+        if [ "$mode" = tpmset ]; then
+            sk_wait '\[TPM\] SSH key: NV index 0x01500009 counts its changes' && sk_wait 'press Ctrl\+Alt\+Del' \
+                && sk_wait '\[sshd\] no key is enrolled' && sk_sak && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
+                && sk_add k1 && sk_in k1 && sleep "$(( 10#0$(sed -n 's/^CONFIG_FS_WRITEBACK_MAX_AGE_MS=//p' "$cfg") / 500 + 5 ))"
+            return
+        fi
+        if [ "$mode" = tpmback ]; then
+            sk_wait '\[CANARY\] armed: tpm-count-lost-once ' && sk_wait '\[TPM\] SSH key: NV index 0x01500009 counts its changes, at [1-9]' \
+                && sk_wait '\[sshd\] listening on port 22, 1 authorized key' && sk_in k1 && sk_record admit || return
+            if sk_since | grep -aq 'SSH key: NV index 0x01500009 cannot be defined or read'; then SK_WHY="the boot gave up on the count"; return 1; fi
+            return
+        fi
+        if [ "$mode" = tpmshut ]; then
+            sk_wait '\[CANARY\] armed: tpm-count-lost ' \
+                && sk_wait 'SSH key: NV index 0x01500009 cannot be defined or read in 3 tries \(Bus\)' \
+                && sk_wait "SSH key: the TPM does not say which key is the last: the first user's logs nobody in until a boot where it does" \
+                && sk_wait 'press Ctrl\+Alt\+Del' && sk_closed && sk_out k1
             return
         fi
         if [ "$mode" = oldback ]; then
@@ -895,19 +931,25 @@ for i in range(3):
     # `oldboth` also puts back the TPM's state of the copy's moment, so k1 must log in again: the copy is a working disk,
     # and only the TPM's count keeps k1 out in `oldcopy`.
     sshd_old_copy() { # inside sshd_row, after qemu_wait; sets ended and SK_WHY
-        local tdir="$work/swtpm" boot blog step rc
-        local -a tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis-device,tpmdev=tpm0)
+        local tdir="$work/swtpm" boot blog step rc first=oldset second=oldback
+        local -a tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis-device,tpmdev=tpm0) lost=() args=()
+        case "$mode" in
+            tpmonce) first=tpmset; second=tpmback; lost=(-append canary=tpm-count-lost-once) ;;
+            tpmnever) first=tpmset; second=tpmshut; lost=(-append canary=tpm-count-lost) ;;
+        esac
         sk_snapshot() { cp "$img" "$work/old.img" && { [ "$mode" != oldboth ] || cp "$tdir/tpm2-00.permall" "$work/old.permall"; }; }
         tpm_state_new "$tdir" || { SK_WHY="$TPM_WHY"; return; }
         for boot in 1 2; do
-            blog="${log%.log}-boot1.log"; step=oldset
+            blog="${log%.log}-boot1.log"; step=$first; args=("${tpm[@]}")
             if [ "$boot" = 2 ]; then
-                blog="$log"; step=oldback; qemu_wait
-                mv "$work/old.img" "$img" || { SK_WHY="no copy of the disk"; return; }
-                [ "$mode" != oldboth ] || cp "$work/old.permall" "$tdir/tpm2-00.permall" || { SK_WHY="no copy of the TPM"; return; }
+                blog="$log"; step=$second; qemu_wait; args+=(${lost[@]+"${lost[@]}"})
+                case "$mode" in oldcopy|oldboth)
+                    mv "$work/old.img" "$img" || { SK_WHY="no copy of the disk"; return; }
+                    [ "$mode" != oldboth ] || cp "$work/old.permall" "$tdir/tpm2-00.permall" || { SK_WHY="no copy of the TPM"; return; } ;;
+                esac
             fi
             tpm_swtpm_start "$tdir" "$work/boot$boot.bus" || { SK_WHY="boot $boot: $TPM_WHY"; return; }
-            sshd_qemu "$isa" "$kimg" "$img" "$in" "$blog" ${nic[@]+"${nic[@]}"} "${tpm[@]}"
+            sshd_qemu "$isa" "$kimg" "$img" "$in" "$blog" ${nic[@]+"${nic[@]}"} "${args[@]}"
             pid=$SSHD_QPID
             exec 8>"$in"
             if ssh_keys_script "$blog" "$pid" "$port" "$code" "$work" "$step"; then rc=0; else rc=1; fi
@@ -920,11 +962,11 @@ for i in range(3):
         done
         ended=yes
     }
-    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary|keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|oldcopy|oldboth>
+    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary|keys|kept|flood|noin|silent|alone|admin|adminoff|reboot|order|orderwrong|usb|usbwrong|oldcopy|oldboth|tpmonce|tpmnever>
         local label="$1" isa="$2" mode="$3" code="" port="" in=/dev/null SK_WHY="" SK_OPEN="" SK_SILENT="" SSHD_QPID=""
         local -a nic=()
         printf "  %-26s" "${label}..."
-        case "$mode" in oldcopy|oldboth)
+        case "$mode" in oldcopy|oldboth|tpmonce|tpmnever)
             command -v swtpm >/dev/null 2>&1 || { skip_row "$label"; echo "SKIP (no swtpm on this host: the row needs a TPM)"; return 0; } ;;
         esac
         local slug log img kimg cfg work seed pub tisa pid t0 feats=qemu
@@ -934,7 +976,7 @@ for i in range(3):
         [ "$mode" = canary ] && feats="qemu,azos_topology/sshd-open-canary"
         case "$mode" in
             usb|usbwrong) feats="qemu,pci,usb-xhci,usb-storage-volume" ;;
-            oldcopy|oldboth) feats="qemu,tpm" ;;
+            oldcopy|oldboth|tpmonce|tpmnever) feats="qemu,tpm" ;;
         esac
         [ "$mode" = catroot ] && feats="qemu,azos_topology/uutils-root-canary"
         if [ "$isa" = rv ]; then
@@ -949,7 +991,7 @@ for i in range(3):
             row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$img"
         fi
         case "$mode" in
-            keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|oldcopy|oldboth|cat|catroot)
+            keys|kept|flood|noin|silent|alone|admin|adminoff|reboot|order|orderwrong|usb|usbwrong|oldcopy|oldboth|tpmonce|tpmnever|cat|catroot)
                 code="$(python3 tools/sign/companion_pin_provision.py "$img" random --user-code-out -)" \
                     && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C first -f "$work/k1" && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C second -f "$work/k2" \
                     && port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')" \
@@ -993,12 +1035,12 @@ for i in range(3):
         par_ready
         qemu_wait
         local ended=no
-        case "$mode" in oldcopy|oldboth)
+        case "$mode" in oldcopy|oldboth|tpmonce|tpmnever)
             sshd_old_copy
             rm -rf "${work:?}/swtpm"
             rm -f "${img:?}" "${kimg:?}" "${work:?}/old.img" "${work:?}/old.permall" "${work:?}/k1" "${work:?}/k2" "${in:?}"
             case "$mode:$ended:$SK_WHY" in
-                oldcopy:yes:*) ok; rm -f "${log:?}" "${log%.log}-boot1.log" ;;
+                oldcopy:yes:*|tpmonce:yes:*|tpmnever:yes:*) ok; rm -f "${log:?}" "${log%.log}-boot1.log" ;;
                 "oldboth:no:the old copy brought k1 back: it logs in") ok; echo "      canary caught: with the TPM put back too, the old copy logs k1 in"
                     rm -f "${log:?}" "${log%.log}-boot1.log" ;;
                 *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      logs kept: ${log%.log}-boot1.log $log" ;;
@@ -1021,7 +1063,7 @@ for i in range(3):
                 orderwrong:no:"wrong passphrase") ok; echo "      canary caught: another passphrase starts no order"; rm -f "${log:?}" ;;
                 usbwrong:no:"wrong passphrase") ok; echo "      canary caught: another passphrase lets nothing in"; rm -f "${log:?}" ;;
                 catroot:no:"a cat with no folder read the file") ok; echo "      canary caught: a cat that holds the root reads every file"; rm -f "${log:?}" ;;
-                keys:yes:*|flood:yes:*|silent:yes:*|admin:yes:*|order:yes:*|usb:yes:*|cat:yes:*) ok; rm -f "$log" ;;
+                keys:yes:*|flood:yes:*|silent:yes:*|admin:yes:*|reboot:yes:*|order:yes:*|usb:yes:*|cat:yes:*) ok; rm -f "$log" ;;
                 "kept:no:k2 is not gone: its open session was not ended, it logs in") ok; echo "      canary caught: a key that was not removed keeps its session and logs in"; rm -f "$log" ;;
                 *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      log kept: $log" ;;
             esac
@@ -1062,7 +1104,7 @@ for i in range(3):
             && pkgup_tool tools/image/make_parted_disk.py --gpt --packages "$part" "$d/packages.img" "$volume" "$d/package-disk.img"
     }
     # The server preset's own machine, logged in to over SSH as its owner does it (tools/gate/preset_release.tsv).
-    release_ssh_row() { # release_ssh_row <label> <riscv64|aarch64|x86_64> <preset|early|same|package|packagewrong>
+    release_ssh_row() { # release_ssh_row <label> <riscv64|aarch64|x86_64> <preset|early|same|package|packagewrong|admin|reboot|order>
         local label="$1" isa="$2" mode="$3" port code="" pid i SK_WHY="" SK_OPEN="" SK_SILENT="" ended=no
         local cfg="$ROW_DIR/server.config" log="$ROW_DIR/console.log" vol="$ROW_DIR/server.img"
         printf "  %-26s" "${label}..."
@@ -1100,7 +1142,7 @@ for i in range(3):
         exec 8>&-
         rm -f "${vol:?}" "${ROW_DIR:?}/k1" "${ROW_DIR:?}/k2" "${ROW_DIR:?}/packages.img" "${ROW_DIR:?}/package-disk.img"
         case "$mode:$ended:$SK_WHY" in
-            preset:yes:*|package:yes:*) ok ;;
+            preset:yes:*|package:yes:*|admin:yes:*|reboot:yes:*|order:yes:*) ok ;;
             packagewrong:no:"wrong passphrase") ok; echo "      canary caught: another passphrase removes nothing" ;;
             "early:no:with no key, the port answers: b'SSH-2.0-"*) ok; echo "      canary caught: a port that is open is seen" ;;
             "same:no:k1 was not refused: "*in-with-k1*) ok; echo "      canary caught: a key that is let in is no refusal" ;;
@@ -1126,6 +1168,10 @@ gate_rows_release_log_in_over_ssh_server() {
     par -s "release: a package over SSH with a wrong passphrase canary (server riscv64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server riscv64)" riscv64 packagewrong
     par -s "release: a package over SSH with a wrong passphrase canary (server aarch64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server aarch64)" aarch64 packagewrong
     par -s "release: a package over SSH with a wrong passphrase canary (server x86_64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server x86_64)" x86_64 packagewrong
+    # The administrator's orders over SSH on the server preset of x86_64, which the rows of sshd_row do not boot.
+    par -s "release: an administrator turns the machine off over SSH (server x86_64)" release_ssh_row "release: an administrator turns the machine off over SSH (server x86_64)" x86_64 admin
+    par -s "release: an administrator restarts the machine over SSH (server x86_64)" release_ssh_row "release: an administrator restarts the machine over SSH (server x86_64)" x86_64 reboot
+    par -s "release: an update order over SSH with the passphrase (server x86_64)" release_ssh_row "release: an update order over SSH with the passphrase (server x86_64)" x86_64 order
 } # gate rows
 
 # gate-slot: sshd_listens_with_a_login_sshd_isa 10
@@ -1141,12 +1187,15 @@ gate_rows_sshd_listens_with_a_login_sshd_isa() {
         par_row sshd_row "sshd: silent connections alone canary ($sshd_isa)" "$sshd_isa" alone
         par_row sshd_row "sshd: an administrator turns the machine off ($sshd_isa)" "$sshd_isa" admin
         par_row sshd_row "sshd: no administrator's tools canary ($sshd_isa)" "$sshd_isa" adminoff
+        par_row sshd_row "sshd: an administrator restarts the machine ($sshd_isa)" "$sshd_isa" reboot
         par_row sshd_row "sshd: an order with the passphrase ($sshd_isa)" "$sshd_isa" order
         par_row sshd_row "sshd: an order with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" orderwrong
         par_row sshd_row "sshd: a USB stick allowed over SSH ($sshd_isa)" "$sshd_isa" usb
         par_row sshd_row "sshd: a USB stick with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" usbwrong
         par_row sshd_row "sshd: an old disk copy keeps a removed key out ($sshd_isa)" "$sshd_isa" oldcopy
         par_row sshd_row "sshd: old disk copy with its old TPM canary ($sshd_isa)" "$sshd_isa" oldboth
+        par_row sshd_row "sshd: a TPM that fails once opens after the retry ($sshd_isa)" "$sshd_isa" tpmonce
+        par_row sshd_row "sshd: a TPM that never answers keeps SSH closed ($sshd_isa)" "$sshd_isa" tpmnever
         par_row sshd_row "sshd: a cat lent no folder reads nothing ($sshd_isa)" "$sshd_isa" cat
         par_row sshd_row "sshd: a cat that holds the root canary ($sshd_isa)" "$sshd_isa" catroot
 } # gate rows

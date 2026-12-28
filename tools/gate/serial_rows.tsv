@@ -18,6 +18,7 @@ estop_release_authority_enforced_link_boot	clock	the peer drives and stops for a
 estop_release_authority_scenario	clock	the peer drives and stops for a number of seconds
 fat_lat_canary_row	clock	a wake-up latency against its bound
 fleet_boot_scenario	clock	a fault is watched for over a number of seconds
+fresh_tree_row	dir	it builds two presets from a git worktree it makes in the gate's directory
 host_job_run	host	the one board on the desk
 hv_guest_enter_rv	dir	the host and guest kernels are built in the gate's directory
 hyp_vsbench_split_row	clock	measured lanes, one image against the other
@@ -79,6 +80,7 @@ x86_efi_preset_row	dir	the preset's cell is built and its volume read in the gat
 x86_floor_anchor_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_gone_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_lost_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_floor_seed_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_update_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_product_floors_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_tpm_approval_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one

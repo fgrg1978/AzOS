@@ -85,6 +85,28 @@ pub fn next_event(now: u64, nearest: Option<u64>, cap: Cap,
     }
 }
 
+/// A comparator instant and, apart from it, the periodic tick's own instant ([`NOT_ARMED`] where no tick runs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Event {
+    pub at: u64,
+    pub tick: u64,
+}
+
+impl Event {
+    /// An instant that holds no periodic tick (a stopped tick).
+    pub const fn alone(at: u64) -> Self {
+        Event { at, tick: NOT_ARMED }
+    }
+}
+
+/// [`next_event`] with the tick's own instant beside it: only [`Cap::Busy`] runs one, and no sleeper moves it.
+#[inline]
+pub fn next_tick_event(now: u64, nearest: Option<u64>, cap: Cap,
+                       period: u64, keepalive: u64, ceiling: u64) -> Event {
+    let tick = if cap == Cap::Busy { next_event(now, None, Cap::Busy, period, 0, 0) } else { NOT_ARMED };
+    Event { at: next_event(now, nearest, cap, period, keepalive, ceiling), tick }
+}
+
 /// Whether `deadline` must move a comparator that already holds `programmed`.
 ///
 /// Only when it is strictly earlier. The event at `programmed` fires first,

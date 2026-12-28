@@ -41,6 +41,17 @@ fn members() -> isize {
     sys::domain::own().map_or(-1, |o| o.members as isize)
 }
 
+/// The lowest charge over 100 ms: a thread leaves the Domain's count before its last page is back.
+fn charge_rest() -> isize {
+    let d = Deadline::in_ms(100);
+    let mut low = pages_used();
+    while !d.expired() {
+        sys::sleep(1);
+        low = low.min(pages_used());
+    }
+    low
+}
+
 /// The charge above `want` once it is back there, or the last one read at the deadline. Pages that come back late (a thread's exit
 /// still being finished) are said: how long it took and how many there were.
 fn charge_settle(want: isize) -> isize {
@@ -297,7 +308,9 @@ fn soak(t: &mut Tap, objects: usize) {
     let first = members();
     let warm = cycle(0, &mut walks);
     let from = walks;
-    let (pages0, members0) = (pages_used(), members_settle(first));
+    // The thread first: until it has ended its page is still charged, and the soak would seem to give one back too many.
+    let members0 = members_settle(first);
+    let pages0 = charge_rest();
     let d = Deadline::in_ms(40_000);
     let (mut done, mut ok) = (0u64, warm);
     while done < SOAK_CYCLES && !d.expired() {

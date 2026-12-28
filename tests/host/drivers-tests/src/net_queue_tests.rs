@@ -333,13 +333,14 @@ fn full_ring_stalls_until_room() {
         submit(nic, &tagged(i)).unwrap();
     }
     assert!(!tx_stalled());
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clint::Instant::now();
     assert_eq!(submit(nic, &tagged(2)), Err(NetError::QueueFull));
     assert!(tx_stalled());
     assert_eq!(kicks(), before + 1);
     while tx_stalled() {
         assert!(!tx_room_again());
         let _ = reap_tx();
+        crate::clint::yield_now();
         assert!(t0.elapsed().as_secs() < 5, "the stall never ended");
     }
     assert!(t0.elapsed().as_micros() >= 1_000, "retried at once: the poller and the sender take turns for nothing");

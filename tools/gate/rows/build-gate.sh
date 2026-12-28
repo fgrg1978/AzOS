@@ -570,3 +570,64 @@ ci_row "program memory: desktop aarch64" size_programs_row aarch64 desktop
 ci_row "program memory: desktop x86_64" size_programs_row x86_64 desktop
 ci_row "program memory: server riscv64 canary" size_programs_row riscv64 server canary
 } # gate rows
+
+# gate-slot: fresh_tree_row 10
+gate_rows_fresh_tree_row() {
+# What a clone builds: the desktop and the server, each from a detached worktree of HEAD (no untracked file, no ignored
+# one) into an output folder of its own that starts empty, with the test keys tools/dev/wt_prepare.sh makes and the
+# third-party trees this checkout fetched (no download). The canary takes kernel/src/main.rs out of the new tree: the
+# build must fail on that file, or the row built another tree.
+fresh_tree_row() { # fresh_tree_row <isa> [canary]
+    local isa="$1" mode="${2:-check}" label="presets: desktop and server from a clean tree ($1)" dir tree preset why="" m sub
+    local presets="desktop server" keep="$CI_LOG_DIR/fresh-tree-$1-${2:-check}"
+    [ "$mode" = check ] || { label="presets: clean tree canary ($isa)"; presets=desktop; }
+    printf "  %-26s" "${label}..."
+    mkdir -p "$AZOS_OUT" "$CI_LOG_DIR"
+    dir="$(mktemp -d "$AZOS_OUT/fresh-tree-$isa.XXXXXX")" || { bad; echo "      no scratch folder under $AZOS_OUT"; return; }
+    tree="$dir/fresh-$isa-$mode"
+    git -C "$REPO_ROOT" worktree add -q --detach "$tree" HEAD >"$dir/worktree.log" 2>&1 ||
+        why="git worktree add failed: $(sed -n 1p "$dir/worktree.log")"
+    while [ -z "$why" ] && read -r m _ _ sub; do
+        [ "$m" = 160000 ] && [ -n "$(ls -A "$REPO_ROOT/$sub" 2>/dev/null)" ] || continue
+        rmdir "$tree/$sub" 2>/dev/null; ln -s "$REPO_ROOT/$sub" "$tree/$sub" || why="could not lend $sub to the tree"
+    done < <(git -C "$REPO_ROOT" ls-files -s third_party)
+    [ -n "$why" ] || AZOS_OUT="$dir/prepare" bash "$tree/tools/dev/wt_prepare.sh" "$tree" >"$dir/prepare.log" 2>&1 ||
+        why="tools/dev/wt_prepare.sh failed: $(grep -m1 FAILED "$dir/prepare.log")"
+    if [ -z "$why" ] && [ "$mode" = canary ]; then
+        rm -f "${tree:?}/kernel/src/main.rs" || why="the canary could not take kernel/src/main.rs out"
+    fi
+    for preset in $presets; do
+        [ -z "$why" ] || break
+        [ ! -e "$dir/out-$preset" ] || { why="the output folder of $preset was there before its build"; break; }
+        ( cd "$tree" && REPO_ROOT="$tree" AZOS_OUT="$dir/out-$preset" \
+            preset_cell_build "$preset" "$isa" "$dir/$preset.config" "$dir/$preset.make.log" || { echo "$PRESET_WHY" >"$dir/why"; exit 1; } ) ||
+            why="$preset: $(cat "$dir/why" 2>/dev/null)"
+    done
+    local missing=0
+    [ "$mode" = check ] || grep -aq 'src/main\.rs' "$dir/desktop.make.log" 2>/dev/null || missing=1
+    rm -rf "${keep:?}"; mkdir -p "$keep"; cp "$dir"/*.log "$keep/" 2>/dev/null
+    git -C "$REPO_ROOT" worktree remove --force "$tree" >/dev/null 2>&1 || git -C "$REPO_ROOT" worktree prune
+    rm -rf "${dir:?}"
+    case "$mode:$missing:$why" in
+        check:0:) ok; rm -rf "${keep:?}" ;;
+        "canary:0:desktop: make build failed"*) ok; echo "      canary caught: the build reads the tree it made"; rm -rf "${keep:?}" ;;
+        canary:0:) bad; echo "      the canary built without kernel/src/main.rs: the row does not build the tree it made" ;;
+        canary:1:*) bad; echo "      the canary's build did not fail on kernel/src/main.rs: ${why:-it passed}"; echo "      logs kept: $keep" ;;
+        *) bad; echo "      $why"; echo "      logs kept: $keep" ;;
+    esac
+}
+        par -s "presets: clean tree canary (aarch64)" fresh_tree_row aarch64 canary
+} # gate rows
+
+# gate-slot: fresh_tree_pb_isa 10
+gate_rows_fresh_tree_pb_isa() {
+        par -s "presets: desktop and server from a clean tree ($pb_isa)" fresh_tree_row "$pb_isa"
+} # gate rows
+
+# gate-slot: host_cfg_row 990
+gate_rows_preset_server_nossh_canaries() {
+host_job mutant_row "preset boot: SSH server awaited with SSHD off canary" preset-boot-sshd-always
+host_job mutant_row "preset boot: SSH server started with SSHD off unseen canary" preset-boot-sshd-off-unseen
+host_job mutant_row "preset boot: option off written raw canary" preset-cell-off-line-raw
+host_job mutant_row "preset boot: server without SSH row dropped canary" preset-boot-nossh-row-dropped
+} # gate rows

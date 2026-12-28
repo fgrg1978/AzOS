@@ -31,6 +31,7 @@ mod peers;
 mod revoke;
 mod runner;
 mod window;
+mod write_notice;
 use peers::{arg, client, peer, root_endpoint, server, start, start_or_fail, Child};
 static RESULTS: runner::Results = runner::Results::new();
 
@@ -310,6 +311,12 @@ const TAG_L_SRV: u8 = 34;
 const TAG_T_BASE: u8 = 39;
 /// Phase K children post at `TAG_K_BASE` + their wait, right before it.
 const TAG_K_BASE: u8 = 35;
+/// Phase W: the borrower's server call, its bits, its unmap and the lender's revoke, in uptime milliseconds.
+const TAG_W_SRV: u8 = 42;
+const TAG_W: u8 = 43;
+const TAG_W_UNMAP: u8 = 44;
+const TAG_W_START: u8 = 45;
+const TAG_W_END: u8 = 46;
 /// Heartbeat posts use the mailbox path. Filed like any other post, never awaited.
 const TAG_HEARTBEAT: u8 = 2;
 
@@ -487,6 +494,9 @@ const ROLE_L_BORROWER: u32 = 20;
 const ROLE_L_LENDER: u32 = 21;
 /// The waits of phase K, one role each.
 const ROLE_K_BASE: u32 = 22;
+const ROLE_W_UNMAPS: u32 = ROLE_K_BASE + K_WAITS.len() as u32;
+const ROLE_W_KEEPS: u32 = ROLE_W_UNMAPS + 1;
+const ROLE_W_LENDER: u32 = ROLE_W_UNMAPS + 2;
 
 /// A child's entry: run `role` and exit.
 fn run_role(role: u32) -> ! {
@@ -518,6 +528,9 @@ fn run_role(role: u32) -> ! {
         ROLE_T_CHILD => phase_t_child(arg(0) as u32),
         ROLE_L_BORROWER => revoke::borrower(),
         ROLE_L_LENDER => revoke::lender(),
+        ROLE_W_UNMAPS => write_notice::unmapper(),
+        ROLE_W_KEEPS => write_notice::keeper(),
+        ROLE_W_LENDER => write_notice::lender(),
         _ => match K_WAITS.get(role.wrapping_sub(ROLE_K_BASE) as usize) {
             Some(wait) => phase_k_child(role - ROLE_K_BASE, *wait),
             None => sys::exit(EXIT_NO_ROLE),
@@ -2198,6 +2211,7 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
     phase_s();
     phase_t();
     revoke::phase();
+    write_notice::phase();
     phase_k_killed_waits();
     group::phase();
     phase_a_race();

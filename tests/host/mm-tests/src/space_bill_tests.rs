@@ -23,6 +23,17 @@ fn bill_is_taken_once() {
     assert_eq!(b.take(), Left::default());
 }
 
+/// What a refused teardown kept is paid while the Domain's charge holds all of it. **Mutants** `kept-bill-paid-always`,
+/// `kept-bill-paid-one-short`: red.
+#[test]
+fn kept_bill_is_paid_only_in_full() {
+    let kept = Left { pages: 3, table_bytes: 4096 };
+    assert!(kept.paid_by(3) && kept.paid_by(40));
+    assert!(!kept.paid_by(2), "a page of it is paid by nobody");
+    assert!(!kept.paid_by(0), "an ended Domain pays nothing");
+    assert!(Left::default().paid_by(0));
+}
+
 #[test]
 fn unbilled_table_returns_nothing() {
     let b = SpaceBill::new();

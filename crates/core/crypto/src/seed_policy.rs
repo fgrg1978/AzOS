@@ -95,6 +95,21 @@ pub fn wait_in_steps(ms: u64, holds: bool, ends: bool, floor_needs_seed: impl Fn
     wait(ms) || ((holds || (ends && floor_needs_seed())) && wait(FLOOR_SEED_WAIT_MS))
 }
 
+/// The waits for a seed that a source sits out, one per [`HeldWaits::sits_out`] call: the gate's late-seed builds.
+pub struct HeldWaits(core::sync::atomic::AtomicU32);
+
+impl HeldWaits {
+    pub const fn new(waits: u32) -> Self {
+        Self(core::sync::atomic::AtomicU32::new(waits))
+    }
+
+    /// Does the source sit out the wait that begins now?
+    pub fn sits_out(&self) -> bool {
+        use core::sync::atomic::Ordering;
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Allowed,

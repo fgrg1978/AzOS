@@ -251,20 +251,23 @@ fn set_timer(_hart: u32, time: u64) {
     SOURCE.arm(time);
 }
 
-/// Program `next` and record it. Skip the write when the record already
+/// Program `event.at` and record it, with the tick's own instant beside it. Skip the write when the record already
 /// matches (block-then-idle computes the same instant twice). `stopped`
 /// marks a stopped tick ([`tick_stopped`]); `false` ends one. `fired`: the
 /// timer interrupt asks ([`timer_arm::must_write`]). Returns the
 /// actual deadline, including the clock ramp's bound.
 #[inline]
-fn program(next: u64, stopped: bool, fired: bool) -> u64 {
+fn program(event: timer_arm::Event, stopped: bool, fired: bool) -> u64 {
     // Mask before the hart id is read. A tick between the two would file
     // this hart's write under another hart's slot.
     let prev = ARCH.disable_all();
     let cpu = ARCH.hart_id();
-    let next = RAMP_END.bound(cpu, next, now, tick_period);
+    let next = RAMP_END.bound(cpu, event.at, now, tick_period);
     if let Some(flag) = STOPPED.get(cpu) {
         flag.store(stopped, Ordering::Relaxed);
+    }
+    if let Some(due) = TICK_DUE.get(cpu) {
+        due.store(event.tick, Ordering::Relaxed);
     }
     match record(cpu) {
         Some(slot) => {
@@ -306,8 +309,8 @@ pub fn arm_if_earlier(deadline: u64) -> bool {
 
 /// The one busy-tick instant: the earlier of `nearest` and one period after `from`, saturating.
 #[inline]
-fn busy_event(from: u64, nearest: Option<u64>) -> u64 {
-    timer_arm::next_event(from, nearest, timer_arm::Cap::Busy, tick_period(), 0, 0)
+fn busy_event(from: u64, nearest: Option<u64>) -> timer_arm::Event {
+    timer_arm::next_tick_event(from, nearest, timer_arm::Cap::Busy, tick_period(), 0, 0)
 }
 
 /// From the timer interrupt: the next periodic tick, one period after `from`, the instant the interrupt read. If the
@@ -315,7 +318,7 @@ fn busy_event(from: u64, nearest: Option<u64>) -> u64 {
 #[inline]
 pub fn set_next_tick_from(from: u64) {
     if stop_wanted() {
-        program(now().saturating_add(stop_bound()), true, true);
+        program(timer_arm::Event::alone(now().saturating_add(stop_bound())), true, true);
     } else {
         program(busy_event(from, None), false, true);
     }
@@ -326,6 +329,15 @@ pub fn programmed() -> u64 {
     // percpu-hint: callers read this before a decision they take masked (dispatch, tick, idle)
     record(ARCH.hart_id())
         .map_or(timer_arm::NOT_ARMED, |s| s.load(Ordering::Relaxed))
+}
+
+/// Per hart: the periodic tick's own next instant, with no sleeper folded in ([`timer_arm::NOT_ARMED`] while none runs).
+static TICK_DUE: [AtomicU64; ARM_HARTS] = [const { AtomicU64::new(timer_arm::NOT_ARMED) }; ARM_HARTS];
+
+/// This hart's next periodic tick ([`TICK_DUE`]). Read it masked: the record is this hart's.
+pub fn tick_due() -> u64 {
+    // percpu-hint: the one reader (ktest `tick_follows_the_rate_that_is_set`) masks around it
+    TICK_DUE.get(ARCH.hart_id()).map_or(timer_arm::NOT_ARMED, |s| s.load(Ordering::Relaxed))
 }
 
 /// [`timer_arm::overdue`] of CPU `cpu`, from any CPU.
@@ -412,7 +424,7 @@ pub fn set_next_tick() {
 /// Where the tick may stop, that clamp is [`stop_bound`].
 pub fn set_next_tick_smart(nearest_deadline: Option<u64>) {
     if stop_wanted() {
-        program(timer_arm::next_event(
+        program(timer_arm::next_tick_event(
             now(), nearest_deadline, timer_arm::Cap::IdleKeepalive,
             tick_period(), stop_bound(), 0,
         ), true, true);
@@ -530,7 +542,7 @@ pub fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idl
     } else {
         timer_arm::Cap::IdleCeiling
     };
-    let next = timer_arm::next_event(
+    let next = timer_arm::next_tick_event(
         now(), nearest_deadline, cap,
         tick_period(),
         bound.unwrap_or(u64::MAX),

@@ -87,7 +87,7 @@ fn foreign_answer_stops_control_queue() {
     assert_eq!(c.vq.num() - c.vq.free_count(), 2, "both descriptors stay with the device");
 }
 
-/// A device that stops answering is given up on within WAIT_MS, and the periods it held come back.
+/// A device that stops answering is given up on within WAIT_MS of the driver's own clock, and the periods it held come back.
 #[test]
 fn dead_device_returns_its_periods() {
     let r = rig();
@@ -96,16 +96,17 @@ fn dead_device_returns_its_periods() {
     r.dev.submit(DIR_PLAYBACK, 0, 64);
     r.dev.submit(DIR_PLAYBACK, 1, 64);
     r.sim().mute = true;
-    let t0 = std::time::Instant::now();
+    let t0 = azos_time::now();
     assert_eq!(r.dev.stop(DIR_PLAYBACK), Err(Error::Fault));
-    assert!(t0.elapsed() >= std::time::Duration::from_millis(WAIT_MS * 9 / 10), "it waited");
-    assert!(t0.elapsed() < std::time::Duration::from_millis(WAIT_MS * 5), "and no longer");
+    let waited = azos_time::now() - t0;
+    assert!(waited >= ticks(WAIT_MS), "it waited");
+    assert!(waited < ticks(WAIT_MS * 5), "and no longer");
     let done = r.drain_done(DIR_PLAYBACK);
     assert_eq!(done.iter().map(|p| (p.index, p.flags)).collect::<Vec<_>>(), [(0, PERIOD_CANCELLED), (1, PERIOD_CANCELLED)]);
     assert!(r.dev.faults().1);
     assert!(!r.dev.room(DIR_PLAYBACK) && r.dev.caps().is_none());
-    let t0 = std::time::Instant::now();
+    let t0 = azos_time::now();
     assert_eq!(r.dev.start_stream(DIR_PLAYBACK), Err(Error::NoDevice));
     assert_eq!(r.open(DIR_CAPTURE), Err(Error::NoDevice));
-    assert!(t0.elapsed() < std::time::Duration::from_millis(100), "a dead device is not waited for again");
+    assert!(azos_time::now() - t0 < ticks(WAIT_MS / 2), "a dead device is not waited for again");
 }

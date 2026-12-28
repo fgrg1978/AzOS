@@ -15,52 +15,7 @@ extern crate self as azos_drv_input;
 extern crate self as azos_drv_block;
 extern crate self as azos_drv_net;
 
-/// The test clock uses the QEMU RISC-V timebase.
-pub mod clint {
-    pub const TIMER_FREQ: u64 = 10_000_000;
-
-    pub fn get_time() -> u64 {
-        if let Some(t) = VIRTUAL.with(|v| v.get()) {
-            // One tick per read, so a loop that waits on the clock alone still ends.
-            VIRTUAL.with(|v| v.set(Some(t + 1)));
-            return t;
-        }
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        d.as_nanos() as u64 / 100          // 10 MHz ticks
-    }
-
-    thread_local! {
-        static VIRTUAL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    }
-
-    /// While alive, this thread's clock moves only by [`advance_us`] (and a
-    /// tick per read): a bound by time then holds however loaded the host is.
-    #[cfg(test)]
-    pub struct VirtualTime;
-
-    #[cfg(test)]
-    impl VirtualTime {
-        pub fn start() -> Self {
-            let wall = get_time();
-            VIRTUAL.with(|v| v.set(Some(wall)));
-            VirtualTime
-        }
-    }
-
-    #[cfg(test)]
-    impl Drop for VirtualTime {
-        fn drop(&mut self) {
-            VIRTUAL.with(|v| v.set(None));
-        }
-    }
-
-    /// No effect unless a [`VirtualTime`] is alive on this thread.
-    #[cfg(test)]
-    pub fn advance_us(us: u64) {
-        VIRTUAL.with(|v| v.set(v.get().map(|t| t + us * TIMER_FREQ / 1_000_000)));
-    }
-}
+pub mod clint;
 
 /// Drivers and tests must measure deadlines against the same clock.
 pub mod timebase {
@@ -2554,7 +2509,7 @@ mod console_ownership {
                         lock.kernel_line(&wire, &kern_line(who, n));
                     }
                     n += 1;
-                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    crate::clint::sleep(std::time::Duration::from_micros(200));
                 }
                 n
             }));
@@ -3601,7 +3556,8 @@ mod ads1115_pipeline {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use crate::clint::Instant;
+    use std::time::Duration;
 
     /// The chip, the hook and the driver state are global: one test at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -3781,7 +3737,7 @@ mod ads1115_pipeline {
         // B runs now if the queue lets it; otherwise it waits for the unit.
         let t = Instant::now();
         while DONE.load(Ordering::SeqCst) == before && t.elapsed() < Duration::from_millis(30) {
-            std::thread::sleep(Duration::from_micros(200));
+            crate::clint::sleep(Duration::from_micros(200));
         }
     }
 
@@ -3799,7 +3755,7 @@ mod ads1115_pipeline {
                     got.push(ads1115_read_raw(2));
                     DONE.fetch_add(1, Ordering::SeqCst);
                 } else {
-                    std::thread::sleep(Duration::from_micros(100));
+                    crate::clint::sleep(Duration::from_micros(100));
                 }
             }
             got
@@ -4599,7 +4555,8 @@ mod dev_queue_tests {
     use super::dev_queue::DevQueue;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use crate::clint::Instant;
+    use std::time::Duration;
 
     /// `true` once the programming lock is seen free, retried for up to
     /// 200 ms: another thread may hold it for a ticket or a register
@@ -4609,7 +4566,7 @@ mod dev_queue_tests {
         loop {
             if q.lock_free() { return true; }
             if Instant::now() >= end { return false; }
-            std::thread::yield_now();
+            crate::clint::yield_now();
         }
     }
 
@@ -4617,7 +4574,7 @@ mod dev_queue_tests {
         let end = Instant::now() + Duration::from_secs(5);
         while !cond() {
             if Instant::now() >= end { eprintln!("timed out waiting for {what}"); return false; }
-            std::thread::sleep(Duration::from_millis(1));
+            crate::clint::sleep(Duration::from_millis(1));
         }
         true
     }
@@ -4688,7 +4645,7 @@ mod dev_queue_tests {
                     // The device is slow: the test decides when it finishes.
                     let end = Instant::now() + Duration::from_secs(5);
                     while !release_a.load(Ordering::SeqCst) && Instant::now() < end {
-                        std::thread::yield_now();
+                        crate::clint::yield_now();
                     }
                     ctrl.complete();
                 });
@@ -4711,7 +4668,7 @@ mod dev_queue_tests {
         // B is queued behind A: it holds a ticket, has not touched the
         // controller, and does not hold the lock while it waits its turn.
         assert!(until("B queued", || q.pending() == 2), "B never queued (pending {})", q.pending());
-        std::thread::sleep(Duration::from_millis(20));
+        crate::clint::sleep(Duration::from_millis(20));
         assert_eq!(ctrl.programs.load(Ordering::SeqCst), 1, "B programmed a busy controller");
         let free_while_queued = lock_seen_free(&q);
 

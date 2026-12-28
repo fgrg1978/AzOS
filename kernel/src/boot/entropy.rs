@@ -127,7 +127,7 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
         SeedRead::Failed(why) => azos_records::kerr!(
             "[ENTROPY] FAILED: virtio-rng read ({})", why),
     }
-    if !canary!("entropy-cpu-late") {
+    if !canary!("entropy-cpu-late") && CPU_LATE_WAITS == 0 {
         let (got, credited) = mix_cpu();
         let name = got.source.name();
         if credited != 0 && azos_crypto::entropy::seeded() {
@@ -216,13 +216,33 @@ fn mix_tpm() {
     azos_crypto::ct::secure_zero(&mut seed);
 }
 
+/// Kconfig `ENTROPY_CPU_TEST_LATE`: the waits for a seed in which the CPU's instruction gives nothing.
+const CPU_LATE_WAITS: u32 = if azos_limits::ENTROPY_CPU_TEST_LATE_AFTER {
+    2
+} else if azos_limits::ENTROPY_CPU_TEST_LATE_FLOOR {
+    1
+} else {
+    0
+};
+const _: () = assert!(
+    CPU_LATE_WAITS == 0 || (azos_limits::BUILD_TYPE_DEV && !cfg!(feature = "secure-boot-enforced")),
+    "ENTROPY_CPU_TEST_LATE withholds the CPU's seed: a gate test, never in a signed or a release image"
+);
+static CPU_HELD: azos_crypto::seed_policy::HeldWaits = azos_crypto::seed_policy::HeldWaits::new(CPU_LATE_WAITS);
+
 /// Ask every source that may credit, for `ms` at most. Is the pool seeded?
 pub(super) fn wait_for_seed(ms: u64) -> bool {
     let end = azos_time::deadline_after_ms(ms);
+    let cpu = !CPU_HELD.sits_out();
+    if !cpu {
+        azos_records::kwarn!("[ENTROPY] test: the CPU's instruction sits out this wait of {} ms (ENTROPY_CPU_TEST_LATE)", ms);
+    }
     #[cfg(feature = "tpm")]
     mix_tpm();
     while azos_time::now() < end && !azos_crypto::rng::seeded() {
-        mix_cpu();
+        if cpu {
+            mix_cpu();
+        }
         if CREDIT_JITTER && !azos_crypto::rng::seeded() {
             mix_jitter(Some(end));
         } else {

@@ -7,6 +7,8 @@
     bench_alarm.py diff   <isa> <log before> <log after>                    one run against another: a branch against its base
     bench_alarm.py record <isa> --commit SHA --reason TEXT [--part] [--all] [--drop LANE]... <log>...
     bench_alarm.py canary <isa> <log>                                       the log of a kernel with `bench-slow-canary`
+    bench_alarm.py time   <isa> <log> <log> <log>...                        host-timed boots against base/<isa>-time.tsv
+    bench_alarm.py record-time <isa> --commit SHA --reason TEXT [--all] [--drop LANE]... <log> <log> <log>...
     bench_alarm.py --self-test
 
 A log is a boot of the gate kernel (`bench-minimal`) under `-smp 1 -icount shift=0,sleep=off`, as
@@ -20,6 +22,12 @@ no base, a `FAIL rc=` line, and a gain of over 2 per cent that nobody recorded, 
 `record` moves only the rows `check` calls red (`--all`: every row), so small losses add up against the old value.
 `--part`: the run was filtered (`VSBENCH_LANES`), so a lane it did not run is no loss.
 A lane leaves the base only by `--drop`. Exit 0 green, 1 red, 2 a log or an argument that cannot be judged.
+
+`time`: TIME_RUNS boots or more without -icount, as `vsbench_alarm.sh time` makes them. A lane's time is the median
+of its `ns/op` over the boots, its spread the largest less the smallest. Red: a median over the base's by more than
+the larger spread of the two (at least FEW), a lane of the base one boot did not measure, a lane with no base, a
+`FAIL rc=` line. A gain is printed, not red: the instruction base keeps the record of a lane's cost. A run whose
+spread is over twice the base's is printed as noisy, since its own spread widened its limit.
 """
 import os
 import re
@@ -48,6 +56,7 @@ NOT_JUDGED = (
     (re.compile(r"(timer|periodic|sched-wake|cyclic|domain|scale)\b"), "a lateness, not a cost"),
     (re.compile(r"(tcp-bulk|nic-egress|net-pps|nicq)"), "tools/bench/net_lane_gate.py holds it"),
 )
+FLOOR = "syscall-floor"
 SLOWED = ("syscall-floor", "clock [call]", "ipc-roundtrip")
 NOT_SLOWED = ("clock [rdtm]", "clock [vdso]")
 
@@ -66,34 +75,132 @@ def limit(lane, metric, base):
     return max(FEW, base * permille // 1000)
 
 
-def read_log(path):
-    """({(lane, metric): value}, FAIL lines) of one boot."""
+def lane_name(m):
+    return " ".join(m[1].split())
+
+
+def judged(lane):
+    return not any(pat.match(lane) for pat, _ in NOT_JUDGED)
+
+
+def read_lanes(path):
+    """(text, {lane: ns/op}, {lane: instr/op}, FAIL lines) of one finished boot of the gate kernel."""
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read().replace("\r", "")
     if BANNER not in text:
         raise Refused(f"{path}: not a boot of the gate kernel (no bench-minimal line)")
     if not FINISHED.search(text):
         raise Refused(f"{path}: the run did not reach its last lane")
-    name = lambda m: " ".join(m[1].split())  # noqa: E731
-    ns = {name(m): int(m[2]) for m in VALUE.finditer(text)}
-    instr = {name(m): int(m[2]) for m in INSTR.finditer(text)}
-    floor = "syscall-floor"
-    if floor not in ns:
-        raise Refused(f"{path}: no {floor}")
-    if floor in instr and abs(ns[floor] - instr[floor]) > 1:
-        raise Refused(f"{path}: {ns[floor]} ns and {instr[floor]} instructions for one {floor}: not a counted boot (-icount shift=0)")
+    ns = {lane_name(m): int(m[2]) for m in VALUE.finditer(text)}
+    instr = {lane_name(m): int(m[2]) for m in INSTR.finditer(text)}
+    if FLOOR not in ns:
+        raise Refused(f"{path}: no {FLOOR}")
+    fails = [line.strip() for line in text.splitlines() if "[VSBENCH]" in line and "FAIL rc=" in line]
+    return text, ns, instr, fails
+
+
+
+def read_log(path):
+    """({(lane, metric): value}, FAIL lines) of one boot."""
+    text, ns, instr, fails = read_lanes(path)
+    if FLOOR in instr and abs(ns[FLOOR] - instr[FLOOR]) > 1:
+        raise Refused(f"{path}: {ns[FLOOR]} ns and {instr[FLOOR]} instructions for one {FLOOR}: not a counted boot (-icount shift=0)")
     out = {}
     for lane, value in ns.items():
-        if any(pat.match(lane) for pat, _ in NOT_JUDGED):
+        if not judged(lane):
             continue
         if lane in instr or lane not in WAITS:
             out[lane, "instr"] = instr.get(lane, value)
         else:
             out[lane, "instr"] = None
     for m in SWITCHES.finditer(text):
-        out[name(m), "switches"] = int(m[2]) * 1000 // int(m[3])
-    fails = [line.strip() for line in text.splitlines() if "[VSBENCH]" in line and "FAIL rc=" in line]
+        out[lane_name(m), "switches"] = int(m[2]) * 1000 // int(m[3])
     return out, fails
+
+
+def read_times(paths):
+    """({lane: (median, spread)}, FAIL lines) of TIME_RUNS host-timed boots or more; a lane one boot missed is left out."""
+    if len(set(paths)) < TIME_RUNS:
+        raise Refused(f"a time needs {TIME_RUNS} boots or more, got {len(set(paths))}: one boot has no spread")
+    runs, fails = [], []
+    for path in paths:
+        _, ns, instr, f = read_lanes(path)
+        if FLOOR in instr and abs(ns[FLOOR] - instr[FLOOR]) <= 1:
+            raise Refused(f"{path}: {ns[FLOOR]} ns for {instr[FLOOR]} instructions: a counted boot (-icount) has no time")
+        runs.append({lane: v for lane, v in ns.items() if judged(lane) and lane not in WAITS})
+        fails += f
+    out = {}
+    for lane in set.intersection(*(set(r) for r in runs)):
+        v = sorted(r[lane] for r in runs)
+        out[lane] = (v[(len(v) - 1) // 2], v[-1] - v[0])
+    return out, fails
+
+
+def time_limit(base_spread, now_spread):
+    return max(FEW, base_spread, now_spread)
+
+
+def judge_time(base, seen):
+    """[(kind, lane, "time", before median, now median, limit)], `base` and `seen` as {lane: (median, spread)}."""
+    out = []
+    for lane in sorted(set(base) | set(seen)):
+        before, now = base.get(lane), seen.get(lane)
+        lim = time_limit(before[1] if before else 0, now[1] if now else 0)
+        if now is None:
+            kind = "lost"
+        elif before is None:
+            kind = "new"
+        elif now[0] > before[0] + lim:
+            kind = "over"
+        elif before[0] - now[0] > lim:
+            kind = "faster"
+        elif now[1] > 2 * max(before[1], FEW):
+            kind = "noisy"
+        elif now[0] != before[0]:
+            kind = "drift"
+        else:
+            kind = "same"
+        out.append((kind, lane, "time", before and before[0], now and now[0], lim))
+    return out
+
+
+def read_time_base(isa):
+    """{lane: (median, spread, commit, reason)} of tools/bench/base/<isa>-time.tsv."""
+    rows = read_base(isa, "-time")
+    lanes = {lane for lane, _ in rows}
+    if any((lane, m) not in rows for lane in lanes for m in ("time", "spread")) or len(rows) != 2 * len(lanes):
+        raise Refused(f"{base_path(isa, '-time')}: want one `time` and one `spread` line a lane")
+    return {lane: (rows[lane, "time"][0], rows[lane, "spread"][0], *rows[lane, "time"][1:]) for lane in lanes}
+
+
+def time_check(isa, logs):
+    seen, fails = read_times(logs)
+    verdicts = judge_time({k: v[:2] for k, v in read_time_base(isa).items()}, seen)
+    return report(isa, [v[:5] for v in verdicts], fails, TIME_RED, {(v[1], v[2]): v[5] for v in verdicts})
+
+
+def time_record(isa, commit, reason, part, every, drop, logs):
+    if part:
+        raise Refused("--part: a time base is recorded from whole runs")
+    seen, fails = read_times(logs)
+    for line in fails:
+        print(f"bench_alarm: {isa} no number to record: {line}")
+    rows = read_time_base(isa)
+    for lane in drop:
+        if lane not in rows or lane in seen:
+            raise Refused(f"--drop {lane}: " + ("the run still measures it" if lane in rows else "the base has no such lane"))
+        del rows[lane]
+    for kind, lane, _, _, _, _ in judge_time({k: v[:2] for k, v in rows.items()}, seen):
+        if kind == "lost":
+            raise Refused(f"a boot did not measure {lane}: repair the lane, or give it up with --drop")
+        if every or kind in ("over", "new", "faster"):
+            rows[lane] = (*seen[lane], commit, reason)
+            print(f"bench_alarm: {isa} recorded {lane} time {seen[lane][0]} spread {seen[lane][1]}")
+    flat = {}
+    for lane, (median, spread, c, r) in rows.items():
+        flat[lane, "time"], flat[lane, "spread"] = (median, c, r), (spread, c, r)
+    write_base(isa, flat, "-time")
+    return 0
 
 
 def read_logs(paths):
@@ -105,34 +212,36 @@ def read_logs(paths):
     return seen, fails
 
 
-def base_path(isa):
-    return os.path.join(BASE_DIR, f"{isa}.tsv")
+def base_path(isa, kind=""):
+    return os.path.join(BASE_DIR, f"{isa}{kind}.tsv")
 
 
-def read_base(isa):
+def read_base(isa, kind=""):
     """{(lane, metric): (value, commit, reason)}; an ISA nobody recorded has none."""
     rows = {}
-    if not os.path.exists(base_path(isa)):
+    path = base_path(isa, kind)
+    if not os.path.exists(path):
         return rows
-    with open(base_path(isa), encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         for no, line in enumerate(f, 1):
             line = line.rstrip("\n")
             if not line or line.startswith("#"):
                 continue
             cols = line.split("\t")
             if len(cols) != 5 or not cols[2].isdigit() or not all(cols) or (cols[0], cols[1]) in rows:
-                raise Refused(f"{base_path(isa)}:{no}: want one `lane metric value commit reason` line a lane, got {line!r}")
+                raise Refused(f"{path}:{no}: want one `lane metric value commit reason` line a lane, got {line!r}")
             rows[cols[0], cols[1]] = (int(cols[2]), cols[3], cols[4])
     return rows
 
 
-def write_base(isa, rows):
+def write_base(isa, rows, kind=""):
     os.makedirs(BASE_DIR, exist_ok=True)
-    with open(base_path(isa), "w", encoding="utf-8") as f:
+    what = ("`record-time`: the median of the host-timed ns/op of three boots or more, and\n# their spread (largest less smallest)."
+            if kind else "`record`: instructions per\n# operation, or context switches per thousand.")
+    with open(base_path(isa, kind), "w", encoding="utf-8") as f:
         f.write("# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
                 "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
-                f"# The vsbench lanes of the gate kernel on {isa}, written by `tools/bench/bench_alarm.py record`: instructions per\n"
-                "# operation, or context switches per thousand.\n"
+                f"# The vsbench lanes of the gate kernel on {isa}, written by `tools/bench/bench_alarm.py {what}\n"
                 "# lane\tmetric\tvalue\tcommit measured\twhy it moved\n")
         for (lane, metric), (value, commit, reason) in sorted(rows.items()):
             f.write(f"{lane}\t{metric}\t{value}\t{commit}\t{reason}\n")
@@ -162,13 +271,15 @@ def judge(base, seen, part=False):
     return out
 
 
-RED, RED_DIFF = ("over", "gain", "lost", "new"), ("over", "lost")
-WORDS = {"over": "SLOWER", "gain": "faster", "lost": "NOT MEASURED", "new": "nothing to compare with",
-         "uncounted": "no instruction count in this run, not compared", "drift": "moved, inside its limit"}
+RED, RED_DIFF, TIME_RED = ("over", "gain", "lost", "new"), ("over", "lost"), ("over", "lost", "new")
+TIME_RUNS = 3
+WORDS = {"over": "SLOWER", "gain": "faster", "faster": "faster", "lost": "NOT MEASURED", "new": "nothing to compare with",
+         "uncounted": "no instruction count in this run, not compared", "drift": "moved, inside its limit",
+         "noisy": "noisy, over twice the spread of its base: its own spread widened the limit"}
 
 
-def report(isa, verdicts, fails, reds=RED):
-    """Prints what is not `same`; 1 when anything is red."""
+def report(isa, verdicts, fails, reds=RED, limits=None):
+    """Prints what is not `same`; 1 when anything is red. `limits`: {(lane, metric): limit}, else `limit()`."""
     count = {}
     for kind, lane, metric, before, now in verdicts:
         count[kind] = count.get(kind, 0) + 1
@@ -176,7 +287,8 @@ def report(isa, verdicts, fails, reds=RED):
             continue
         moved = ""
         if before is not None and now is not None:
-            moved = f" ({now - before:+d}, {(now - before) * 1000 // max(before, 1):+d} per mille, limit {limit(lane, metric, before)})"
+            lim = limits[lane, metric] if limits else limit(lane, metric, before)
+            moved = f" ({now - before:+d}, {(now - before) * 1000 // max(before, 1):+d} per mille, limit {lim})"
         show = lambda v: "-" if v is None else v  # noqa: E731
         print(f"bench_alarm: {isa} {'RED ' if kind in reds else ''}{WORDS[kind]}: {lane} {metric} {show(before)} -> {show(now)}{moved}")
     for line in fails:
@@ -271,6 +383,10 @@ def run(argv):
             return record(isa, *parse_record(rest))
         if mode == "canary" and len(rest) == 1:
             return canary(isa, rest[0])
+        if mode == "time":
+            return time_check(isa, rest)
+        if mode == "record-time":
+            return time_record(isa, *parse_record(rest))
     except (Refused, OSError) as e:
         print(f"bench_alarm: {isa}: {e}", file=sys.stderr)
         return 2
@@ -360,10 +476,37 @@ def self_test():
         case("--drop of a lane still measured is refused", 2, "record", "riscv64", *why, "--drop", "ipc-roundtrip", base)
         case("record a wide lane", 0, "record", "riscv64", *why, log("disk1", {"file-write 4K": 489383}))
         case("a gain inside a wide lane's noise is green", 0, "check", "riscv64", log("disk2", {"file-write 4K": 475842}))
+
+        def boots(name, *floors, **kw):
+            return [log(f"{name}{i}", {"syscall-floor": v}, pmc=False, **kw) for i, v in enumerate(floors)]
+        tw = ("--commit", "abc", "--reason", "first time base")
+        quiet = boots("t", 460, 470, 480)
+        case("time: a lane with no time base is red", 1, "time", "riscv64", *quiet)
+        case("time: two boots have no spread", 2, "record-time", "riscv64", *tw, *quiet[:2])
+        case("time: one boot given three times has no spread", 2, "time", "riscv64", quiet[0], quiet[0], quiet[0])
+        case("time: record", 0, "record-time", "riscv64", *tw, *quiet)
+        case("time: the boots it came from are green", 0, "time", "riscv64", *quiet)
+        case("time: a loss inside the spread is green", 0, "time", "riscv64", *boots("ts", 480, 485, 490))
+        case("time: a loss past the spread is red", 1, "time", "riscv64", *boots("tl", 520, 525, 530))
+        case("time: the median, not the worst boot, is judged", 0, "time", "riscv64", *boots("tm", 465, 470, 900))
+        case("time: a gain is not red", 0, "time", "riscv64", *boots("tg", 400, 405, 410))
+        case("time: a lane one boot missed is red", 1, "time", "riscv64", *quiet[:2],
+             log("tmiss", {"syscall-floor": 470, "ipc-roundtrip": None}, pmc=False))
+        case("time: a failed lane is red", 1, "time", "riscv64", *quiet[:2],
+             log("tfail", {"syscall-floor": 470}, pmc=False, extra="[VSBENCH] x: FAIL rc=-1\n"))
+        counted = [log(f"tc{i}") for i in range(3)]
+        case("time: a counted boot has no time", 2, "time", "riscv64", *counted)
+        case("time: a waiting lane is not timed", 0, "time", "riscv64",
+             *[log(f"tw{i}", {"syscall-floor": 470}, pmc=False, spawn=(938840 * (i + 1), 0)) for i in range(3)])
+        case("time: --part is refused", 2, "record-time", "riscv64", *tw, "--part", *quiet)
+        case("time: a noisy run records nothing", 0, "record-time", "riscv64", "--commit", "d", "--reason", "x",
+             *boots("tn", 300 + 170, 470, 470 + 60))
+        case("time: so the spread of the base stays", 1, "time", "riscv64", *boots("tl2", 520, 525, 530))
     BASE_DIR = home
     for isa in ISAS:
         try:
             read_base(isa)
+            read_time_base(isa)
         except Refused as e:
             bad.append(str(e))
     for b in bad:

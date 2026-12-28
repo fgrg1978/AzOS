@@ -298,7 +298,7 @@ fn key_count_is_read_again() {
     let step = tpm.split("fn install_ssh_key_counter(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
     let at = |what: &str| step.find(what).unwrap_or_else(|| panic!("no {what}"));
     let order = [
-        "let answer = tried_again(|| {\n        tries += 1;\n        with(|t| {", "s.counter_read(SSH_KEY_COUNTER_INDEX)?", "started, answer.and_then(Result::ok));",
+        "let answer = tried_again(|| {\n        tries += 1;\n", "\n        with(|t| {", "s.counter_read(SSH_KEY_COUNTER_INDEX)?", "started, answer.and_then(Result::ok));",
         "count_verdict(said, tries)", "record_fallback(Guard::SshKeyUncounted, verdict, ", "install_changes(said, next_ssh_key_change);",
     ];
     assert!(order.map(at).is_sorted(), "{order:?}");

@@ -200,6 +200,11 @@ host_job mutant_row "block: refused DMA run offered twice canary" dma-free-offer
 host_job mutant_row "nvme: full as empty canary" nvme-full-empty
 host_job mutant_row "nvme: phase flip canary" nvme-no-phase-flip
 host_job mutant_row "nvme: NLB count canary" nvme-nlb-count
+host_job mutant_row "drivers-tests: a sleep that leaves the test clock canary" test-clock-sleep-still
+host_job mutant_row "drivers-tests: parallel sleeps add up canary" test-clock-sleeps-add-up
+host_job mutant_row "drivers-tests: frozen test clock shared canary" test-clock-frozen-thread-shared
+host_job mutant_row "drivers-tests: timed-out wait leaves the test clock canary" test-clock-wait-still
+host_job mutant_row "drivers-tests: a test reads the host clock canary" test-clock-host-read
 } # gate rows
 
 # gate-slot: noext_host_row 570

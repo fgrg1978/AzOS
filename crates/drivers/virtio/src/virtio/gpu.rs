@@ -1425,8 +1425,8 @@ mod tests {
         let d = display();
         let answering = |mut dev: Dev, ty: u32| {
             std::thread::spawn(move || {
-                let give_up = std::time::Instant::now() + std::time::Duration::from_millis(2 * WAIT_MS);
-                while dev.published() == dev.seen && std::time::Instant::now() < give_up {
+                let give_up = azos_time::now() + ticks(2 * WAIT_MS);
+                while dev.published() == dev.seen && azos_time::now() < give_up {
                     core::hint::spin_loop();
                 }
                 (dev.step(&|_| ty), dev)

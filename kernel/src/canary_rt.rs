@@ -168,6 +168,8 @@ pub(crate) const NAMES: &[&str] = &[
     "file-lease-revoke-skip",
     // The unmap of a revoked share of memory does nothing, so another process goes on reading it (gate rows `... lent memory revoke canary`).
     "shm-revoke-skip",
+    // A revoke that takes a write mapping tells nobody and waits for nobody (ipctest phase W, gate rows `... write revoke notice canary`).
+    "write-notice-skip",
     "ioring-rt-inline",
     // The end of a child tells no io_ring, so a parked wait for it stays (gate rows `stress: ... ring canary`).
     "ring-child-end-silent",
@@ -196,6 +198,10 @@ pub(crate) const NAMES: &[&str] = &[
     "tpm-credit-any-bus",
     // After the root is read, a plain NV_Write of the root index crosses the bus (gate row `... TPM bus tap canary`).
     "tpm-root-plain-write",
+    // Not breakage: the first answer to the SSH key's count is lost on the bus, every answer with `tpm-count-lost`
+    // (gate rows `sshd: a TPM that fails once ...`, `sshd: a TPM that never answers ...`).
+    "tpm-count-lost-once",
+    "tpm-count-lost",
     "spin-patch-skip",
     "hyp-fake-spin-table",
     "hyp-fake-no-conduit",
@@ -241,6 +247,8 @@ pub(crate) const NAMES: &[&str] = &[
     "sup-manager-spent",
     // Not a canary: the component manager is swapped and its successor stopped inside the flip (row `drivers: swap successor dies in the flip`).
     "swap-flip-kill",
+    // With `swap-flip-kill`: the lost flip stops only the successor, and the old server lives on (rows `drivers: swap flip, old server kept canary`).
+    "swap-flip-old-kept",
     "irq-move-skip",
     "panic-stop-skip",
     "panic-quiesce-skip",

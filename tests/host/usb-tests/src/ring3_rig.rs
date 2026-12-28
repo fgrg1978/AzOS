@@ -39,6 +39,8 @@ pub struct Kernel {
     pub woke_driver: u32,
     /// Driver parks of 10 ms that time out before the kernel's next turn.
     pub deaf_parks: u32,
+    /// Driver parks of 1 ms the kernel ends by ringing the door, with no turn: nothing is answered.
+    pub rung_parks: u32,
 }
 
 impl Kernel {
@@ -70,6 +72,11 @@ impl Sys for KSys {
             k.rig.hw.clock().delay_us(10_000);
             return false;
         }
+        if k.rung_parks > 0 {
+            k.rung_parks -= 1;
+            k.rig.hw.clock().delay_us(1_000);
+            return true;
+        }
         k.turn();
         true
     }
@@ -95,7 +102,7 @@ impl Placed {
         let view = unsafe { SharedMap::from_mapping(region.cpu() as usize, layout.total) }.and_then(|mem| View::create(mem, layout)).unwrap();
         let window = Window { cpu: region.cpu().wrapping_add(layout.window), bus: region.bus() + layout.window as u64, len: layout.slice_len() };
         let bridge = Bridge::new(rig.rings, window);
-        let kernel = Rc::new(RefCell::new(Kernel { rig, rule, bridge, view, woke_driver: 0, deaf_parks: 0 }));
+        let kernel = Rc::new(RefCell::new(Kernel { rig, rule, bridge, view, woke_driver: 0, deaf_parks: 0, rung_parks: 0 }));
         let local: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         // SAFETY: the window of the region the mock allocated, used by nothing else here.
         let mem = unsafe { WindowMemory::slices(&view) }.unwrap();

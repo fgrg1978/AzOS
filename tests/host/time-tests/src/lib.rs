@@ -277,4 +277,16 @@ mod tests {
         assert_eq!(next_event(100, Some(500), Cap::IdleCeiling, 10, 0, 1_000), 500);
         assert_eq!(next_event(u64::MAX - 1, None, Cap::Busy, 10, 0, 0), u64::MAX);
     }
+
+    /// The tick's own instant is one period out whatever sleeper is nearer, and none runs on an idle CPU: a tick-rate check
+    /// reads it and not the earliest event. Mutant `tick-due-follows-sleeper`.
+    #[test]
+    fn the_tick_instant_ignores_sleepers() {
+        assert_eq!(next_tick_event(100, Some(105), Cap::Busy, 10, 0, 0), Event { at: 105, tick: 110 });
+        assert_eq!(next_tick_event(100, None, Cap::Busy, 10, 0, 0), Event { at: 110, tick: 110 });
+        assert_eq!(next_tick_event(100, Some(500), Cap::IdleCeiling, 10, 0, 1_000), Event { at: 500, tick: NOT_ARMED });
+        assert_eq!(next_tick_event(100, Some(105), Cap::IdleKeepalive, 10, 50, 0).tick, NOT_ARMED);
+        assert_eq!(next_tick_event(u64::MAX - 1, None, Cap::Busy, 10, 0, 0).tick, u64::MAX);
+        assert_eq!(Event::alone(7), Event { at: 7, tick: NOT_ARMED });
+    }
 }

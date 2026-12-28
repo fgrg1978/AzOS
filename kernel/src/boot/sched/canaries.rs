@@ -103,6 +103,9 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("console-answer-lost") {
         azos_syscall::ushell::canary_answer_lost();
     }
+    if canary!("write-notice-skip") {
+        azos_syscall::caps::canary_write_notice_skip();
+    }
     if canary!("exec-grant-skip") {
         azos_syscall::exec_grant::SKIP_CHECK.store(true, core::sync::atomic::Ordering::Relaxed);
     }

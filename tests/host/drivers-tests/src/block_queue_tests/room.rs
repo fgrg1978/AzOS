@@ -4,7 +4,8 @@
 //! No deadline ends these sleeps, only a wake: a lost one shows as `GIVE_UP_MS`.
 
 use super::*;
-use std::time::{Duration, Instant};
+use crate::clint::Instant;
+use std::time::Duration;
 
 const PROMPT: Duration = Duration::from_millis(sleep_model::GIVE_UP_MS / 2);
 

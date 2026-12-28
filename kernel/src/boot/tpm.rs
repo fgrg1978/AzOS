@@ -590,6 +590,10 @@ fn install_ssh_key_counter(started: bool) {
     let mut tries = 0u32;
     let answer = tried_again(|| {
         tries += 1;
+        // Runtime `tpm-count-lost-once`: the first answer is lost on the bus; `tpm-count-lost`: every answer is.
+        if canary!("tpm-count-lost") || (tries == 1 && canary!("tpm-count-lost-once")) {
+            return Some(Err(Error::Bus));
+        }
         with(|t| {
             t.counter_provision(&[], SSH_KEY_COUNTER_INDEX, &[])?;
             sealed(t, "SSH key", |s| match s.counter_read(SSH_KEY_COUNTER_INDEX)? {

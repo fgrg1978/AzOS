@@ -14,6 +14,8 @@ host_job host_canary_row "x86: srat length canary" x86-platform-tests x86-srat-l
 # x86-srat-x2apic-canary: x2APIC affinity structures are skipped, so a CPU with an id past 255 has no node.
 host_job host_canary_row "x86: srat x2apic canary" x86-platform-tests x86-srat-x2apic-canary \
     srat_places_cpus
+# A q35 or pc FADT is no microvm: its virtio-mmio window is never probed.
+host_job mutant_row "x86: a pc taken for a microvm canary" pc-virtio-window
 } # gate rows
 
 # gate-slot: lazy_host_row 190

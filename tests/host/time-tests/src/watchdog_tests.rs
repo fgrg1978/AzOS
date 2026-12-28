@@ -45,11 +45,18 @@ fn body(src: &str, name: &str) -> String {
 fn no_tick_entry_can_wrap() {
     assert_eq!(next_event(u64::MAX - 5, None, Cap::Busy, 100, 0, 0), u64::MAX);
     assert_eq!(next_event(u64::MAX - 5, Some(7), Cap::Busy, 100, 0, 0), 7);
-    assert!(body(TIME_RS, "busy_event").contains("timer_arm::next_event(from,nearest,timer_arm::Cap::Busy,"));
+    assert!(body(TIME_RS, "busy_event").contains("timer_arm::next_tick_event(from,nearest,timer_arm::Cap::Busy,"));
     for entry in ["set_next_tick", "set_next_tick_from", "set_next_tick_smart", "tick_restart"] {
         assert!(body(TIME_RS, entry).contains("program(busy_event("), "{entry}");
     }
     assert!(!TIME_RS.contains("now() +") && !TIME_RS.contains("wrapping_add("));
+}
+
+/// Every arm records the tick's own instant beside the comparator, so a stopped or idle arm clears it. Mutant `tick-due-unrecorded`.
+#[test]
+fn every_arm_records_the_tick() {
+    assert!(body(TIME_RS, "program").contains("due.store(event.tick,Ordering::Relaxed);"));
+    assert!(body(TIME_RS, "tick_due").contains("TICK_DUE.get(ARCH.hart_id())"));
 }
 
 /// The driver publishes one decision and the boot line reads it back, so it follows what was armed, not what was found.

@@ -102,8 +102,14 @@ fn main() -> ! {
         log(b"[HIDDRV] the kernel did not answer\n");
         sys::exit(1);
     }
-    let Some(hid) = HID.take() else { sys::exit(1) };
-    let Some(mut sink) = view.upper().and_then(RingSink::new) else { sys::exit(1) };
+    let Some(hid) = HID.take() else {
+        log(b"[HIDDRV] the HID class state is already taken\n");
+        sys::exit(1);
+    };
+    let Some(mut sink) = view.upper().and_then(RingSink::new) else {
+        log(b"[HIDDRV] the region has no room for the input rings\n");
+        sys::exit(1);
+    };
     log(b"[HIDDRV] serving\n");
     loop {
         // Read before looking: a ring rung after this is a door that moved.

@@ -12,25 +12,26 @@ fn fixed_blk(op: u16, slot: u16, off: u32, len: u32, sector: u64, ud: u64) -> Sq
 
 /// Queue `e` on the ring and take every completion the submit wrote.
 fn run(id: u32, phys: usize, e: SqEntry) -> Vec<(u64, i32, u32)> {
+    run_all(id, phys, &[e])
+}
+
+/// [`run`] of several entries in one submit.
+fn run_all(id: u32, phys: usize, es: &[SqEntry]) -> Vec<(u64, i32, u32)> {
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled` and `drain`).
     unsafe {
-        push_all_unsettled(id, phys, &[e]);
+        push_all_unsettled(id, phys, es);
         drain(phys)
     }
 }
 
-/// Register `len` bytes at `offset` of the arena in `slot`, its completion taken.
+/// Register `len` bytes at `offset` of the arena in `slot`, with no worker pass, so a parked entry stays parked.
 fn registered(id: u32, phys: usize, offset: u32, len: u32, slot: u16) {
-    assert_eq!(register(id, phys, 0x31, offset, len, slot), (0, 0));
-    // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
-    unsafe { drain(phys) };
+    assert_eq!(run(id, phys, sqe(OP_BUF_REGISTER, 0x31, offset, len, 0, slot)), vec![(0, 0, 0)]);
 }
 
+/// Give `slot` back, as [`registered`] with no worker pass.
 fn unregister(id: u32, phys: usize, slot: u16) {
-    // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
-    assert_eq!(done(unsafe { submit_one_cqe(id, phys, sqe(OP_BUF_UNREGISTER, 0, 0, 0, 0, slot)) }), (0, 0));
-    // SAFETY: as above.
-    unsafe { drain(phys) };
+    assert_eq!(run(id, phys, sqe(OP_BUF_UNREGISTER, 0, 0, 0, 0, slot)), vec![(0, 0, 0)]);
 }
 
 /// **A block read with `SQE_F_FIXED` lands in its registered buffer**, a run longer than the whole data buffer, at the
@@ -74,8 +75,9 @@ fn a_parked_fixed_read_whose_slot_changed_writes_nothing() {
     registered(id, phys, 0, 1024, 0);
     assert!(run(id, phys, fixed_blk(OP_BLOCK_READ, 0, 0, 1024, 5, 4)).is_empty());
     let token = block_reqs()[0].token;
-    unregister(id, phys, 0);
-    registered(id, phys, 4096, 1024, 0);
+    // One submit: a second one would find the slot empty, not changed.
+    let swap = [sqe(OP_BUF_UNREGISTER, 0, 0, 0, 0, 0), sqe(OP_BUF_REGISTER, 0x31, 4096, 1024, 0, 0)];
+    assert_eq!(run_all(id, phys, &swap), vec![(0, 0, 0); 2]);
     io_ring_worker_pass();
     // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
     assert_eq!(unsafe { drain(phys) }, vec![(4, IO_ERR_BUF_GONE, CQE_F_REFUSED)]);

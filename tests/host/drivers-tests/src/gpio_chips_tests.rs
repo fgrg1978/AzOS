@@ -71,7 +71,7 @@ fn an_unbind_waits_for_the_op_inside_the_controller() {
         std::thread::spawn(move || {
             let lease = T.get(1).expect("registered");
             held.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            crate::clint::sleep(Duration::from_millis(100));
             inside.store(false, SeqCst);
             drop(lease);
         })

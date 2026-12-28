@@ -10,3 +10,5 @@ bench: speed alarm (rv, arm)	n2	arch/** crates/** kernel/** userspace/bench/** c
 bench: speed alarm (x86)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_x86_64.sh
 bench: speed alarm canary (rv, arm)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_aarch64.sh tools/gate/qemu_rv.py
 bench: speed alarm canary (x86)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_x86_64.sh
+bench: time alarm (rv, arm)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_aarch64.sh tools/gate/qemu_rv.py
+bench: time alarm (x86)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_x86_64.sh

@@ -44,21 +44,18 @@ fn on_bus<R>(f: impl FnOnce(&mut CapBus) -> R) -> Option<R> {
     (!p.is_null()).then(|| f(unsafe { &mut *p }))
 }
 
-#[no_mangle]
 extern "C" fn azk_i2c_write(dev: u32, data: *const u8, len: usize) -> bool {
     // SAFETY: the module passes a live slice of `len` bytes.
     let d = unsafe { core::slice::from_raw_parts(data, len) };
     dev == I2C_HANDLE && on_bus(|b| crate::Bus::write(b, d)).unwrap_or(false)
 }
 
-#[no_mangle]
 extern "C" fn azk_i2c_read(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool {
     // SAFETY: the module passes a live exclusive slice of `len` bytes.
     let b = unsafe { core::slice::from_raw_parts_mut(buf, len) };
     dev == I2C_HANDLE && on_bus(|bus| crate::Bus::read(bus, reg, b)).unwrap_or(false)
 }
 
-#[no_mangle]
 extern "C" fn azk_i2c_row(dev: u32, out: *mut u32) -> bool {
     let Some(row) = (dev == I2C_HANDLE).then(|| on_bus(|bus| bus.row()).flatten()).flatten() else { return false };
     // SAFETY: the module passes `ROW_WORDS` exclusive, writable words.
@@ -66,18 +63,15 @@ extern "C" fn azk_i2c_row(dev: u32, out: *mut u32) -> bool {
     true
 }
 
-#[no_mangle]
 extern "C" fn azk_now_us() -> u64 {
     sys::vdso_now_ns() / 1000
 }
 
-#[no_mangle]
 extern "C" fn azk_log(msg: *const u8, len: usize) {
     // SAFETY: the module passes a live slice of `len` bytes.
     sys::println(unsafe { core::slice::from_raw_parts(msg, len) });
 }
 
-#[no_mangle]
 extern "C" fn azk_abort(code: u32) -> ! {
     sys::println(b"[inadrv] INA219.AZ aborted");
     sys::exit(10 + code as i32 % 10);
@@ -158,11 +152,10 @@ impl Platform for Proc {
         azos_limits::AZ_MODULE_FLOOR_STRICT
     }
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 {
-        // SAFETY: `addr` is the module's entry, in text the kernel made
-        // executable, with the signature the kit's table documents.
-        let entry: unsafe extern "C" fn(*const Grant, usize) -> i32 = unsafe { core::mem::transmute(addr as usize) };
-        // SAFETY: the grants live for the call.
-        unsafe { entry(grants.as_ptr(), grants.len()) }
+        type Entry = unsafe extern "C" fn(*const Grant, usize) -> i32;
+        // SAFETY: `addr` is the module's entry, in text the kernel made executable, with the signature the kit's table
+        // documents; the grants live for the call.
+        unsafe { core::mem::transmute::<usize, Entry>(addr as usize)(grants.as_ptr(), grants.len()) }
     }
 }
 
@@ -205,9 +198,7 @@ impl Chip {
     fn refresh(&mut self) {
         let mut w = [0u64; 4];
         // SAFETY: the class export `azmod_stats` writes four words.
-        let stats: unsafe extern "C" fn(*mut u64) = unsafe { core::mem::transmute(self.export(3)) };
-        // SAFETY: as above.
-        unsafe { stats(w.as_mut_ptr()) };
+        unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(*mut u64)>(self.export(3))(w.as_mut_ptr()) };
         self.stats = w;
     }
 
@@ -237,10 +228,9 @@ impl Chip {
     /// `PowerMon::read` of the last sample, stamped `acq_ns`.
     pub fn read(&self, acq_ns: u64) -> Out<Sample> {
         let mut rec = [0u8; POWER_DATA_SIZE];
+        type Read = unsafe extern "C" fn(*mut u8, usize) -> usize;
         // SAFETY: the class export `azmod_read` writes at most `len` bytes.
-        let read: unsafe extern "C" fn(*mut u8, usize) -> usize = unsafe { core::mem::transmute(self.export(2)) };
-        // SAFETY: as above.
-        if unsafe { read(rec.as_mut_ptr(), rec.len()) } != POWER_DATA_SIZE {
+        if unsafe { core::mem::transmute::<usize, Read>(self.export(2))(rec.as_mut_ptr(), rec.len()) } != POWER_DATA_SIZE {
             return Out::err(outcome::NOT_READY);
         }
         Out::ok(azos_devif::powermon::sample(&rec, acq_ns))

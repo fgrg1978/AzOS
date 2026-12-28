@@ -24,7 +24,7 @@ crates/drivers/kit	11	8	0	0	0	66
 userspace/drivers/buzz_drv	0	0	0	1	0	-
 userspace/drivers/gpio_drv	0	0	0	1	0	-
 userspace/drivers/hid_drv	1	0	0	0	0	-
-userspace/drivers/ina_drv	14	0	1	6	0	-
+userspace/drivers/ina_drv	13	0	0	1	0	-
 userspace/drivers/rng_drv	2	0	0	1	0	-
 userspace/drivers/rtc_drv	1	0	0	1	0	-
 userspace/lib/power	0	0	0	0	1	-

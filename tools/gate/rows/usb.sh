@@ -131,6 +131,7 @@ host_job mutant_row "usb: DWC2 drop hides a running channel canary" usb-dwc2-dro
 host_job mutant_row "usb: ring-3 window reused canary" usb-ring3-window-reused
 host_job mutant_row "usb: ring-3 close gives up early canary" usb-ring3-close-gives-up
 host_job mutant_row "usb: unanswered ring-3 close canary" usb-ring3-silence-is-no-pipe
+host_job mutant_row "usb: rung but unanswered ring-3 hello canary" usb-ring3-hello-unbounded
 host_job mutant_row "usb-msc: unstopped buffer reused canary" usb-msc-reuses-unstopped
 host_job mutant_row "usb-uvc: unstopped stream restarted canary" usb-uvc-restarts-unstopped
 host_job mutant_row "usb-msc: unstopped buffer freed canary" usb-msc-frees-unstopped

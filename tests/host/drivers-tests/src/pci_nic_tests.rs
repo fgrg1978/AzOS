@@ -641,9 +641,9 @@ fn reset_waits_for_other_readers() {
     deliver_on(&rings, 2, 0, 2);
     assert_eq!(NIC.reap_rx_on(1, 1, &mut |f| {
         // The transmit ring is found wedged by queue 0's consumer while this frame is read.
-        let t = std::time::Instant::now();
+        let t = crate::clint::Instant::now();
         while NIC.reap_tx().is_some() && t.elapsed().as_millis() < 10 * TX_BUDGET_MS as u128 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            crate::clint::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(resets(), 0, "reset under a reader");
         assert_eq!(NIC.reap_rx_on(2, 1, &mut |_| {}), 0, "lent while a reset waits");
@@ -696,11 +696,11 @@ fn frame_right_after_a_reset() {
     NIC.set_restart(restart);
     assert_eq!(NIC.post(&[0; 60]), Ok(60));
     NIC.ring();
-    let t = std::time::Instant::now();
+    let t = crate::clint::Instant::now();
     while CAME.load(SeqCst) == usize::MAX {
         assert!(t.elapsed().as_secs() < 5, "never reset");
         NIC.reap_tx();
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        crate::clint::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(CAME.load(SeqCst), 1);
 }
@@ -851,7 +851,7 @@ fn no_link_scenario<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem) {
     let rings = Rings::alloc(&KernelDma::new(Dma::fallback(), mem, u64::MAX).unwrap(), N, N).unwrap();
     nic.prime(&rings);
     nic.irq(0).bind(TOKEN);
-    let t = std::time::Instant::now();
+    let t = crate::clint::Instant::now();
     nic.go_live(rings, MAC, true);
     assert!(t.elapsed() < std::time::Duration::from_millis(500), "bring-up waited {:?} for a link", t.elapsed());
     assert!(nic.is_ready());
@@ -954,7 +954,7 @@ fn relive<W: Wire>(nic: &KNic<W>, mem: &'static Mem, count: &core::sync::atomic:
 
 /// Send until the watch fires. Looks 5 ms apart stay under the stall gap, so the guest counts as running.
 fn send_until_wedged<W: Wire>(nic: &KNic<W>) -> std::time::Duration {
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clint::Instant::now();
     loop {
         match nic.send(&[0u8; 60]) {
             Err(NetError::NotReady) => return t0.elapsed(),
@@ -962,7 +962,7 @@ fn send_until_wedged<W: Wire>(nic: &KNic<W>) -> std::time::Duration {
             Err(e) => panic!("send answered {e:?}"),
         }
         assert!(t0.elapsed().as_secs() < 5, "a ring that never moves was never declared wedged");
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        crate::clint::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -979,7 +979,7 @@ fn tx_timeout_scenario<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, restar
         assert_eq!(nic.send(&[0u8; 60]), Ok(60));
         // SAFETY: the test is the controller: it marks the frame sent.
         unsafe { (*rig.mem.tx_desc(i % N)).hi |= (crate::e1000e::TXD_STAT_DD as u64) << 32 };
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        crate::clint::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(count.load(core::sync::atomic::Ordering::SeqCst), 0, "a moving ring was reset");
 
@@ -1069,7 +1069,8 @@ pub(crate) fn kicks() -> u32 {
 /// Canary `nic-tx-reset-inline-canary`: the sender's call runs the reset.
 fn reset_left_to_worker<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, restart: fn(&KNic<W>) -> bool, count: &core::sync::atomic::AtomicU32) {
     use core::sync::atomic::Ordering::SeqCst;
-    use std::time::{Duration, Instant};
+    use crate::clint::Instant;
+    use std::time::Duration;
     crate::net_queue::set_tx_kick(kick);
     let rig = bring_up(nic, mem, None, W::IRQ);
     nic.set_restart(restart);
@@ -1086,7 +1087,7 @@ fn reset_left_to_worker<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, resta
             Err(e) => panic!("send answered {e:?}"),
         }
         assert!(t0.elapsed().as_secs() < 5, "a ring that never moves was never declared wedged");
-        std::thread::sleep(Duration::from_millis(5));
+        crate::clint::sleep(Duration::from_millis(5));
     };
     assert_eq!(count.load(SeqCst), 0, "the sender ran the reset");
     assert!(found < Duration::from_millis(500), "the send that found the ring wedged took {found:?}");
@@ -1204,16 +1205,16 @@ fn e1000e_a_seldom_sender_is_found_wedged_by_the_poller() {
     NIC.set_restart(restart);
     assert_eq!(NIC.send(&[0u8; 60]), Ok(60));
     assert!(NIC.reap_tx().is_some(), "a ring holding a frame asks for no look");
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clint::Instant::now();
     let mut last_send = t0;
     while COUNT.load(core::sync::atomic::Ordering::SeqCst) == 0 {
         assert!(t0.elapsed().as_secs() < 2, "a seldom sender's wedged ring was never declared wedged");
         let _ = NIC.reap_tx();
         if last_send.elapsed().as_millis() >= 100 {
             let _ = NIC.send(&[0u8; 60]);
-            last_send = std::time::Instant::now();
+            last_send = crate::clint::Instant::now();
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        crate::clint::sleep(std::time::Duration::from_millis(10));
     }
     assert!(NIC.is_ready() && !NIC.is_dead());
     assert_eq!(NIC.reap_tx(), None, "a reset ring still asks for a look");

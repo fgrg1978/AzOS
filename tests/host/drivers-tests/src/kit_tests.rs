@@ -85,7 +85,7 @@ fn kernel_msi_wait_is_woken() {
     IRQ.unmask();
     let sleeper = std::thread::spawn(|| {
         azos_sync::waitqueue::set_caller_tid(4242);
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clint::Instant::now();
         (IRQ.wait(2_000_000), t0.elapsed())
     });
     while sleep_model::BLOCKS.load(std::sync::atomic::Ordering::SeqCst) == 0 && !sleeper.is_finished() {

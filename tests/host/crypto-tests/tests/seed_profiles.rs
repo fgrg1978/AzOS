@@ -3,7 +3,7 @@
 //! Per deployment profile: what an unseeded pool blocks and what it leaves open. The posture of each preset is read
 //! from the Kconfig resolver, not restated here.
 
-use azos_crypto::seed_policy::{boot_waits, held_console, restart_helps, verdict, wait_in_steps, FLOOR_SEED_WAIT_MS, Posture, Start, Use, Verdict};
+use azos_crypto::seed_policy::{boot_waits, held_console, restart_helps, verdict, wait_in_steps, HeldWaits, FLOOR_SEED_WAIT_MS, Posture, Start, Use, Verdict};
 
 const KEYS_ONLY: [(Use, Verdict); 5] = [
     (Use::Key, Verdict::NotYet),
@@ -148,6 +148,26 @@ fn unread_floor_waits_longer() {
     assert_eq!(run(true, true, 0), (false, vec![50, FLOOR_SEED_WAIT_MS]), "the wait has an end");
     assert_eq!(run(true, false, 0), (false, vec![50]), "the floor reads without a seed");
     assert_eq!(run(false, true, 0), (false, vec![50]), "the start does not end for it");
+}
+
+/// A source held for one wait seeds the pool in the floor's minute, one held for two not before the start ends.
+/// **Mutants** `held-waits-never`, `held-waits-one-short`: red.
+#[test]
+fn held_source_seeds_in_the_floor_minute() {
+    let run = |held: u32| {
+        let source = HeldWaits::new(held);
+        let mut waited = Vec::new();
+        let seeded = wait_in_steps(50, false, true, || true, |ms| {
+            waited.push(ms);
+            !source.sits_out()
+        });
+        (seeded, waited, source.sits_out())
+    };
+    assert_eq!(run(0), (true, vec![50], false));
+    assert_eq!(run(1), (true, vec![50, FLOOR_SEED_WAIT_MS], false), "the seed came in the floor's minute");
+    assert_eq!(run(2), (false, vec![50, FLOOR_SEED_WAIT_MS], false), "the seed came after the floor's minute");
+    let three = HeldWaits::new(3);
+    assert_eq!([three.sits_out(), three.sits_out(), three.sits_out(), three.sits_out()], [true, true, true, false]);
 }
 
 /// A start without a seed is held where the build says so, and only a person's yes that no seed overtook opens it.

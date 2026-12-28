@@ -30,6 +30,7 @@ pub trait Sys {
 /// Timeouts of a request after which the kernel is given up on.
 const REPLY_PARKS: u32 = 8;
 /// How long a pipe close waits: the kernel may be busy with a stop of each controller when the request arrives, and then does this one.
+/// A wait with no time of its own ends there too, however often the kernel rings the door without answering.
 const CLOSE_WAIT_US: u64 = (HC_MAX as u64 + 1) * crate::xhci::STOP_WORST_US;
 
 struct Mirror<'q> {
@@ -78,8 +79,9 @@ impl<'q, S: Sys> Port<'q, S> {
             self.sys.wake(addr);
         }
         let parks = Cell::new(0);
+        let by = self.by(None);
         while self.view.acked() != n {
-            if self.view.nothing_to_serve() || !self.sleep(&parks, None) {
+            if self.view.nothing_to_serve() || !self.sleep(&parks, None, by) {
                 return false;
             }
         }
@@ -195,14 +197,15 @@ impl<'q, S: Sys> Port<'q, S> {
         moved
     }
 
-    /// `None`: the kernel did not answer before `until`, or in [`REPLY_PARKS`] when there is none. It may still serve the request.
+    /// `None`: the kernel did not answer before `until`, or without one in [`REPLY_PARKS`] timeouts or [`CLOSE_WAIT_US`]. It may still serve the request.
     fn call(&mut self, claim: Claim, op: Op, arg: u32, parks: &Cell<u32>, until: Option<u64>) -> Option<Out<u64>> {
         self.seq = self.seq.wrapping_add(1) & 0xff_ffff;
         let seq = self.seq;
         let req = self.view.req();
         let w = Request { seq, op, arg, claim }.encode();
+        let by = self.by(until);
         while matches!(req.try_push(&w), RingStep::Blocked) {
-            if !self.sleep(parks, until) {
+            if !self.sleep(parks, until, by) {
                 return None;
             }
         }
@@ -224,22 +227,24 @@ impl<'q, S: Sys> Port<'q, S> {
                 return None;
             }
             // What the last sleep brought is still looked at.
-            waiting = self.sleep(parks, until);
+            waiting = self.sleep(parks, until, by);
         }
     }
 
-    /// `false` once `until` is past, or without it once this call has timed out [`REPLY_PARKS`] times.
-    fn sleep(&mut self, parks: &Cell<u32>, until: Option<u64>) -> bool {
+    /// The end of a wait: `until`, or [`CLOSE_WAIT_US`] from now.
+    fn by(&mut self, until: Option<u64>) -> u64 {
+        until.unwrap_or_else(|| self.sys.now_us().saturating_add(CLOSE_WAIT_US))
+    }
+
+    /// `false` once `by` is past, and without `until` also once this call has timed out [`REPLY_PARKS`] times.
+    fn sleep(&mut self, parks: &Cell<u32>, until: Option<u64>, by: u64) -> bool {
         let seen = self.view.driver_door();
         let view = self.view;
         if matches!(view.sleep_driver(seen), super::layout::DoorSleep::Wait { .. }) && !self.sys.park(&view, seen) {
             parks.set(parks.get() + 1);
         }
         view.woke_driver();
-        match until {
-            Some(t) => self.sys.now_us() < t,
-            None => parks.get() < REPLY_PARKS,
-        }
+        self.sys.now_us() < by && (until.is_some() || parks.get() < REPLY_PARKS)
     }
 
     /// Answers of an open that ended: nobody waits for them.

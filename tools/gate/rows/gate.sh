@@ -423,7 +423,8 @@ gate_rows_sysimage_row() {
 # the volume and wants it refused by its digest and a client refused by name.
 # `std` wants two programs on std over one STDIMG.ELF and says how many pages each
 # keeps of its own against its static build; `std-tampered` flips a byte of that file:
-# its clients are refused and the programs of the other image run.
+# its clients are refused and the programs of the other image run. `std-missing` deletes that file: the installer and a
+# typed program are refused by name and the shell goes on; `missing-unrecorded`, its canary, records no refusal.
 # `places` boots twice: the images have one place for every program of a boot and another in
 # the next one; `fixed` is its canary, where the draw is the same word each time.
 # `writable-calls` is the canary of what `shared` asks of the pages the image calls its clients through: the loader does not seal them.
@@ -433,9 +434,11 @@ gate_rows_sysimage_row() {
 # program static: over the image they must take fewer. `memory-static` is its canary, the static system in both places.
 # The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
 # canaries break.
-sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|places|fixed|writable-calls|memory|memory-static|late-desktop|late-server|unseeded-server>
+sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|std-missing|missing-unrecorded|places|fixed|writable-calls|memory|memory-static|late-desktop|late-server|unseeded-server>
     local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths static="" out logs append="" want=0 preset="" system
     [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
+    [ "$mode" = missing-unrecorded ] && { mode=std-missing; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded missing image canary ($1)"; }
+    [ "$mode" = std-missing ] && label="sysimage: std image missing boot ($1)"
     [ "$mode" = places ] && label="sysimage: image moves each boot ($1)"
     [ "$mode" = fixed ] && { mode=places; append="canary=sysimage-place-fixed"; want=2; label="sysimage: fixed place canary ($1)"; }
     [ "$mode" = writable-calls ] && { mode=shared; append="canary=sysimage-calls-writable"; want=4; label="sysimage: writable calls canary ($1)"; }
@@ -491,6 +494,10 @@ par "sysimage: std boot (aarch64)" sysimage_row aarch64 std
 par "sysimage: std-tampered boot (aarch64)" sysimage_row aarch64 std-tampered
 par "sysimage: std boot (riscv64)" sysimage_row riscv64 std
 par "sysimage: std-tampered boot (riscv64)" sysimage_row riscv64 std-tampered
+par "sysimage: std image missing boot (riscv64)" sysimage_row riscv64 std-missing
+par "sysimage: std image missing boot (aarch64)" sysimage_row aarch64 std-missing
+par "sysimage: std image missing boot (x86_64)" sysimage_row x86_64 std-missing
+par "sysimage: unrecorded missing image canary (aarch64)" sysimage_row aarch64 missing-unrecorded
 par "sysimage: shared boot (x86_64)" sysimage_row x86_64 shared
 par "sysimage: std boot (x86_64)" sysimage_row x86_64 std
 par "sysimage: std-tampered boot (x86_64)" sysimage_row x86_64 std-tampered
@@ -1277,12 +1284,17 @@ gate_rows_linux_at_the_static_level() {
 
 # gate-slot: x86_ktest_row_guardoff 160
 gate_rows_ktest_hardened_x86() {
-    # See `ktest hardened (rv)`; x86_64 stops with exit status 3.
-    x86_ktest_row_hardened() { KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" x86_ktest_row_cfgline "$@"; }
+    # See `ktest hardened (rv)`; x86_64 stops with exit status 3. Its lines come from that function: a run without it would
+    # boot the plain cell under these labels, so the rows refuse to.
+    x86_hardened_lines() { # x86_hardened_lines <label>
+        case "${KTEST_HARDENED:-}:${KTEST_HALT_RE:-}:${KTEST_WEAKER_RE:-}" in *CONFIG_SECURITY_HARDENED=y*:?*:?*) return 0 ;; esac
+        printf "  %-26s" "$1..."; bad; echo "      no Hardened lines: gate_rows_ktest_hardened_rv did not run before"; return 1
+    }
+    x86_ktest_row_hardened() { x86_hardened_lines "$1" && KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" x86_ktest_row_cfgline "$@"; }
     par "ktest hardened (x86)" x86_ktest_row_hardened "ktest hardened (x86)" "" ""
     par "ktest hardened bad free halts (x86)" x86_ktest_row_hardened "ktest hardened bad free halts (x86)" "" \
         "mm_refused_free_halts" "canary=pmm-expect-halt" "" "$KTEST_HALT_RE"
-    x86_ktest_row_weaker() { KCFG_TAG=weaker KCFG_LINE="$KTEST_HARDENED"$'\n# CONFIG_FW_MEM_VET is not set' x86_ktest_row_cfgline "$@"; }
+    x86_ktest_row_weaker() { x86_hardened_lines "$1" && KCFG_TAG=weaker KCFG_LINE="$KTEST_HARDENED"$'\n# CONFIG_FW_MEM_VET is not set' x86_ktest_row_cfgline "$@"; }
     par "ktest weaker than its level (x86)" x86_ktest_row_weaker "ktest weaker than its level (x86)" "" "" "" "" "$KTEST_WEAKER_RE"
     par "ktest weaker than its level canary (x86)" x86_ktest_row_weaker "ktest weaker than its level canary (x86)" "" \
         "security_weaker_is_recorded_once" "canary=weaker-record-skip"

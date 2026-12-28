@@ -536,6 +536,38 @@ class PresetRows(unittest.TestCase):
                 self.assertEqual(verdicts, [verdict], out)
                 self.assertIn(why, out)
 
+    def server_row(self, boot, row="preset_lines_row server x86_64 nossh CONFIG_SSHD=n", cell=""):
+        call = "\n".join([*map(function, ("preset_cell_kconfig_line", "preset_cell_lines", "preset_boot_row", "preset_lines_row")), row])
+        return self.run_rows(call, "one command", RECOVERY_PROMPT_RE="robot> ", PRESET_BOOT_LIMIT="60", PRESET_BOOT_ALL="1",
+                             BOOT_LINES=boot, CELL_LINES=cell)
+
+    def test_an_option_off_is_written_as_kconfig_writes_it(self):
+        line = function("preset_cell_kconfig_line")
+        self.assertEqual(bash(line + "\npreset_cell_kconfig_line CONFIG_SSHD=n").stdout, "# CONFIG_SSHD is not set\n")
+        self.assertEqual(bash(line + "\npreset_cell_kconfig_line CONFIG_SSHD=y").stdout, "CONFIG_SSHD=y\n")
+
+    def test_a_server_without_ssh_boots_and_starts_no_ssh_server(self):
+        verdicts, out, _ = self.server_row(self.SERVICES)
+        self.assertEqual(verdicts, ["PASS"], out)
+        self.assertIn("preset boot: server x86_64 (nossh)", out)
+        verdicts, out, _ = self.server_row("[compmgr] start SSHD.ELF tid=8\n" + self.SERVICES)
+        self.assertEqual(verdicts, ["FAIL"], out)
+        self.assertIn("SSHD.ELF started with CONFIG_SSHD off", out)
+
+    def test_a_server_with_ssh_waits_for_its_ssh_server(self):
+        row = "preset_boot_row server x86_64"
+        verdicts, out, _ = self.server_row(self.SERVICES, row, "CONFIG_SSHD=y")
+        self.assertEqual(verdicts, ["FAIL"], out)
+        self.assertIn("SSHD.ELF did not start", out)
+        verdicts, out, _ = self.server_row("[compmgr] start SSHD.ELF tid=8\n" + self.SERVICES, row, "CONFIG_SSHD=y")
+        self.assertEqual(verdicts, ["PASS"], out)
+
+    def test_the_server_without_ssh_is_a_row_on_every_isa(self):
+        loop = re.search(r'^for pb_isa in ([a-z0-9_ ]+); do\n(?:(?!done$).*\n)*? +par -s "preset boot: server \$pb_isa \(nossh\)" '
+                         r'preset_lines_row server "\$pb_isa" nossh CONFIG_SSHD=n$', SCRIPT, re.M)
+        self.assertIsNotNone(loop, "no ISA loop calls the row")
+        self.assertEqual(loop[1].split(), ["riscv64", "aarch64", "x86_64"])
+
     def test_each_boot_of_a_preset_takes_a_free_ssh_port(self):
         boots = {"a shell row": 'USH_PRESET=desktop ushell_row "a row" x86 - PASS "echo x" 60 x',
                  "a preset boot": function("preset_cell_lines") + "\n" + function("preset_boot_row") + "\npreset_boot_row generic x86_64"}
@@ -593,6 +625,84 @@ class PortRefuses(unittest.TestCase):
         script, row = function("ssh_keys_script"), function("release_ssh_row")
         self.assertIn('SK_WHY="with no key, $got"', script)
         self.assertIn("\"early:no:with no key, the port answers: b'SSH-2.0-\"*) ok", row)
+
+
+FRESH_STUBS = r"""
+ok() { echo " PASS"; }; bad() { echo " FAIL"; }
+preset_cell_build() {
+    local root="${BUILD_ROOT:-$REPO_ROOT}"
+    echo "$1 $2 out=$AZOS_OUT" >>"$CALLS"
+    [ ! -e "$AZOS_OUT" ] || { PRESET_WHY="$AZOS_OUT was there"; return 1; }
+    mkdir -p "$AZOS_OUT"
+    [ ! -e "$root/stray" ] || { PRESET_WHY="it built an untracked file"; return 1; }
+    [ -f "$root/prepared" ] || { PRESET_WHY="the tree was not prepared"; return 1; }
+    [ -f "$root/kernel/src/main.rs" ] && return 0
+    echo "error: couldn't read kernel/src/main.rs" >"$4"; PRESET_WHY="make build failed: error"; return 1
+}
+"""
+
+
+class FreshTreeRow(unittest.TestCase):
+    """`fresh_tree_row`: the presets build from a detached tree of HEAD into output folders that start empty."""
+
+    def run_row(self, *args, **env):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("AZOS_OUT")) as tmp:
+            work = Path(tmp)
+            repo, out = work / "repo", work / "out"
+            (repo / "kernel/src").mkdir(parents=True)
+            (repo / "tools/dev").mkdir(parents=True)
+            out.mkdir()
+            (repo / "kernel/src/main.rs").write_text("fn main() {}\n")
+            (repo / "tools/dev/wt_prepare.sh").write_text(
+                '[ -z "${PREP_FAIL:-}" ] || { echo "FAILED   .config"; exit 1; }\ntouch "$1/prepared"\n')
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "t"], check=True)
+            (repo / "stray").write_text("untracked\n")
+            env.setdefault("BUILD_ROOT", "")
+            if env["BUILD_ROOT"] == "repo":
+                env["BUILD_ROOT"] = str(repo)
+            run = bash("\n".join([FRESH_STUBS, function("fresh_tree_row"), "fresh_tree_row " + " ".join(args)]),
+                       AZOS_OUT=str(out), CI_LOG_DIR=str(work / "log"), CALLS=str(work / "calls"), REPO_ROOT=str(repo), **env)
+            worktrees = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], text=True,
+                                       capture_output=True).stdout.count("worktree ")
+            calls = (work / "calls").read_text() if (work / "calls").exists() else ""
+            left = sorted(p.name for p in out.iterdir())
+            return [l for l in run.stdout.split() if l in ("PASS", "FAIL")], run.stdout + run.stderr, calls, worktrees, left
+
+    def test_both_presets_build_from_the_tracked_tree_into_empty_folders(self):
+        verdicts, out, calls, worktrees, left = self.run_row("x86_64")
+        self.assertEqual(verdicts, ["PASS"], out)
+        self.assertEqual(re.findall(r"^(\w+) x86_64 out=.*/out-(\w+)$", calls, re.M), [("desktop", "desktop"), ("server", "server")])
+        self.assertEqual((worktrees, left), (1, []), "the row leaves no worktree and no scratch folder")
+
+    def test_a_build_of_the_checkout_itself_is_red(self):
+        verdicts, out, _, _, _ = self.run_row("x86_64", BUILD_ROOT="repo")
+        self.assertEqual(verdicts, ["FAIL"], out)
+        self.assertIn("it built an untracked file", out)
+
+    def test_the_canary_must_fail_on_the_file_it_took_out(self):
+        verdicts, out, calls, worktrees, _ = self.run_row("aarch64", "canary")
+        self.assertEqual(verdicts, ["PASS"], out)
+        self.assertIn("canary caught", out)
+        self.assertEqual((calls.count("\n"), worktrees), (1, 1))
+
+    def test_a_canary_that_builds_another_tree_is_red(self):
+        verdicts, out, _, _, _ = self.run_row("aarch64", "canary", BUILD_ROOT="repo")
+        self.assertEqual(verdicts, ["FAIL"], out)
+        self.assertIn("did not fail on kernel/src/main.rs", out)
+
+    def test_a_failed_preparation_is_red_and_keeps_its_log(self):
+        verdicts, out, calls, worktrees, _ = self.run_row("riscv64", PREP_FAIL="1")
+        self.assertEqual((verdicts, calls, worktrees), (["FAIL"], "", 1), out)
+        self.assertIn("tools/dev/wt_prepare.sh failed: FAILED   .config", out)
+
+    def test_the_row_runs_on_every_isa_and_its_canary_once(self):
+        loop = re.search(r'^for pb_isa in ([a-z0-9_ ]+); do\n +par -s "[^"]+ \(\$pb_isa\)" fresh_tree_row "\$pb_isa"\ndone$', SCRIPT, re.M)
+        self.assertIsNotNone(loop, "no ISA loop calls the row")
+        self.assertEqual(loop[1].split(), ["riscv64", "aarch64", "x86_64"])
+        self.assertIn('par -s "presets: clean tree canary (aarch64)" fresh_tree_row aarch64 canary', SCRIPT)
 
 
 if __name__ == "__main__":

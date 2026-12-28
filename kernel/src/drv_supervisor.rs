@@ -858,6 +858,9 @@ fn swap(slot: usize) {
         Flip::Lost { restarts } => {
             azos_ipc::endpoint::endpoint_swap_lost(old, new, restarts);
             for tid in [old, new] {
+                if tid == old && canary!("swap-flip-old-kept") {
+                    continue;
+                }
                 azos_sched::scheduler::task_stop(tid, true, azos_abi::ushell::StopReason::SUPERVISOR);
             }
             let gone = || [old, new].iter().all(|&tid| azos_sched::idx_for_tid(tid).is_none());

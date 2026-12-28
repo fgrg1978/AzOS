@@ -113,6 +113,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/hmi-audio.sh" || exit 2
 . "$CI_GATE_SRC/rows/hmi.sh" || exit 2
 . "$CI_GATE_SRC/rows/hv.sh" || exit 2
+. "$CI_GATE_SRC/rows/ipc.d/drvplace.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.d/timer_step.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.sh" || exit 2
 . "$CI_GATE_SRC/rows/irq.sh" || exit 2
@@ -134,6 +135,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/sched.sh" || exit 2
 . "$CI_GATE_SRC/rows/sensors.sh" || exit 2
 . "$CI_GATE_SRC/rows/time.sh" || exit 2
+. "$CI_GATE_SRC/rows/topology.d/ordinary_recovery.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/strict_read.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-hid.sh" || exit 2
@@ -5029,6 +5031,7 @@ gate_rows_rtc_goldfish_low_first_canary "$@"
 gate_rows_rtc_late_arm_canary "$@"
 gate_rows_envelope_egress_canary "$@"
 gate_rows_motor_pid_gap_integrated_canary "$@"
+gate_rows_preset_server_nossh_canaries "$@"
 # The limit is the Kconfig int PID_MAX_DT_MS: the host suites run with its
 # default, which is also the literal the file had, so these rows set 250.
 pid_max_dt_cfg() { # pid_max_dt_cfg <file>
@@ -6085,7 +6088,8 @@ else
     # without the kernel steering anything.
     SECBOOT_TEST_KEY="${REPO_ROOT}/tools/keys/test_pub.bin"
     SECBOOT_RV_ROWS=("secure boot key embedded" "secure boot rejects unsigned" "secure boot accepts signed"
-        "secure boot rejects bad sig" "secure boot falls to R" "secure boot records unfit B")
+        "secure boot rejects bad sig" "secure boot falls to R" "secure boot records unfit B"
+        "secure boot refuses an ordinary R" "secure boot R role canary")
     if ! ci_wants "${SECBOOT_RV_ROWS[@]}"; then
     # CI_TIER=rows keeps none of them: no fixtures, no kernel.
     ci_skip_rows "secure boot key embedded"; ci_kernel_gone rv
@@ -6129,6 +6133,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_secure_boot_rejects_unsigned "$@"
 
     gate_rows_secure_boot_recovery_scenario "$@"
+    gate_rows_secure_boot_ordinary_recovery "$@"
     unset CI_EXPECT_RV
 
     # ── The SAME secure-boot verdicts, on aarch64 ───────────────────────────
@@ -6259,7 +6264,8 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_aarch64_secure_boot_recovery "$@"
     A64_SECBOOT_BUILT=0
     if ci_wants "aarch64 secboot (build)" "aarch64 secboot key" "aarch64 secboot unsigned" \
-            "aarch64 secboot signed" "aarch64 secboot bad sig" "aarch64 secboot falls to R"; then
+            "aarch64 secboot signed" "aarch64 secboot bad sig" "aarch64 secboot falls to R" \
+            "aarch64 secboot refuses an ordinary R"; then
         aarch64_secure_boot_block
     else
         ci_skip_rows "aarch64 secboot (build)" "aarch64 secboot key" "aarch64 secboot unsigned" \
@@ -6268,6 +6274,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     fi
     if [ "$A64_SECBOOT_BUILT" = 1 ]; then
         gate_rows_aarch64_secboot_falls_to_r "$@"
+        gate_rows_aarch64_secboot_ordinary_recovery "$@"
     fi
     unset CI_EXPECT_A64
 
@@ -10381,6 +10388,11 @@ for pb_preset in generic robot server gateway iot_hmi desktop firmware wearable 
 done
 for pb_isa in riscv64 aarch64 x86_64; do
     gate_rows_preset_boot_robot_pb_isa_hardened "$@"
+    gate_rows_preset_boot_server_pb_isa_nossh "$@"
+done
+gate_rows_fresh_tree_row "$@"
+for pb_isa in riscv64 aarch64 x86_64; do
+    gate_rows_fresh_tree_pb_isa "$@"
 done
 # The PC presets' system volume on NVMe and on SATA, behind the machine's IOMMU.
 for pd_preset in desktop server ia; do

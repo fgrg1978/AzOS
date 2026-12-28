@@ -50,5 +50,9 @@ gate_rows_bench_alarm_row() {
     par -s "bench: speed alarm (x86)" bench_alarm_row "bench: speed alarm (x86)" check x86_64
     par -s "bench: speed alarm canary (rv, arm)" bench_alarm_row "bench: speed alarm canary (rv, arm)" canary riscv64 aarch64
     par -s "bench: speed alarm canary (x86)" bench_alarm_row "bench: speed alarm canary (x86)" canary x86_64
+    # Three boots without -icount: each lane's median time against tools/bench/base/<isa>-time.tsv, red past the larger
+    # spread of the base and of the run.
+    par -s "bench: time alarm (rv, arm)" bench_alarm_row "bench: time alarm (rv, arm)" time riscv64 aarch64
+    par -s "bench: time alarm (x86)" bench_alarm_row "bench: time alarm (x86)" time x86_64
 } # gate rows
 
