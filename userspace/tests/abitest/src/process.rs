@@ -869,7 +869,11 @@ pub(crate) fn check_file_moved_by_ipc_outlives_its_sender() {
     let mut deadline = Deadline::in_ms(20_000);
     while moved.is_none() && !deadline.expired() {
         let mut m = MsgDesc::default();
-        let Ok(Some(handle)) = sys::ipc::accept_msg_taking(&mut m, 1) else { continue };
+        // Polled: a blocking accept outlives the deadline when the child ends without calling.
+        let Ok(Some(handle)) = sys::ipc::accept_msg_poll_taking(&mut m, 1) else {
+            sys::sleep(1);
+            continue;
+        };
         let ours = m.words[0] == shared::FILE_BACK_MAGIC && m.n_caps == 1;
         if ours {
             moved = m.caps[0].handle_word().and_then(sys::Cap::from_raw);
@@ -878,7 +882,8 @@ pub(crate) fn check_file_moved_by_ipc_outlives_its_sender() {
         let _ = sys::ipc::reply_msg(handle, &mut rep);
     }
     expect_true(b"file move: the child's call carried a file", moved.is_some());
-    expect_true(b"file move: the child ended, its own word stale", reap_by_tid(pid) == (pid, 0));
+    let (reaped, code) = reap_by_tid(pid);
+    report(b"file move: the child ended, its own word stale", (reaped, code) == (pid, 0), code as isize);
     let Some(file) = moved else { return };
     let (mut got, mut want) = ([0u8; 16], [0u8; 16]);
     let read = sys::fs::read_at(file.as_ref(), 0, &mut got);

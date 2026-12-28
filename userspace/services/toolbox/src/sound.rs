@@ -21,7 +21,7 @@ const SLEEP_NS: u64 = 50_000_000;
 
 struct Region {
     cap: azos_abi::cap::HandleWord,
-    va: usize,
+    map: SharedMap<'static>,
 }
 
 /// `kind` is `SHM_KIND_ANON` or `SHM_KIND_CONTIG`, packed into the creation word. A refusal is printed with the object's
@@ -34,10 +34,11 @@ fn make(what: &str, pages: usize, kind: u64) -> Option<Region> {
     };
     let word = sys::SHM_RW | kind << SHM_CREATE_KIND_SHIFT;
     let cap = sys::mem::create(pages as u64, word).inspect_err(|e| refused("create", e.word())).ok()?;
-    match sys::mem::map(&cap) {
-        Ok(va) => Some(Region { cap: cap.into_raw(), va: va.as_ptr() as usize }),
+    let cap = cap.leak();
+    match sys::mem::map_whole(cap) {
+        Ok((_, map)) => Some(Region { cap: cap.raw(), map }),
         Err(e) => {
-            let _ = sys::mem::release(cap);
+            let _ = sys::Cap::<sys::targets::Shm>::from_raw(cap.raw()).map(|c| sys::mem::release(c));
             refused("map", e.word());
             None
         }
@@ -171,8 +172,7 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
         fail(b"beep", b"a page is too small for a queue");
         return 1;
     };
-    // SAFETY: `make` mapped a page of the queue's own read-write, and nothing unmaps it.
-    let queue = |r: &Region| unsafe { SharedMap::from_mapping(r.va, sys::page_size()) }.and_then(|m| SpscSlots::new(m, slots));
+    let queue = |r: &Region| SpscSlots::new(r.map, slots);
     let (Some(ready_ring), Some(done_ring)) = (queue(&ready), queue(&done)) else {
         fail(b"beep", b"a page is too small for a queue");
         return 1;
@@ -181,7 +181,7 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
         snd: client,
         ready: ready_ring,
         done: done_ring,
-        arena: arena.va,
+        arena: arena.map.base(),
         period_bytes: geo.period_bytes as usize,
         channels: geo.frame_bytes / 2,
     };

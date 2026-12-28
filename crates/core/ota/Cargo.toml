@@ -20,6 +20,9 @@ dev-module-key = []
 # epoch floor rises) and the update's switch. Without it BOOTMETA is read for
 # its floor only (`ota_floor`).
 boot-slots = []
+# Kconfig BLK_REPAIR_TARGET: a recovery medium repairs the system of the machine's own disk
+# (`src/repair.rs`, `src/repair_volume.rs`), on the mount of a second volume.
+repair-target = ["boot-slots", "azos_fs/usb-volume"]
 # Kconfig KEY_ROTATION: the update key set (`src/keyset_dev.rs`, `src/trust.rs`): keys added
 # by signed records, a key epoch floor, revocation. Off, the embedded key is the whole trust.
 key-rotation = ["boot-slots"]
@@ -86,6 +89,7 @@ update-canary-proof-head = []
 update-canary-refused-floors = []
 update-canary-refused-slot = []
 update-canary-repair-floor = []
+update-canary-repair-loader-first = []
 # Takes every byte of the stream for the image (the trailing signature file is
 # written and checksummed with it).
 update-canary-split-stream = []

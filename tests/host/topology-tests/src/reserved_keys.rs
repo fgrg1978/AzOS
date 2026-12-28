@@ -205,6 +205,8 @@ fn tree_source_is_the_boots() {
 
 /// Where the image must describe the board, only its own tree boots (Kconfig `DTB_IMAGE_REQUIRED`).
 /// Mutant `firmware-tree-boots-anyway`.
+// covers: CONFIG_DTB_IMAGE_REQUIRED test
+// covers: CONFIG_DTB_FROM_FIRMWARE test
 #[test]
 fn required_image_tree_refuses_firmware() {
     use azos_topology::parser::DtbSource::{Firmware, Image};

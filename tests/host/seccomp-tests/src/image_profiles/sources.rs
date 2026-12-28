@@ -917,6 +917,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ]),
     ("POWER.ELF", Lang::Rust, &[
         src!("userspace/services/power/src/main.rs"),
+        src!("userspace/services/power/src/lines.rs"),
         src!("userspace/services/power/src/orders.rs"),
         src!("userspace/services/power/src/policy.rs"),
         src!("userspace/services/power/src/devices.rs"),

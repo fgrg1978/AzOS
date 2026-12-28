@@ -352,11 +352,11 @@ aarch64_frame_canary_group() {
     cp "$A64_IMG" "$img"; row_disk $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$img" \
-        -append canary=frame-blank,sensor-describe-short -global virtio-mmio.force-legacy=false \
+        -append canary=frame-blank,sensor-describe-short,host-right-unread -global virtio-mmio.force-legacy=false \
         -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     local pid=$! i=0
     while [ "$i" -lt 90 ]; do
-        grep -aqF "CAPTEST]  FAIL  frame is a JPEG" "$log" 2>/dev/null && break
+        grep -aqF "i2c transfer that sends [read-only endpoint]" "$log" 2>/dev/null && break
         grep -aq "AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         i=$((i + 1)); sleep 1
@@ -364,7 +364,7 @@ aarch64_frame_canary_group() {
     kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$img" "$disk"
     ok
     captest_canary_verdict "aarch64 frame reaches ring 3 canary" "$log" "${CAPTEST_FRAME_CANARY[@]}" \
-        "[CAPTEST]  FAIL  sensor describe(IMU) tells every byte of its record" "[CAPTEST]   ok   sensor describe(IMU) past its last value is refused"
+        "[CAPTEST]  FAIL  sensor describe(IMU) tells every byte of its record" "[CAPTEST]   ok   sensor describe(IMU) past its last value is refused" "[CAPTEST]  FAIL  energy report_battery(100, 0) [read-only endpoint]" "[CAPTEST]  FAIL  i2c transfer that sends [read-only endpoint]"
     [ -n "$PAR_JOB" ] || a64_kbuild "qemu"
 }
 par "aarch64 frame canary" aarch64_frame_canary_group
@@ -1356,7 +1356,7 @@ ush_policy="power apply performance
 power state"
 ush_policy_says=("set_governor 0 -> applied" "set_headroom 25 -> applied" "set_rate_limit 4000 -> applied" "set_idle_depth 255 -> applied"
     "set_opp_range d1 0..3 -> applied" "set_power_cap d1 0 mW -> applied" "set_parked 0 -> applied"
-    're:set_qos_domains class [0-9]+ -> domains 3 -> applied' "domains 2" 're:^applied [1-9]')
+    're:set_qos_domains class [0-9]+ -> domains 3 -> applied' "domains 2") ush_policy_stats='re:^applied [1-9]'
 ush_sound="-audiodev none,id=a -device virtio-sound-device,audiodev=a"
 ush_wrong="cp
 mv
@@ -1533,11 +1533,11 @@ chmod 644 /fat/Q1/F.TXT" 300 \
         # it, `true` starts inside a jail it is not lent, and `type` names an image of the command's own. At `/`, `cat` holds no
         # folder and reads in the root the shell lends it.
         # covers: CONFIG_UUTILS_EACH boot test
-        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: commands from uutils ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: commands from uutils ($ush_isa)" "$ush_isa" "$ush_feat,CONFIG_UUTILS_EACH=y" PASS \
             "$ush_uutils_each" 240 "${ush_uutils_each_says[@]}"
         # covers: CONFIG_UUTILS_EACH red
         USH_NONE=1 USH_QEMU_EXTRA="-append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
-            par_row ushell_row "sh: commands from uutils canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            par_row ushell_row "sh: commands from uutils canary ($ush_isa)" "$ush_isa" "$ush_feat,CONFIG_UUTILS_EACH=y" FAIL \
             "$ush_uutils_each" 240 "${ush_uutils_each_says[@]}"
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: daily commands canary ($ush_isa)" "$ush_isa" "$ush_feat,coreutil-write-canary" FAIL \
             "mkdir /fat/DAY
@@ -1716,6 +1716,7 @@ echo after-spin \$?" 120 \
         # covers: EnergyPolicy.set_parked good
         # covers: EnergyPolicy.set_qos_domains good
         # covers: EnergyPolicy.state good
+        # covers: EnergyPolicy.stats good
         local ush_floor="mode "
         local ush_lower="power state"
         [ "$ush_isa" != rv ] || ush_lower="power apply endurance" ush_floor="set_opp_range d1 0..2 -> refused (safety-floor)"
@@ -1729,7 +1730,7 @@ power reboot
 echo after-reboot
 !power shutdown
 #wait POWER\] shutdown by" 240 \
-            "${ush_policy_says[@]}" "$ush_floor" \
+            "${ush_policy_says[@]}" "$ush_policy_stats" "$ush_floor" \
             "sched_hz set 200" "[SCHED] Scheduler rate set to 200 Hz" "sched_hz 200" \
             "[PM] suspend REFUSED: reason 1" "power: suspend refused: reason 1" "[POWER] reboot by tid" "after-reboot" \
             "[POWER] shutdown by tid"
@@ -1743,9 +1744,10 @@ echo after-reboot
         # covers: EnergyPolicy.set_parked red
         # covers: EnergyPolicy.set_qos_domains red
         # covers: EnergyPolicy.state red
+        # covers: EnergyPolicy.stats red
         if [ "$ush_isa" = arm ]; then
             USH_SMP=2 USH_NONE=1 USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: power tool, model ignored canary (arm)" arm "$ush_feat,energy-model-canary" FAIL \
-                "$ush_policy" 150 "${ush_policy_says[@]}"
+                "$ush_policy" 150 "${ush_policy_says[@]}" "$ush_policy_stats"
         fi
         # Without the right to act (`power-cap-canary` leaves POWER.ELF's endpoint READ only):
         # every operation is refused by the capability, recorded (the
@@ -2634,11 +2636,12 @@ gate_rows_sh_daily_commands_x86() {
     # covers: EnergyPolicy.set_power_cap good
     # covers: EnergyPolicy.set_parked good
     # covers: EnergyPolicy.set_qos_domains good
+    # covers: EnergyPolicy.stats good
     # covers: EnergyPolicy.state good
     USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" USH_QEMU_EXTRA="-smp 2 -global virtio-mmio.force-legacy=false $ush_sound" \
         par_row ushell_row "sh: the machine's own commands (x86)" x86 "energy-model-sim" PASS \
         "$ush_machine
-$ush_policy" 420 "${ush_machine_says[@]}" "${ush_policy_says[@]}" "swapon: " "swapoff: " "vm: usage" "host: usage" "azpkg: unknown command"
+$ush_policy" 420 "${ush_machine_says[@]}" "${ush_policy_says[@]}" "$ush_policy_stats" "swapon: " "swapoff: " "vm: usage" "host: usage" "azpkg: unknown command"
     USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: wrong arguments are said (x86)" x86 "" PASS \
         "$ush_wrong" 300 \
         "cp: usage" "mv: usage" "touch: usage" "stat: usage" "rmdir: usage" "mkdir: usage" "rm: usage" "basename: usage" "dirname: usage" "printf: usage" "seq: usage" "cut: usage" "tr: usage" "grep: usage" "uniq: " "sort: " "head: " "tail: -f: files have no change notification here" "tee: " "du: " "df: " "date: " "find: " "ps: takes no arguments" "host: usage" "clock: usage" "hold: usage" "fsck: usage" "ntp: usage" "sensors: usage" "log: usage" "swapon: usage" "swapoff: usage" "sleep: usage" "/fat/NONE: not a directory" "%9: no such job" \

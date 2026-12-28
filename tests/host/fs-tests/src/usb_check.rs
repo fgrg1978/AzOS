@@ -178,6 +178,25 @@ fn unchecked_stick_stays_unclean() {
     assert!(!clean_bit(&next.image()) && next.image() == before, "an unchecked stick was written");
 }
 
+/// The task that mounted a disk lets go of it when its check was cut, and when it never came: the next one is mounted.
+///
+/// **Mutant** `usb-own-eject-keeps-the-mount`.
+#[test]
+fn own_eject_frees_the_place() {
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    for cut in [true, false] {
+        let s = small_stick();
+        assert!(usbvol::mount(s, AT).is_ok());
+        if cut { usbvol::check(&|| false); }
+        assert_eq!(usbvol::eject_own(), Some(Ok(Ejected::Unchecked)), "{cut}");
+        assert!(read_file(b"/usb/A.DAT").is_none() && !clean_bit(&s.image()), "{cut}");
+        assert!(usbvol::mount(small_stick(), AT).is_ok(), "{cut}");
+        no_stick();
+    }
+}
+
 /// A stick whose next flush finds the power going off.
 struct Late {
     stick: &'static Stick,

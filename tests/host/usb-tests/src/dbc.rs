@@ -39,6 +39,7 @@ fn queue(text: &[u8]) -> Backlog<8192> {
     b
 }
 
+// covers: CONFIG_USB_XHCI_DBC test
 #[test]
 fn debug_line_carries_the_console() {
     let (hw, mut d) = line(false);
@@ -58,6 +59,7 @@ fn debug_line_carries_the_console() {
     assert_eq!(hw.st.borrow().debug.received.len(), text.len() + 2400);
 }
 
+// covers: CONFIG_USB_XHCI_DBC_INPUT test
 #[test]
 fn debug_input_needs_its_option() {
     let (hw, mut d) = line(false);

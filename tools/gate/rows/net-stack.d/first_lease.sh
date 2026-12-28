@@ -80,6 +80,7 @@ lease_unsaid_row() { # lease_unsaid_row <riscv64|aarch64|x86_64> <pass|canary>
     printf "  %-26s" "${label}..."
     preset_gated server "$isa" || return
     preset_cell_build server "$isa" "$cfg" "$ROW_DIR/make.log" || { bad; echo "      $PRESET_WHY"; return; }
+    grep -qx 'CONFIG_NET_DHCP_DEFAULT=y' "$cfg" || { bad; echo "      the server preset lost NET_DHCP_DEFAULT on $isa"; return; }
     local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
     medium="$("${mk[@]}" -s --no-print-directory print-QEMU_MEDIUM)"
     # The server has a package volume, so its system volume is partition 1, at LBA 2048.
@@ -196,6 +197,7 @@ gate_rows_net_lease_over_usb_ush_isa() {
 
 # gate-slot: preset_boot_generic_aarch64_hvf_canary 70
 gate_rows_net_lease_with_no_dhcp_line() {
+# covers: CONFIG_NET_DHCP_DEFAULT boot
 par -s "net: a lease with no dhcp line (server riscv64)" lease_unsaid_row riscv64 pass
 par -s "net: a lease with no dhcp line (server aarch64)" lease_unsaid_row aarch64 pass
 par -s "net: a lease with no dhcp line (server x86_64)" lease_unsaid_row x86_64 pass

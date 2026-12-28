@@ -327,6 +327,7 @@ fn answer_for_another_ends_none() {
     assert!(b.holds(0, 5) && b.holds(1, 6));
 }
 
+// covers: CONFIG_USB_STORAGE_UAS test
 #[test]
 fn drive_gets_its_streams() {
     let mut b = Bench::new(uas_drive(true, 1));

@@ -28,53 +28,53 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
-fn signer() -> SigningKey {
+pub(crate) fn signer() -> SigningKey {
     SigningKey::from_bytes(&[0x42; 32])
 }
 
-fn pubkey() -> [u8; 32] {
+pub(crate) fn pubkey() -> [u8; 32] {
     signer().verifying_key().to_bytes()
 }
 
-fn data(seed: u32, len: usize) -> Vec<u8> {
+pub(crate) fn data(seed: u32, len: usize) -> Vec<u8> {
     (0..len).map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(seed) as u8).collect()
 }
 
 #[derive(Clone)]
-struct PartSpec {
+pub(crate) struct PartSpec {
     kind: u8,
     name: String,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[derive(Clone)]
-struct Spec {
-    epoch: u32,
-    fw: u32,
+pub(crate) struct Spec {
+    pub(crate) epoch: u32,
+    pub(crate) fw: u32,
     platform: u8,
     issued: u32,
-    expires: u32,
+    pub(crate) expires: u32,
     /// The algorithm id the head names, and the signature length it declares.
     alg: u16,
     sig_len: u16,
-    parts: Vec<PartSpec>,
+    pub(crate) parts: Vec<PartSpec>,
 }
 
-const ISSUED: u32 = 1_800_000_000;
+pub(crate) const ISSUED: u32 = 1_800_000_000;
 const DAY: u32 = 86_400;
-const MONTH: u32 = 30 * DAY;
+pub(crate) const MONTH: u32 = 30 * DAY;
 
-fn part(kind: u8, name: &str, bytes: Vec<u8>) -> PartSpec {
+pub(crate) fn part(kind: u8, name: &str, bytes: Vec<u8>) -> PartSpec {
     PartSpec { kind, name: name.to_string(), bytes }
 }
 
-fn kernel_sig(fw: u32, kernel: &[u8]) -> Vec<u8> {
+pub(crate) fn kernel_sig(fw: u32, kernel: &[u8]) -> Vec<u8> {
     sidecar(&signer(), RsigKind::Kernel, fw, kernel, kernel.len())
 }
 
 /// A complete, valid set. Its bytes depend on the epoch, so two epochs differ in
 /// every part.
-fn spec(epoch: u32, fw: u32) -> Spec {
+pub(crate) fn spec(epoch: u32, fw: u32) -> Spec {
     let k = data(epoch, 9000);
     Spec {
         epoch,
@@ -130,7 +130,7 @@ fn manifest_with(s: &Spec, key: &SigningKey) -> Vec<u8> {
     b
 }
 
-fn bundle_with(s: &Spec, key: &SigningKey) -> Vec<u8> {
+pub(crate) fn bundle_with(s: &Spec, key: &SigningKey) -> Vec<u8> {
     let mut b = manifest_with(s, key);
     for p in &s.parts {
         b.extend_from_slice(&p.bytes);
@@ -138,11 +138,11 @@ fn bundle_with(s: &Spec, key: &SigningKey) -> Vec<u8> {
     b
 }
 
-fn bundle(s: &Spec) -> Vec<u8> {
+pub(crate) fn bundle(s: &Spec) -> Vec<u8> {
     bundle_with(s, &signer())
 }
 
-struct Bytes(Vec<u8>);
+pub(crate) struct Bytes(pub(crate) Vec<u8>);
 
 impl Source for Bytes {
     fn len(&self) -> u64 {
@@ -161,16 +161,16 @@ impl Source for Bytes {
 
 /// A volume that can lose power.
 #[derive(Clone, Default)]
-struct Mem {
-    files: BTreeMap<Vec<u8>, Vec<u8>>,
+pub(crate) struct Mem {
+    pub(crate) files: BTreeMap<Vec<u8>, Vec<u8>>,
     dirs: BTreeSet<Vec<u8>>,
     open: BTreeMap<FileHandle, (Vec<u8>, Vec<u8>, bool)>,
     next: FileHandle,
-    ops: usize,
-    crash_at: Option<usize>,
-    dead: bool,
+    pub(crate) ops: usize,
+    pub(crate) crash_at: Option<usize>,
+    pub(crate) dead: bool,
     /// Flip a byte of this file when it is committed: a medium that lies.
-    corrupt: Option<Vec<u8>>,
+    pub(crate) corrupt: Option<Vec<u8>>,
     /// The steps the requester's Domain is held from (`Store::may_apply`).
     held: Vec<Apply>,
     /// The hardware floor is lost, and nobody allowed an update.
@@ -184,14 +184,18 @@ struct Mem {
     /// The record names another slot by the time the stager asks again.
     taken: bool,
     /// The files before each change, once a test asks for them, and how many of them came before the slot was asked again.
-    trail: Option<Vec<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    pub(crate) trail: Option<Vec<BTreeMap<Vec<u8>, Vec<u8>>>>,
     asked_again: usize,
+    /// The volume was told that it is going to be written ([`crate::repair::Volume::settle`]).
+    pub(crate) settled: bool,
+    /// Its check found damage.
+    pub(crate) unwritable: bool,
     /// What the volume holds once the stager's word was looked for.
     later: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl Mem {
-    fn mutate(&mut self) -> Result<(), IoErr> {
+    pub(crate) fn mutate(&mut self) -> Result<(), IoErr> {
         if self.dead {
             return Err(IoErr::Io);
         }
@@ -206,7 +210,7 @@ impl Mem {
         Ok(())
     }
 
-    fn reboot(&mut self) {
+    pub(crate) fn reboot(&mut self) {
         self.dead = false;
         self.crash_at = None;
         self.open.clear();

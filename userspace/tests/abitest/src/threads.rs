@@ -677,7 +677,7 @@ fn check_pi_condvar() {
 /// The `FUTEX_OP_REQUEUE` lines of [`check_pi_condvar`].
 fn check_requeue() {
     CV_READY.store(0, AO::Release);
-    for (i, rc) in RQ_RC.iter().enumerate() {
+    for rc in &RQ_RC {
         rc.store(u64::MAX, AO::Release);
     }
     let started = t_start(x_rq, 1, 0) > 0 && t_start(x_rq, 2, 1) > 0;

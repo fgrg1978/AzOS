@@ -173,10 +173,15 @@ impl Registry {
         self.cell_at_tp(tp).is_some()
     }
 
-    fn block_in(&self, cell: &AtomicPtr<Block>, create: bool) -> *mut Block {
-        let b = cell.load(Ordering::Acquire);
-        if !b.is_null() || !create {
-            return b;
+    /// The block of `cell`, the calling thread's own.
+    fn block(cell: &AtomicPtr<Block>) -> Option<&Block> {
+        // SAFETY: null, or a block `block_or_new` filled; only the thread it belongs to frees it, at its exit.
+        unsafe { cell.load(Ordering::Acquire).as_ref() }
+    }
+
+    fn block_or_new<'a>(&self, cell: &'a AtomicPtr<Block>) -> Option<&'a Block> {
+        if let Some(b) = Self::block(cell) {
+            return Some(b);
         }
         let n = (self.alloc)(BLOCK_SIZE, BLOCK_ALIGN) as *mut Block;
         if !n.is_null() {
@@ -185,7 +190,7 @@ impl Registry {
             unsafe { ptr::write_bytes(n, 0, 1) };
         }
         cell.store(n, Ordering::Release);
-        n
+        Self::block(cell)
     }
 
     /// A fresh key, or `None` once [`KEYS_MAX`] are in use.
@@ -230,18 +235,11 @@ impl Registry {
     fn get_in(&self, cell: Option<&AtomicPtr<Block>>, k: usize) -> *mut u8 {
         let Some((i, g)) = split(k) else { return ptr::null_mut() };
         let Some(cell) = cell else { return ptr::null_mut() };
-        let b = self.block_in(cell, false);
-        if b.is_null() || !self.live(i, g) {
+        let Some(b) = Self::block(cell) else { return ptr::null_mut() };
+        if !self.live(i, g) || b.gens[i].load(Ordering::Relaxed) != g {
             return ptr::null_mut();
         }
-        // SAFETY: the block is the caller thread's own and lives until its
-        // exit.
-        unsafe {
-            if (*b).gens[i].load(Ordering::Relaxed) != g {
-                return ptr::null_mut();
-            }
-            (*b).vals[i].load(Ordering::Relaxed)
-        }
+        b.vals[i].load(Ordering::Relaxed)
     }
 
     /// Set the value of the thread at `sp` under `k`. `false` if the block could
@@ -262,15 +260,9 @@ impl Registry {
         if !self.live(i, g) {
             return false;
         }
-        let b = self.block_in(cell, true);
-        if b.is_null() {
-            return false;
-        }
-        // SAFETY: as in `get_in`.
-        unsafe {
-            (*b).vals[i].store(v, Ordering::Relaxed);
-            (*b).gens[i].store(g, Ordering::Relaxed);
-        }
+        let Some(b) = self.block_or_new(cell) else { return false };
+        b.vals[i].store(v, Ordering::Relaxed);
+        b.gens[i].store(g, Ordering::Relaxed);
         true
     }
 
@@ -278,17 +270,11 @@ impl Registry {
     /// key is gone, or has been reused, is dropped with no destructor.
     pub fn run_dtors(&self, sp: usize) {
         let Some(cell) = self.cell(sp) else { return };
-        let b = cell.load(Ordering::Acquire);
-        if b.is_null() {
-            return;
-        }
+        let Some(b) = Self::block(cell) else { return };
         for _ in 0..DTOR_ROUNDS {
             let mut ran = false;
             for i in 0..KEYS_MAX {
-                // SAFETY: the block is the caller thread's own.
-                let (v, vg) = unsafe {
-                    ((*b).vals[i].swap(ptr::null_mut(), Ordering::Relaxed), (*b).gens[i].load(Ordering::Relaxed))
-                };
+                let (v, vg) = (b.vals[i].swap(ptr::null_mut(), Ordering::Relaxed), b.gens[i].load(Ordering::Relaxed));
                 if v.is_null() || !self.live(i, vg) {
                     continue;
                 }
@@ -306,7 +292,7 @@ impl Registry {
         }
         // A destructor can store values again. One that keeps recreating its value
         // past the bound leaks that value. The block is freed either way.
-        cell.store(ptr::null_mut(), Ordering::Release);
+        let b = cell.swap(ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `alloc` made the block with this size, and the cell that named it is clear.
         unsafe { (self.free)(b as *mut u8, BLOCK_SIZE) };
     }

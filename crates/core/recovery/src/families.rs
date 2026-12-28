@@ -114,7 +114,7 @@ pub fn ota_rollback() -> Rollback {
 
 /// UTC seconds, or 0 until a clock source or the RTC has set the offset.
 #[cfg(feature = "boot-slots")]
-fn wall_secs() -> u32 {
+pub fn wall_secs() -> u32 {
     let offsets = azos_mm::vdso::clock_offsets();
     let mono = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
     if offsets.real == 0 { 0 } else { (mono.saturating_add(offsets.real_offset(mono)) / 1_000_000_000).min(u64::from(u32::MAX)) as u32 }

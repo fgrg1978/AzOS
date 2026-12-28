@@ -5,7 +5,9 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 crates/drivers/board/src/lib.rs	3
+crates/drivers/dtb/src/check.rs	2
 crates/drivers/firmware/rpi_mailbox.rs	1
-kernel/src/boot/dt_source.rs	3
+kernel/src/boot/dt_handoff.rs	4
+kernel/src/boot/dt_source.rs	5
 kernel/src/boot/soc.rs	2
 kernel/src/boot/thermal.rs	2

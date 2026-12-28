@@ -205,11 +205,12 @@ class Targets(Case):
     def test_a_medium_is_named_by_content(self):
         recipe = (ROOT / "mk/kernel.mk").read_text().split("\nrecovery-medium:\n")[1].split("\n\n")[0]
         self.assertIn("make_parted_disk.py --gpt --esp $(RECOVERY_MEDIUM).vol $(RECOVERY_MEDIUM)", recipe)
-        self.assertLess(recipe.index("--starts"), recipe.index("make_parted_disk.py"))
+        steps = [recipe.index(step) for step in ("--starts", "::EFI/BOOT/BOOTX64.EFI", "repair_set.py", "make_parted_disk.py")]
+        self.assertEqual(steps, sorted(steps))
 
     def test_a_volume_that_holds_three_kernels_is_larger(self):
         base = "CONFIG_ARCH_X86_64=y\nCONFIG_X86_BOOT_EFI=y\n"
-        self.assertEqual([self.make(base + more, "-s", "print-X86_SYS_KIB").strip() for more in ("", ENFORCED)], ["65536", "98304"])
+        self.assertEqual([self.make(base + more, "-s", "print-X86_SYS_KIB").strip() for more in ("", ENFORCED)], ["65536", "196608"])
 
     def test_each_board_image_asks_for_its_slot(self):
         text = (ROOT / "mk/kernel.mk").read_text()

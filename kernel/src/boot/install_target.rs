@@ -26,6 +26,9 @@ pub(super) enum About {
     Floor(super::floor_loss::Asked),
     /// Open safe mode in a start that is held for want of a seed?
     SafeMode,
+    /// Repair the system on the disk, in a start of the recovery medium?
+    #[cfg(feature = "blk-repair-target")]
+    Repair(Blank),
 }
 
 impl About {
@@ -38,6 +41,11 @@ impl About {
             #[cfg(feature = "tpm")]
             About::Floor(asked) => asked.pause(),
             About::SafeMode => &SAFE_MODE,
+            #[cfg(feature = "blk-repair-target")]
+            About::Repair(_) => {
+                static REPAIR: SpinLock<Pause> = SpinLock::new(Pause::new());
+                &REPAIR
+            }
         }
     }
 }
@@ -55,8 +63,10 @@ static UP: Mutex<Option<Up>> = Mutex::new(None);
 
 /// Before the hooks are sealed.
 pub(super) fn install() {
-    if install::ON {
+    if install::ASKS {
         install::set_draw(azos_crypto::rng::fill);
+    }
+    if install::ON {
         azos_syscall::block_host::set_install_hooks(show, look, erased, opened);
         if azos_limits::BLK_INSTALL_USED_WEAKER {
             kprintln!("[DISK] an installer may do more to a disk with data than this security level has by default");
@@ -160,6 +170,45 @@ fn show(blank: &Blank) -> Result<(), u32> {
     Ok(())
 }
 
+/// Why a question about a repair is not up.
+#[cfg(feature = "blk-repair-target")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Untold {
+    /// Another question is, or nothing can draw a code yet.
+    Later,
+    NoScreen,
+}
+
+/// Put `disk`, with the number of its question, before the person: may the system on it be repaired?
+#[cfg(feature = "blk-repair-target")]
+pub(super) fn show_repair(disk: &Blank) -> Result<(), Untold> {
+    let (path, id, mb) = (disk.name.path, disk.name.id, disk.sectors / 2048);
+    let tag = DiskTag(install::number(&disk.name).ok_or(Untold::Later)?);
+    let heading = Text::<40>::of(format_args!("Repair the system on disk {tag}?"));
+    let place = Text::<40>::of(format_args!("{path}, {mb} MB"));
+    let which = Text::<40>::of(format_args!("{id}"));
+    let mut drawn = true;
+    let up = ask(About::Repair(*disk), |code| {
+        let line = Text::<320>::of(format_args!(
+            "\n[TRUSTED] Repair the system on the disk {path}, {id}, {mb} MB, called {tag}, with the one of this medium? The files of people stay. To say yes, type {} on an accepted keyboard with Ctrl and Alt held.\n",
+            core::str::from_utf8(code).unwrap_or("?"),
+        ));
+        let shown = trusted_screen::show(
+            &[heading.bytes(), place.bytes(), which.bytes(), b"Yes: type this with Ctrl+Alt held", &trusted_screen::spaced(code)],
+            line.bytes(),
+        );
+        drawn = shown.is_some();
+        shown
+    });
+    if !drawn {
+        record(&disk.name, InstallWhy::CannotAsk);
+        return Err(Untold::NoScreen);
+    }
+    up.map_err(|_| Untold::Later)?;
+    record(&disk.name, InstallWhy::RepairAsked);
+    Ok(())
+}
+
 /// Take what was typed since the last look, and end the question when it is answered, its time is over or whoever asked is gone.
 fn look() {
     let mut up = UP.lock();
@@ -173,6 +222,8 @@ fn look() {
         #[cfg(feature = "tpm")]
         About::Floor(_) => true,
         About::SafeMode => true,
+        #[cfg(feature = "blk-repair-target")]
+        About::Repair(b) => install::waiting(b.question),
     };
     let yes = match u.question.verdict(now) {
         Verdict::Waiting if asked => return,
@@ -192,6 +243,8 @@ fn look() {
         #[cfg(feature = "tpm")]
         About::Floor(asked) => return super::floor_loss::answered(asked, yes),
         About::SafeMode => return super::seed_hold::answered(yes),
+        #[cfg(feature = "blk-repair-target")]
+        About::Repair(disk) => disk,
     };
     // The task that asked looks at the disk again, or erases it, and `opened` or `erased` hears how that ended.
     if install::answer(blank.question, yes, until) {
@@ -242,7 +295,7 @@ fn ended(name: &DiskName, why: InstallWhy, what: &str) {
 }
 
 fn record(name: &DiskName, why: InstallWhy) {
-    let verdict = if matches!(why, InstallWhy::Asked | InstallWhy::Opened | InstallWhy::EraseAsked | InstallWhy::Erased | InstallWhy::ErasedWhole | InstallWhy::ErasedEdgesOnly) { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };
+    let verdict = if matches!(why, InstallWhy::Asked | InstallWhy::RepairAsked | InstallWhy::Opened | InstallWhy::EraseAsked | InstallWhy::Erased | InstallWhy::ErasedWhole | InstallWhy::ErasedEdgesOnly) { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };
     let id = name.record_id();
     azos_decision::record(azos_decision::Rule::DeviceAdmission, verdict, id as u32, [DeviceBus::InstallTarget.code(), id, why.code()]);
 }

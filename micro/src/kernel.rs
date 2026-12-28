@@ -133,8 +133,8 @@ macro_rules! say {
 pub struct Image {
     /// `NAME.ELF`, spelled the way the row spells it.
     pub name: &'static str,
-    /// Entry. Arguments are the base of the task's own region and the address of its [`StartInfo`].
-    pub entry: extern "C" fn(usize, usize) -> !,
+    /// Entry. Arguments are the base of the task's own region and its start block, which the kernel writes before the task runs.
+    pub entry: extern "C" fn(usize, &'static StartInfo) -> !,
 }
 
 /// Where the linker placed the kernel's regions.

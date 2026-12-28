@@ -171,7 +171,8 @@ pub fn open_server(tag: u8) -> Cap<Endpoint> {
     sys::exit(EXIT_NO_SERVER)
 }
 
-/// The next register-form call on this server's endpoint within [`WAIT_MS`]: an accept that came back empty is made again.
+/// The next register-form call on this server's endpoint: an accept that came back empty is made again until [`WAIT_MS`]. The
+/// accept itself has no limit; root stops a server that is never called.
 pub fn next_call() -> Option<sys::ipc::Request> {
     let deadline = ms_deadline(WAIT_MS);
     while (sys::uptime() as isize) < deadline {
@@ -182,13 +183,14 @@ pub fn next_call() -> Option<sys::ipc::Request> {
     None
 }
 
-/// [`next_call`] in the descriptor form, taking `caps` with it.
+/// The next descriptor-form call within [`WAIT_MS`], taking `caps` with it. Polled, so the deadline holds with no caller.
 pub fn next_msg(req: &mut MsgDesc, caps: u8) -> Option<u64> {
     let deadline = ms_deadline(WAIT_MS);
     while (sys::uptime() as isize) < deadline {
-        if let Ok(Some(call)) = sys::ipc::accept_msg_taking(req, caps) {
+        if let Ok(Some(call)) = sys::ipc::accept_msg_poll_taking(req, caps) {
             return Some(call);
         }
+        sys::sleep(1);
     }
     None
 }

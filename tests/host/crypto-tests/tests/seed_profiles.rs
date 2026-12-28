@@ -3,7 +3,7 @@
 //! Per deployment profile: what an unseeded pool blocks and what it leaves open. The posture of each preset is read
 //! from the Kconfig resolver, not restated here.
 
-use azos_crypto::seed_policy::{boot_waits, held_console, restart_helps, verdict, wait_in_steps, HeldWaits, FLOOR_SEED_WAIT_MS, Posture, Start, Use, Verdict};
+use azos_crypto::seed_policy::{boot_waits, cpu_late_waits, held_console, restart_helps, verdict, wait_in_steps, HeldWaits, FLOOR_SEED_WAIT_MS, Posture, Start, Use, Verdict};
 
 const KEYS_ONLY: [(Use, Verdict); 5] = [
     (Use::Key, Verdict::NotYet),
@@ -153,6 +153,10 @@ fn unread_floor_waits_longer() {
 
 /// A source held for one wait seeds the pool in the floor's minute, one held for two not before the start ends.
 /// **Mutants** `held-waits-never`, `held-waits-one-short`: red.
+/// **Mutants** `cpu-late-always`, `cpu-late-floor-too-long`: red.
+// covers: CONFIG_ENTROPY_CPU_TEST_LATE_NO test
+// covers: CONFIG_ENTROPY_CPU_TEST_LATE_FLOOR test
+// covers: CONFIG_ENTROPY_CPU_TEST_LATE_AFTER test
 #[test]
 fn held_source_seeds_in_the_floor_minute() {
     let run = |held: u32| {
@@ -164,9 +168,10 @@ fn held_source_seeds_in_the_floor_minute() {
         });
         (seeded, waited, source.sits_out())
     };
-    assert_eq!(run(0), (true, vec![50], false));
-    assert_eq!(run(1), (true, vec![50, FLOOR_SEED_WAIT_MS], false), "the seed came in the floor's minute");
-    assert_eq!(run(2), (false, vec![50, FLOOR_SEED_WAIT_MS], false), "the seed came after the floor's minute");
+    let late = |after, floor| run(cpu_late_waits(after, floor));
+    assert_eq!(late(false, false), (true, vec![50], false), "no test build waits for its CPU");
+    assert_eq!(late(false, true), (true, vec![50, FLOOR_SEED_WAIT_MS], false), "the seed came in the floor's minute");
+    assert_eq!(late(true, false), (false, vec![50, FLOOR_SEED_WAIT_MS], false), "the seed came after the floor's minute");
     let three = HeldWaits::new(3);
     assert_eq!([three.sits_out(), three.sits_out(), three.sits_out(), three.sits_out()], [true, true, true, false]);
 }

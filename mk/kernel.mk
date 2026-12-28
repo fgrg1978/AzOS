@@ -85,8 +85,10 @@ efi-disk: $(if $(PKG_VOLUME_ON),pkg-volume)
 	python3 tools/image/make_parted_disk.py --gpt --esp $(X86_EFI_SECOND) $(PKG_VOLUME_ARGS) $(X86_EFI_DISK).vol $(X86_EFI_DISK)
 
 # A USB image a person starts recovery from on a UEFI machine, for `dd` onto a stick: the volume of `make build` with the
-# recovery slot alone. Its GUIDs come from its content, so they are not those of the machine's disk.
+# recovery slot alone, and the signed set it repairs the machine's own disk with (tools/sign/repair_set.py; REPAIR_SET=<file>
+# brings one). Its GUIDs come from its content, so they are not those of the machine's disk.
 RECOVERY_MEDIUM := $(OUT_BUILD)/recovery-medium.img
+REPAIR_SET ?=
 .PHONY: recovery-medium
 recovery-medium:
 	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),:,echo "[RECOVERY] a recovery medium needs the kernel's own EFI application that knows its slot (X86_BOOT_EFI)" >&2; exit 1)
@@ -94,6 +96,7 @@ recovery-medium:
 	@$(call recovery_slot,$(SYSTEM_KCONFIG),$(X86_EFI_PAYLOAD),$(RECOVERY_MEDIUM).vol) --starts
 	mmd -i $(RECOVERY_MEDIUM).vol ::EFI ::EFI/BOOT
 	mcopy -i $(RECOVERY_MEDIUM).vol $(X86_EFI_IMG) ::EFI/BOOT/BOOTX64.EFI
+	@$(PYTHON) tools/sign/repair_set.py --kconfig $(SYSTEM_KCONFIG) --kernel $(X86_EFI_PAYLOAD) --loader $(X86_EFI_IMG) --medium $(RECOVERY_MEDIUM).vol --set '$(REPAIR_SET)'
 	python3 tools/image/make_parted_disk.py --gpt --esp $(RECOVERY_MEDIUM).vol $(RECOVERY_MEDIUM)
 
 # The disk of a system with a package volume (Kconfig PKG_VOLUME) that no firmware boots: the system volume and that one.

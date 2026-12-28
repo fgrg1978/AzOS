@@ -3,13 +3,15 @@
 //! The queues of a virtio-iommu function (`azos_iommu::virtio`). The unit is behind no unit, so its buffers are at physical addresses. Polled: whoever
 //! maps or unmaps waits for the answer.
 
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
 use azos_dma::Direction;
 use azos_drvkit::Ticks as _;
 use azos_iommu::virtio::{config, Limits, Queues, Request, FAULT_BYTES, F_BYPASS_CONFIG, REQUEST_MAX, TAIL, WANTED};
 
 use super::pci::msix_selftest::{open, KernelBar};
 use super::pci::VirtioPciDevice;
-use super::{begin, dma_page_ptr, Dma, Transport, Virtq, VIRTQ_DESC_F_WRITE};
+use super::{begin, Dma, RingSpan, Transport, Virtq, VIRTQ_DESC_F_WRITE};
 
 const PAGE: usize = azos_arch::PAGE_SIZE;
 const REQUEST_QUEUE: u32 = 0;
@@ -26,22 +28,30 @@ const _: () = assert!(REQUEST_MAX <= STRIDE && FAULT_BYTES <= STRIDE && FAULTS *
 
 /// Whole pages of the driver's, for as long as the kernel runs.
 struct Buffers {
-    va: usize,
+    cells: &'static [AtomicU8],
     bus: u64,
 }
 
 impl Buffers {
     fn new(dma: &Dma, bytes: usize, dir: Direction) -> Result<Self, &'static str> {
-        let pages = bytes.div_ceil(PAGE);
-        let pa = azos_dma::PageSource::alloc(&azos_mm::dma_pages::DmaPages, pages * PAGE).ok_or("no memory")? as usize;
-        let va = dma_page_ptr(pa);
-        // SAFETY: the pages were just taken from the allocator and are mapped in the kernel's window.
-        unsafe { core::ptr::write_bytes(va as *mut u8, 0, pages * PAGE) };
-        let bus = dma.map_phys(pa as u64, pages * PAGE, dir).map_err(|_| "a buffer was not mapped")?;
-        Ok(Buffers { va, bus })
+        let (span, pa) = RingSpan::pages(bytes).ok_or("no memory")?;
+        let cells = span.into_cells();
+        let bus = dma.map_phys(pa, cells.len(), dir).map_err(|_| "a buffer was not mapped")?;
+        Ok(Buffers { cells, bus })
     }
-    fn at(&self, i: usize) -> *mut u8 {
-        (self.va + i * STRIDE) as *mut u8
+    /// The first `len` bytes of buffer `i`.
+    fn at(&self, i: usize, len: usize) -> &'static [AtomicU8] {
+        &self.cells[i * STRIDE..][..len]
+    }
+    /// Hand them to the device.
+    fn give(&self, dma: &Dma, i: usize, len: usize, dir: Direction) {
+        dma.give(self.at(i, len), dir);
+    }
+    /// Take them back from the device: what it wrote.
+    fn take(&self, dma: &Dma, i: usize, len: usize) -> &'static [AtomicU8] {
+        let cells = self.at(i, len);
+        dma.take(cells);
+        cells
     }
     fn bus_at(&self, i: usize) -> u64 {
         self.bus + (i * STRIDE) as u64
@@ -59,9 +69,6 @@ pub struct UnitQueues {
     /// Requests handed over since the last [`Queues::finish`]; request `i` is in buffer `i`.
     posted: usize,
 }
-
-// SAFETY: the rings and buffers the pointers name are this value's alone, and reached through `&mut self`.
-unsafe impl Send for UnitQueues {}
 
 impl UnitQueues {
     /// Reset the function, agree on the features and start both queues. The device refuses an endpoint in no domain from then on, one it was
@@ -100,8 +107,7 @@ impl UnitQueues {
     /// Give the device one more buffer for a fault. Descriptor `i` owns buffer `i`.
     fn offer_fault_buffer(&mut self) -> bool {
         let Some(i) = self.events.alloc_desc() else { return false };
-        // SAFETY: buffer `i` is `FAULT_BYTES` of `self.faults`, which the device has not got.
-        unsafe { self.dma.sync_for_device(self.faults.at(i), FAULT_BYTES, Direction::FromDevice) };
+        self.faults.give(&self.dma, i, FAULT_BYTES, Direction::FromDevice);
         self.events.set_desc(i, self.faults.bus_at(i), FAULT_BYTES as u32, VIRTQ_DESC_F_WRITE);
         self.events.publish(i)
     }
@@ -122,14 +128,14 @@ impl Queues for UnitQueues {
             self.requests.free_desc(ask);
             return false;
         };
-        // SAFETY: buffers `i` are free until `posted` counts them, and two descriptors are for each: `room` is half the queue.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.asked.at(i), bytes.len());
-            self.dma.sync_for_device(self.asked.at(i), bytes.len(), Direction::ToDevice);
-            // An answer the device does not write is no OK.
-            self.answers.at(i).write_volatile(0xFF);
-            self.dma.sync_for_device(self.answers.at(i), TAIL, Direction::FromDevice);
+        // Buffers `i` are free until `posted` counts them, and two descriptors are for each: `room` is half the queue.
+        for (cell, &b) in self.asked.at(i, bytes.len()).iter().zip(bytes) {
+            cell.store(b, Relaxed);
         }
+        self.asked.give(&self.dma, i, bytes.len(), Direction::ToDevice);
+        // An answer the device does not write is no OK.
+        self.answers.at(i, 1)[0].store(0xFF, Relaxed);
+        self.answers.give(&self.dma, i, TAIL, Direction::FromDevice);
         self.requests.set_desc(ask, self.asked.bus_at(i), bytes.len() as u32, 0);
         self.requests.set_desc(answer, self.answers.bus_at(i), TAIL as u32, VIRTQ_DESC_F_WRITE);
         self.requests.link(ask, answer);
@@ -157,11 +163,8 @@ impl Queues for UnitQueues {
             return false;
         }
         for i in 0..self.posted {
-            // SAFETY: the device gave every request back, so it writes no answer any more.
-            unsafe {
-                self.dma.sync_for_cpu(self.answers.at(i), TAIL, Direction::FromDevice);
-                status(self.answers.at(i).read_volatile());
-            }
+            // The device gave every request back, so it writes no answer any more.
+            status(self.answers.take(&self.dma, i, TAIL)[0].load(Relaxed));
         }
         self.posted = 0;
         true
@@ -173,12 +176,9 @@ impl Queues for UnitQueues {
             return None;
         }
         let mut out = [0; FAULT_BYTES];
-        // SAFETY: a reclaimed buffer is the driver's again until it is offered, and `i < FAULTS` is inside `self.faults`.
-        unsafe {
-            self.dma.sync_for_cpu(self.faults.at(i), FAULT_BYTES, Direction::FromDevice);
-            for (at, b) in out.iter_mut().enumerate().take(len) {
-                *b = self.faults.at(i).add(at).read_volatile();
-            }
+        // A reclaimed buffer is the driver's again until it is offered.
+        for (b, cell) in out.iter_mut().zip(self.faults.take(&self.dma, i, FAULT_BYTES)).take(len) {
+            *b = cell.load(Relaxed);
         }
         self.offer_fault_buffer();
         self.dev.notify(EVENT_QUEUE);

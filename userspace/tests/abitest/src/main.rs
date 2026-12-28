@@ -149,8 +149,7 @@ fn expect_eq(name: &[u8], rc: isize, want: isize) {
 /// everything done before it. -1 for a node that is not there, or with no refresh in time.
 fn counters<const N: usize>(paths: [&str; N]) -> [isize; N] {
     use azos_inspect_lib::Source;
-    let read = || {
-        let tree = shared::tree()?;
+    let read = || shared::with_tree(|tree| {
         let begun = tree.read_u64("inspect/refreshes").ok()??;
         let period = tree.read_u64("inspect/refresh_ms").ok()??;
         let mut deadline = Deadline::in_ms(2 * period + 10_000);
@@ -162,7 +161,7 @@ fn counters<const N: usize>(paths: [&str; N]) -> [isize; N] {
             sys::sleep(5);
         }
         Some(paths.map(|p| tree.read_u64(p).ok().flatten().map_or(-1, |n| n as isize)))
-    };
+    });
     read().unwrap_or([-1; N])
 }
 

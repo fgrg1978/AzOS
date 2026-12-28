@@ -389,6 +389,11 @@ def complains(answer, cmd, words):
     return bool(m) and any(w and (m[1] == w or m[1].endswith("/" + w)) for w in words)
 
 
+def code_of(body):
+    """A row's function without its comments: what it says of an option there tests nothing."""
+    return codestrip.strip("row.sh", body)
+
+
 def option_names(symbols):
     """A reader of names: the options whose whole name, as words, a test's or a row's name says."""
     words = {tuple(s[7:].lower().split("_")): s for s in symbols}
@@ -641,7 +646,7 @@ class Evidence:
         """The options the row's own function turns on, `CONFIG_X_$1=y` read with the row's arguments: what a mark on the row may name."""
         if self.fn_rows[r["fn"]] > 12:
             return set()
-        code = "\n".join(l for l in r["body"].splitlines() if not l.lstrip().startswith("#"))
+        code = code_of(r["body"])
         names = {m[1] + end for m in re.finditer(r"CONFIG_(\w+?)(\$\{?\w+\}?)?=y", code) for end in (r["args"] if m[2] else [""])}
         return {self.by_word.get(n) for n in names}
 
@@ -713,8 +718,11 @@ class Evidence:
                 names = [re.split(r"[:.]", ident.replace("CONFIG_", ""))[-1]]
                 names += self.items[lst, ident].note.split() if ident.startswith("svc:") else []
                 word = "|".join(map(re.escape, names))
+                if ident.startswith("CONFIG_"):
+                    word = r"(?<![A-Z0-9_])(?:CONFIG_)?%s(?![A-Z0-9_])" % word
                 for r, text in below:
-                    text += " " + r["body"] + " ".join(shell_words(self.lines, r["line"] - 1))
+                    option = ident.startswith("CONFIG_")
+                    text += " " + (code_of(r["body"]) if option else r["body"]) + " ".join(shell_words(self.lines, r["line"] - 1))
                     if r["fn"] == "ushell_row":
                         text += " " + self.shell_row(r, self.isa_of(r))
                     level = "host" if NOT_BOOTED.match(r["fn"]) else "ktest" if "ktest" in r["fn"] else "boot"

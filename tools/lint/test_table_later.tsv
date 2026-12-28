@@ -5,4 +5,5 @@ SYS_FOREIGN_*	lx-one-implementation	the foreign-program entry
 SYS_GETPID	lx-one-implementation	answers only a foreign program
 DOMAIN_ADOPT_ORPHANS	lx-one-implementation	answers only a foreign program
 CONFIG_PERSONALITY_*	lx-one-implementation	the Linux personality
+CONFIG_CONTROL_UNFINISHED_ACCEPTED	robot-later-l6	the robot layer, L6
 CONFIG_*LINUX*	lx-one-implementation	the Linux personality

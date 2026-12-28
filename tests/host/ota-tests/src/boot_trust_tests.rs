@@ -188,6 +188,17 @@ fn own_kernel_slot_by_content() {
     assert_eq!(ota_own_kernel_slot_pure(SLOT_A, holds(&[])), None);
 }
 
+/// Mutant `own-set-of-recovery`.
+#[test]
+fn own_set_is_no_recovery() {
+    let meta = BootMeta { active_slot: SLOT_B, ..BootMeta::default() };
+    let judged = |loader, own| ota_own_set_pure(meta, ota_running_slot_pure(SLOT_B, Some(loader), true), own);
+    assert_eq!(judged(SLOT_A, true), (BootMeta { active_slot: SLOT_A, ..meta }, RunningSlot::Attested(SLOT_A)));
+    for (loader, own) in [(SLOT_R, true), (SLOT_A, false)] {
+        assert_eq!(judged(loader, own), (meta, RunningSlot::Mismatch { loader, record: SLOT_B }));
+    }
+}
+
 #[test]
 fn only_silence_needs_belief() {
     for trusted in [false, true] {

@@ -67,6 +67,18 @@ fn rv_trap_turns_fs_off() {
     assert!(boot.iter().all(|l| !l.starts_with("csrs")), "a hart starts with a unit on: {boot:?}");
 }
 
+/// The compiler may put a jump table in any function, the device tree reader's included. Its words are relocated ones.
+#[test]
+fn rv_relocates_before_rust() {
+    let f = "kernel/src/entry/riscv64/asm/boot.S";
+    let before = between(f, "#", "clear_bss_done:", "call    riscv64_early_kaslr");
+    assert!(before.iter().all(|l| !l.starts_with("call") && !l.starts_with("tail")), "Rust runs before the relocations: {before:?}");
+    let walk = between(f, "#", "relocate_in_place:", "relocated_in_place:");
+    let want = ["ld      t5, 0(t0)", "bne     t6, t4, 3f", "ld      t6, 16(t0)", "sd      t6, 0(t5)", "j       relocate_in_place"];
+    let found: Vec<usize> = want.iter().map(|w| at(&walk, w)).collect();
+    assert!(found.is_sorted(), "{walk:?}");
+}
+
 /// `tp` is the hart id, and a switch never changes hart. `context.tp` is saved, never restored.
 #[test]
 fn riscv64_context_switch_keeps_the_harts_tp() {

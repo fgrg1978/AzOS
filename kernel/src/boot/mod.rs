@@ -117,6 +117,8 @@ pub(crate) use ahci::*;
 pub(crate) mod usb;
 mod trusted_screen;
 mod install_target;
+#[cfg(feature = "blk-repair-target")]
+pub(crate) mod repair_disk;
 #[cfg(feature = "usb-hid")]
 mod usb_hid;
 #[cfg(feature = "usb-ring3")]

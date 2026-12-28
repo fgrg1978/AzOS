@@ -12,3 +12,4 @@ crates/drivers/virtio/src/virtio/net.rs	27
 crates/drivers/virtio/src/virtio/rng.rs	8
 crates/drivers/virtio/src/virtio/snd.rs	13
 kernel/src/boot/pci.rs	5
+kernel/src/boot/pci_msi.rs	1

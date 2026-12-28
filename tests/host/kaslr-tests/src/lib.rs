@@ -848,6 +848,7 @@ mod riscv64_layout {
     }
 
     /// Kconfig RV_LINEAR_HIGH: RAM is reached from the start of the upper half, and the low half keeps programs and devices.
+    // covers: CONFIG_RV_LINEAR_HIGH test
     #[test]
     fn linear_map_above_user_half() {
         let (mut root, mut l1) = ([0u64; 512], [0u64; 512]);

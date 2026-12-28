@@ -7,12 +7,11 @@ gate_rows_x86_acpi_service_row() {
     # service runs their AML and binds the events' line, and the power button still answers the kernel. The ISA bridge of q35 is
     # function 1f.0: its configuration page is the one the row has; the AMD bridge the row also names is told absent, never refused.
     x86_acpi_service_row() { # x86_acpi_service_row <label>
-        # Its program is Kconfig USERSPACE_ACPID.
         local def="$CI_LOG_DIR/ush-x86-acpi-service.defconfig"
         local -a want=("AML table(s), 0 left out" "general-purpose events at port" "[acpid] 1 AML table(s), 0 refused, 0 missing" "1 configuration page(s)" "absent target=mmio.acpi:pci143" "after-acpi 0")
         local forbid="$RECOVERY_PROMPT_RE|KERNEL PANIC|the DSDT is refused|turned off: the method failed|looked at each second|CAP-SEED\\] REFUSED kind=Device target=[a-z]+\\.acpi:"
         mkdir -p "$CI_LOG_DIR"
-        { python3 tools/build/gen_defconfigs.py --print generic-sbc-x86_64-dev+qemu+linux+gui+pci; echo CONFIG_X86_ACPI_SERVICE=y; } >"$def"
+        { python3 tools/build/gen_defconfigs.py --print generic-sbc-x86_64-dev+qemu+linux+gui+pci; printf '%s\n' CONFIG_X86_ACPI_SERVICE=y CONFIG_USERSPACE_ACPID=y; } >"$def"
         USH_X86_MACHINE=q35 USH_X86_DEFCONFIG="$def" USH_QEMU_EXTRA="-nic none" USH_FORBID="$forbid" \
             ushell_row "$1" x86 "" PASS "#wait \[acpid\] [0-9]+ AML
 echo after-acpi \$?" 240 "${want[@]}"
@@ -37,5 +36,6 @@ gate_rows_x86_acpi_service_unneeded_row() {
     }
     par_row x86_acpi_unneeded_row "x86_64: no DSDT, the ACPI service is not needed" PASS
     # covers: svc:acpid red
+    # covers: CONFIG_X86_ACPI_SERVICE red
     par_row x86_acpi_unneeded_row "x86_64: no DSDT, ACPI service started canary" FAIL "-append canary=acpi-absent-starts"
 } # gate rows

@@ -205,7 +205,7 @@ pub(crate) fn start_this_cpu(cpu: usize) {
 }
 
 fn interrupts_on(cpu: usize, caps: &Caps) -> u32 {
-    if !azos_limits::X86_MCA_CMCI || !caps.cmci {
+    if !caps.interrupts(azos_limits::X86_MCA_CMCI) {
         return 0;
     }
     apic::write(encode::LAPIC_LVT_CMCI, encode::CMCI_VECTOR as u32);

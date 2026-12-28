@@ -410,6 +410,7 @@ host_job host_canary_row "ota: proof head canary" ota-tests update-canary-proof-
 host_job host_canary_row "ota: refused A/B slot canary" ota-tests update-canary-refused-floors refused_normal_slot_refused
 host_job host_canary_row "ota: refused recovery boots canary" ota-tests update-canary-refused-slot refused_recovery_still_boots
 host_job host_canary_row "ota: repair floor canary" ota-tests update-canary-repair-floor recovery_cannot_lower_a_floor
+host_job host_canary_row "ota: loader before record canary" ota-tests update-canary-repair-loader-first cut_at_each_write_starts
 host_job host_canary_row "ota: refused update canary" ota-tests update-canary-refused-floors recovery_cannot_apply_an_update
 host_job host_canary_row "ota: header malformed canary" ota-tests update-canary-header-malformed ota_header_malformed_proof_refused
 host_job host_canary_row "ota: header proof canary" ota-tests update-canary-proof-accepted ota_header_with_proof_refused
@@ -780,6 +781,81 @@ gate_rows_x86_floor_anchor_row() {
     }
     par -s "recovery: stick beside the machine's disk (x86)" x86_recovery_medium_row "recovery: stick beside the machine's disk (x86)" PASS
     par -s "recovery: stick signed as slot A canary (x86)" x86_recovery_medium_row "recovery: stick signed as slot A canary (x86)" FAIL
+    # The same stick, and a machine whose EFI application was destroyed (kernel/src/boot/repair_disk.rs), in three boots:
+    #   1: the machine alone, until its floors rise, so that its record and the TPM hold some; then its application is junk;
+    #   2: the stick beside it. The code of the question is typed on the keyboard, and the kernel repairs the disk;
+    #   3: the machine alone again. It starts from the slot it did not use, with a verified signature.
+    # Outside its system partition the machine's disk has the bytes it had, and a person's file is still there. In the canary the code
+    # typed is another one: the kernel hears a no, and the whole disk has the bytes it had. First boot: not run when this was written.
+    x86_recovery_repair_row() { # x86_recovery_repair_row <label> <PASS|FAIL>
+        local label="$1" expect="$2" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk log="$ROW_DIR/boot2.log" sock="$ROW_DIR/mon" typist
+        local -a second_disk=()
+        local ended='\[REPAIR\] .*(its system was repaired|NOT repaired)|left alone, nobody said yes'
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_BLK_REPAIR_TARGET=y || return
+        "${mk[@]}" recovery-medium >>"$ROW_DIR/make.log" 2>&1 && cp "$("${mk[@]}" -s print-RECOVERY_MEDIUM)" "$ROW_DIR/stick.img" \
+            && mdir -i "$ROW_DIR/stick.img@@1M" ::SYSTEM.AZU >/dev/null 2>&1 || { bad; echo "      no medium that repairs: $ROW_DIR/make.log"; return; }
+        echo "a file of a person" >"$ROW_DIR/mine.txt"
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img" && mcopy -i "$ROW_DIR/disk.img@@1M" "$ROW_DIR/mine.txt" ::MINE.TXT \
+            || { bad; echo "      the machine's disk takes no file"; return; }
+        par_ready
+        efi_tpm_boot 1 'counter floor (raised|NOT raised)|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 10 || return
+        grep -aqF "counter floor raised" "$ROW_DIR/boot1.log" || why="${why:-boot 1: the machine confirmed no floor}"
+        mv "$ROW_DIR/disk.img" "$ROW_DIR/machine.img" && mcopy -o -i "$ROW_DIR/machine.img@@1M" "$ROW_DIR/mine.txt" ::EFI/BOOT/BOOTX64.EFI \
+            && cp "$ROW_DIR/machine.img" "$ROW_DIR/before.img" && mv "$ROW_DIR/stick.img" "$ROW_DIR/disk.img" \
+            || why="${why:-the application on the machine could not be destroyed}"
+        if [ -z "$why" ]; then
+            second_disk=(-drive "file=$ROW_DIR/machine.img,format=raw,if=none,id=machine" -device nvme,serial=azos-machine,drive=machine
+                -chardev "socket,id=mon0,path=$sock,server=on,wait=off" -mon chardev=mon0,mode=readline)
+            (
+                asked="" i=0
+                while [ -z "$asked" ] && [ "$i" -lt 640 ]; do
+                    asked="$(sed -n 's/.*\[TRUSTED\] Repair the system .*serial azos-machine, .* type \([0-9]\{6\}\) on .*/\1/p' "$log" 2>/dev/null | sed -n '$p')"
+                    i=$((i + 1)); sleep 0.5
+                done
+                [ -n "$asked" ] || exit 0
+                i="${asked#?????}"
+                [ "$expect" = PASS ] || asked="${asked%?}$(( (i + 1) % 10 ))"
+                # shellcheck disable=SC2046
+                python3 "$REPO_ROOT/tools/gate/qemu_sendkeys.py" --raw "$sock" $(printf '%s' "$asked" | sed 's/./ctrl-alt-& /g')
+            ) >"$ROW_DIR/typist.log" 2>&1 &
+            typist=$!
+            efi_tpm_boot 2 "$ended|KERNEL PANIC|\\[FATAL\\]|\\[X86-TRAP\\]" 10 || { kill "$typist" 2>/dev/null; return; }
+            kill "$typist" 2>/dev/null; wait "$typist" 2>/dev/null
+            grep -aqF "[OTA] Boot: slot=R " "$log" || why="${why:-the stick did not start as recovery}"
+            grep -aqF "[TRUSTED] Repair the system on the disk" "$log" || why="${why:-nobody was asked about the disk}"
+        fi
+        if [ -z "$why" ] && [ "$expect" = FAIL ]; then
+            grep -aqF "left alone, nobody said yes" "$log" || why="another code was no answer"
+            cmp -s "$ROW_DIR/before.img" "$ROW_DIR/machine.img" || why="${why:-a no wrote the disk of the machine}"
+        elif [ -z "$why" ]; then
+            grep -aqF ": its system was repaired, epoch 1." "$log" || why="$(grep -a "NOT repaired" "$log" | sed -n 1p)"
+            [ -n "$why" ] || grep -aqF "its system was repaired" "$log" || why="nothing was repaired"
+            [ -n "$why" ] || why="$(python3 - "$ROW_DIR/before.img" "$ROW_DIR/machine.img" <<'PY'
+import struct
+import sys
+before, after = (open(p, "rb").read() for p in sys.argv[1:])
+first, last = struct.unpack_from("<QQ", before, 1024 + 32)
+at, end = first * 512, (last + 1) * 512
+if first != 2048 or len(before) != len(after) or before[:at] + before[end:] != after[:at] + after[end:]:
+    print("the repair wrote outside the system partition")
+PY
+)"
+            [ -n "$why" ] || [ "$(mcopy -n -i "$ROW_DIR/machine.img@@1M" ::MINE.TXT - 2>/dev/null)" = "a file of a person" ] || why="a person's file is gone"
+        fi
+        if [ -z "$why" ] && [ "$expect" = PASS ]; then
+            second_disk=()
+            mv "$ROW_DIR/machine.img" "$ROW_DIR/disk.img"
+            efi_tpm_boot 3 '\[SECURE-BOOT\] Slot|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 30 || return
+            grep -aqF "[OTA] Boot: slot=B " "$ROW_DIR/boot3.log" || why="${why:-the repaired disk did not start from slot B}"
+            grep -aqF "[SECURE-BOOT] Slot B signature: verified (" "$ROW_DIR/boot3.log" || why="${why:-slot B of the repaired disk did not verify}"
+        fi
+        rm -f "${ROW_DIR:?}/machine.img" "${ROW_DIR:?}/before.img" "${ROW_DIR:?}/stick.img" "${ROW_DIR:?}/mon"
+        efi_tpm_verdict
+    }
+    # covers: CONFIG_BLK_REPAIR_TARGET test
+    par -s "recovery: stick repairs the disk (x86)" x86_recovery_repair_row "recovery: stick repairs the disk (x86)" PASS
+    # covers: CONFIG_BLK_REPAIR_TARGET red
+    par -s "recovery: wrong code repairs nothing canary (x86)" x86_recovery_repair_row "recovery: wrong code repairs nothing canary (x86)" FAIL
     # The floors a TPM extend index vouches for (crates/core/ota/src/floor_anchor.rs, kernel/src/boot/tpm.rs
     # `install_floor_anchor`), in three boots.
     #   1: the factory volume, slot A signed at version 1. The boot is confirmed, the floor goes into FLOORS.A/.B and the

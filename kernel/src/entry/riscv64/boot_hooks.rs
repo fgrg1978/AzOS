@@ -62,15 +62,16 @@ pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
             && azos_console::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq)
     });
     // Kconfig RV_DBCN: the firmware's console when no UART is driven, or whatever the tree names.
-    let firmware = |wanted: bool| {
-        let on = wanted && azos_arch::firmware::debug_console_available();
+    let firmware = |no_uart: bool| {
+        let on = azos_board::asks_firmware_console(azos_limits::RV_DBCN_ALWAYS, azos_limits::RV_DBCN_NEVER, no_uart)
+            && azos_arch::firmware::debug_console_available();
         if on {
             azos_console::uart::select_firmware_console(azos_arch::firmware::debug_console_byte);
         }
         FIRMWARE_CONSOLE.store(on, Ordering::Relaxed);
         on
     };
-    if firmware(azos_limits::RV_DBCN_ALWAYS) {
+    if firmware(false) {
         return;
     }
     match choose(named, fw_table != 0, azos_drv_base::ON_QEMU) {
@@ -79,7 +80,7 @@ pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
             azos_console::uart::select_console(hw::UART_BASE, 0, false, false, hw::UART_IRQ);
         }
         Choice::Absent => {
-            if !firmware(!azos_limits::RV_DBCN_NEVER) {
+            if !firmware(true) {
                 azos_console::uart::select_no_console();
             }
         }

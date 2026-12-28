@@ -1019,7 +1019,7 @@ mod host {
         /// The disk [`eject`] writes back and flushes.
         #[cfg(feature = "usb-storage-volume")]
         pub(crate) fn mounted_disk() -> Option<usize> {
-            Some(HOLDER.load(Ordering::Acquire)).filter(|_| usbvol::mounted())
+            Some(HOLDER.load(Ordering::Acquire)).filter(|&i| i < DISKS_MAX && usbvol::mounted())
         }
 
         /// Eject the mounted volume.
@@ -1053,8 +1053,11 @@ mod host {
             loop {
                 let what = PENDING.swap(0, Ordering::SeqCst);
                 look(&disks, &mut holder.borrow_mut(), what);
+                // Another task's volume is that task's to check (`repair_disk`).
                 #[cfg(feature = "usb-storage-volume")]
-                usbvol::check(&|| serve_beside(&disks, &holder));
+                if HOLDER.load(Ordering::Acquire) < DISKS_MAX {
+                    usbvol::check(&|| serve_beside(&disks, &holder));
+                }
                 if what == 0 {
                     // Until the `usb` task notes something. The re-check after listing keeps a note made just before from being slept through.
                     let until = azos_time::now()

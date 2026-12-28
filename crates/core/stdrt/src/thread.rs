@@ -12,7 +12,7 @@ use crate::tls::Registry;
 use crate::tp::Tp;
 use crate::{alloc, config, futex, mem, sys};
 use azos_abi::error::Status;
-use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_THREAD_CREATE, SYS_THREAD_EXIT};
+use azos_abi::syscall_nr::{SYS_THREAD_CREATE, SYS_THREAD_EXIT};
 
 pub use crate::tls::{Dtor, KEYS_MAX, MAX_THREADS};
 
@@ -115,12 +115,6 @@ pub struct Thread {
     handle: azos_abi::cap::HandleWord,
 }
 
-// SAFETY: the control block is only touched by the creator (before the
-// start), the thread (its own fields) and the joiner (after the exit word
-// reads 0).
-unsafe impl Send for Thread {}
-unsafe impl Sync for Thread {}
-
 #[repr(C)]
 struct Ctl {
     /// The kernel clears this and wakes the futex when the thread is gone.
@@ -130,18 +124,18 @@ struct Ctl {
     arg: usize,
 }
 
-/// The stack `mem::map` gave a thread, and its control block: null until `spawn` has written it.
+/// The stack `mem::map` gave a thread, and its control block once `spawn` has written it.
 struct Body {
     stack: usize,
     len: usize,
-    ctl: *mut Ctl,
+    /// The drop frees it, so no copy of the reference may outlive the value.
+    ctl: Option<&'static Ctl>,
 }
 
 impl Body {
     /// The exit word. Not 0 while a thread may stand on the stack.
     fn ctid(&self) -> Option<&AtomicU32> {
-        // SAFETY: null, or the block `spawn` wrote, which lives until the drop.
-        unsafe { self.ctl.as_ref() }.map(|ctl| &ctl.ctid)
+        self.ctl.map(|ctl| &ctl.ctid)
     }
 }
 
@@ -153,9 +147,9 @@ impl Drop for Body {
         }
         // SAFETY: its thread has ended, or none was started on it.
         unsafe { mem::unmap(self.stack, self.len) };
-        if !self.ctl.is_null() {
+        if let Some(ctl) = self.ctl.take() {
             // SAFETY: `spawn` made the block with this size, and its thread no longer reads it.
-            unsafe { alloc::free_shared(self.ctl as *mut u8, core::mem::size_of::<Ctl>()) };
+            unsafe { alloc::free_shared(ptr::from_ref(ctl).cast_mut().cast(), core::mem::size_of::<Ctl>()) };
         }
     }
 }
@@ -181,26 +175,28 @@ extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
 pub unsafe fn spawn(stack: usize, f: unsafe extern "C" fn(usize), arg: usize) -> Result<Thread, Status> {
     let Some(len) = mem::page_up(if stack == 0 { DEFAULT_STACK } else { stack }) else { return Err(Status::NoMemory) };
     let Some(base) = mem::map(len) else { return Err(Status::NoMemory) };
-    let mut body = Body { stack: base, len, ctl: ptr::null_mut() };
+    let mut body = Body { stack: base, len, ctl: None };
     let Some(slot) = REG.claim(base, len) else { return Err(Status::Again) };
     let ctl = alloc::malloc_shared(core::mem::size_of::<Ctl>(), core::mem::align_of::<Ctl>()) as *mut Ctl;
     if ctl.is_null() {
         REG.release(slot);
         return Err(Status::NoMemory);
     }
-    // SAFETY: fresh memory of the right size and alignment.
-    unsafe { ctl.write(Ctl { ctid: AtomicU32::new(1), slot, f, arg }) };
-    body.ctl = ctl;
+    // SAFETY: fresh memory of the right size and alignment, freed by `body`'s drop only.
+    let ctl: &'static Ctl = unsafe {
+        ctl.write(Ctl { ctid: AtomicU32::new(1), slot, f, arg });
+        &*ctl
+    };
+    body.ctl = Some(ctl);
     let top = (base + len) & !15;
-    // SAFETY: a plain call; the entry is `trampoline`, which never returns.
+    // SAFETY: a plain call; the entry is `trampoline`, which never returns, and `ctl` outlives the thread.
     let r = unsafe {
         sys::syscall6(
             SYS_THREAD_CREATE,
             trampoline as *const () as usize as u64,
             top as u64,
-            ctl as u64,
-            // `ctl` is live, and this field's address stays put.
-            ptr::addr_of!((*ctl).ctid) as u64,
+            ptr::from_ref(ctl) as u64,
+            ctl.ctid.as_ptr() as u64,
             REG.tp_of(Some(slot)) as u64,
             0,
         )
@@ -235,7 +231,7 @@ impl Thread {
 
 impl Drop for Thread {
     fn drop(&mut self) {
-        // SAFETY: a plain call; closing the handle does not stop the thread.
-        unsafe { sys::syscall6(SYS_CAP_CLOSE, self.handle as u64, 0, 0, 0, 0, 0) };
+        // Closing the handle does not stop the thread.
+        let _ = crate::native::caps::close(self.handle);
     }
 }

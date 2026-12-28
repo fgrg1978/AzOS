@@ -356,6 +356,8 @@ azos_ktest::ktest_late! {
 const SPIN_LIMIT_US: u64 = 100_000;
 /// The spinner and the hog read the counter every few microseconds: reads farther apart than this mean their CPU was stopped.
 const STOPPED_US: u64 = 1_000;
+/// How long the spinner asks again while threads that are gone still hold the room.
+const DEBT_US: u64 = 500_000;
 /// Tries, each by new tasks.
 const TRIES: u32 = 5;
 static SPIN: [AtomicI64; 6] = [const { AtomicI64::new(NOT_RUN) }; 6];
@@ -372,8 +374,18 @@ fn self_declarer(_: usize) {
     let w = azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw());
     let idx = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
     let before = azos_sched::rt::stats().0;
-    let asked = azos_time::now();
-    SPIN[0].store(sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US * NS, T_US * NS, w), Ordering::Relaxed);
+    let mut asked = azos_time::now();
+    let last = asked + us(DEBT_US);
+    // Time threads of an earlier test that ran ahead of their rate hold room until their period is over: `Busy`, and nobody was demoted.
+    let first = loop {
+        let r = sys_schedctl(0, SCHEDCTL_CLASS_RT, LEVEL, Q_US * NS, T_US * NS, w);
+        if r != Status::Busy.to_syscall_ret() || azos_sched::rt::stats().0 != before || asked > last {
+            break r;
+        }
+        azos_syscall::sleep::sleep_ms(T_US / 1_000);
+        asked = azos_time::now();
+    };
+    SPIN[0].store(first, Ordering::Relaxed);
     let t0 = azos_time::now();
     let mut stalls = Stalls::new(t0, us(STOPPED_US));
     let mut x = 0x9E37_79B9u32;

@@ -296,6 +296,7 @@ recovery::enum Verdict	enum Verdict
 recovery::enum Verdict/Handled	
 recovery::enum Verdict/Latch	
 recovery::enum Verdict/Reset	
+recovery::fn Latch::of_blocks	const fn of_blocks(spent: bool, resets: u8, window_s: u32, in_row: u8) -> Self
 recovery::fn Recovery::answered	fn answered(&self)
 recovery::fn Recovery::dead	fn dead(&self) -> bool
 recovery::fn Recovery::latch	fn latch(&self) -> bool

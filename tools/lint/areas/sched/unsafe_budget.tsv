@@ -13,5 +13,5 @@
 crates/core/percpu	2	4	0	0	0	41
 crates/core/sched	175	107	3	4	0	47
 crates/core/sched-core	0	0	0	0	1	0
-crates/core/sync	45	9	18	2	0	73
-micro	21	4	0	3	0	66
+crates/core/sync	43	9	18	2	0	73
+micro	20	4	0	3	0	66

@@ -104,8 +104,9 @@ def floor_in_tpm(kconfig: Path) -> bool:
 UPDATE_MAGIC = b"AZUM"
 UPDATE_FORMAT = 1
 UPDATE_DOMAIN = b"AZOS-SYSUPDATE-V1\0"
-UPDATE_MAX_PARTS = 32
-KIND_KERNEL, KIND_KERNEL_SIG, KIND_TOPOLOGY, KIND_CONFIG, KIND_IMAGE = 1, 2, 3, 4, 5
+UPDATE_MAX_PARTS = 64
+KIND_KERNEL, KIND_KERNEL_SIG, KIND_TOPOLOGY, KIND_CONFIG, KIND_IMAGE, KIND_LOADER = 1, 2, 3, 4, 5, 6
+LOADER_NAME = "BOOTX64.EFI"
 PLATFORMS = {"qemu": 0, "vf2": 1, "k1": 2}
 NAME_RE = re.compile(r"^[A-Z0-9_]{1,8}(\.[A-Z0-9_]{1,3})?$")
 
@@ -158,6 +159,7 @@ def bundle_main(argv: list) -> int:
     p.add_argument("--config", type=Path, required=True, help="CONFIG.INI")
     p.add_argument("--config-sig", type=Path, default=None, help="CONFIG.SIG")
     p.add_argument("--image", type=Path, action="append", default=[], help="a userspace program, NAME.ELF")
+    p.add_argument("--loader", type=Path, default=None, help="the EFI application that carries the kernel, for a recovery medium's set")
     p.add_argument("--priv", type=Path, default=Path(azos_tools.ROOT) / "tools/keys/dev_priv.bin")
     p.add_argument("--kconfig", type=Path,
                    default=Path(os.environ.get("KCONFIG_CONFIG") or Path(azos_tools.ROOT) / ".config"),
@@ -188,6 +190,8 @@ def bundle_main(argv: list) -> int:
         parts.append((KIND_CONFIG, "CONFIG.SIG", a.config_sig.read_bytes()))
     for img in a.image:
         parts.append((KIND_IMAGE, img.name.upper(), img.read_bytes()))
+    if a.loader:
+        parts.append((KIND_LOADER, LOADER_NAME, a.loader.read_bytes()))
     try:
         issued = int(time.time()) if a.issued is None else a.issued
         data = build_bundle(priv, a.epoch, a.fw_version, PLATFORMS[a.platform], parts, issued, issued + a.valid_days * 86400)

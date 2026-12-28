@@ -93,6 +93,8 @@ numbers! {
         ErasedEdgesOnly = 27,
         /// They said yes, and it is not the disk that was on the screen, or something is written on it by now.
         Changed = 28,
+        /// The screen asks whether the system of the disk may be repaired from this start. `boot-meta-repair` says how it ended.
+        RepairAsked = 29,
     }
     /// `boot-chain` subject. `reason` is each stage's own.
     BootStage {

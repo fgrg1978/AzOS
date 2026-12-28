@@ -18,6 +18,12 @@ pub mod update;
 #[cfg(test)]
 pub(crate) mod update_tests;
 
+// The repair of a machine's disk from the medium that started it.
+#[path = "../../../../crates/core/ota/src/repair.rs"]
+pub mod repair;
+#[cfg(test)]
+mod repair_tests;
+
 // The kernel-only receive's stream: the signature that travels with the image.
 #[cfg(test)]
 mod stream_tests;

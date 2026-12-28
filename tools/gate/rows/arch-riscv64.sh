@@ -884,7 +884,8 @@ gate_rows_rv_profile_level() {
 # gate-slot: rvv_vector_path_runs 32
 gate_rows_rv_satp_mode() {
     # Every hart writes satp from RV_SATP_MAX down and keeps the first mode that reads back; the boot reports the deepest.
-    par "satp: probe finds sv57 (rv)" kq "qemu" "satp: probe finds sv57 (rv)" \
+    # covers: CONFIG_RV_SATP_MAX_SV57 boot
+    par "satp: probe finds sv57 (rv)" kq "qemu,CONFIG_RV_SATP_MAX_SV57=y" "satp: probe finds sv57 (rv)" \
         "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv57, cap Sv57" 60 -smp 4 -cpu rv64,sv57=on
     par "satp: probe finds sv48 (rv)" kq "qemu" "satp: probe finds sv48 (rv)" \
         "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv48, cap Sv57" 60 -smp 4 -cpu rv64,sv48=on,sv57=off
@@ -892,7 +893,8 @@ gate_rows_rv_satp_mode() {
     par "satp: cap sv39 writes no deeper mode (rv)" kq "qemu,CONFIG_RV_SATP_MAX_SV39=y" "satp: cap sv39 writes no deeper mode (rv)" \
         "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv39, cap Sv39" 60 -smp 4 -cpu rv64,sv57=on
     # The probe skipped: the Sv57 machine reports Sv39, so the first row's pattern is not met.
-    par "satp: mode probe canary (rv)" kq "qemu" "satp: mode probe canary (rv)" \
+    # covers: CONFIG_RV_SATP_MAX_SV57 red
+    par "satp: mode probe canary (rv)" kq "qemu,CONFIG_RV_SATP_MAX_SV57=y" "satp: mode probe canary (rv)" \
         "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv39, cap Sv57" 60 -smp 4 -cpu rv64,sv57=on -append "canary=satp-mode-fixed"
 } # gate rows
 
@@ -1077,7 +1079,9 @@ gate_rows_ram_sweep_riscv64() {
 gate_rows_riscv64_user_isa() {
     # An image compiled for registers the harts lack must be refused at load, and both user targets keep one layout.
     host_job mutant_row "exec: isa flags ignored canary" elf-isa-flags-ignored
-    host_job tools_test_row "riscv64: user targets, lp64 and lp64d" test_rv_user_abi.py
+    # covers: CONFIG_RV_USER_LP64 test
+    # covers: CONFIG_RV_USER_LP64D test
+    host_job tools_test_row "riscv64: user targets RV_USER_LP64, RV_USER_LP64D" test_rv_user_abi.py
 } # gate rows
 
 # gate-slot: rvv_vector_path_runs 32

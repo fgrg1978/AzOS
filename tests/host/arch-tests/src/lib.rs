@@ -817,6 +817,8 @@ mod aarch64_boot_window {
 
     /// The boot tables are three levels in every build. Mutation: take the whole input range for their reach, and RAM past
     /// 512 GiB overwrites the entries of the first gigabytes.
+    // covers: CONFIG_A64_VA_39 test
+    // covers: CONFIG_A64_VA_48 test
     #[test]
     fn boot_tables_stop_three_levels() {
         const TIB: u64 = 1 << 40;

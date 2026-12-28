@@ -76,9 +76,7 @@ fn fault_anon_lane(abi: &(impl Abi + Mem), floor_ns: u64) {
 }
 
 /// Read buffer for the `uaccess` lanes. Static: 64 KiB is more than a ring-3 stack should carry.
-struct UaBuf(core::cell::UnsafeCell<[u8; UA_FILE_BYTES]>);
-unsafe impl Sync for UaBuf {}
-static UA_BUF: UaBuf = UaBuf(core::cell::UnsafeCell::new([0; UA_FILE_BYTES]));
+static UA_BUF: azos_libsys::Claim<[u8; UA_FILE_BYTES]> = azos_libsys::Claim::new([0; UA_FILE_BYTES]);
 
 /// `uaccess-cstr-*` head: a first component no file system has, then filler.
 const UA_CSTR_HEAD: &[u8] = b"/vsbnx";
@@ -120,8 +118,10 @@ pub(crate) fn uaccess_lanes<U: Abi + Mem + Uaccess>(abi: &U, floor_ns: u64) {
         fail_line(abi, b"uaccess-read setup", e);
         return;
     }
-    // Single-threaded: the only reference to the buffer while this runs.
-    let buf = unsafe { &mut *UA_BUF.0.get() };
+    let Some(buf) = UA_BUF.take() else {
+        fail_line(abi, b"uaccess-read ran before in this process", -1);
+        return;
+    };
     for (len, label) in [(8, &b"uaccess-read-8"[..]), (4096, &b"uaccess-read-4k"[..]), (UA_FILE_BYTES, &b"uaccess-read-64k"[..])] {
         let mut err = 0i64;
         let t = batch(N_UA, || {

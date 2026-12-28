@@ -62,7 +62,50 @@ asked first, so a kernel that is also a slot A still runs as recovery here. Its 
 `ota status` shows the stick's record, and `ota install` and `ota recv` are refused, as wherever the application carries
 the kernel.
 
-Source: `tools/sign/recovery_slot.py`, `mk/kernel.mk` (`recovery-slot`, `recovery-medium`).
+**Repairing the machine's own disk (Kconfig `BLK_REPAIR_TARGET`, on where a medium can be made).** The medium
+also carries `SYSTEM.AZU`, a signed system set (wire form below) of the kernel that runs, with one part more: the EFI
+application that carries it (kind 6). A development image for QEMU signs it with the test key; any other build takes
+`REPAIR_SET=<file>`, a bundle of `sign_ota.py bundle --loader` signed where the update key is kept, and checks that it is of
+this kernel and this application. Without one the medium starts recovery and says that it repairs no disk.
+
+In a start of that medium no row of the topology reaches another disk: its volumes, its swap and its partitions stay
+closed. The kernel asks once about each disk with a FAT32 partition, as for an installer's disk
+([storage.md](storage.md)): on the trusted screen or the board's UART, with a code typed on an accepted keyboard with Ctrl and
+Alt held. No program and no session over the network can ask or answer. Any machine with a slot signed by a key the medium
+trusts can be repaired by whoever is in front of it. After a yes the kernel mounts that one partition at `/repair` and:
+
+1. judges the disk. Its floors are the highest of its boot record, of the TPM (the epoch floor, and the
+   floors its anchor vouches for in the disk's `FLOORS.A/.B`) and of the medium's own record. With a lost record and no TPM that
+   vouches for its floors it is refused;
+2. stages the set in the slot the disk does not start from, and copies its kernel to that slot, as an update does;
+3. writes the application as `EFI/BOOT/BOOTX64.NEW` and reads it back;
+4. writes the boot record, the file that is not in force first: the new slot on trial, every floor kept;
+5. renames the application over `BOOTX64.EFI`, last.
+
+The application carries the kernel, so step 5 is what changes the system that starts. Cut before it, the
+disk starts what it started: an application whose kernel is in another slot than the record names runs with the set of
+its own slot. The floors rise when the repaired system confirms its start, not before. The person's files, `CONFIG.INI` and the
+packages of the disk are not written.
+
+| Code | Refused because |
+|------|-----------------|
+| 4 | A write or its read-back failed, or there is no room: the log and the record name the update's own refusal, if there is one |
+| 5 | No slot of the disk is signed by a key the medium trusts |
+| 6 | The boot record is lost and no TPM vouches for the floors |
+| 7 | The boot record is of another version |
+| 8 | The floors are not the ones the TPM vouches for: an old copy of the disk |
+| 9 | The TPM does not say its floors in this start |
+| 10 | The disk or the TPM knows changes of the update keys that the medium does not |
+| 11 | The set is older than a floor |
+| 12 | The set cannot be used: the log and the record name the update's own refusal |
+| 13 | The set is not of the kernel that runs, or has no application |
+| 14 | The partition cannot be mounted, or takes no writes: its check found damage |
+| 15 | The yes was too old, or it is another disk now |
+
+The end stays on the trusted screen for a minute and is a `boot-meta-repair` record.
+
+Source: `tools/sign/recovery_slot.py`, `tools/sign/repair_set.py`, `mk/kernel.mk` (`recovery-slot`, `recovery-medium`),
+`crates/core/ota/src/repair.rs`, `kernel/src/boot/repair_disk.rs`.
 
 **The boot record** (`BootMeta`) is INI text: `active_slot` (`a`, `b` or `r`),
 `boot_count`, the confirmed-boot counter `good`, `last_good`, per-slot firmware version, image size and CRC-32,
@@ -454,7 +497,7 @@ bytes in table order, built by `tools/sign/sign_ota.py bundle`):
 | 22 | 2 | Signature length (the algorithm's) |
 | 24 | 4 | `issued`, UTC seconds |
 | 28 | 4 | `expires`, UTC seconds, after `issued` |
-| 32 | 52 each | Part: kind (1 kernel, 2 kernel signature, 3 topology, 4 config, 5 image), size, 8.3 name, SHA-256 |
+| 32 | 52 each | Part: kind (1 kernel, 2 kernel signature, 3 topology, 4 config, 5 image, 6 the EFI application of a recovery medium's set), size, 8.3 name, SHA-256 |
 | end | signature length | Signature (64 bytes for Ed25519) |
 
 **The signature requirement is a constant.** `boot_trust::REQUIRE_SIG` is `cfg!(feature = "secure-boot-enforced")`:

@@ -375,7 +375,7 @@ def boot(repo, env, selection, cmdline, accel, log, limit, ended=PROGRAM_ENDED, 
         return f.read().decode("utf-8", "replace"), refusal
 
 
-def run(isa, scenario):
+def run(isa, scenario, needs=None):
     ram_canary = scenario == "ram-floor-canary"
     if ram_canary and isa != "x86_64":
         print("The RAM-floor canary requires x86_64")
@@ -427,6 +427,9 @@ def run(isa, scenario):
         return 1
     with open(cfg) as f:
         config = f.read()
+    if needs and needs not in config.splitlines():
+        print("the reclaim cell does not hold %s" % needs)
+        return 1
     ram = int(re.search(r"^CONFIG_RAM_SIZE=(\d+)$", config, re.M).group(1))
     floor = None
     if ram_canary:
@@ -609,10 +612,10 @@ def self_test():
 def main():
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
-    if len(sys.argv) != 3 or sys.argv[1] not in ("riscv64", "aarch64", "x86_64") or sys.argv[2] not in SCENARIOS:
+    if len(sys.argv) not in (3, 4) or sys.argv[1] not in ("riscv64", "aarch64", "x86_64") or sys.argv[2] not in SCENARIOS:
         print(__doc__)
         return 2
-    return run(sys.argv[1], sys.argv[2])
+    return run(*sys.argv[1:])
 
 
 if __name__ == "__main__":

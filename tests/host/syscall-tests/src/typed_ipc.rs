@@ -765,6 +765,25 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     assert_eq!(irq_ack_op(bound), errno(Status::CapStale), "and the binding cap is stale");
 }
 
+/// **A line the kernel has no descriptor for binds nothing:** `NoDevice`, no binding stored, and the remove finds none. It is what
+/// `captest` reads of its absent line, for the kernel prints nothing there.
+///
+/// Mutants: `absent-line-answers-invalid`, `irq-remove-of-nothing-succeeds`.
+#[test]
+fn absent_line_binds_nothing() {
+    const ABSENT: u32 = 1000;
+    host_needs!(azos_irq::lines::WIRED_LINES <= ABSENT as usize, "CONFIG_IRQ_DESC_MAX=256");
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene::new(&[a]);
+    ring3(a, SLOT_A);
+    let port = handle(sys_port_create_typed());
+    let line = held::<Irq>(a, CapPerms::READ, ABSENT);
+    assert_eq!(irq_bind_op(line, port, 1, azos_abi::invoke::DEVICE_IRQ_CPU_ANY), errno(Status::NoDevice));
+    assert_eq!(azos_ipc::irq_bind::irq_bindings_of(ABSENT), 0);
+    assert_eq!(irq_unbind_op(line, port), errno(Status::NotFound));
+}
+
 #[test]
 fn delegated_binding_acks() {
     use azos_irq::{fake, IrqChip, CHIP};

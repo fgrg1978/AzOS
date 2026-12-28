@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1235. Domains: 13.
+Options and choices: 1236. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1196 | 313 | 39 | 0 |
-| robot | 1229 | 367 | 6 | 32 |
-| industrial | 1197 | 339 | 38 | 0 |
-| automotive | 1196 | 339 | 39 | 0 |
-| firmware | 1146 | 257 | 89 | 0 |
-| iot-hmi | 1196 | 357 | 39 | 0 |
-| wearable | 1146 | 274 | 89 | 0 |
-| gateway | 1196 | 338 | 39 | 0 |
-| desktop | 1197 | 379 | 38 | 0 |
-| laptop | 1197 | 379 | 38 | 0 |
-| server | 1196 | 381 | 39 | 0 |
-| ia | 1197 | 381 | 38 | 0 |
-| microvm | 1196 | 295 | 39 | 0 |
+| generic | 1197 | 313 | 39 | 0 |
+| robot | 1230 | 367 | 6 | 32 |
+| industrial | 1198 | 339 | 38 | 0 |
+| automotive | 1197 | 339 | 39 | 0 |
+| firmware | 1146 | 257 | 90 | 0 |
+| iot-hmi | 1197 | 357 | 39 | 0 |
+| wearable | 1146 | 274 | 90 | 0 |
+| gateway | 1197 | 338 | 39 | 0 |
+| desktop | 1198 | 379 | 38 | 0 |
+| laptop | 1198 | 379 | 38 | 0 |
+| server | 1197 | 381 | 39 | 0 |
+| ia | 1198 | 381 | 38 | 0 |
+| microvm | 1197 | 295 | 39 | 0 |
 
 ### Domain-specific features
 
@@ -1702,6 +1702,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `BLK_IOSCHED_NONE` | none: arrival order | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `BLK_IOSCHED_RT_DEADLINE` | rt-deadline: mq-deadline plus a reserved real-time request slot | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `BLK_LATCH_RESETS_SPENT` | Give a disk up for good once its resets of the window are spent | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `BLK_REPAIR_TARGET` | A recovery medium may repair the system of the machine's own disk | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
 | `FS_CHECK_FAILED_READ_ONLY` | read-only: serve the volume, refuse every write | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `FS_CHECK_FAILED_REFUSE` | refuse: do not mount the volume | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IORING_ASYNC` | io_ring data entries are queued: no file or block work in a submit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |

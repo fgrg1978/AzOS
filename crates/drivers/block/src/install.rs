@@ -7,10 +7,14 @@
 use crate::data_disks::{self, Life, Step};
 use crate::registry::{Disk, Miss};
 use azos_drv_api::block::DiskName;
+#[cfg(feature = "repair-target")]
+use azos_drv_api::block::{BlockDev as _, BlockError, SECTOR};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const ON: bool = cfg!(feature = "install-target");
+/// A person may be asked about a disk: for an installer, or for the kernel's own repair ([`ask_repair`], Kconfig `BLK_REPAIR_TARGET`).
+pub const ASKS: bool = ON || cfg!(feature = "repair-target");
 
 /// What becomes of a disk with something written on it (Kconfig choice `BLK_INSTALL_USED`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +111,37 @@ enum Phase {
     /// They said yes, and it was not done.
     NotDone,
     Open(Asked),
+    /// May the kernel repair the system on it?
+    #[cfg(feature = "repair-target")]
+    AskedRepair(Asked, Part),
+    /// They said yes. It waits for [`repair_due`].
+    #[cfg(feature = "repair-target")]
+    RepairDue(Asked, Part),
+    /// Its [`Target`] is written, until [`repair_over`].
+    #[cfg(feature = "repair-target")]
+    Repairing(Asked),
+}
+
+impl Phase {
+    /// A question that is up, or whose yes has still to be done.
+    fn busy(&self) -> bool {
+        match self {
+            Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working(_) | Phase::OwnErase(..) => true,
+            #[cfg(feature = "repair-target")]
+            Phase::AskedRepair(..) | Phase::RepairDue(..) | Phase::Repairing(_) => true,
+            Phase::Idle | Phase::Erased(_) | Phase::Refused | Phase::NotDone | Phase::Open(_) => false,
+        }
+    }
+
+    /// The question that is up.
+    fn asked(&self) -> Option<Asked> {
+        match self {
+            Phase::Asked(a) | Phase::AskedErase(a) => Some(*a),
+            #[cfg(feature = "repair-target")]
+            Phase::AskedRepair(a, _) => Some(*a),
+            _ => None,
+        }
+    }
 }
 
 /// What an erase came to. After all but the first the disk is blank.
@@ -140,13 +175,15 @@ pub enum Answer {
 pub enum Why {
     /// No disk has the name, or two have, or a blank one was to be erased.
     NoDisk,
-    /// Something is written on it, and the build's [`UsedRule`] does not have this done to it.
+    /// Something is written on it, and the build's [`UsedRule`] does not have this done to it. For a repair: the kernel has a volume or
+    /// swap on it, or had its repair in this start.
     Used,
     /// Another question is before the person, or the kernel itself has a volume or swap on the disk.
     Busy,
     /// No disk is open.
     Closed,
-    /// There is no partition table with names. What was written is durable, and the disk is still open.
+    /// There is no partition table with names. What was written is durable, and the disk is still open. For a repair: no partition
+    /// with a name has a FAT32 volume.
     Table,
     /// What was written could not be made durable. The disk is still open.
     Lost,
@@ -219,10 +256,10 @@ pub fn ask(called: u64, erase: bool, by: u32) -> Result<Blank, Why> {
         return Err(Why::Used);
     }
     let mut phase = PHASE.lock();
-    if matches!(*phase, Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working(_) | Phase::OwnErase(..)) {
+    if phase.busy() {
         return Err(Why::Busy);
     }
-    let question = QUESTIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+    let question = next_question();
     let shown = Shown { name: blank.name, sectors: blank.sectors, arrivals };
     let asked = Asked { disk, shown, by, question, opens: !erase, until: 0 };
     *phase = match blank.used {
@@ -233,27 +270,29 @@ pub fn ask(called: u64, erase: bool, by: u32) -> Result<Blank, Why> {
     Ok(Blank { question, opens: !erase, ..blank })
 }
 
+fn next_question() -> u32 {
+    QUESTIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1)
+}
+
 /// Is question number `question` still before the person?
 pub fn waiting(question: u32) -> bool {
-    matches!(*PHASE.lock(), Phase::Asked(a) | Phase::AskedErase(a) if a.question == question)
+    PHASE.lock().asked().is_some_and(|a| a.question == question)
 }
 
 /// The person's word on question number `question`: a later one is not answered by it. A disk that left meanwhile is neither opened nor erased, and neither is another in its place.
 /// It touches no disk, because the task that reads the keyboards may be the one that serves this disk. `until`: when the question ends.
-/// `true`: the task that asked has the rest to do, in [`open_due`] or [`erase_due`].
+/// `true`: the task that asked has the rest to do, in [`open_due`], [`erase_due`] or [`repair_due`].
 pub fn answer(question: u32, yes: bool, until: u64) -> bool {
     let mut phase = PHASE.lock();
-    let (asked, erase) = match *phase {
-        Phase::Asked(a) if a.question == question => (a, false),
-        Phase::AskedErase(a) if a.question == question => (a, true),
-        _ => return false,
-    };
+    let Some(asked) = phase.asked().filter(|a| a.question == question) else { return false };
     let due = yes && data_disks::of(asked.disk).is_some();
-    *phase = match due {
-        false if yes => Phase::NotDone,
-        false => Phase::Refused,
-        true if erase => Phase::EraseDue(Asked { until, ..asked }),
-        true => Phase::OpenDue(Asked { until, ..asked }),
+    let asked = Asked { until, ..asked };
+    *phase = match *phase {
+        _ if !due => if yes { Phase::NotDone } else { Phase::Refused },
+        Phase::AskedErase(_) => Phase::EraseDue(asked),
+        #[cfg(feature = "repair-target")]
+        Phase::AskedRepair(_, part) => Phase::RepairDue(asked, part),
+        _ => Phase::OpenDue(asked),
     };
     due
 }
@@ -317,12 +356,12 @@ pub fn answered() -> Answer {
     let phase = *PHASE.lock();
     match phase {
         Phase::Idle => Answer::None,
-        Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working(_) => Answer::Waiting,
         Phase::OwnErase(_, part) => Answer::Erasing(part),
+        busy if busy.busy() => Answer::Waiting,
         Phase::Refused => Answer::Refused,
         Phase::Erased(how) => Answer::Erased(how),
         Phase::Open(a) if data_disks::is(a.disk, &a.shown) => Answer::Open,
-        Phase::NotDone | Phase::Open(_) => Answer::NotDone,
+        _ => Answer::NotDone,
     }
 }
 
@@ -349,10 +388,12 @@ pub(crate) fn window() -> Result<(Disk, u64, u64), Miss> {
     if data_disks::is(a.disk, &a.shown) { Ok((Disk::Data(a.disk), 0, a.shown.sectors)) } else { Err(Miss::Gone) }
 }
 
-/// The disk that is open or being erased, and its arrivals when the person was asked.
+/// The disk that is open, being erased or repaired, and its arrivals when the person was asked.
 pub fn writing() -> Option<(Life, u32)> {
     match *PHASE.lock() {
         Phase::Open(a) | Phase::Working(a) => Some((a.disk, a.shown.arrivals)),
+        #[cfg(feature = "repair-target")]
+        Phase::Repairing(a) => Some((a.disk, a.shown.arrivals)),
         _ => None,
     }
 }
@@ -366,6 +407,109 @@ pub fn named() -> Result<usize, Why> {
     let n = data_disks::name_again(a.disk)?;
     *PHASE.lock() = Phase::Idle;
     Ok(n)
+}
+
+/// The one partition a repair writes.
+#[cfg(feature = "repair-target")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub guid: azos_drv_api::partition::Guid,
+    pub start: u64,
+    pub sectors: u64,
+}
+
+/// Put the used disk `name` before the person, for the kernel's task `by`: may the system on its first FAT32 partition that is not
+/// `taken` be repaired? An installer's open disk is not taken from it.
+#[cfg(feature = "repair-target")]
+pub fn ask_repair(name: &DiskName, by: u32, taken: impl Fn(&azos_drv_api::partition::Guid) -> bool) -> Result<Blank, Why> {
+    let (disk, blank) = data_disks::offered().find(|(_, b)| b.used && b.name == *name).ok_or(Why::NoDisk)?;
+    if data_disks::held(disk) {
+        return Err(Why::Used);
+    }
+    let shown = Shown { name: blank.name, sectors: blank.sectors, arrivals: data_disks::arrivals(disk) };
+    data_disks::meet(disk);
+    let part = data_disks::fat32_partition(disk, taken).ok_or(Why::Table)?;
+    let mut phase = PHASE.lock();
+    if phase.busy() || matches!(*phase, Phase::Open(_)) {
+        return Err(Why::Busy);
+    }
+    let question = next_question();
+    *phase = Phase::AskedRepair(Asked { disk, shown, by, question, opens: false, until: 0 }, part);
+    Ok(Blank { question, ..blank })
+}
+
+/// The disk a person said yes to, when task `by` is the one that asked. `Err`: their question was
+/// over at `now`, it is not the disk they were shown, or the kernel has something on it by now. [`repair_over`] ends it.
+#[cfg(feature = "repair-target")]
+pub fn repair_due(by: u32, now: u64) -> Option<Result<Target, DiskName>> {
+    let mut phase = PHASE.lock();
+    let Phase::RepairDue(a, part) = *phase else { return None };
+    if a.by != by {
+        return None;
+    }
+    // Working, not idle: the disk is asked with nothing held.
+    *phase = Phase::Working(a);
+    drop(phase);
+    let theirs = now < a.until && data_disks::is(a.disk, &a.shown) && !data_disks::held(a.disk) && data_disks::hold(a.disk).is_some();
+    *PHASE.lock() = if theirs { Phase::Repairing(a) } else { Phase::NotDone };
+    Some(if theirs { Ok(Target { disk: a.disk, shown: a.shown, part }) } else { Err(a.shown.name) })
+}
+
+/// Nothing writes the [`Target`] of task `by` any more.
+#[cfg(feature = "repair-target")]
+pub fn repair_over(by: u32) {
+    let mut phase = PHASE.lock();
+    if matches!(*phase, Phase::Repairing(a) if a.by == by) {
+        *phase = Phase::Idle;
+    }
+}
+
+/// The disk of a repair. It reads all of it, for its table, and writes one partition.
+#[cfg(feature = "repair-target")]
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    disk: Life,
+    shown: Shown,
+    part: Part,
+}
+
+#[cfg(feature = "repair-target")]
+impl Target {
+    /// Only while the repair runs, and only the disk the person was shown.
+    fn medium(&self) -> Result<crate::blkdev::Medium, BlockError> {
+        let open = matches!(*PHASE.lock(), Phase::Repairing(a) if a.disk == self.disk && a.shown == self.shown);
+        if open && data_disks::is(self.disk, &self.shown) { Ok(crate::blkdev::Medium::Data(self.disk)) } else { Err(BlockError::NoDevice) }
+    }
+
+    pub fn part(&self) -> &Part {
+        &self.part
+    }
+
+    pub fn sectors(&self) -> u64 {
+        self.shown.sectors
+    }
+
+    pub fn block_shift(&self) -> u8 {
+        data_disks::of(self.disk).map_or(azos_drv_api::block::SECTOR_SHIFT, |d| d.hw.caps().block_shift)
+    }
+
+    pub fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        self.medium()?.read(sector, buf)
+    }
+
+    /// Canary `repair-any-sector-canary`: outside the partition too.
+    pub fn write(&self, sector: u64, buf: &[u8], flags: u32) -> Result<(), BlockError> {
+        let end = sector.checked_add((buf.len() / SECTOR) as u64);
+        let inside = sector >= self.part.start && end.is_some_and(|end| end <= self.part.start.saturating_add(self.part.sectors));
+        if !inside && !cfg!(feature = "repair-any-sector-canary") {
+            return Err(BlockError::Refused);
+        }
+        self.medium()?.write_flagged(sector, buf, flags)
+    }
+
+    pub fn flush(&self) -> Result<(), BlockError> {
+        self.medium()?.flush()
+    }
 }
 
 /// Forget the key of the numbers, as at a boot.

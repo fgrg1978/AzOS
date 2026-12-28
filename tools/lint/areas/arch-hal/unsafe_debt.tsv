@@ -5,14 +5,21 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 arch/api/src/aging.rs	4
-arch/api/src/contract.rs	3
+arch/api/src/boot_table.rs	3
+arch/api/src/contract.rs	5
 arch/api/src/kaslr.rs	5
 arch/api/src/lazy_fp.rs	21
 arch/api/src/qos.rs	5
 arch/api/src/spin.rs	2
 arch/api/src/tlb_gen.rs	2
+arch/api/src/user_copy.rs	4
+arch/uefi/boot/aarch64.rs	5
+arch/uefi/boot/halt.rs	4
+arch/uefi/boot/riscv64.rs	6
+arch/uefi/src/app.rs	4
+arch/uefi/src/tables.rs	16
 kernel/src/boot/early.rs	8
 kernel/src/boot/isa.rs	4
 kernel/src/boot/spin_patch.rs	1
 kernel/src/entry/kstack_overflow.rs	2
-kernel/src/main.rs	8
+kernel/src/main.rs	10

@@ -196,6 +196,23 @@ mod recovery_tests {
         assert_eq!(records().last(), Some(&(Class::Block, Action::ResetFailed, 7, 500)));
     }
 
+    /// A disk every reset cures is given up at the second timeout of a window where the build counts them, and never where it does
+    /// not. **Mutant** `block-latch-spent-ignored`: red.
+    // covers: CONFIG_BLK_LATCH_RESETS_SPENT test
+    #[test]
+    fn spent_resets_end_a_disk() {
+        set_sink(sink);
+        for (spent, dead) in [(true, true), (false, false)] {
+            let mut d = FakeDev::with(Recovery::with_latch(Class::Block, "fake", Latch::of_blocks(spent, 1, 0, 1)));
+            d.wedged = true;
+            assert_eq!(d.command(1), Err("timeout"));
+            assert_eq!(d.command(1), Ok(()));
+            d.wedged = true;
+            assert_eq!(d.command(2), Err("timeout"));
+            assert_eq!(d.policy.dead(), dead, "spent: {spent}");
+        }
+    }
+
     /// Canary `latch-row-kept-canary`: a completed command does not set the count back (the third round latches early).
     /// Mutation: never latch on the count (a mute disk is reset for ever).
     #[test]

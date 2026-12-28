@@ -168,6 +168,8 @@ pub(crate) const NAMES: &[&str] = &[
     "frame-blank",
     // `SensorServer::describe` leaves out a record's first value, so captest counts too few bytes (gate row `aarch64 frame canary`).
     "sensor-describe-short",
+    // `Caller::allows` never reads the right of the endpoint, so a read-only one drives what the kernel hosts (gate row `aarch64 frame canary`).
+    "host-right-unread",
     // The lease hook of a revoked file capability returns at once, so a shared file mapping outlives it (gate rows `file mapping: revoke ends it` and their canaries).
     "file-lease-revoke-skip",
     // The unmap of a revoked share of memory does nothing, so another process goes on reading it (gate rows `... lent memory revoke canary`).

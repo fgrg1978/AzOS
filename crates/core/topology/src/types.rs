@@ -1893,10 +1893,10 @@ impl<'a> VolumeSpec<'a> {
 /// take.
 pub const USB_VOLUME_PATH: &[u8] = b"/usb";
 
-/// Is `p` a mount point a volume row may name? Not `/fat` and not
-/// [`USB_VOLUME_PATH`], nor anything beneath them: those are the kernel's.
+/// Is `p` a mount point a volume row may name? Not `/fat`, [`USB_VOLUME_PATH`] or
+/// [`crate::REPAIR_PATH`], nor anything beneath them: those are the kernel's.
 pub fn mount_path_ok(p: &[u8]) -> bool {
-    path_shape_ok(p, MAX_TARGET_LEN) && !paths_overlap(p, b"/fat") && !paths_overlap(p, USB_VOLUME_PATH)
+    path_shape_ok(p, MAX_TARGET_LEN) && ![USB_VOLUME_PATH, crate::REPAIR_PATH, b"/fat"].iter().any(|own| paths_overlap(p, own))
 }
 
 /// Is `p` an absolute path of at most `max` bytes with no empty, `.` or `..`

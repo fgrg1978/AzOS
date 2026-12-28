@@ -124,12 +124,16 @@ fn some_bank_controls_stay_untouched() {
     assert_eq!(of(Vendor::Amd, 0x19, 0x61, 4), Some(u64::MAX));
 }
 
+/// **Mutant** `x86-cmci-option-ignored`: red.
+// covers: CONFIG_X86_MCA_CMCI test
 #[test]
 fn banks_are_decoded_and_bounded() {
     let c = Caps::decode(0xff | 1 << 8 | 1 << 10 | 1 << 27, 0, ident(Vendor::Intel, 6, 0x0D));
     assert_eq!((c.banks, c.all()), (32, u32::MAX));
     assert!(c.ctl && c.cmci && c.lmce && !c.ser && !c.broadcast);
     assert!(intel(0).broadcast && !amd(3).broadcast);
+    let without = Caps::decode(0xff | 1 << 8, 0, ident(Vendor::Intel, 6, 0x0D));
+    assert_eq!([c.interrupts(true), c.interrupts(false), without.interrupts(true)], [true, false, false]);
     assert_eq!(intel(0).all(), 0x3ff);
 }
 

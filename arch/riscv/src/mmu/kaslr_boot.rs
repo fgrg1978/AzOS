@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Once, `satp` = 0, before any relocated pointer is loaded. No `panic!`: that path loads a `Location` the relocations have not fixed. Addresses come from `boot.S` or `&raw` of a `static` here.
+//! Once, `satp` = 0. `boot.S` gave every relocated word its link-time value; after `relocate_image` slid them, nothing here may load one
+//! (a `panic!` loads its `Location`): the slid addresses are not mapped yet. Addresses come from `boot.S` or `&raw` of a `static` here.
 
 use azos_arch_api::kaslr::{self as shared, Cause, Failure, SEED_DT, SEED_HW};
 use azos_arch_api::isa::ExtPolicy;
@@ -49,14 +50,14 @@ fn seed(dt: Option<u64>) -> (Option<u64>, u64) {
 /// `img`/`img_end` are the physical `_start` and `_kernel_end`, `rela`/`rela_end` the relocation table.
 ///
 /// # Safety
-/// Boot hart, `satp` = 0, before any relocation has been applied.
+/// Boot hart, `satp` = 0, before the image has been slid.
 unsafe fn boot(held: &mut BootToken, dt: Option<u64>, img: u64, img_end: u64, rela: u64, rela_end: u64) -> Result<(), Failure> {
     let (entropy, sources) = seed(dt);
     let bytes = img_end.wrapping_sub(img);
     // With RAM mapped elsewhere the image cannot stay at its load address: without a seed `probe` takes the first slot.
     let forced = LINEAR_OFFSET != 0 && entropy.is_none() && !matches!(shared::POLICY, ExtPolicy::Require);
     let plan = shared::plan(&LAYOUT, img, img, bytes, if forced { Some(0) } else { entropy });
-    // Delta 0 still walks: a RELA target is left zero and must become its link-time value, including before a refusal is printed.
+    // Delta 0 still walks: a table `boot.S` could not apply whole is refused here.
     let delta = match &plan { Ok(p) => p.delta, Err(_) => 0 };
     // SAFETY: `rela..rela_end` lies inside the image (checked), which is RAM the caller owns, mapped by nothing yet; nothing else runs.
     let applied =

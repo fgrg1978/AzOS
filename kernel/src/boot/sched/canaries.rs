@@ -106,6 +106,9 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("sensor-describe-short") {
         azos_syscall::sensor_host::canary_describe_short();
     }
+    if canary!("host-right-unread") {
+        azos_syscall::khost::canary_right_unread();
+    }
     if canary!("write-notice-skip") {
         azos_syscall::caps::canary_write_notice_skip();
     }

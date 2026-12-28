@@ -24,6 +24,7 @@ global_asm!(
     // boot.S picks its base, applies its relocations and jumps to it
     // through `riscv64_early_kaslr`.
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
+    r_relative = const azos_arch_api::kaslr::R_RISCV_RELATIVE,
     sstatus_entry_clear = const azos_arch::cpu::SSTATUS_ENTRY_CLEAR,
     sbi_legacy_putchar = const azos_arch::firmware::EXT_LEGACY_PUTCHAR,
     early_trap_canary = const cfg!(feature = "early-trap-canary") as u8,

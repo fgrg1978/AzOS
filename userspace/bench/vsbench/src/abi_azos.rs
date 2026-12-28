@@ -710,14 +710,36 @@ impl Vdso for AzosAbi {
     fn cpu_syscall(&self) -> Option<u64> { None }
 }
 
-/// The process's local socket and peer, set by `net_setup`. `UnsafeCell` rather than `static mut`: this tree rejects `static_mut_refs`.
-struct DatagramSlot(core::cell::UnsafeCell<Option<(sys::HandleWord, sys::SockAddr)>>);
-unsafe impl Sync for DatagramSlot {}
-static NET: DatagramSlot = DatagramSlot(core::cell::UnsafeCell::new(None));
+/// A datagram socket and the IPv4 peer it sends to, once set. Atomics, so the lanes read them without a lock.
+struct Datagram {
+    /// 0: not set.
+    socket: core::sync::atomic::AtomicUsize,
+    /// The address over the port.
+    peer: core::sync::atomic::AtomicU64,
+}
+
+impl Datagram {
+    const fn new() -> Self {
+        Self { socket: core::sync::atomic::AtomicUsize::new(0), peer: core::sync::atomic::AtomicU64::new(0) }
+    }
+
+    fn set(&self, socket: sys::HandleWord, ip: [u8; 4], port: u16) {
+        self.peer.store(u64::from(u32::from_be_bytes(ip)) << 16 | u64::from(port), core::sync::atomic::Ordering::Relaxed);
+        self.socket.store(socket, core::sync::atomic::Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn get(&self) -> Option<(sys::HandleWord, sys::SockAddr)> {
+        let socket = self.socket.load(core::sync::atomic::Ordering::Acquire);
+        let peer = self.peer.load(core::sync::atomic::Ordering::Relaxed);
+        (socket != 0).then(|| (socket, sys::SockAddr::v4(((peer >> 16) as u32).to_be_bytes(), peer as u16)))
+    }
+}
+
+/// The process's local socket and peer, set by `net_setup`.
+static NET: Datagram = Datagram::new();
 /// The egress lane's socket and destination (`egress_setup`).
-static EGRESS: DatagramSlot = DatagramSlot(core::cell::UnsafeCell::new(None));
-struct NetSlot(core::cell::UnsafeCell<Option<sys::HandleWord>>);
-unsafe impl Sync for NetSlot {}
+static EGRESS: Datagram = Datagram::new();
 
 /// The `nicq` lanes' queue (`nicq_open`).
 struct Queue {
@@ -731,13 +753,17 @@ unsafe impl Sync for QueueSlot {}
 static QUEUE: QueueSlot = QueueSlot(core::cell::UnsafeCell::new(None));
 
 /// Single-threaded: the only reference while a lane calls.
-#[allow(clippy::mut_from_ref)]
-fn queue() -> Option<&'static mut Queue> {
+fn queue() -> &'static mut Option<Queue> {
     // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
-    unsafe { (*QUEUE.0.get()).as_mut() }
+    unsafe { &mut *QUEUE.0.get() }
 }
-/// The TCP bulk lanes' stream (`tcp_open`).
-static TCP: NetSlot = NetSlot(core::cell::UnsafeCell::new(None));
+/// The TCP bulk lanes' stream (`tcp_open`), 0 without one.
+static TCP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[inline(always)]
+fn tcp_stream() -> Option<sys::HandleWord> {
+    Some(TCP.load(core::sync::atomic::Ordering::Relaxed)).filter(|&h| h != 0)
+}
 /// Sends the current TCP bulk stream answered with a refusal. See `tcp_send`.
 static TCP_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -753,13 +779,13 @@ impl Net for AzosAbi {
         let ip = raw.to_be_bytes();
 
         let fd = sys::net::datagram(&sys::SockAddr::v4(ip, local_port)).map_err(|e| -2000 + e.word() as i64)?.into_raw();
-        unsafe { *NET.0.get() = Some((fd, sys::SockAddr::v4(ip, peer_port))) };
+        NET.set(fd, ip, peer_port);
         Ok(())
     }
 
     #[inline(always)]
     fn net_round_trip(&self) -> Option<usize> {
-        let (fd, peer) = unsafe { *NET.0.get() }?;
+        let (fd, peer) = NET.get()?;
         let out = [0xA5u8; NET_PAYLOAD];
         if sys::call_error::word_of(sys::net::send_to(fd, &out, &peer)) != NET_PAYLOAD as isize { return None; }
 
@@ -775,28 +801,27 @@ impl Net for AzosAbi {
     }
 
     fn net_stop_echo(&self) {
-        let Some((fd, peer)) = (unsafe { *NET.0.get() }) else { return };
+        let Some((fd, peer)) = NET.get() else { return };
         let _ = sys::net::send_to(fd, &[super::bench_core::NET_STOP; NET_PAYLOAD], &peer);
     }
 
     fn egress_setup(&self) -> Result<(), i64> {
         if !self.net_ready() { return Err(-1); }
         let fd = sys::net::datagram(&sys::SockAddr::v4([0; 4], 0)).map_err(|e| -2000 + e.word() as i64)?.into_raw();
-        unsafe { *EGRESS.0.get() = Some((fd, sys::SockAddr::v4([255; 4], 9))) };
+        EGRESS.set(fd, [255; 4], 9);
         Ok(())
     }
 
     #[inline(always)]
     fn egress_send(&self) -> bool {
-        let Some((fd, peer)) = (unsafe { *EGRESS.0.get() }) else { return false };
+        let Some((fd, peer)) = EGRESS.get() else { return false };
         let out = [0x5Au8; NET_PAYLOAD];
         sys::call_error::word_of(sys::net::send_to(fd, &out, &peer)) == NET_PAYLOAD as isize
     }
 
     #[inline(always)]
     fn egress_send_len(&self, len: usize) -> bool {
-        // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
-        let Some((fd, peer)) = (unsafe { *EGRESS.0.get() }) else { return false };
+        let Some((fd, peer)) = EGRESS.get() else { return false };
         sys::call_error::word_of(sys::net::send_to(fd, &super::bench_core::PPS_DATA[..len], &peer)) == len as isize
     }
 
@@ -806,8 +831,7 @@ impl Net for AzosAbi {
         let cap = sys::device::nicq(nq::resource(2, 0)).map_err(|_| -1i64)?;
         let rings = sys::device::nicq_attach(cap, super::bench_core::NICQ_SLOTS as u32).map_err(|_| -3000i64)?;
         let mac = rings.mac();
-        // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
-        unsafe { *QUEUE.0.get() = Some(Queue { rings, wake: false }) };
+        *queue() = Some(Queue { rings, wake: false });
         Ok(mac)
     }
 
@@ -830,13 +854,13 @@ impl Net for AzosAbi {
 
     #[inline(always)]
     fn nicq_all_sent(&self) -> bool {
-        queue().is_some_and(|q| q.rings.tx().ring().is_empty())
+        queue().as_ref().is_some_and(|q| q.rings.tx().ring().is_empty())
     }
 
     #[inline(always)]
     fn nicq_pop(&self, buf: &mut [u8; super::bench_core::NICQ_BUF]) -> Option<(usize, usize)> {
         use azos_abi::nic_queue::DESC_BYTES;
-        let (step, info) = queue()?.rings.rx().try_pop(buf);
+        let (step, info) = queue().as_ref()?.rings.rx().try_pop(buf);
         if step == sys::RingStep::Blocked { return None; }
         Some((DESC_BYTES, (info.len as usize).min(buf.len()).saturating_sub(DESC_BYTES)))
     }
@@ -860,7 +884,7 @@ impl Net for AzosAbi {
         // Blocks until the handshake completes or fails.
         let fd = sys::net::connect(&sys::SockAddr::v4(super::bench_core::TCP_HOST_IP, port), sys::NO_DEADLINE)
             .map_err(|e| -4000 + e.word() as i64)?.into_raw();
-        unsafe { *TCP.0.get() = Some(fd) };
+        TCP.store(fd, Relaxed);
         Ok(())
     }
 
@@ -868,7 +892,7 @@ impl Net for AzosAbi {
     /// -1 is answered as 0 and counted. `tcp::send_data` uses -1 both when the connection cannot send and when the segment did not leave (the bytes come back, the connection stays up). The next `recv` catches a dead connection. A stream that stops moving fails on `TCP_STALL_NS`.
     #[inline(always)]
     fn tcp_send(&self, buf: &[u8]) -> isize {
-        let Some(fd) = (unsafe { *TCP.0.get() }) else { return -1 };
+        let Some(fd) = tcp_stream() else { return -1 };
         let r = sys::call_error::word_of(sys::net::send(fd, buf));
         if r == -1 {
             TCP_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -884,18 +908,18 @@ impl Net for AzosAbi {
     /// Runs the stack's receive path (`net_poll`) first, then at most 4096 bytes. -1 once the peer has closed and nothing is left.
     #[inline(always)]
     fn tcp_recv(&self, buf: &mut [u8]) -> isize {
-        let Some(fd) = (unsafe { *TCP.0.get() }) else { return -1 };
+        let Some(fd) = tcp_stream() else { return -1 };
         sys::call_error::word_of(sys::net::recv(fd, buf))
     }
 
     fn tcp_close(&self) {
-        let Some(fd) = (unsafe { *TCP.0.get() }) else { return };
+        let Some(fd) = tcp_stream() else { return };
         let _ = sys::caps::close(fd);
-        unsafe { *TCP.0.get() = None };
+        TCP.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
     fn net_echo(&self, n: u64) {
-        let Some((fd, peer)) = (unsafe { *NET.0.get() }) else { return };
+        let Some((fd, peer)) = NET.get() else { return };
         let mut buf = [0u8; NET_PAYLOAD];
         let mut served = 0u64;
         while served < n {

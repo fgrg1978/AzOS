@@ -58,6 +58,13 @@ pub enum Latch {
     ResetsInRow(u8),
 }
 
+impl Latch {
+    /// The rule of block devices: `spent` (Kconfig `BLK_LATCH_RESETS_SPENT`) counts resets in a window, else only resets in a row.
+    pub const fn of_blocks(spent: bool, resets: u8, window_s: u32, in_row: u8) -> Self {
+        if spent { Latch::ResetsWithin { resets, window_s } } else { Latch::ResetsInRow(in_row) }
+    }
+}
+
 /// Kconfig's bound of `DEVICE_TIMEOUT_RESETS`.
 const RESETS_MAX: usize = 3;
 

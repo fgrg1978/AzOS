@@ -754,13 +754,18 @@ pub fn misfit_policy(
 
 impl EnergyMode {
     /// The mode of a topology that names none (Kconfig `ENERGY_MODE`).
-    pub const UNSTATED: Self = if azos_limits::ENERGY_MODE_BALANCED {
-        Self::Balanced
-    } else if azos_limits::ENERGY_MODE_ENDURANCE {
-        Self::Endurance
-    } else {
-        Self::Performance
-    };
+    pub const UNSTATED: Self = Self::from_kconfig(azos_limits::ENERGY_MODE_BALANCED, azos_limits::ENERGY_MODE_ENDURANCE);
+
+    /// The mode the two Kconfig choices name; neither is `Performance`.
+    pub const fn from_kconfig(balanced: bool, endurance: bool) -> Self {
+        if balanced {
+            Self::Balanced
+        } else if endurance {
+            Self::Endurance
+        } else {
+            Self::Performance
+        }
+    }
 
     /// Parse the topology's spelling.
     pub fn from_str(s: &[u8]) -> Option<Self> {

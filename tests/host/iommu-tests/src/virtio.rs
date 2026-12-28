@@ -199,6 +199,7 @@ fn enable_tells_what_was_mapped() {
 /// A page that changes is unmapped and mapped again. The device may run one batch in any order, so the unmap is waited for.
 ///
 /// **Mutation.** `virtio-iommu-overtake`.
+// covers: CONFIG_IOMMU_VIRTIO test
 #[test]
 fn map_waits_for_the_unmap() {
     let (unit, d) = unit(FEATURES);

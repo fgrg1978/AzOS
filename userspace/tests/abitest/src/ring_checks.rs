@@ -16,7 +16,7 @@ pub(super) fn run() -> bool {
 fn fixed_read(file: sys::CapRef<'_, sys::targets::File>) -> bool {
     use sys::ring::{self, Buf};
     let Ok(r) = ring::setup() else { return false };
-    let Ok((shm, va)) = sys::mem::create_mapped(1, sys::SHM_RW) else { return false };
+    let Ok(shm) = sys::mem::create(1, sys::SHM_RW) else { return false };
     let good = (|| {
         let place = r.put_place(0, azos_abi::fs::Place::At(0))?;
         let dst = Buf::Fixed { slot: 0, off: 1, len: 1 };
@@ -33,9 +33,9 @@ fn fixed_read(file: sys::CapRef<'_, sys::targets::File>) -> bool {
             let c = r.pop()?;
             if c.tag() != tag || c.result() != Ok(count) || c.refused() { return None; }
         }
-        // SAFETY: the mapped page is live and the read completed before the unregister.
-        let bytes = unsafe { va.as_ptr().cast::<[u8; 3]>().read() };
-        Some(bytes == [0, b'B', 0])
+        let page = sys::mem::borrow(shm.as_ref()).ok()?;
+        let mut bytes = [0xFF; 3];
+        Some(page.read(0, &mut bytes) == 3 && bytes == [0, b'B', 0])
     })();
     drop(r);
     let released = sys::mem::release(shm).is_ok();

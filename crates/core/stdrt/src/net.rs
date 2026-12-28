@@ -6,11 +6,11 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::netpure::{self, Addr, Backoff, Kind, Op, RecvStep};
-use crate::sys::{invoke_args, invoke_reads, invoke_values, invoke_writes, syscall6};
+use crate::sys::{invoke_args, invoke_reads, invoke_values, invoke_writes};
+use crate::native::caps;
 use crate::time;
 use azos_abi::cap::{ty, HandleWord, CAP_NULL};
 use azos_abi::invoke as inv;
-use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_CAP_INFO, CAP_INFO_LOOKUP};
 
 pub use crate::netpure::{Addr as SockAddr, Kind as ErrKind};
 
@@ -30,8 +30,7 @@ pub struct Socket {
 }
 
 fn authority() -> Option<HandleWord> {
-    let r = unsafe { syscall6(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, ty::NET.raw() as u64, 0, 0, 0) };
-    (r > 0).then_some(r as HandleWord)
+    caps::lookup_kind(ty::NET.raw(), 0).ok()
 }
 
 /// The constructor `OP` of the network authority: the object's handle. A program with no grant is `PermissionDenied`.
@@ -291,10 +290,8 @@ impl Socket {
         while self.busy.load(Ordering::Acquire) != CLOSING {
             time::sleep_until(time::now_ns().saturating_add(Backoff::FIRST_NS));
         }
-        // SAFETY: a plain call on a handle this socket owns and nothing
-        // holds; a stale one answers an error, which changes nothing the
-        // caller can do.
-        unsafe { syscall6(SYS_CAP_CLOSE, self.h as u64, 0, 0, 0, 0, 0) };
+        // A stale handle answers an error, which changes nothing the caller can do.
+        let _ = caps::close(self.h);
     }
 }
 

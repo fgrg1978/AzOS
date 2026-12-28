@@ -200,6 +200,7 @@ fn with_events() -> (Acpid, Block) {
     (s, block)
 }
 
+// covers: CONFIG_USERSPACE_ACPID test
 #[test]
 fn only_served_events_are_on() {
     let (_s, block) = with_events();

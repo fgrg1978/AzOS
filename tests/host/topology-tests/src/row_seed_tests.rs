@@ -234,6 +234,7 @@ fn locked_console_sound_asks_who() {
 /// A program takes sound at its start from the session it starts in: none before the login, none after the logout, none in a
 /// session over SSH.
 /// Mutants `session-sound-lock-unread`, `session-sound-owner-unread`.
+// covers: CONFIG_CONSOLE_LOGIN_SOUND test
 #[test]
 fn seeded_sound_follows_the_session() {
     let _g = crate::harness::serial();

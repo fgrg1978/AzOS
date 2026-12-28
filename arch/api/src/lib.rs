@@ -43,7 +43,7 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 23;
+pub const API_LEVEL: u16 = 24;
 
 pub use azos_percpu::CpuMask;
 

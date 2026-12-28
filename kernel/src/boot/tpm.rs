@@ -1316,7 +1316,7 @@ static STOP_ANCHOR_OURS: AtomicBool = AtomicBool::new(false);
 /// Define or adopt the index that vouches for the stop state, under the floors' gate. An image that declares no measured
 /// chain has none. With one declared, whatever keeps the index from being read starts the boot latched.
 fn install_stop_anchor() {
-    if !azos_limits::STOP_STATE_TPM || !azos_limits::KEYSTORE_TPM_CHAIN {
+    if !gate::stop_anchor_kept(azos_limits::STOP_STATE_TPM, azos_limits::KEYSTORE_TPM_CHAIN) {
         return;
     }
     STOP_ANCHOR.store(true, Ordering::Release);

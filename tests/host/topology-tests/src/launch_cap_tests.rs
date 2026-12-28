@@ -957,7 +957,8 @@ fn rows_hold_only_their_classes() {
     use azos_abi::cap::DirRights;
     use azos_topology::builder as b;
     let topo = default_minimal();
-    let lenders: [&[u8]; 4] = [b"SH.ELF", b"autorun", b"LXHELLO.ELF", b"LXTHR.ELF"];
+    // `ABICHILD.ELF` is a row of the test builds alone.
+    let lenders: [&[u8]; 5] = [b"SH.ELF", b"autorun", b"LXHELLO.ELF", b"LXTHR.ELF", b"ABICHILD.ELF"];
     for row in topo.tasks() {
         for c in topo.caps_of(row) {
             let lends = c.dir_rights().is_some_and(|r| r.meets(DirRights::LEND));

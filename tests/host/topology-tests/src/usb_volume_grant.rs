@@ -54,5 +54,6 @@ fn a_volume_row_may_not_mount_on_the_usb_volume() {
     assert!(!mount_path_ok(b"/fat"));
     assert!(!mount_path_ok(b"/fat/vol"));
     assert!(mount_path_ok(b"/usbx"));
+    assert!(!mount_path_ok(b"/repair") && !mount_path_ok(b"/repair/data"), "the disk under repair");
     assert!(mount_path_ok(b"/data"));
 }

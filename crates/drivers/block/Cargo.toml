@@ -80,6 +80,10 @@ data-disk-any-life-canary = []
 swap-any-type-canary = []
 # Kconfig `BLK_INSTALL_TARGET`: `install.rs`.
 install-target = []
+# Kconfig `BLK_REPAIR_TARGET`: `install.rs`, the kernel's own question about a used disk.
+repair-target = []
+# A repair writes outside the partition it was given.
+repair-any-sector-canary = ["repair-target"]
 install-open-unasked-canary = ["install-target"]
 install-any-disk-canary = ["install-target"]
 install-twin-named-canary = ["install-target"]

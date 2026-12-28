@@ -3630,6 +3630,7 @@ record-minor-0-refused	crates/core/decision/src/prov.rs	let own = if v >> 4 == 0
 record-launch-dropped	crates/core/decision/src/lib.rs	    p.set_launch(launch);\n    if r.row != 0	    p.set_launch(launch & 0);\n    if r.row != 0	decisions-tests	a_record_names_its_launch	-
 receipt-launch-dropped	crates/core/decision/src/prov.rs	PART_LAUNCH => p.launch = get64(b, 8),	PART_LAUNCH => {}	decisions-tests	a_record_names_its_launch	-
 locked-net-other-op	crates/core/topology/src/builder/view_caps.rs	pub const NET_RESOLVE_OPS: u64 = 1 << 1;	pub const NET_RESOLVE_OPS: u64 = 1 << 2;	topology-tests	locked_console_only_resolves	-
+power-line-in-pieces	userspace/services/power/src/lines.rs	&& len + 1 < N	&& len + 1 < 1	power-tests	a_line_is_one_write	-
 locked-power-takes-all	userspace/services/power/src/orders.rs	    !locked || matches!(order, b"shutdown" | b"reboot")	    !locked || !order.is_empty()	power-tests	locked_console_power_orders	-
 adopted-any-config	crates/core/topology/src/adopted.rs	self.config != [0; 32] && self.config == sha256(ini)	self.config != [0; 32] && !ini.is_empty()	topology-tests	only_exact_files_known	-
 adopted-unsealed	crates/core/topology/src/adopted.rs	if !is_sealed(rec, device, key) || rec[..8] != HEAD {	if rec[..8] != HEAD {	topology-tests	only_sealer_opens_record	-
@@ -3931,6 +3932,7 @@ rv-guest-tp-irq-on	arch/riscv/src/ext/hv/enter.rs	    "    ld     tp,  16(sp)",\
 a64-guest-reg-left	arch/aarch64/src/ext/hv/stub.rs	x28, x29, x30\n	x28, x29\n	regression-tests	a64_guest_exit_clears_registers	-
 x86-kernel-page-one-pcid	arch/x86_64/src/tlb.rs	if pages != 0 && pcid && !global =>	if pages != 0 && pcid && !global && false =>	arch-tests	kernel_page_leaves_every_pcid	-
 x86-empty-request-flushes	arch/x86_64/src/tlb.rs	if pages != 0 && pcid && !global =>	if pcid && !global =>	arch-tests	kernel_page_leaves_every_pcid	-
+rv-relocates-after-rust	kernel/src/entry/riscv64/asm/boot.S	    sd      t6, 0(t5)\n		regression-tests	rv_relocates_before_rust	-
 rv-fs-on-full-entry	kernel/src/entry/riscv64/asm/trap_entry.S	    li   t4, SSTATUS_OFF_USER\n	    li   t4, SSTATUS_OFF_KERNEL\n	regression-tests	rv_trap_turns_fs_off	-
 rv-fs-on-lean-entry	kernel/src/entry/riscv64/asm/trap_entry.S	    csrc sstatus, t1\n		regression-tests	rv_trap_turns_fs_off	-
 rv-fs-lean-skip-flipped	kernel/src/entry/riscv64/asm/trap_entry.S	    beqz t2, .Llean_fs_off\n	    bnez t2, .Llean_fs_off\n	regression-tests	rv_trap_turns_fs_off	-
@@ -4358,7 +4360,7 @@ recovery-slot-elf-for-flat	mk/kernel.mk	$(or $(RECOVERY_FLAT_$(KCONFIG_ISA)),$(K
 recovery-slot-efi-stand-in	mk/kernel.mk	RECOVERY_FLAT = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(X86_EFI_PAYLOAD),	RECOVERY_FLAT = $(if ,,	gate-tools-tests	test_a_configured_build_fills_the_slot_on_each_isa	-
 recovery-slot-board-skips	mk/kernel.mk	\t@$(call recovery_slot,$(K1_KCONFIG),$(K1_BIN),$(OUT_BUILD)/disk-board-k1.img)\n		gate-tools-tests	test_each_board_image_asks_for_its_slot	-
 recovery-slot-card-left-out	mk/kernel.mk	\t\t$(call card_recovery,$(VF2_DISK),/mnt/vf2boot) && \\\n		gate-tools-tests	test_each_board_image_asks_for_its_slot	-
-recovery-slot-volume-small	mk/system.mk	,98304,65536)	,65536,65536)	gate-tools-tests	test_a_volume_that_holds_three_kernels_is_larger	-
+recovery-slot-volume-small	mk/system.mk	,196608,65536)	,65536,65536)	gate-tools-tests	test_a_volume_that_holds_three_kernels_is_larger	-
 allow-release-refused	tools/gate/console_allow.tsv	(?!(preset boot|release): |x86_64: (desktop|server) cell boots ).*\tnot-started	(?!preset boot: ).*\tnot-started	gate-tools-tests	test_a_refused_service_fails_the_row_though_the_login_is_reached	-
 allow-release-missing	tools/gate/console_allow.tsv	(?!(preset boot|release): |x86_64: (desktop|server) cell boots ).*\tnot-on-volume	(?!preset boot: ).*\tnot-on-volume	gate-tools-tests	test_a_program_missing_from_the_volume_fails_the_row	-
 judge-refused-class-lost	tools/gate/console_judge.py	(spawn-refused|unstartable|give-up|	(unstartable|give-up|	gate-tools-tests	test_a_refused_service_fails_the_row_though_the_login_is_reached	-
@@ -5639,8 +5641,8 @@ lease-slots-unswept	crates/core/caps/src/cap_sweep.rs	if self.chunk > FAR {	if s
 lease-counted-as-own	crates/core/caps/src/cap_chunk.rs	let n = if CapSlotCell::w_ty_is(word, ty::FILE_MAP) { &self.leased } else { &self.own };	let n = if CapSlotCell::w_ty_is(word, ty::FILE_MAP) { &self.own } else { &self.own };	cap-tests	leases_leave_own_slots	
 lease-end-uncounted	crates/core/caps/src/cap_chunk.rs	n.store(if filled { was.saturating_add(1) } else { was.saturating_sub(1) }, Ordering::Relaxed);	n.store(if filled { was.saturating_add(1) } else { was }, Ordering::Relaxed);	cap-tests	leases_leave_own_slots	
 lease-past-room-free	crates/core/caps/src/cap_chunk.rs	usize::from(self.leased.load(Ordering::Relaxed)).saturating_sub(LEASES);	usize::from(self.leased.load(Ordering::Relaxed)).saturating_sub(usize::MAX);	cap-tests	leases_leave_own_slots	
-energy-unstated-mode-flipped	crates/core/energy/src/model.rs	Self = if azos_limits::ENERGY_MODE_BALANCED {	Self = if !azos_limits::ENERGY_MODE_BALANCED {	energy-tests	unstated_mode_is_the_presets	-
-energy-unstated-wcet-flipped	crates/core/energy/src/governor.rs	if azos_limits::ENERGY_WCET_UNSTATED_NONE { 0 }	if !azos_limits::ENERGY_WCET_UNSTATED_NONE { 0 }	energy-tests	safety_floor_is_the_first_opp_at_the_wcet_reference	-
+energy-unstated-mode-flipped	crates/core/energy/src/model.rs	Self::from_kconfig(azos_limits::ENERGY_MODE_BALANCED, 	Self::from_kconfig(!azos_limits::ENERGY_MODE_BALANCED, 	energy-tests	unstated_mode_is_the_presets	-
+energy-unstated-wcet-flipped	crates/core/energy/src/governor.rs	unstated_floor(d, azos_limits::	unstated_floor(d, !azos_limits::	energy-tests	safety_floor_is_the_first_opp_at_the_wcet_reference	-
 elf-damaged-properties-run	crates/core/image/src/elf_bounds.rs	        None if refuse_unread => PadsVerdict::Refuse,	        None if refuse_unread && false => PadsVerdict::Refuse,	sched-wake-tests	damaged_properties_refused	-
 unheld-message-told	crates/drivers/iommu/src/domain.rs	if self.held_only && !self.windowed() {	if self.held_only && !self.windowed() && false {	iommu-tests	unheld_device_gets_no_message	-
 unheld-refusal-everywhere	crates/drivers/iommu/src/domain.rs	if self.held_only && !self.windowed() {	if self.held_only {	iommu-tests	unheld_device_gets_no_message	-
@@ -5691,3 +5693,60 @@ rv-ipi-imsic-answers-crossed	arch/api/src/isa.rs	ext_policy!(RV_IPI_IMSIC_NEVER,
 x86-isolate-off-by-default	config/axes/Kconfig.security	    default X86_ISOLATE_KERNEL_AUTO\n	    default X86_ISOLATE_KERNEL_NEVER\n	cfi-tests	choice_answers_reach_boot	-
 rv-ipi-imsic-on-by-default	config/arch/Kconfig.isa-riscv64	    default RV_IPI_IMSIC_NEVER\n	    default RV_IPI_IMSIC_PROBE\n	cfi-tests	choice_answers_reach_boot	-
 power-row-reversed	crates/core/topology/src/builder.rs	    if azos_limits::USERSPACE_POWER {\n        topo.push_task(	    if !azos_limits::USERSPACE_POWER {\n        topo.push_task(	topology-tests	the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it	-
+kstack-word-unasked	crates/core/crypto/src/placement.rs	(stacks.then(|| word(seed, Use::TaskStacks)),	(Some(word(seed, Use::TaskStacks)),	crypto-tests	only_asked_places_move	-
+module-word-unasked	crates/core/crypto/src/placement.rs	module.then(|| word(seed, Use::ModulePool)))	Some(word(seed, Use::ModulePool)))	crypto-tests	only_asked_places_move	-
+cpu-late-always	crates/core/crypto/src/seed_policy.rs	        1\n    } else {\n        0\n    }	        1\n    } else {\n        1\n    }	crypto-tests	held_source_seeds_in_the_floor_minute	--test=seed_profiles
+cpu-late-floor-too-long	crates/core/crypto/src/seed_policy.rs	    } else if floor {\n        1\n	    } else if floor {\n        2\n	crypto-tests	held_source_seeds_in_the_floor_minute	--test=seed_profiles
+dbcn-fallback-lost	crates/drivers/board/src/lib.rs	    always || no_uart && !never\n	    always\n	board-tests	firmware_console_follows_the_choice	-
+dbcn-never-ignored	crates/drivers/board/src/lib.rs	    always || no_uart && !never\n	    always || no_uart\n	board-tests	firmware_console_follows_the_choice	-
+dbcn-always-lost	crates/drivers/board/src/lib.rs	    always || no_uart && !never\n	    let _ = always;\n    no_uart && !never\n	board-tests	firmware_console_follows_the_choice	-
+rv-level-rva23-lowered	arch/api/src/isa.rs	            if rva23 {\n                Level::Rva23S64	            if rva23 {\n                Level::Rva22S64	arch-api-tests	named_level_is_asked_for	-
+rv-level-rva22-lowered	arch/api/src/isa.rs	            } else if rva22 {\n                Level::Rva22S64	            } else if rva22 {\n                Level::Rv64Gcv	arch-api-tests	named_level_is_asked_for	-
+satp-max-sv39-deeper	arch/api/src/isa.rs	            9\n        } else {\n            8\n	            9\n        } else {\n            9\n	arch-api-tests	satp_limit_follows_the_choice	-
+satp-max-sv48-lost	arch/api/src/isa.rs	        } else if sv48 {\n            9\n	        } else if sv48 {\n            8\n	arch-api-tests	satp_limit_follows_the_choice	-
+satp-max-sv57-lost	arch/api/src/isa.rs	        if sv57 {\n            10\n	        if sv57 {\n            9\n	arch-api-tests	satp_limit_follows_the_choice	-
+block-latch-spent-ignored	crates/drivers/api/src/recovery.rs	        if spent { Latch::ResetsWithin	        if false { Latch::ResetsWithin	drv-api-tests	spent_resets_end_a_disk	-
+x86-cmci-option-ignored	arch/x86_64/src/ext/mce.rs	        wanted && self.cmci\n	        let _ = wanted;\n        self.cmci\n	x86-platform-tests	banks_are_decoded_and_bounded	-
+stop-anchor-option-ignored	crates/drivers/tpm/src/gate.rs	    wanted && chain\n	    let _ = wanted;\n    chain\n	tpm-tests	stop_anchor_needs_its_option	-
+nicq-wakeup-option-reversed	crates/core/syscall/src/nicq.rs	if azos_limits::NET_NICQ_NEED_WAKEUP && unasked	if !azos_limits::NET_NICQ_NEED_WAKEUP && unasked	syscall-tests	poller_takes_loaded_ring	-
+a53-build-unread	arch/aarch64/src/cpu/errata.rs	Some(if b.compiled_around_835769 {	Some(if false {	arch-api-tests	errata_follow_the_midr	-
+x86-shstk-user-flag-lost	tools/build/kconfig_to_cargo.py	kind = "full" if user and cfg	kind = "branch" if user and cfg	cfi-tests	x86_64_ibt_drives_cf_protection_in_the_kernel_and_the_user_images	-
+endurance-mode-lost	crates/core/energy/src/model.rs	        } else if endurance {\n            Self::Endurance	        } else if endurance {\n            Self::Balanced	power-tests	modes_cost_what_they_say	-
+wcet-unstated-none-lost	crates/core/energy/src/governor.rs	    if none { 0 } else { d.opps()	    if false { 0 } else { d.opps()	power-tests	modes_cost_what_they_say	-
+endurance-cap-lost	userspace/services/power/src/policy.rs	            cap_pct: 60,	            cap_pct: 100,	power-tests	modes_cost_what_they_say	-
+rngdrv-pci-as-mmio	crates/core/topology/src/builder.rs	    if pci { (RESOURCE_PCI_RNG, None)	    if pci { (RESOURCE_MMIO_RNG, None)	topology-tests	rng_row_holds_its_device	-
+rngdrv-pci-with-a-line	crates/core/topology/src/builder.rs	(RESOURCE_PCI_RNG, None)	(RESOURCE_PCI_RNG, Some(RESOURCE_IRQ_RNG))	topology-tests	rng_row_holds_its_device	-
+efi-image-any-isa	arch/uefi/src/app.rs	if payload.len() < 64 || payload[0x38..0x3c] != *magic {	if payload.len() < 64 || magic.is_empty() {	uefi-tests	image_header_checked	-
+rv-user-abi-choice-reversed	tools/build/sdk_cargo.py	if "CONFIG_RV_USER_LP64D=y" in f.read()	if "CONFIG_RV_USER_LP64=y" in f.read()	gate-tools-tests	test_the_configuration_picks_the_target	-
+laptop-usb-never-sleeps	crates/drivers/usb/Kconfig.usb	    default 2000 if USE_WEARABLE || USE_IOT_HMI || PRESET_LAPTOP	    default 2000 if USE_WEARABLE || USE_IOT_HMI	gate-tools-tests	test_the_laptop_is_the_desktop_on_a_battery	-
+repair-own-set-lost	crates/core/ota/src/pure.rs	RunningSlot::Mismatch { loader, .. } if own_kernel && !meta.refused && loader != SLOT_R => {	RunningSlot::Mismatch { loader, .. } if false && own_kernel && !meta.refused => {	ota-tests	cut_at_each_write_starts	--lib
+repair-loader-unread	crates/core/ota/src/repair.rs	if !is_whole(disk, LOADER_NEW, buf) {	if false {	ota-tests	unusable_set_leaves_the_system	--lib
+repair-floor-record	crates/core/ota/src/repair.rs	Ok(meta) => meta,	Ok(_) => BootMeta::default(),	ota-tests	older_set_is_refused	--lib
+repair-floor-tpm	crates/core/ota/src/repair.rs	.max(medium.sec_epoch)		ota-tests	older_set_is_refused	--lib
+repair-floor-own	crates/core/ota/src/repair.rs	.max(own.min_fw_version)		ota-tests	older_set_is_refused	--lib
+repair-any-owner	crates/core/ota/src/repair.rs	if !same_owner(disk, medium.keys) {	if false {	ota-tests	refusals_leave_the_disk	--lib
+repair-old-floors	crates/core/ota/src/repair.rs	if anchor.is_some() && vouched.is_none() {	if false {	ota-tests	refusals_leave_the_disk	--lib
+repair-key-records	crates/core/ota/src/repair.rs	if !followed || (lost && has_records(disk)) {	if lost && has_records(disk) {	ota-tests	refusals_leave_the_disk	--lib
+repair-lost-keys	crates/core/ota/src/repair.rs	if !followed || (lost && has_records(disk)) {	if !followed {	ota-tests	lost_record_needs_the_tpm	--lib
+repair-other-kernel	crates/core/ota/src/repair.rs	.filter(|_| kernel.sha256 == medium.kernel)		ota-tests	refusals_leave_the_disk	--lib
+repair-old-yes	crates/drivers/block/src/install.rs	let theirs = now < a.until && 	let theirs = 	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-any-stick	crates/drivers/block/src/install.rs	data_disks::is(a.disk, &a.shown) && !data_disks::held(a.disk)	!data_disks::held(a.disk)	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-mounted-disk	crates/drivers/block/src/install.rs	 && !data_disks::held(a.disk)		drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-over-ignored	crates/drivers/block/src/install.rs	if matches!(*phase, Phase::Repairing(a) if a.by == by) {	if false {	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-disk-left-open	crates/drivers/block/src/registry.rs	 && !is_shut(&n)		drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-set-other-build	tools/sign/repair_set.py	        check(bundle, kernel, loader)\n		gate-tools-tests	test_another_builds_set_stops	-
+repair-set-stale-kept	tools/sign/repair_set.py	    recovery_slot.clear(a.medium, (NAME,))\n		gate-tools-tests	test_without_a_set_it_says_so	-
+own-kernel-set-unasked	crates/core/ota/src/slots.rs	pure::ota_own_set_pure(meta, loader_attestation(meta.active_slot), own_kernel());	(meta, loader_attestation(meta.active_slot));	ota-tests	own_kernel_runs_own_system	--test=boot_storage
+own-set-of-recovery	crates/core/ota/src/pure.rs	 && !meta.refused && loader != SLOT_R => {	 && !meta.refused => {	ota-tests	own_set_is_no_recovery	--lib
+repair-same-release	crates/core/ota/src/repair.rs	    [meta.active_slot, SLOT_A, SLOT_B]\n	    [from; 3]\n	ota-tests	same_release_survives_two_cuts	--lib
+repair-same-release	crates/core/ota/src/repair.rs	.unwrap_or(last_good)	.unwrap_or(from)	ota-tests	same_release_survives_two_cuts	--lib
+repair-write-is-set	crates/core/ota/src/repair.rs	            Refusal::Io(update::Io::Dir | update::Io::Write | update::Io::Read) => RepairRefusal::Storage,\n		ota-tests	unusable_set_leaves_the_system	--lib
+repair-unwritable-ignored	crates/core/ota/src/repair.rs	disk.volume.settle().map_err(|_| RepairRefusal::Volume)?;	let _ = disk.volume.settle();	ota-tests	unusable_set_leaves_the_system	--lib
+usb-own-eject-keeps-the-mount	crates/fs/src/usbvol.rs	        OWED.store(false, Ordering::Release);\n        let _ = retire(false);\n		fs-tests	own_eject_frees_the_place	-
+abichild-root-not-lent	crates/core/topology/src/builder/test_rows.rs	    ROOT_LENT,\n    ENTROPY_READ,	    CapSpec::folder(b"/", DirRights::VIEW),\n    ENTROPY_READ,	topology-tests	abichild_receives_what_abitest_lends	--features ipc-endpoint-canary
+abitest-file-wait-blocks	userspace/tests/abitest/src/process.rs	sys::ipc::accept_msg_poll_taking(&mut m, 1)	sys::ipc::accept_msg_taking(&mut m, 1)	topology-tests	guest_waits_keep_their_deadline	-
+ntest-parent-wait-blocks	userspace/tests/ntest/src/ipc.rs	sys::ipc::accept_msg_poll_taking(m, 1)	sys::ipc::accept_msg_taking(m, 1)	topology-tests	guest_waits_keep_their_deadline	-
+ntest-child-wait-blocks	userspace/tests/ntest/src/ipc.rs	sys::ipc::accept_msg_poll_taking(m, caps)	sys::ipc::accept_msg_taking(m, caps)	topology-tests	guest_waits_keep_their_deadline	-
+ipctest-server-wait-blocks	userspace/tests/ipctest/src/peers.rs	sys::ipc::accept_msg_poll_taking(req, caps)	sys::ipc::accept_msg_taking(req, caps)	topology-tests	guest_waits_keep_their_deadline	-
+absent-line-answers-invalid	crates/core/syscall/src/handlers.rs	        BindError::NoMsi | BindError::NoLine => Status::NoDevice.to_syscall_ret(),	        BindError::NoMsi => Status::NoDevice.to_syscall_ret(),\n        BindError::NoLine => Status::Invalid.to_syscall_ret(),	syscall-tests	absent_line_binds_nothing	kconfig:CONFIG_IRQ_DESC_MAX=256
+irq-remove-of-nothing-succeeds	crates/core/syscall/src/handlers.rs	    if azos_ipc::irq_bind::irq_remove(&azos_irq::CHIP, irq, tid) {	    if azos_ipc::irq_bind::irq_remove(&azos_irq::CHIP, irq, tid) || true {	syscall-tests	absent_line_binds_nothing	kconfig:CONFIG_IRQ_DESC_MAX=256

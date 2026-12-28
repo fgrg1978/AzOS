@@ -376,6 +376,10 @@ def self_test():
     marked = GATE + ["# covers: CONFIG_LATE_SEED test", "row slow"]
     expect("a mark may name what the row builds with", planted(gate=marked, rows=ROWS + [{**slow, "line": 10}])[0][late] == ["red"])
     expect("a mark may not name what it does not", planted(gate=marked, rows=ROWS + [{**slow, "line": 10, "body": ""}])[1])
+    for body, taken in (('# CONFIG_LATE_SEED=y is what this waits for\n', False), ('boot "$1" # with LATE_SEED\n', False),
+                        ("echo CONFIG_LATE_SEED_MS=4\n", False), ('grep -qx CONFIG_LATE_SEED=y "$cfg"\n', True)):
+        refused = planted(gate=marked, rows=ROWS + [{**slow, "line": 10, "body": body}])[1]
+        expect(f"an option is named by the row's code and not by a comment or a longer name: {body.strip()}", bool(refused) != taken)
     unseeded = {**fake_row("a slow source, late canary (arm)", len(GATE) + 2, "wait_row", "SEED"), **builds}
     bitten = planted(gate=GATE + ["# covers: CONFIG_LATE_SEED red", "row slow"], rows=ROWS + [unseeded])[0]
     expect("a canary row marked for an option counts in both its lists",

@@ -40,7 +40,7 @@ pub const ENTRY_LEN: usize = 52;
 /// Bytes of the signature: the configured algorithm's.
 pub const SIG_LEN: usize = azos_crypto::sig::SIG_LEN;
 /// Parts one manifest holds at most.
-pub const MAX_PARTS: usize = 32;
+pub const MAX_PARTS: usize = 64;
 /// Bytes of a part name (8.3, NUL padded).
 pub const NAME_LEN: usize = 12;
 /// The longest manifest.
@@ -57,6 +57,8 @@ pub const KERNEL_SIG_NAME: &[u8] = b"KERN.SIG";
 pub const TOPOLOGY_NAMES: [&[u8]; 3] = [b"CAPS.TOM", b"CAPS.SIG", b"SCHED.TOM"];
 /// Configuration the set must carry.
 pub const CONFIG_NAME: &[u8] = b"CONFIG.INI";
+/// The EFI application a set may carry.
+pub const LOADER_NAME: &[u8] = b"BOOTX64.EFI";
 /// The configuration's signature.
 pub const CONFIG_SIG_NAME: &[u8] = b"CONFIG.SIG";
 /// Bytes a path of this module needs.
@@ -79,6 +81,8 @@ pub enum Kind {
     Config = 4,
     /// A userspace program, `NAME.ELF`.
     Image = 5,
+    /// The EFI application that carries the kernel, `BOOTX64.EFI`, for a machine that starts from it ([`crate::repair`]).
+    Loader = 6,
 }
 
 impl Kind {
@@ -89,6 +93,7 @@ impl Kind {
             3 => Kind::Topology,
             4 => Kind::Config,
             5 => Kind::Image,
+            6 => Kind::Loader,
             _ => return None,
         })
     }
@@ -241,6 +246,8 @@ pub enum Shape {
     Config,
     /// An image is not named `*.ELF`.
     Image,
+    /// The EFI application has another name.
+    Loader,
 }
 
 impl Refusal {
@@ -390,6 +397,11 @@ impl<'a> Manifest<'a> {
         self.parts().find(|p| p.kind == Kind::Kernel).unwrap_or(Part::decode(&[0; ENTRY_LEN], Kind::Kernel))
     }
 
+    /// The EFI application, when the set has one.
+    pub fn loader(&self) -> Option<Part> {
+        self.parts().find(|p| p.kind == Kind::Loader)
+    }
+
     /// The parts' bytes together: what follows the manifest in the bundle.
     pub fn parts_len(&self) -> u64 {
         self.parts().map(|p| u64::from(p.size)).sum()
@@ -414,6 +426,7 @@ impl<'a> Manifest<'a> {
                 Kind::Topology => TOPOLOGY_NAMES.contains(&p.name()),
                 Kind::Config => p.name() == CONFIG_NAME || p.name() == CONFIG_SIG_NAME,
                 Kind::Image => p.name().ends_with(b".ELF"),
+                Kind::Loader => p.name() == LOADER_NAME,
             };
             if !ok {
                 return Err(Refusal::Shape(match p.kind {
@@ -421,6 +434,7 @@ impl<'a> Manifest<'a> {
                     Kind::Topology => Shape::Topology,
                     Kind::Config => Shape::Config,
                     Kind::Image => Shape::Image,
+                    Kind::Loader => Shape::Loader,
                 }));
             }
         }
@@ -561,13 +575,13 @@ pub const fn set_dir(slot: u8) -> Option<&'static [u8]> {
     }
 }
 
-struct Path {
+pub(crate) struct Path {
     b: [u8; PATH_MAX],
     n: usize,
 }
 
 impl Path {
-    fn join(dir: &[u8], name: &[u8]) -> Path {
+    pub(crate) fn join(dir: &[u8], name: &[u8]) -> Path {
         let mut b = [0u8; PATH_MAX];
         b[..dir.len()].copy_from_slice(dir);
         b[dir.len()] = b'/';
@@ -575,7 +589,7 @@ impl Path {
         Path { b, n: dir.len() + 1 + name.len() }
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         &self.b[..self.n]
     }
 }
@@ -592,7 +606,7 @@ fn read_full<R: Source>(src: &mut R, off: u64, buf: &mut [u8]) -> Result<(), IoE
 }
 
 /// Digest, length, and CRC-32 of `path`. The CRC is 0 unless `crc`.
-fn digest_file<S: Store>(store: &mut S, path: &[u8], crc: bool, buf: &mut [u8]) -> Result<(Digest, u64, u32), IoErr> {
+pub(crate) fn digest_file<S: Store>(store: &mut S, path: &[u8], crc: bool, buf: &mut [u8]) -> Result<(Digest, u64, u32), IoErr> {
     let h = store.open_read(path)?;
     let mut sha = Sha256::new();
     let mut c = Crc32State::new();
@@ -615,8 +629,8 @@ fn digest_file<S: Store>(store: &mut S, path: &[u8], crc: bool, buf: &mut [u8]) 
     Ok((sha.finalize(), total, if crc { c.finalize() } else { 0 }))
 }
 
-/// Copy `from` to `to`. The destination is the inactive slot, so a torn copy does not boot.
-fn promote<S: Store>(store: &mut S, from: &[u8], to: &[u8], buf: &mut [u8]) -> Result<(), IoErr> {
+/// Copy `from` to `to`. Nothing boots the destination yet, so a torn copy is not started.
+pub(crate) fn promote<S: Store>(store: &mut S, from: &[u8], to: &[u8], buf: &mut [u8]) -> Result<(), IoErr> {
     let src = store.open_read(from)?;
     let dst = match store.open_write(to) {
         Ok(h) => h,
@@ -705,6 +719,21 @@ fn clear_dir<S: Store>(store: &mut S, dir: &[u8]) -> Result<(), IoErr> {
     Err(IoErr::Io)
 }
 
+/// Copy the manifest once: the client can change its mapping under us. Its length.
+fn copy_manifest<R: Source>(src: &mut R, mb: &mut [u8; MANIFEST_MAX + 1]) -> Result<usize, Refusal> {
+    let avail = src.len().min(MANIFEST_MAX as u64) as usize;
+    read_full(src, 0, &mut mb[..avail]).map_err(io(Io::Bundle))?;
+    let mlen = Manifest::wire_len(&mb[..avail]).ok_or(Refusal::Format)?;
+    if avail < mlen { Err(Refusal::Truncated) } else { Ok(mlen) }
+}
+
+/// The kernel of `src` and its EFI application, once a trusted key signed them. Nothing is written.
+pub fn carried<R: Source>(src: &mut R, key: &impl TrustedKeys, w: &mut Work) -> Result<(Part, Option<Part>), Refusal> {
+    let mlen = copy_manifest(src, &mut w.mb)?;
+    let m = Manifest::parse(&w.mb[..mlen], key, &mut w.msg)?;
+    Ok((m.kernel(), m.loader()))
+}
+
 /// Stage `src` into the inactive slot. Refusal before the first write preserves any previously staged set.
 /// Remove the old marker before replacing parts. If the marker write or set verification fails, attempt to remove the marker.
 pub fn stage<S: Store, R: Source>(
@@ -716,13 +745,7 @@ pub fn stage<S: Store, R: Source>(
     buf: &mut [u8],
 ) -> Result<Verified, Refusal> {
     w.id = 0;
-    // Copy the manifest once: the client can change its mapping under us.
-    let avail = src.len().min(MANIFEST_MAX as u64) as usize;
-    read_full(src, 0, &mut w.mb[..avail]).map_err(io(Io::Bundle))?;
-    let mlen = Manifest::wire_len(&w.mb[..avail]).ok_or(Refusal::Format)?;
-    if avail < mlen {
-        return Err(Refusal::Truncated);
-    }
+    let mlen = copy_manifest(src, &mut w.mb)?;
     let Work { msg, mb, id } = w;
     let m = Manifest::parse(&mb[..mlen], key, msg)?;
     *id = Manifest::id(&mb[..mlen]);

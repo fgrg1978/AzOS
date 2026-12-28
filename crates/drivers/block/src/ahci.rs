@@ -1155,11 +1155,10 @@ impl<R: Mmio> Ahci<R> {
 
         self.exec_polled(&identify_fis(), self.b.identify_us)?;
         let mut words = [0u16; 256];
-        // SAFETY: the HBA has finished the command, so the 512-byte internal buffer is idle.
-        unsafe {
-            for (i, w) in words.iter_mut().enumerate() {
-                *w = core::ptr::read_volatile((self.cl_va + IB_OFF + 2 * i) as *const u16);
-            }
+        // The HBA has finished the command, so the 512-byte internal buffer is idle.
+        for (i, two) in words.chunks_exact_mut(2).enumerate() {
+            let v = get32(self.cl_va + IB_OFF + 4 * i);
+            (two[0], two[1]) = (v as u16, (v >> 16) as u16);
         }
         let id = decode_identify(&words)?;
 
@@ -2223,85 +2222,47 @@ impl<R: Mmio> Ahci<R> {
 
 // `cfg(feature = "ahci")`: the host test builds its own `Ahci` over a model.
 
-/// The cell of the one controller: it holds a controller from the start of its bind, and keeps it only if the bind took it.
-#[cfg(any(feature = "ahci", test))]
-pub(crate) struct Slot<T> {
-    cell: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
-    full: AtomicBool,
-}
-
-// SAFETY: one writer at a time (the one whose `put` found the cell empty), readers only of a value they saw published after its
-// write; a value is shared between harts (`Sync`) and may be dropped on another one than wrote it (`Send`).
-#[cfg(any(feature = "ahci", test))]
-unsafe impl<T: Send + Sync> Sync for Slot<T> {}
-
-#[cfg(any(feature = "ahci", test))]
-impl<T> Slot<T> {
-    pub(crate) const fn new() -> Self {
-        Self { cell: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()), full: AtomicBool::new(false) }
-    }
-
-    /// Write `v` into the empty cell. A full one is never written over: `v` comes back.
-    pub(crate) fn put(&'static self, v: T) -> Result<&'static T, T> {
-        if self.full.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err(v);
-        }
-        // SAFETY: the exchange made this the cell's only writer, and an empty cell has no reference into it left (`bind_published`).
-        let c: &'static T = unsafe { &mut *self.cell.get() }.write(v);
-        Ok(c)
-    }
-}
-
-/// The value in `slot` once `up` publishes it: what an interrupt arm reads.
-#[cfg(any(feature = "ahci", test))]
-pub(crate) fn published<T>(slot: &'static Slot<T>, up: &AtomicBool) -> Option<&'static T> {
-    // SAFETY: `up` is set only after `put` wrote a value that a bind took, and such a value is never dropped.
-    up.load(Ordering::Acquire).then(|| unsafe { (*slot.cell.get()).assume_init_ref() })
-}
-
-/// Put `v` in `slot` and offer it to `bind`; `up` publishes it only once `bind` took it. A refused one is torn down and dropped
-/// before this answers: it was never published, so no interrupt arm can be inside it, and nothing waits for one to leave.
+/// Offer `v` to `bind`; `up` publishes it, for good, only once `bind` took it. A refused one is torn down and dropped before this
+/// answers: it was never published, so no interrupt arm can be inside it, and nothing waits for one to leave.
 ///
 /// # Safety
-/// The caller is the only writer of `up`, and `bind` keeps the reference only when it answers `true`.
+/// `bind` keeps the reference only when it answers `true`.
 #[cfg(any(feature = "ahci", test))]
 pub(crate) unsafe fn bind_published<T>(
-    slot: &'static Slot<T>,
-    up: &AtomicBool,
+    up: &azos_common::cell::SetOnce<&'static T>,
     v: T,
     bind: impl FnOnce(&'static T) -> bool,
     teardown: impl Fn(&T),
-) -> bool {
-    let c = match slot.put(v) {
-        Ok(c) => c,
-        Err(v) => {
-            teardown(&v);
-            return false;
-        }
-    };
+) -> Result<(), AhciError> {
+    let mut one = Vec::new();
+    let room = if up.get().is_some() { Err(AhciError::Taken) } else { one.try_reserve_exact(1).map_err(|_| AhciError::NoMemory) };
+    if let Err(e) = room {
+        teardown(&v);
+        return Err(e);
+    }
+    one.push(v);
+    let held = alloc::boxed::Box::leak(one.into_boxed_slice());
+    let whole = &raw mut *held;
+    let c: &'static T = &held[0];
     // Canary `ahci-up-before-bind-canary`: published while the bind may still refuse it, so an arm can hold what is dropped.
     if cfg!(feature = "ahci-up-before-bind-canary") {
-        up.store(true, Ordering::Release);
+        let _ = up.try_put(c);
     }
     if bind(c) {
-        up.store(true, Ordering::Release);
-        return true;
+        let _ = up.try_put(c);
+        return Ok(());
     }
-    up.store(false, Ordering::Release);
     teardown(c);
-    // SAFETY: `put` wrote it and this call is its writer; it was never published and `bind` refused it, so no reference is left.
-    unsafe { (*slot.cell.get()).assume_init_drop() };
-    slot.full.store(false, Ordering::Release);
-    false
+    // SAFETY: the box leaked above; it was never published and `bind` refused it, so no reference is left.
+    drop(unsafe { alloc::boxed::Box::from_raw(whole) });
+    Err(AhciError::Taken)
 }
 
-/// The one controller, written by [`attach`], read by the interrupt arm.
+/// The one controller, once a disk is up: put by [`attach`], read by the interrupt arm.
 #[cfg(feature = "ahci")]
-static CONTROLLER: Slot<Ahci<azos_drvkit::Window>> = Slot::new();
+static CONTROLLER: azos_common::cell::SetOnce<&'static Ahci<azos_drvkit::Window>> = azos_common::cell::SetOnce::new();
 #[cfg(feature = "ahci")]
 static CLAIMED: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "ahci")]
-static UP: AtomicBool = AtomicBool::new(false);
 /// The vector [`msi_irq`] answers for. None: the controller is polled.
 #[cfg(feature = "ahci")]
 static VECTOR: azos_drv_base::kit_irq::OneVector = azos_drv_base::kit_irq::OneVector::new();
@@ -2366,29 +2327,27 @@ pub unsafe fn attach(abar: usize, abar_len: u64, dma_mask: u64, requester_id: Op
                 let dev = crate::queue::Bound::Ahci(c);
                 if boot { crate::queue::bind(dev).is_ok() } else { crate::blkdev::data_disk(dev) }
             };
-            // SAFETY: `CLAIMED` makes this the only writer of `CONTROLLER` and `UP`. `queue::bind` and `data_disk` keep the
-            // device only when they answer that they took it.
-            if unsafe { bind_published(&CONTROLLER, &UP, a, bind, |c: &Ahci<azos_drvkit::Window>| c.teardown()) } {
-                return Ok(());
-            }
-            Err(AhciError::Taken)
+            // SAFETY: `queue::bind` and `data_disk` keep the device only when they answer that they took it.
+            unsafe { bind_published(&CONTROLLER, a, bind, |c: &Ahci<azos_drvkit::Window>| c.teardown()) }
         }
         Err(e) => Err(e),
     };
-    VECTOR.arm(None);
-    CLAIMED.store(false, Ordering::Release);
+    if done.is_err() {
+        VECTOR.arm(None);
+        CLAIMED.store(false, Ordering::Release);
+    }
     done
 }
 
 #[cfg(feature = "ahci")]
 fn controller() -> Option<&'static Ahci<azos_drvkit::Window>> {
-    published(&CONTROLLER, &UP)
+    CONTROLLER.get()
 }
 
 /// `true` once a disk is up and `blkdev` routes block I/O here.
 #[cfg(feature = "ahci")]
 pub fn active() -> bool {
-    UP.load(Ordering::Acquire)
+    controller().is_some()
 }
 
 /// Let the waiters sleep. Call once the scheduler exists. No controller means nothing happens.

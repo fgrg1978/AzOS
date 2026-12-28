@@ -143,6 +143,7 @@ fn bridge_passes_errors_up() {
 /// Every kind of error interrupts, what came before is forgotten, and a port that would send a message nobody gave it is not armed.
 ///
 /// **Mutation.** `aer-root-sends-any-message`, `aer-root-never-armed`.
+// covers: CONFIG_PCIE_ERRORS test
 #[test]
 fn root_port_is_armed() {
     let mut bus = port(4);

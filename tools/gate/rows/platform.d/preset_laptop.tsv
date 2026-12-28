@@ -1,0 +1,6 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+presets: PRESET_LAPTOP is the desktop on a battery	n1	config/** crates/**/Kconfig* kernel/src/tasks/Kconfig.ntp tests/host/gate-tools-tests/test_preset_decisions.py tools/build/** tools/lint/check_presets.py
+presets: PRESET_LAPTOP keeps USB awake canary	n1	config/** crates/**/Kconfig* kernel/src/tasks/Kconfig.ntp tests/host/gate-tools-tests/test_preset_decisions.py tools/build/** tools/lint/check_presets.py tools/test/mutate.py tools/test/mutants.tsv tests/host/gate-tools-tests/**

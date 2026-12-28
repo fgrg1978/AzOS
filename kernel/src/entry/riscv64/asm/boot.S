@@ -130,17 +130,35 @@ clear_bss_done:
     # ── Virtual KASLR (Kconfig KASLR not n) ─────────────────────────────────
     #
     # The image is linked position-independent at the address it is loaded at.
-    # Here, with satp = 0 and the PC still at that physical address, the boot
+    # The loop below first gives every relocated word its link-time value, the
+    # right one while the image runs where it was loaded: Rust that runs before
+    # the slide may then use the compiler's jump tables and constant pointers.
+    # Then, with satp = 0 and the PC still at that physical address, the boot
     # hart picks a random base for it in the upper half of Sv39, applies the
     # image's R_RISCV_RELATIVE relocations (the delta is 0 when no seed was
-    # found under `probe`; the walk still runs, because the linker leaves a RELA
-    # target zero) and, when it slid the image, builds a boot root (low 256 GiB
+    # found under `probe`) and, when it slid the image, builds a boot root (low 256 GiB
     # 1:1 with gigapages + the image at its new base), records its satp and the
     # bias (run VA minus PA) in AZOS_RV64_BOOT_SATP / AZOS_RV64_IMAGE_BIAS. Every operand
-    # below is a PC-relative address, so nothing here reads a pointer the
-    # relocations have not fixed. s0 (hart) and s1 (dtb) are callee-saved and
+    # below is a PC-relative address. s0 (hart) and s1 (dtb) are callee-saved and
     # tp is never touched by Rust. A `require` that cannot be met stops inside,
     # on the SBI console.
+    lla     t0, __rela_start
+    lla     t1, __rela_end
+    lla     t2, _text_start
+    lla     t3, _kernel_end
+    li      t4, {r_relative}
+relocate_in_place:
+    bgeu    t0, t1, relocated_in_place
+    ld      t5, 0(t0)                # r_offset; a word outside the image is left for the walk to refuse
+    bltu    t5, t2, 3f
+    bgeu    t5, t3, 3f
+    ld      t6, 8(t0)                # r_info; any other kind is refused by the walk too
+    bne     t6, t4, 3f
+    ld      t6, 16(t0)               # r_addend
+    sd      t6, 0(t5)
+3:  addi    t0, t0, 24
+    j       relocate_in_place
+relocated_in_place:
     mv      a0, s1                   # device tree (physical, 0 = none)
     lla     a1, _text_start          # image start
     lla     a2, _kernel_end

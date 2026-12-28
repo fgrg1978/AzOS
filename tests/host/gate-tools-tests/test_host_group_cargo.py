@@ -69,7 +69,8 @@ class Group(unittest.TestCase):
         return p.read_text().splitlines() if p.exists() else []
 
     def test_one_build_for_rows_run_together(self):
-        out = self.run_rows('for f in a b c; do (host_group_cargo o g "$T/suite" "$f" "$f-2"; echo "rc=$? $o") & done; wait',
+        out = self.run_rows('for f in a b c; do (host_group_cargo o g "$T/suite" "$f" "$f-2"; echo "rc=$? $o") >"$T/$f.out" & done; wait; '
+                            'cat "$T/a.out" "$T/b.out" "$T/c.out"',
                             STUB_SLOW="1")
         self.assertEqual(self.calls(), ["__out %s/suite test --release --no-run" % self.t], out.stderr)
         for f in ("a", "b", "c"):

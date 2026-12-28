@@ -66,6 +66,10 @@ update-canary-proof-head = []
 update-canary-refused-floors = []
 update-canary-refused-slot = []
 update-canary-repair-floor = []
+# The one method of `src/vfs_store.rs` a repair alone uses.
+repair-target = []
+# A repair puts the new application in place before the record that names its slot (`src/repair.rs`).
+update-canary-repair-loader-first = []
 update-canary-split-stream = []
 update-canary-sidecar-verify = []
 # Key rotation (crates/core/ota/src/trust.rs): the tests of the on build, and the canaries

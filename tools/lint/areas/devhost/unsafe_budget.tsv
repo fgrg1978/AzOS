@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/azmod	0	0	0	0	1	0
-crates/core/devhost	5	0	0	0	0	16
+crates/core/devhost	3	0	0	0	0	16
 crates/core/devhost-api	0	0	0	0	1	0
 crates/core/devif	0	0	0	0	1	0
 crates/core/ext-api	0	0	0	0	1	0

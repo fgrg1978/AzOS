@@ -22,7 +22,7 @@ use azos_abi::cap::CapPerms;
 #[cfg(not(target_arch = "x86_64"))]
 use azos_inspect_lib::{str_in, Inspector, Source};
 use azos_libsys as sys;
-use sys::dev::{Bytes, BlockCall, BlockClient, Ep, GpioCall, GpioClient, I2cCall, I2cClient, MotorCall, MotorClient, PwmCall, PwmClient, Regs};
+use sys::dev::{Bytes, BlockCall, BlockClient, Ep, EnergyPolicyCall, EnergyPolicyClient, GpioCall, GpioClient, I2cCall, I2cClient, MotorCall, MotorClient, PwmCall, PwmClient, Regs};
 
 mod abi_cases;
 mod filemap;
@@ -357,6 +357,22 @@ fn stamped_reads() {
     if FAILURES.load(Ordering::Relaxed) == before {
         sys::println(b"[CAPTEST] sensorts: IMU and RANGE stamped, ODOM and ENCODER stamped or not ready, samples within bound and monotonic");
     }
+}
+
+/// The kernel's energy policy through an endpoint that may only read: the right refuses every setter, whatever it asks for.
+/// Canary: the runtime canary `host-right-unread`.
+fn energy_setters() {
+    let ep = sys::dev::lookup(sys::dev::key::ENERGY_POLICY, 0);
+    report(b"lookup(energypolicy) [granted, read only]", ep.is_some(), 0);
+    let Some(ep) = ep else { return };
+    let mut p = EnergyPolicyClient::new(Ep(ep));
+    expect_errno(b"energy set_headroom(25) [read-only endpoint]", oc(p.set_headroom(25)), O_DENIED);
+    expect_errno(b"energy set_rate_limit(4000) [read-only endpoint]", oc(p.set_rate_limit(4000)), O_DENIED);
+    expect_errno(b"energy set_idle_depth(255) [read-only endpoint]", oc(p.set_idle_depth(255)), O_DENIED);
+    expect_errno(b"energy set_power_cap(0, 0) [read-only endpoint]", oc(p.set_power_cap(0, 0)), O_DENIED);
+    expect_errno(b"energy set_parked(0, 0) [read-only endpoint]", oc(p.set_parked(0, 0)), O_DENIED);
+    expect_errno(b"energy set_qos_domains(0, 0, 1) [read-only endpoint]", oc(p.set_qos_domains(0, 0, 1)), O_DENIED);
+    expect_errno(b"energy report_battery(100, 0) [read-only endpoint]", oc(p.report_battery(100, 0)), O_DENIED);
 }
 
 /// A camera frame arrives on the `frame` endpoint, into a buffer this task
@@ -709,6 +725,8 @@ pub extern "C" fn _start() -> ! {
     expect_sample(b"sensor read(RANGE)", read_sensor(sys::SENSOR_INSTANCE_RANGE, &mut range), 4, false);
     let mut batt = [0u8; 2];
     expect_sample(b"sensor read(BATTERY)", read_sensor(sys::SENSOR_INSTANCE_BATTERY, &mut batt), 2, true);
+
+    energy_setters();
 
     stamped_reads();
 
@@ -1600,9 +1618,9 @@ fn irq_section() {
 
 /// A line the capability range admits and the controller does not
 /// implement (`ABSENT_IRQ`, granted by the QEMU topology). Bind must
-/// answer `NoDevice`. It used to answer 0 and leave a binding no
-/// interrupt could reach. After the undo the kernel prints how many
-/// bindings of the line remain. The row wants 0.
+/// answer `NoDevice` and leave no binding: a line past the descriptor
+/// table is refused before one is stored, without a kernel line, and one
+/// refused at routing is undone. The remove finds what is left.
 fn absent_line(port: &sys::Cap<sys::targets::Port>) {
     const E_NODEV: isize = -(sys::Status::NoDevice as isize);
     let absent_cap = sys::device::irq(Isa::ABSENT_IRQ);
@@ -1612,6 +1630,9 @@ fn absent_line(port: &sys::Cap<sys::targets::Port>) {
                  sys::device::irq_bind(absent_cap, port.as_ref(), IRQ_KEY, None)
                      .map_or_else(|e| -(e.code() as isize), |_| 0),
                  E_NODEV);
+    expect_errno(b"irq: the refused bind left no binding",
+                 sys::device::irq_unbind(absent_cap, port.as_ref()).map_or_else(|e| -(e.code() as isize), |()| 0),
+                 E_NOENT);
 }
 
 #[panic_handler]

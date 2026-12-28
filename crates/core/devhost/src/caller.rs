@@ -4,7 +4,15 @@
 
 use azos_abi::cap::{CapHandle, CapPerms, CapType, HandleWord};
 use azos_ipc::memobj;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+/// Runtime canary `host-right-unread` (set by the kernel at boot): every right is as good as held. Read only in a `canary-runtime` build.
+static RIGHT_UNREAD: AtomicBool = AtomicBool::new(false);
+
+/// Arm the runtime canary `host-right-unread`.
+pub fn canary_right_unread() {
+    RIGHT_UNREAD.store(true, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Caller {
@@ -27,6 +35,9 @@ impl Caller {
     /// May the caller use class `class`? False when the capability lacks it, and for `WRITE` while contained.
     #[inline]
     pub fn allows(&self, class: CapPerms) -> bool {
+        if cfg!(feature = "canary-runtime") && RIGHT_UNREAD.load(Ordering::Relaxed) {
+            return true;
+        }
         self.rights.contains(class) && !(class.contains(CapPerms::WRITE) && azos_caps::cap::degraded_active())
     }
 
@@ -97,14 +108,14 @@ impl Caller {
 }
 
 impl Caller {
-    /// Run `f` on the kernel address of the first `bytes` of buffer `raw`, the region-table lock held.
+    /// Run `f` on the first `bytes` of buffer `raw`, the region-table lock held. The caller can write them meanwhile, hence atomics.
     /// `BAD_ARGUMENT` when it is not a memory object or is short. `DENIED` for a missing right. `UNSUPPORTED` when it is not one piece.
     #[inline]
-    pub fn with_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, bytes: usize, f: impl FnOnce(usize)) -> Result<(), u32> {
+    pub fn with_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, bytes: usize, f: impl FnOnce(&[AtomicU8])) -> Result<(), u32> {
         let region = self.shm_region(raw, least)?;
-        match memobj::memobj_with_span_ref(region, bytes, |map| f(map.base())) {
-            Ok(Some(())) => Ok(()),
-            Ok(None) => Err(azos_devif::outcome::UNSUPPORTED),
+        match memobj::memobj_with_span_ref(region, bytes, |map| map.cells::<AtomicU8>(0, bytes).map(f)) {
+            Ok(Some(Some(()))) => Ok(()),
+            Ok(_) => Err(azos_devif::outcome::UNSUPPORTED),
             Err(_) => Err(azos_devif::outcome::BAD_ARGUMENT),
         }
     }
@@ -112,17 +123,19 @@ impl Caller {
     /// Copy `out.len()` bytes at `off` of buffer `raw` out of it. As [`with_buffer`](Self::with_buffer).
     pub fn copy_from_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, off: usize, out: &mut [u8]) -> Result<(), u32> {
         let end = off.checked_add(out.len()).ok_or(azos_devif::outcome::BAD_ARGUMENT)?;
-        self.with_buffer(raw, least.max(end), end, |base| {
-            // SAFETY: `base` addresses `end` bytes of the object, kernel-mapped, held by the region table's lock for this closure.
-            unsafe { core::ptr::copy_nonoverlapping((base + off) as *const u8, out.as_mut_ptr(), out.len()) }
+        self.with_buffer(raw, least.max(end), end, |cells| {
+            for (b, cell) in out.iter_mut().zip(&cells[off..]) {
+                *b = cell.load(Ordering::Relaxed);
+            }
         })
     }
 
     /// Copy `src` over the start of buffer `raw`. As [`with_buffer`](Self::with_buffer).
     pub fn copy_to_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, src: &[u8]) -> Result<(), u32> {
-        self.with_buffer(raw, least.max(src.len()), src.len(), |base| {
-            // SAFETY: as above, for `src.len()` bytes, the object being read-write.
-            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), base as *mut u8, src.len()) }
+        self.with_buffer(raw, least.max(src.len()), src.len(), |cells| {
+            for (cell, &b) in cells.iter().zip(src) {
+                cell.store(b, Ordering::Relaxed);
+            }
         })
     }
 

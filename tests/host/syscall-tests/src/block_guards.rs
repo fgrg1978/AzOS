@@ -451,6 +451,7 @@ fn erase_progress_reaches_asker() {
 /// Canary `install-open-outlives-holder-canary` (the disk is open to the next holder).
 /// Mutations: answer `Ok` from `window` without looking at the phase (the write before the answer lands); drop the badge test in
 /// `installer` (a partition's holder lists the blank disks); drop the call of `opened` in `asked` (a swapped disk is not said); drop `install::answer(false)` after a `show` that failed (`asked` waits for ever).
+// covers: CONFIG_BLK_INSTALL_TARGET test
 #[test]
 fn installer_waits_for_yes() {
     use azos_devif::block::{ASKED_ERASED, ASKED_NOTHING, ASKED_NOT_DONE, ASKED_OPEN, ASKED_REFUSED, ASKED_WAITING, BLANK_ID_SERIAL, INSTALL_TARGET};

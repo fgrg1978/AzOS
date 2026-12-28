@@ -74,6 +74,11 @@ pub fn deadline_floor_opp(d: &PerfDomain, admitted_ppm: u32) -> usize {
     lowest_opp_with_capacity(d, need)
 }
 
+/// The floor of a domain that states no reference clock. `none`: Kconfig `ENERGY_WCET_UNSTATED_NONE`, else the fastest clock.
+pub fn unstated_floor(d: &PerfDomain, none: bool) -> usize {
+    if none { 0 } else { d.opps().len().saturating_sub(1) }
+}
+
 /// I6: the lowest OPP at or above the domain's WCET reference frequency. Without one, what Kconfig `ENERGY_WCET_UNSTATED` says.
 pub fn safety_floor_opp(d: &PerfDomain) -> usize {
     let opps = d.opps();
@@ -82,7 +87,7 @@ pub fn safety_floor_opp(d: &PerfDomain) -> usize {
         return 0;
     }
     if d.wcet_ref_khz == 0 {
-        return if azos_limits::ENERGY_WCET_UNSTATED_NONE { 0 } else { top };
+        return unstated_floor(d, azos_limits::ENERGY_WCET_UNSTATED_NONE);
     }
     for (i, o) in opps.iter().enumerate() {
         if o.freq_khz >= d.wcet_ref_khz {

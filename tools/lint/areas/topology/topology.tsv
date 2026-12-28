@@ -258,6 +258,7 @@ builder::fn mempress_kmem_kib	const fn mempress_kmem_kib(ram_mib: u32, base_page
 builder::fn missing_boot_start	fn missing_boot_start<'a>(topo: &Topology<'a>, shipped: impl Fn(&str) -> bool, steady_s: u64, facts:...#1a0ede6c2d
 builder::fn moves_at_run_time	fn moves_at_run_time(r: &crate::types::TaskSpec<'_>) -> bool
 builder::fn proxy_server_deadline_us	const fn proxy_server_deadline_us(period_us: u32, reply_ms: u64) -> u32
+builder::fn rng_device	const fn rng_device(pci: bool) -> (&'static [u8], Option<&'static [u8]>)
 builder::fn scratch_of	fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::TaskSpec<'a>) -> Option<&'a [u8]>
 builder::fn scratches_for	fn scratches_for<'t, 'a>(topo: &'t crate::types::Topology<'a>, row: &'t crate::types::TaskSpec<'a>) -> impl Iterator<Item = &'a [u8]> + 't
 builder::fn session_sound	fn session_sound(row: &crate::types::TaskSpec<'_>, spec: &CapSpec<'_>) -> bool
@@ -333,6 +334,7 @@ builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec {
 builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
 builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
 crate::const API_LEVEL	const API_LEVEL: u16 = 56
+crate::const REPAIR_PATH	const REPAIR_PATH: &[u8] = b"/repair"
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	

@@ -82,6 +82,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/arch-aarch64.d/meltdown.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-aarch64.d/mte_tco.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-aarch64.d/package_set.sh" || exit 2
+. "$CI_GATE_SRC/rows/arch-aarch64.d/virtio_iommu_canary.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-aarch64.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-hal.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-riscv64.sh" || exit 2
@@ -122,6 +123,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/licensing.sh" || exit 2
 . "$CI_GATE_SRC/rows/lx-personality.sh" || exit 2
 . "$CI_GATE_SRC/rows/mm.sh" || exit 2
+. "$CI_GATE_SRC/rows/net-drivers.d/nic_stamp.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-drivers.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-secure.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-stack.d/first_lease.sh" || exit 2
@@ -131,8 +133,10 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/net-stack.sh" || exit 2
 . "$CI_GATE_SRC/rows/ota-pkg.sh" || exit 2
 . "$CI_GATE_SRC/rows/pci-virtio.sh" || exit 2
+. "$CI_GATE_SRC/rows/platform.d/energy_cost.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.d/ntest_cut.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.d/power_key.sh" || exit 2
+. "$CI_GATE_SRC/rows/platform.d/preset_laptop.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.sh" || exit 2
 . "$CI_GATE_SRC/rows/records-debug.sh" || exit 2
 . "$CI_GATE_SRC/rows/records.sh" || exit 2
@@ -4979,8 +4983,10 @@ gate_rows_nic_mac_canaries "$@"
 gate_rows_dtb_interrupt_parent "$@"
 gate_rows_dtb_image_tree "$@"
 gate_rows_energy_policy_words "$@"
+gate_rows_preset_laptop "$@"
 gate_rows_energy_policy_words_sched "$@"
 gate_rows_energy_mode "$@"
+gate_rows_energy_cost "$@"
 gate_rows_unseeded_keygen_canary "$@"
 gate_rows_dtb_memory_windows "$@"
 gate_rows_trap_expected_kernel_fault_model "$@"
@@ -6368,6 +6374,8 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_iommu_groups_row_aarch64 "$@"
     gate_rows_tcp_table_ram_arm "$@"
     gate_rows_pci_enumeration_time "$@"
+    gate_rows_nic_stamp_option_off "$@"
+    gate_rows_virtio_iommu_fails_open "$@"
     gate_rows_nic_msi_row_aarch64 "$@"
 
     # Ring-3 capabilities, seeded from the topology into the task's capability

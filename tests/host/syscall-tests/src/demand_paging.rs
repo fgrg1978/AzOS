@@ -311,6 +311,7 @@ fn high_space() -> (usize, azos_mm::aspace::SpaceRef, usize) {
 }
 
 /// A full low half sends a mapping to the high area, top-down; its cursor and its `munmap` are its own.
+// covers: CONFIG_X86_USER_HIGH_AREA test
 #[test]
 fn full_low_half_maps_high() {
     let _g = serial();

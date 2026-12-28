@@ -15,6 +15,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod battery;
 mod degrade;
 mod devices;
+mod lines;
 mod orders;
 mod policy;
 
@@ -154,8 +155,12 @@ impl DeviceLink for Device {
     }
 }
 
+static OUT: lines::Line<128> = lines::Line::new();
+static LOG: lines::Line<128> = lines::Line::new();
+
 fn put(to: Role, b: &[u8]) {
-    let _ = sys::roles::write_all(to, b);
+    let line = if matches!(to, Role::Out) { &OUT } else { &LOG };
+    line.push(b, |whole| _ = sys::roles::write_all(to, whole));
 }
 
 fn put_num(to: Role, neg: bool, mut v: u64) {

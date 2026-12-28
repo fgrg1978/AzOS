@@ -23,6 +23,8 @@ pub mod snd_proto;
 #[cfg(test)]
 mod virtq_lies;
 
+#[cfg(feature = "iommu")]
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{fence, Ordering};
 
 use azos_arch::PAGE_SIZE;
@@ -171,6 +173,13 @@ impl RingSpan {
             RingSpan::new(va, len)?
         };
         Some((span, pa as u64))
+    }
+
+    /// The span as plain bytes the device shares, for buffers instead of a ring.
+    #[cfg(feature = "iommu")]
+    fn into_cells(self) -> &'static [AtomicU8] {
+        // SAFETY: `new`'s contract: mapped for good and this span's alone, and the span ends here. Any byte is a valid `AtomicU8`.
+        unsafe { core::slice::from_raw_parts(self.at.as_ptr() as *const AtomicU8, self.len) }
     }
 
     fn addr(&self) -> usize {
@@ -561,6 +570,20 @@ impl Dma {
     #[inline(always)]
     pub unsafe fn sync_for_cpu(&self, ptr: *const u8, len: usize, dir: Direction) {
         unsafe { azos_dma::cache::sync_for_cpu(self.domain, ptr as usize, len, dir) }
+    }
+
+    /// [`sync_for_device`](Self::sync_for_device) for `cells`.
+    #[cfg(feature = "iommu")]
+    fn give(&self, cells: &[AtomicU8], dir: Direction) {
+        // SAFETY: what a reference covers is mapped.
+        unsafe { self.sync_for_device(cells.as_ptr().cast(), cells.len(), dir) }
+    }
+
+    /// [`sync_for_cpu`](Self::sync_for_cpu) for `cells`, which the device wrote.
+    #[cfg(feature = "iommu")]
+    fn take(&self, cells: &[AtomicU8]) {
+        // SAFETY: as in `give`.
+        unsafe { self.sync_for_cpu(cells.as_ptr().cast(), cells.len(), Direction::FromDevice) }
     }
 }
 

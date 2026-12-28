@@ -83,6 +83,9 @@ fn the_raspberry_pi_5_has_neither_extension_and_so_no_pads() {
     assert!(!k.contains("branch-protection") && !u.contains("branch-protection"), "{k} | {u}");
 }
 
+/// **Mutant** `x86-shstk-user-flag-lost`: red.
+// covers: CONFIG_X86_CET_USER_IBT test
+// covers: CONFIG_X86_CET_USER_SHSTK test
 #[test]
 fn x86_64_ibt_drives_cf_protection_in_the_kernel_and_the_user_images() {
     let (k, u) = both(&expand("x86.config", &[X86]));

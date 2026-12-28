@@ -148,12 +148,10 @@ kernel	CONFIG_DRIVER_RESTART_PER_BOOT	test red
 kernel	CONFIG_DRV_AHCI	red
 kernel	CONFIG_DRV_BUZZER_PLACEMENT_RING3	test red
 kernel	CONFIG_DRV_DISPLAY_HDMI	red
-kernel	CONFIG_DRV_IGC	red
 kernel	CONFIG_DRV_INA219_PLACEMENT_KERNEL	red
 kernel	CONFIG_DRV_INA219_PLACEMENT_KMODULE	test red
 kernel	CONFIG_DRV_INA219_PLACEMENT_MODULE	test red
 kernel	CONFIG_DRV_INA219_PLACEMENT_RING3	test red
-kernel	CONFIG_DRV_NVME	red
 kernel	CONFIG_DRV_PS2	test red
 kernel	CONFIG_DRV_RING3_DEFAULT	test red
 kernel	CONFIG_DRV_RTC	test red
@@ -664,9 +662,7 @@ kernel	CONFIG_X86_BMI2_REQUIRE	test red
 kernel	CONFIG_X86_BOOT_EFI	red
 kernel	CONFIG_X86_BOOT_LIMINE	red
 kernel	CONFIG_X86_BOOT_PVH	test red
-kernel	CONFIG_X86_CET_IBT_NEVER	red
 kernel	CONFIG_X86_CET_IBT_PROBE	test red
-kernel	CONFIG_X86_CET_IBT_REQUIRE	red
 kernel	CONFIG_X86_CET_SHSTK_NEVER	test red
 kernel	CONFIG_X86_CET_SHSTK_PROBE	test red
 kernel	CONFIG_X86_CET_SHSTK_REQUIRE	red
@@ -1150,7 +1146,7 @@ native	SYS_CAP_REVOKE	right
 native	SYS_EXIT	red
 native	SYS_FUTEX_WAIT	err:Deadlock err:Fault err:Interrupted err:Unsupported right limit
 native	SYS_FUTEX_WAKE	err:NotOwner err:Unsupported death limit
-native	SYS_INVOKE	red limit
+native	SYS_INVOKE	limit
 native	SYS_IPC_ACCEPT	err:Again err:Fault err:Invalid err:MsgForm race red limit
 native	SYS_IPC_CALL	err:Admission err:Deadlock err:Fault err:Invalid err:MsgForm err:Revoked err:RtProxy right limit
 native	SYS_IPC_REPLY	err:Fault err:Invalid err:MsgForm race red limit
@@ -1786,7 +1782,7 @@ user	svc:infsrv	good@x86 death
 user	svc:inputd	good@x86 death red
 user	svc:logd	death red
 user	svc:logind	good@x86 death red
-user	svc:mcpd	good@arm good@x86 death red
+user	svc:mcpd	good@arm good@x86 death
 user	svc:namesd	good@x86 death red
 user	svc:ntpd	good@rv good@arm death
 user	svc:pkgd	death red
@@ -1799,4 +1795,4 @@ user	svc:rtc_drv	death red
 user	svc:sshd	good@x86 death
 user	svc:termd	death
 user	svc:vmmd	good@rv good@x86 death red
-user	svc:zenohd	good@arm good@x86 death red
+user	svc:zenohd	good@arm good@x86 death

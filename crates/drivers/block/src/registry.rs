@@ -116,6 +116,24 @@ pub fn find(guid: &Guid) -> Option<(Disk, u64, u64)> {
     names.by[only(&names, guid)?].and_then(|n| Some((n.disk?, n.extent()?))).map(|(disk, (start, n))| (disk, start, n))
 }
 
+/// This start leaves the partitions of every disk but the boot disk alone.
+#[cfg(feature = "repair-target")]
+static SHUT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// No volume, no swap and no capability reaches a data disk from here on: this start is a recovery medium's, and those disks are the
+/// machine's. Before the topology, whose rows name partitions.
+#[cfg(feature = "repair-target")]
+pub fn keep_data_disks_shut() {
+    SHUT.store(true, core::sync::atomic::Ordering::Release);
+}
+
+fn is_shut(_n: &Name) -> bool {
+    #[cfg(feature = "repair-target")]
+    return SHUT.load(core::sync::atomic::Ordering::Acquire) && !on_boot(_n);
+    #[cfg(not(feature = "repair-target"))]
+    false
+}
+
 fn on_boot(n: &Name) -> bool {
     n.disk == Some(Disk::Boot)
 }
@@ -126,7 +144,7 @@ fn only(names: &Names, guid: &Guid) -> Option<usize> {
     let named = |i: usize| names.by[i].filter(|n| badge_of_guid(&n.guid) == badge);
     let boot = (0..NAMES).any(|i| named(i).is_some_and(|n| on_boot(&n)));
     let mut with = (0..NAMES).filter(|&i| named(i).is_some_and(|n| !boot || on_boot(&n)));
-    let i = with.next().filter(|&i| names.by[i].is_some_and(|n| n.guid == *guid))?;
+    let i = with.next().filter(|&i| names.by[i].is_some_and(|n| n.guid == *guid && !is_shut(&n)))?;
     if with.next().is_some() && !cfg!(feature = "registry-twin-first-canary") {
         return None;
     }
@@ -215,4 +233,6 @@ pub fn resolve(badge: u32, rel: u64, count: u64) -> Result<(Disk, u64), Miss> {
 #[cfg(not(target_os = "none"))]
 pub fn reset_for_tests() {
     *NAMED.lock() = Names { by: [None; NAMES], seq: 0 };
+    #[cfg(feature = "repair-target")]
+    SHUT.store(false, core::sync::atomic::Ordering::Release);
 }

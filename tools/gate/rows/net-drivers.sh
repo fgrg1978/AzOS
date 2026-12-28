@@ -68,14 +68,15 @@ nic_msi_row() { # nic_msi_row <label> <riscv64|aarch64> <e1000e|igb> <PASS|CANAR
 # (NET_HW_TIMESTAMP). The canary's peer leaves every Delay_Req unanswered: a
 # master is followed and no offset is measured. The clockless canary has an
 # e1000e in the igb's place: the offset has the kernel's stamps.
-nicq_ptp_row() { # nicq_ptp_row <label> <riscv64|aarch64|x86_64> <PASS|CANARY|CLOCKLESS>
+nicq_ptp_row() { # nicq_ptp_row <label> <riscv64|aarch64|x86_64> <PASS|CANARY|CLOCKLESS|OFF: no NET_HW_TIMESTAMP>
     local label="$1" isa="$2" expect="$3" why="" cfg def i=0 l pid ppid qport pport card=igb stop='\[ptpd\] offset .* stamped by the NIC'
-    [ "$expect" = CLOCKLESS ] && { card=e1000e; stop='\[ptpd\] offset '; }
+    local hw=CONFIG_NET_HW_TIMESTAMP=y
+    case "$expect" in CLOCKLESS) card=e1000e stop='\[ptpd\] offset ' ;; OFF) hw='# CONFIG_NET_HW_TIMESTAMP is not set' stop='\[ptpd\] offset ' ;; esac
     local tag="nicq-ptp-$isa-$expect" deaf=()
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/$tag.log" plog="$CI_LOG_DIR/$tag-peer.log" disk="$CI_LOG_DIR/$tag.img" kcopy="$CI_LOG_DIR/kernel-$tag"
-    local want=(CONFIG_PTPD=y CONFIG_PTPD_NIC_QUEUE=2 CONFIG_NET_NIC_QUEUES=y CONFIG_NET_NICQ_ETH_NAMES=y)
+    local want=(CONFIG_PTPD=y CONFIG_PTPD_NIC_QUEUE=2 CONFIG_NET_NIC_QUEUES=y CONFIG_NET_NICQ_ETH_NAMES=y CONFIG_DRV_PCI=y CONFIG_DRV_IGC=y "$hw")
     python3 tools/gate/ptp_l2_peer.py --self-test >"$plog" 2>&1 || { bad; echo "      ptp_l2_peer.py --self-test failed: $plog"; return; }
     case "$isa" in
         riscv64)
@@ -152,9 +153,9 @@ nicq_ptp_judge() { # nicq_ptp_judge <log> <the peer's log> <PASS|CANARY|CLOCKLES
         elif grep -aqF '[ptpd] offset ' "$1"; then echo "canary did not bite: an offset with every Delay_Req unanswered"; fi
     elif ! grep -aqF ' answered' "$2"; then echo "no Delay_Req left the queue"
     elif ! grep -aqF '[ptpd] offset ' "$1"; then echo "no offset from an answered Delay_Req"
-    elif [ "$3" = CLOCKLESS ]; then
+    elif [ "$3" = CLOCKLESS ] || [ "$3" = OFF ]; then
         if ! grep -aqE '\[ptpd\] offset .* stamped at the driver' "$1"; then echo "canary: no offset has the kernel's stamps"
-        elif grep -aqE '\[ptpd\] offset .* stamped by the NIC' "$1"; then echo "canary: a card with no clock stamped a frame"; fi
+        elif grep -aqE '\[ptpd\] offset .* stamped by the NIC' "$1"; then echo "canary: a frame has the stamp of a card with no clock, or not asked for one"; fi
     elif ! grep -aqE '\[ptpd\] offset .* stamped by the NIC' "$1"; then echo "every offset has the kernel's stamps and none the card's"; fi
 }
 
@@ -237,6 +238,8 @@ gate_rows_nic_msi_row_aarch64() {
     par "nic: e1000e takes an RX MSI (aarch64)" nic_msi_row "nic: e1000e takes an RX MSI (aarch64)" aarch64 e1000e PASS 47130
     par "nic: igb takes an RX MSI (aarch64)" nic_msi_row "nic: igb takes an RX MSI (aarch64)" aarch64 igb PASS 47131
     par "nic: e1000e no MSI canary (aarch64)" nic_msi_row "nic: e1000e no MSI canary (aarch64)" aarch64 e1000e CANARY 47132
+    # covers: CONFIG_NET_HW_TIMESTAMP test
+    # covers: CONFIG_NET_HW_TIMESTAMP boot
     par "nicq: ptpd measures on an igb queue (aarch64)" nicq_ptp_row "nicq: ptpd measures on an igb queue (aarch64)" aarch64 PASS
     par "nicq: ptpd on a card with no clock canary (aarch64)" nicq_ptp_row "nicq: ptpd on a card with no clock canary (aarch64)" aarch64 CLOCKLESS
     par "nic: e1000e translates, closed boot (aarch64)" nic_iommu_row "nic: e1000e translates, closed boot (aarch64)" aarch64 e1000e PASS

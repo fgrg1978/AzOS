@@ -39,6 +39,7 @@ fn access_stays_in_one_window() {
 }
 
 /// Port 0xCF8 configures every PCI function, and with it who masters the bus.
+// covers: CONFIG_X86_ACPI_SERVICE test
 #[test]
 fn ports_need_their_own_grant() {
     let mut f = firmware();

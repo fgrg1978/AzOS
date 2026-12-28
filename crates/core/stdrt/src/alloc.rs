@@ -123,18 +123,17 @@ fn cache() -> Option<*mut TCache> {
     if !have.is_null() {
         return Some(have);
     }
+    // The thread's block first: with it there, the cache made below always finds its place.
+    if !me.key_set(key, core::ptr::null_mut()) {
+        return None;
+    }
     let fresh = malloc_shared(size_of::<TCache>(), align_of::<TCache>()) as *mut TCache;
     if fresh.is_null() {
         return None;
     }
     // SAFETY: a block of the right size and alignment, owned by this thread from here.
     unsafe { fresh.write(TCache::new(CACHE_BYTES)) };
-    if !me.key_set(key, fresh as *mut u8) {
-        // SAFETY: the block made above; no slot names it.
-        unsafe { free_shared(fresh as *mut u8, size_of::<TCache>()) };
-        return None;
-    }
-    Some(fresh)
+    me.key_set(key, fresh as *mut u8).then_some(fresh)
 }
 
 fn with_cache<R>(f: impl FnOnce(&mut TCache) -> R) -> Option<R> {
@@ -148,8 +147,7 @@ unsafe extern "C" fn cache_exit(p: *mut u8) {
     // SAFETY: `p` is the cache `cache` stored for this thread; the registry cleared the slot before calling.
     let c = unsafe { &mut *(p as *mut TCache) };
     c.flush(&HEAP);
-    // SAFETY: `cache` made the block with this size, and the slot that named it is clear.
-    unsafe { free_shared(p, size_of::<TCache>()) };
+    with(|h| h.free(p, Some(size_of::<TCache>())));
 }
 
 /// `size` bytes at alignment `align`, not zeroed. Null on failure.
@@ -163,8 +161,7 @@ pub fn malloc(size: usize, align: usize) -> *mut u8 {
 /// `p` came from [`malloc`] or [`malloc_shared`] of `size` bytes, is freed once, and nothing uses the block any more.
 pub unsafe fn free(p: *mut u8, size: usize) {
     if with_cache(|c| c.free(&HEAP, p, Some(size))).is_none() {
-        // SAFETY: the caller's contract.
-        unsafe { free_shared(p, size) };
+        with(|h| h.free(p, Some(size)));
     }
 }
 

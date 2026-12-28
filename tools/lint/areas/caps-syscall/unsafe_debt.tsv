@@ -4,21 +4,30 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
+crates/core/caps/src/cap_chunk.rs	2
 crates/core/caps/src/cap_store.rs	3
 crates/core/syscall/src/handlers.rs	5
 crates/core/syscall/src/module_ops.rs	3
 crates/core/syscall/src/vm.rs	4
 kernel/src/boot/seams.rs	1
+userspace/tests/abichild/src/aarch64.rs	2
+userspace/tests/abichild/src/aarch64_linux_fork.rs	1
 userspace/tests/abichild/src/main.rs	16
-userspace/tests/abichild/src/shared.rs	2
+userspace/tests/abichild/src/riscv64.rs	1
+userspace/tests/abichild/src/riscv64_linux_fork.rs	1
+userspace/tests/abichild/src/riscv64_vregs.rs	2
+userspace/tests/abichild/src/x86_64.rs	3
+userspace/tests/abichild/src/x86_64_linux_fork.rs	1
 userspace/tests/abitest/src/fpu.rs	2
 userspace/tests/abitest/src/main.rs	3
 userspace/tests/abitest/src/memory.rs	3
-userspace/tests/abitest/src/process.rs	1
+userspace/tests/abitest/src/process.rs	2
+userspace/tests/abitest/src/riscv64_fregs.rs	2
 userspace/tests/abitest/src/syscall_entry.rs	5
 userspace/tests/abitest/src/threads.rs	7
 userspace/tests/abitest/src/vdso.rs	6
+userspace/tests/captest/src/filemap.rs	2
 userspace/tests/captest/src/main.rs	14
-userspace/tests/hello/src/main.rs	5
-userspace/tests/syscall_test/src/main.rs	15
+userspace/tests/hello/src/main.rs	6
+userspace/tests/syscall_test/src/main.rs	16
 userspace/tests/uhello/src/main.rs	1

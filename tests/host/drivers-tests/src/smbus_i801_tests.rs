@@ -92,6 +92,7 @@ fn counting() -> Vec<u8> {
     (0..=255).collect()
 }
 
+// covers: CONFIG_SMBUS_I801 test
 #[test]
 fn smbus_reads_words_then_byte() {
     let c = Chipset::with(&[(0x2C, counting())]);

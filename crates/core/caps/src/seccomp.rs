@@ -503,6 +503,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ifaces: &[
             azos_devif::key::GPIO, azos_devif::key::I2C, azos_devif::key::PWM,
             azos_devif::key::MOTOR, azos_devif::key::SENSOR,
+            // Its setters through an endpoint that may only read.
+            azos_devif::key::ENERGY_POLICY,
             // The partition block, issued only where the
             // topology grants a partition (the `disk-part-row` boot).
             azos_devif::key::BLOCK,

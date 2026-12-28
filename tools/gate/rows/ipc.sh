@@ -2256,7 +2256,7 @@ gate_rows_ntest_rv() {
 # line, which states how many checks passed: a check added, gone or no longer reached changes the count, and the count
 # changes in the rv, arm and x86 rows in the same commit as the check.
 make_disk "$AZOS_OUT/build/disk-ntest.img"
-par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 176 ok, 0 failed" 420 \
+par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 178 ok, 0 failed" 420 \
     -smp 4 -global virtio-mmio.force-legacy=false \
     -drive file=$AZOS_OUT/build/disk-ntest.img,if=none,format=raw,id=hd0 \
     -device virtio-blk-device,drive=hd0
@@ -2333,24 +2333,24 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     done
     ok; rm -f "${log:?}"
 }
-par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 176 0
-par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 176 1 \
+par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 178 0
+par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 178 1 \
     call-timeout-strands-caps "ipc: the capability it moved is back in the caller"
-par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 176 + \
+par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 178 + \
     "" "memory: a clone and its source never see each other's stores"
-par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 176 + \
+par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 178 + \
     "" "sched: an admitted rt thread reads back as rt (fair is Busy)"
-par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 176 + \
+par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 178 + \
     "" "sched: rt threads fill every cpu at the first call"
-par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 176 + \
+par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 178 + \
     rt-ended-owes-nothing "sched: the share of an rt thread that spent its budget and ended is Busy, and free within a period"
 # covers: MEMOBJ_DESCRIBE red
 # covers: DOMAIN_MEMORY red
-par "ntest: a description asks no right canary (arm)" aarch64_ntest_row "ntest: a description asks no right canary (arm)" qemu,read-asks-no-right-canary 176 2 \
+par "ntest: a description asks no right canary (arm)" aarch64_ntest_row "ntest: a description asks no right canary (arm)" qemu,read-asks-no-right-canary 178 2 \
     "" "caps: a region tells nothing to a copy that may not read it" "caps: a child tells its memory to no copy that may not read it"
 # covers: SYS_CAP_REVOKE red
 # covers: SYS_FUTEX_WAKE red
-par "ntest: stale words served canary (arm)" aarch64_ntest_row "ntest: stale words served canary (arm)" qemu,stale-words-served-canary 176 3 \
+par "ntest: stale words served canary (arm)" aarch64_ntest_row "ntest: stale words served canary (arm)" qemu,stale-words-served-canary 178 3 \
     "" "caps: a revoke with a reserved argument is Invalid and takes nothing back" "caps: an endpoint revoke ends its copies and keeps the source" \
     "memory: a requeue of a word that changed is Again, and of one that did not is served"
 } # gate rows
@@ -2359,7 +2359,7 @@ par "ntest: stale words served canary (arm)" aarch64_ntest_row "ntest: stale wor
 gate_rows_x86_ntest_row() {
 # ntest on x86_64: the verdict of the arm row.
 x86_ntest_row() {
-    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 176 ok, 0 failed"
+    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 178 ok, 0 failed"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/x86-ntest.log" kimg="$CI_LOG_DIR/kernel-x86-ntest" disk="$CI_LOG_DIR/disk-x86-ntest.img"

@@ -507,23 +507,24 @@ gate_rows_login_console_serial_login_isa() {
 
 # gate-slot: sshd_row 10
 gate_rows_sshd_row() {
-    sshd_row_cfg() { # sshd_row_cfg <rv|arm> <mode>: sshd_cfg's, and for a mode that logs in with a console login and its first user
-        local cfg out more="" needs=CONFIG_SSHD=y
+    sshd_row_cfg() { # sshd_row_cfg <rv|arm> <mode> <line it must hold>...: sshd_cfg's, and for a mode that logs in with a console login and its first user
+        local cfg out more="" l mode="$2"
         cfg="$(sshd_cfg "$1")" || return 1
-        case "$2" in
+        shift 2; out="${cfg%.config}-$mode.config"
+        case "$mode" in
             keys|kept|flood|noin|silent|alone|cat|catroot) ;;
-            admin|reboot) needs=CONFIG_SSHD_ADMIN_TOOLS=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\n' ;;
-            adminoff) needs='# CONFIG_SSHD_ADMIN_TOOLS is not set'; more='CONFIG_SSHD_ADMIN_TOOLS=n\n' ;;
-            order|orderwrong) needs=CONFIG_SSHD_ADMIN_PASSPHRASE=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\nCONFIG_SSHD_ADMIN_PASSPHRASE=y\n' ;;
-            usb|usbwrong) needs=CONFIG_SSHD_USB_APPROVE=y
+            admin|reboot) more='CONFIG_SSHD_ADMIN_TOOLS=y\n' ;;
+            adminoff) more='CONFIG_SSHD_ADMIN_TOOLS=n\n' ;;
+            order|orderwrong) more='CONFIG_SSHD_ADMIN_TOOLS=y\nCONFIG_SSHD_ADMIN_PASSPHRASE=y\n' ;;
+            usb|usbwrong)
                 more='CONFIG_DRV_PCI=y\nCONFIG_USB_HOST=y\nCONFIG_USB_XHCI=y\nCONFIG_USB_STORAGE=y\nCONFIG_USB_STORAGE_VOLUME=y\nCONFIG_USB_ADMIT_WITHOUT_ROWS=n\nCONFIG_USB_APPROVE=y\nCONFIG_SSHD_USB_APPROVE=y\n' ;;
-            oldcopy|oldboth|tpmonce|tpmnever) needs=CONFIG_TPM_TIS_MMIO_DT=y; more='CONFIG_TPM=y\nCONFIG_TPM_TIS_MMIO_DT=y\n' ;;
-            *) printf '%s\n' "$cfg"; return ;;
+            oldcopy|oldboth|tpmonce|tpmnever) more='CONFIG_TPM=y\nCONFIG_TPM_TIS_MMIO_DT=y\n' ;;
+            *) out="$cfg" ;;
         esac
-        out="${cfg%.config}-$2.config"
-        cp "$cfg" "$out" && printf "CONFIG_CONSOLE_LOGIN=y\nCONFIG_USERSPACE_LOGIND=y\nCONFIG_CONSOLE_FIRST_USER=y\n$more" >>"$out" \
-            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$out" python3 -m olddefconfig >/dev/null 2>&1) \
-            && grep -q '^CONFIG_CONSOLE_FIRST_USER=y' "$out" && grep -q "^$needs" "$out" && printf '%s\n' "$out"
+        [ "$out" = "$cfg" ] || { cp "$cfg" "$out" && printf "CONFIG_CONSOLE_LOGIN=y\nCONFIG_USERSPACE_LOGIND=y\nCONFIG_CONSOLE_FIRST_USER=y\n$more" >>"$out" \
+            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$out" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^CONFIG_CONSOLE_FIRST_USER=y' "$out"; } || return 1
+        for l in "$@"; do grep -qxF "$l" "$out" || return 1; done
+        printf '%s\n' "$out"
     }
     port_refuses() { # port_refuses <port> [seconds]: the guest refuses a connection. One it answers is none, nor is a guest whose network is not up
         python3 -c '
@@ -965,11 +966,18 @@ for i in range(3):
         ended=yes
     }
     sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary|keys|kept|flood|noin|silent|alone|admin|adminoff|reboot|order|orderwrong|usb|usbwrong|oldcopy|oldboth|tpmonce|tpmnever>
-        # The server's program is Kconfig USERSPACE_SSHD. The console's `ssh_key` page goes through Login.offer_key and Login.ssh_key, and from the login service to Keys.ssh_key.
-        # `admin` is Kconfig SSHD_ADMIN_TOOLS; `order` SSHD_ADMIN_PASSPHRASE and Keys.login_confirm; `usb` USB_APPROVE, SSHD_USB_APPROVE and Keys.device_answer.
+        # The console's `ssh_key` page goes through Login.offer_key and Login.ssh_key, and from the login service to Keys.ssh_key.
+        # `order` goes through Keys.login_confirm, `usb` through Keys.device_answer.
         local label="$1" isa="$2" mode="$3" code="" port="" in=/dev/null SK_WHY="" SK_OPEN="" SK_SILENT="" SSHD_QPID=""
-        local -a nic=()
+        local -a nic=() needs=(CONFIG_USERSPACE_SSHD=y)
         printf "  %-26s" "${label}..."
+        case "$mode" in
+            admin|reboot) needs+=(CONFIG_SSHD_ADMIN_TOOLS=y) ;;
+            adminoff) needs+=('# CONFIG_SSHD_ADMIN_TOOLS is not set') ;;
+            order|orderwrong) needs+=(CONFIG_SSHD_ADMIN_PASSPHRASE=y) ;;
+            usb|usbwrong) needs+=(CONFIG_USB_APPROVE=y CONFIG_SSHD_USB_APPROVE=y) ;;
+            oldcopy|oldboth|tpmonce|tpmnever) needs+=(CONFIG_TPM_TIS_MMIO_DT=y) ;;
+        esac
         case "$mode" in oldcopy|oldboth|tpmonce|tpmnever)
             command -v swtpm >/dev/null 2>&1 || { skip_row "$label"; echo "SKIP (no swtpm on this host: the row needs a TPM)"; return 0; } ;;
         esac
@@ -984,12 +992,12 @@ for i in range(3):
         esac
         [ "$mode" = catroot ] && feats="qemu,azos_topology/uutils-root-canary"
         if [ "$isa" = rv ]; then
-            tisa=riscv64; cfg="$(sshd_row_cfg rv "$mode")" || { bad; echo "      could not make a config with SSHD on"; return; }
+            tisa=riscv64; cfg="$(sshd_row_cfg rv "$mode" "${needs[@]}")" || { bad; echo "      could not make a config with ${needs[*]}"; return; }
             KCONFIG_CONFIG="$cfg" kbuild "$feats" || { bad; echo "      riscv64 kernel did not build"; return; }
             cp "$KERNEL" "$kimg"
             row_disk "$AZOS_OUT/build/disk-sh.img" "$img"
         else
-            tisa=aarch64; cfg="$(sshd_row_cfg arm "$mode")" || { bad; echo "      could not make a config with SSHD on"; return; }
+            tisa=aarch64; cfg="$(sshd_row_cfg arm "$mode" "${needs[@]}")" || { bad; echo "      could not make a config with ${needs[*]}"; return; }
             AARCH64_CONFIG="$cfg" a64_kbuild "$feats" || { bad; echo "      aarch64 kernel did not build"; return; }
             cp "$A64_IMG" "$kimg"
             row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$img"
@@ -1109,7 +1117,7 @@ for i in range(3):
     }
     # The server preset's own machine, logged in to over SSH as its owner does it (tools/gate/preset_release.tsv).
     release_ssh_row() { # release_ssh_row <label> <riscv64|aarch64|x86_64> <preset|early|same|package|packagewrong|admin|reboot|order>
-        # The key is set with Login.offer_key and Login.ssh_key; `package` is Kconfig SSHD_ADMIN_PKG_REMOVE, its order confirmed by Keys.login_confirm.
+        # The key is set with Login.offer_key and Login.ssh_key; `package` has its order confirmed by Keys.login_confirm.
         local label="$1" isa="$2" mode="$3" port code="" pid i SK_WHY="" SK_OPEN="" SK_SILENT="" ended=no
         local cfg="$ROW_DIR/server.config" log="$ROW_DIR/console.log" vol="$ROW_DIR/server.img"
         printf "  %-26s" "${label}..."
@@ -1120,6 +1128,7 @@ for i in range(3):
             && mkfifo "$ROW_DIR/console" || { bad; echo "      no SSH keys or no console for the row"; return; }
         local -a medium=()
         case "$mode" in package|packagewrong)
+            grep -qx 'CONFIG_SSHD_ADMIN_PKG_REMOVE=y' "$cfg" || { bad; echo "      the server preset lost SSHD_ADMIN_PKG_REMOVE on $isa"; return; }
             local volume; volume="$(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -s -C "$REPO_ROOT" print-SYSTEM_VOLUME)"
             staged_package_disk "$volume" "$cfg" "$ROW_DIR" "$REPO_ROOT/tools/keys/test_priv.bin" >"$ROW_DIR/package.log" 2>&1 \
                 || { bad; echo "      could not make a disk with a package (log kept: $ROW_DIR/package.log)"; return; }

@@ -574,3 +574,14 @@ fn protected_owner_creates_survives_reset() {
     assert_eq!(driver.nv_adopt(&[], INDEX + 1, ROOT_RIGHTS, tpm::SECRET_BYTES, &[], &root), Err(Error::Tpm(0x9a2)));
     rig.assert_clean();
 }
+
+/// Only a build that asks for it and declares a measured chain has an index for the stop state.
+/// **Mutant** `stop-anchor-option-ignored`: red.
+// covers: CONFIG_STOP_STATE_TPM test
+#[test]
+fn stop_anchor_needs_its_option() {
+    use azos_tpm::gate::stop_anchor_kept as kept;
+    assert_eq!([kept(true, true), kept(true, false), kept(false, true), kept(false, false)], [true, false, false, false]);
+    let kernel = include_str!("../../../../kernel/src/boot/tpm.rs");
+    assert!(kernel.contains("if !gate::stop_anchor_kept(azos_limits::STOP_STATE_TPM, azos_limits::KEYSTORE_TPM_CHAIN) {"));
+}

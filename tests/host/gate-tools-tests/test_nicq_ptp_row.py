@@ -46,7 +46,7 @@ class NicqPtpJudge(unittest.TestCase):
 
     def test_a_card_with_no_clock_leaves_the_kernels_stamps(self):
         self.assertEqual(self.judge("CLOCKLESS", ON + MASTER + KERNEL), "")
-        self.assertIn("with no clock stamped", self.judge("CLOCKLESS", ON + MASTER + KERNEL + CARD))
+        self.assertIn("the stamp of a card with no clock", self.judge("CLOCKLESS", ON + MASTER + KERNEL + CARD))
         self.assertIn("no offset has the kernel's", self.judge("CLOCKLESS", ON + MASTER + CARD))
 
     def test_a_deaf_grandmaster_gives_no_offset(self):

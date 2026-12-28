@@ -196,23 +196,30 @@ pub mod riscv64 {
             }
         }
 
+        /// The level these Kconfig choices name; none of them is `rv64imac`.
+        pub const fn from_kconfig(rva23: bool, rva22: bool, gcv: bool, gc: bool) -> Self {
+            if rva23 {
+                Level::Rva23S64
+            } else if rva22 {
+                Level::Rva22S64
+            } else if gcv {
+                Level::Rv64Gcv
+            } else if gc {
+                Level::Rv64Gc
+            } else {
+                Level::Rv64Imac
+            }
+        }
+
         /// The first token of the level `has` denies.
         pub fn lacks(self, has: impl Fn(&str) -> bool) -> Option<&'static str> {
             self.tokens().iter().copied().find(|t| !has(t))
         }
     }
 
-    pub const LEVEL: Level = if azos_limits::RISCV64_LEVEL_RVA23S64 {
-        Level::Rva23S64
-    } else if azos_limits::RISCV64_LEVEL_RVA22S64 {
-        Level::Rva22S64
-    } else if azos_limits::RISCV64_LEVEL_RV64GCV {
-        Level::Rv64Gcv
-    } else if azos_limits::RISCV64_LEVEL_RV64GC {
-        Level::Rv64Gc
-    } else {
-        Level::Rv64Imac
-    };
+    pub const LEVEL: Level = Level::from_kconfig(
+        azos_limits::RISCV64_LEVEL_RVA23S64, azos_limits::RISCV64_LEVEL_RVA22S64, azos_limits::RISCV64_LEVEL_RV64GCV,
+        azos_limits::RISCV64_LEVEL_RV64GC);
 
     pub const ZICBOZ: ExtPolicy = ext_policy!(RV_ZICBOZ_NEVER, RV_ZICBOZ_REQUIRE);
     pub const ZICBOM: ExtPolicy = ext_policy!(RV_ZICBOM_NEVER, RV_ZICBOM_REQUIRE);
@@ -236,15 +243,17 @@ pub mod riscv64 {
     /// RAM is mapped above the user half, not at its own address (Kconfig `RV_LINEAR_HIGH`).
     pub const LINEAR_HIGH: bool = azos_limits::RV_LINEAR_HIGH;
     /// The deepest `satp.MODE` the boot may select (Kconfig `RV_SATP_MAX`): 8 Sv39, 9 Sv48, 10 Sv57.
-    pub const SATP_MAX: u8 = if azos_limits::RV_SATP_MAX_SV39 {
-        8
-    } else if azos_limits::RV_SATP_MAX_SV48 {
-        9
-    } else if azos_limits::RV_SATP_MAX_SV57 {
-        10
-    } else {
-        8
-    };
+    pub const SATP_MAX: u8 = satp_max(azos_limits::RV_SATP_MAX_SV48, azos_limits::RV_SATP_MAX_SV57);
+    /// Neither: Sv39, which every hart with an MMU has.
+    pub const fn satp_max(sv48: bool, sv57: bool) -> u8 {
+        if sv57 {
+            10
+        } else if sv48 {
+            9
+        } else {
+            8
+        }
+    }
     pub const ZKR: ExtPolicy = ext_policy!(RV_ZKR_NEVER, RV_ZKR_REQUIRE);
     pub const H: ExtPolicy = ext_policy!(RV_H_NEVER, RV_H_REQUIRE);
     pub const SSQOSID: ExtPolicy = ext_policy!(RV_SSQOSID_NEVER, RV_SSQOSID_REQUIRE);

@@ -114,8 +114,9 @@ fn only_the_power_tool_lists_the_power_interface() {
     use azos_abi::syscall_nr as nr;
     for key in [azos_devif::key::POWER, azos_devif::key::ENERGY_POLICY] {
         for ip in IMAGE_PROFILES {
-            assert_eq!(image_filter(ip).iface_listed(key), ip.image == "POWER.ELF",
-                       "image profile {} and interface {key}: only POWER.ELF may list it", ip.image);
+            // The test program asks the energy policy through an endpoint that may only read, to be refused.
+            let asks = ip.image == "POWER.ELF" || (ip.image == "CAPTEST.ELF" && key == azos_devif::key::ENERGY_POLICY);
+            assert_eq!(image_filter(ip).iface_listed(key), asks, "image profile {} and interface {key}: only POWER.ELF may list it", ip.image);
         }
     }
     let pw = row("POWER.ELF");

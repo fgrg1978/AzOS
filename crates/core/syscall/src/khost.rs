@@ -8,7 +8,7 @@ use azos_idl::IdlError;
 
 use azos_devhost::hosted;
 use azos_devhost::row::Hosted;
-pub use azos_devhost::caller::{caller, device_moved, Caller};
+pub use azos_devhost::caller::{caller, canary_right_unread, device_moved, Caller};
 #[cfg(all(test, feature = "camera"))]
 pub use azos_devhost::caller::COPY_WITH_TABLE_FREE;
 

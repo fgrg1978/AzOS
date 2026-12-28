@@ -3,4 +3,3 @@
 # Safe functions tools/lint/unsafe_address.py does not count, because they check the address they follow against
 # something real. REASON says against what. A range check on the number alone is not one.
 # path	name	reason
-crates/core/devhost/src/caller.rs	Caller::copy_from_buffer	`off` and the length are inside the `end` bytes that with_buffer checks against the object before it lends its base

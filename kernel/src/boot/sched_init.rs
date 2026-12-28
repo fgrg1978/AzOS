@@ -20,6 +20,8 @@ pub(crate) fn init_scheduler(num_cpus: usize) {
 
     boot::qos::discover();
 
+    #[cfg(feature = "blk-repair-target")]
+    boot::repair_disk::keep_disks_shut();
     // Before the scheduler, so a spawn can take its caps and class from the rows.
     let installed = install_topology(num_cpus);
     azos_syscall::clock::topology_installed(installed.0);

@@ -651,8 +651,7 @@ impl<const N: usize> Graph<N> {
 
     /// [`Self::materialize_waiters_where`] for the objects `owner` owns.
     fn materialize_waiters_of(&self, h: &dyn SchedPi, owner: TaskId) {
-        // SAFETY: a task blocked on `o` keeps it alive (the lifetime contract).
-        self.materialize_waiters_where(h, |o| unsafe { o.get() }.owner() == Some(owner));
+        self.materialize_waiters_where(h, |o| o.peek().1 == Some(owner));
     }
 
     pub fn block_on(&self, waiter: TaskId, obj: &PiWaiters) -> Result<(), WaitError> {
@@ -1172,8 +1171,7 @@ impl<const N: usize> State<N> {
         let mut seen = [0usize; PI_MAX_DEPTH];
         let mut o = obj;
         for k in 0..=bound {
-            // SAFETY: objects on a chain are named by a `blocked_on`.
-            let owner = (unsafe { o.get() }).owner()?;
+            let owner = o.peek().1?;
             if owner == waiter {
                 return Some(Blocked::Cycle(Cycle { closer: owner, links: k as u8 + 1 }));
             }

@@ -1976,6 +1976,8 @@ host_job mutant_row "sensors: over-range forgotten canary" power-overrange-forgo
 gate_rows_drivers_install_target() {
 # The installer's disk, in a build that has it (the plain run leaves the test out).
 test_host_features "drivers(install-target)" "${REPO_ROOT}/tests/host/drivers-tests" "install-target"
+# The kernel's own question, in a build with no installer.
+test_host_features "drivers(repair-target)" "${REPO_ROOT}/tests/host/drivers-tests" "repair-target"
 } # gate rows
 
 # gate-slot: drvaz_row 20

@@ -34,4 +34,4 @@ azos_sync = { path = "../sync", package = "topology_seed_test_sync" }
 # `unexpected_cfgs` — DECLARED rather than silenced, so the condition stays
 # visible. Same reason, same shape, as `tests/host/drivers-tests`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "install-open-unasked-canary", "install-open-outlives-holder-canary", "install-twin-named-canary"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "install-open-unasked-canary", "install-open-outlives-holder-canary", "install-twin-named-canary", "repair-target", "repair-any-sector-canary"))'] }

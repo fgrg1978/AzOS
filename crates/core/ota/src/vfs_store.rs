@@ -20,6 +20,11 @@ impl<'a> VfsStore<'a> {
         VfsStore { fs, fds: ScratchFds::new(), writing: 0 }
     }
 
+    #[cfg(feature = "repair-target")]
+    pub(crate) fn sync(&self) -> Result<(), IoErr> {
+        self.fs.sync().map_err(|_| IoErr::Io)
+    }
+
     fn missing(path: &[u8]) -> IoErr {
         if matches!(vfs::vfs_stat_beneath(vfs::ROOT_DIR, path), Err(FsErr::NotFound)) { IoErr::Missing } else { IoErr::Io }
     }

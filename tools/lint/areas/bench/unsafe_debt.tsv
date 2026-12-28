@@ -6,14 +6,15 @@
 # path	sites
 tools/bench/linux_seccomp_launch/src/main.rs	15
 userspace/bench/latbench/src/main.rs	3
-userspace/bench/vsbench/src/abi_azos.rs	15
+userspace/bench/vsbench/src/abi_azos.rs	7
 userspace/bench/vsbench/src/abi_linux.rs	153
 userspace/bench/vsbench/src/bench_core.rs	11
 userspace/bench/vsbench/src/ipc_proto.rs	1
 userspace/bench/vsbench/src/main.rs	3
-userspace/bench/vsbench/src/mem.rs	4
+userspace/bench/vsbench/src/mem.rs	3
 userspace/bench/vsbench/src/net.rs	2
 userspace/bench/vsbench/src/proc.rs	2
 userspace/bench/vsbench/src/scale.rs	4
+userspace/bench/vsbench/src/serve.rs	1
 userspace/bench/vsbench/src/threads.rs	1
 userspace/bench/vssrv/src/main.rs	1

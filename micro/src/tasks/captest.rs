@@ -62,9 +62,7 @@ fn refused(nr: u64) -> isize {
     unsafe { sys::syscall(nr, [0; 6]) }
 }
 
-pub extern "C" fn main(_region: usize, info: usize) -> ! {
-    // SAFETY: the kernel wrote a `StartInfo` at `info`, in this task's region.
-    let info = unsafe { &*(info as *const StartInfo) };
+pub extern "C" fn main(_region: usize, info: &'static StartInfo) -> ! {
     sys::print(b"[CAPTEST] Starting...\n");
     let mut run = Run { failures: 0 };
     abi_cases::run(&mut run);

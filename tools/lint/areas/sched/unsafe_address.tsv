@@ -6,4 +6,3 @@
 # path	fns	structs
 kernel/src/lat_trace.rs	0	1
 micro/src/hw.rs	1	0
-micro/src/tasks/captest.rs	1	0

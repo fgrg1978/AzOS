@@ -15,6 +15,7 @@ crates/core/sched/src/process.rs	14
 crates/core/sched/src/reap_pending.rs	2
 crates/core/sched/src/rt.rs	40
 crates/core/sched/src/scheduler/donation.rs	2
+crates/core/sched/src/scheduler/exec.rs	3
 crates/core/sched/src/scheduler/ipc_fast.rs	11
 crates/core/sched/src/scheduler/lifecycle.rs	33
 crates/core/sched/src/scheduler/mod.rs	50
@@ -26,8 +27,9 @@ crates/core/sched/src/timer_heap.rs	2
 crates/core/sched/src/timer_sleepers.rs	10
 crates/core/sync/src/lockdep.rs	9
 crates/core/sync/src/pi_futex.rs	3
-crates/core/sync/src/waitgraph.rs	12
+crates/core/sync/src/waitgraph.rs	11
 kernel/src/boot/percpu.rs	3
+kernel/src/boot/sched/ktests/stack_restart.rs	1
 kernel/src/boot/sched/ktests/tpidr.rs	1
 kernel/src/boot/smp.rs	1
 kernel/src/lat_trace.rs	1

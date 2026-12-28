@@ -55,6 +55,10 @@ mod slots;
 #[cfg(feature = "boot-slots")]
 pub use slots::*;
 pub mod update;
+#[cfg(feature = "repair-target")]
+pub mod repair;
+#[cfg(feature = "repair-target")]
+pub mod repair_volume;
 #[cfg(feature = "boot-slots")]
 pub mod vfs_store;
 #[cfg(feature = "pkg-apply")]
@@ -65,6 +69,7 @@ use azos_fs::azvol as engine;
 pub mod pkg_apply;
 
 pub use pure::{
+    OTA_FLOOR_PATHS, OTA_META_PATH, OTA_META_PATH_A, OTA_META_PATH_B,
     BootHold, BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, HoldNote, OtaHeader, PackagesGone, PackagesRun, Leave, NoWayBack, Undone, ota_way_back_pure,
     StagedSet, SwitchRefusal, KnownFloors, RepairRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
     OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
@@ -158,18 +163,6 @@ pub const OTA_SLOT_R_PATH: &[u8] = b"/fat/KERN_R.BIN";
 /// Staging names. The receiver writes here, checks CRC, then renames to `.BIN`.
 pub const OTA_SLOT_A_TMP_PATH: &[u8] = b"/fat/KERN_A.TMP";
 pub const OTA_SLOT_B_TMP_PATH: &[u8] = b"/fat/KERN_B.TMP";
-
-/// Dual boot records: the reader keeps the newer `seq` whose CRC holds, and the writer targets the older or invalid
-/// file so a torn write drops at most one generation.
-pub const OTA_META_PATH_A: &[u8] = b"/fat/BOOTMETA.A";
-pub const OTA_META_PATH_B: &[u8] = b"/fat/BOOTMETA.B";
-
-/// The file U-Boot imports: a projection of `.A`/`.B`. On a new volume it is the recipe's and says `factory=1`.
-pub const OTA_META_PATH:   &[u8] = b"/fat/BOOTMETA";
-
-/// The floors the TPM's anchor vouches for ([`floor_anchor`]), the same in both.
-#[cfg(feature = "boot-slots")]
-pub const OTA_FLOOR_PATHS: [&[u8]; 2] = [b"/fat/FLOORS.A", b"/fat/FLOORS.B"];
 
 /// Largest BOOTMETA record this build reads. [`pure`] sizes it for the fields plus one line per module floor.
 pub const OTA_META_RECORD_MAX_BYTES: usize = pure::META_RECORD_MAX_BYTES;

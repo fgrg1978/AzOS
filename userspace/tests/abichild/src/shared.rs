@@ -43,28 +43,22 @@ impl Deadline {
     }
 }
 
-static TREE: TreeCell = TreeCell(core::cell::UnsafeCell::new(None));
+static TREE: sys::Lock<Option<Option<Inspector<'static>>>> = sys::Lock::new(None);
 
-struct TreeCell(core::cell::UnsafeCell<Option<Option<Inspector<'static>>>>);
-// SAFETY: these programs read the tree from their main thread only.
-unsafe impl Sync for TreeCell {}
-
-/// Public region and admin region, mapped on the first call. A region maps once per task.
-pub fn tree() -> Option<&'static mut Inspector<'static>> {
-    // SAFETY: the main thread's alone (see `TreeCell`).
-    let t = unsafe { &mut *TREE.0.get() };
+/// `f` on the public region and the admin region, mapped on the first call. A region maps once per task. `f` does not ask for them again.
+pub fn with_tree<T>(f: impl FnOnce(&mut Inspector<'static>) -> Option<T>) -> Option<T> {
+    let mut t = TREE.lock();
     if t.is_none() {
         let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok();
         let admin = sys::inspect_map(azos_abi::cap::SHM_INSPECT_ADMIN).ok();
         *t = Some(public.and_then(|p| Inspector::from_words(p, admin).ok()).filter(|v| v.has_admin()));
     }
-    t.as_mut().and_then(|v| v.as_mut())
+    t.as_mut().and_then(|v| v.as_mut()).and_then(f)
 }
 
 /// How many `(tid, parent, state)` rows, or `None` if the tree cannot be read. The kernel rewrites a row when that task changes, so the list is current.
 pub fn task_rows(rows: &mut [(u32, u32, u8); 64]) -> Option<usize> {
-    let t = tree()?;
-    t.with(Source::Admin, |r| {
+    with_tree(|t| t.with(Source::Admin, |r| {
         let mut count = 0;
         let Some(dir) = r.lookup("sched/tasks")? else { return Ok(0) };
         r.children(dir, &mut |info, v| {
@@ -84,8 +78,7 @@ pub fn task_rows(rows: &mut [(u32, u32, u8); 64]) -> Option<usize> {
             count += 1;
         })?;
         Ok(count)
-    })
-    .ok()
+    }).ok())
 }
 
 /// Gone means no list row, or a brief `Z`. The slot is reaped at once. An uncollected exit is a NOTICE, not a task slot.

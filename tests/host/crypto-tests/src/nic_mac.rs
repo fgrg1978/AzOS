@@ -21,6 +21,7 @@ fn label_nic_mac_is_pinned() {
     assert_eq!(fallback_mac(&key(1), SLOT), [0x2a, 0x53, 0xd1, 0x96, 0x61, 0x74]);
 }
 
+// covers: CONFIG_NET_MAC_DEVICE test
 #[test]
 fn two_boards_two_macs() {
     let of = |seed| station(Some(&key(seed)), SLOT, no_draw).unwrap();

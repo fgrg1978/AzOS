@@ -49,6 +49,12 @@ pub fn anchor() -> Option<Digest> {
     ANCHOR.get().and_then(|b| (b.read)())
 }
 
+/// There is an anchor and the TPM does not say it now.
+#[must_use]
+pub fn silent() -> bool {
+    ANCHOR.get().is_some_and(|b| (b.read)().is_none())
+}
+
 pub fn extend(data: &Digest) -> bool {
     ANCHOR.get().is_some_and(|b| (b.extend)(data))
 }

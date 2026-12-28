@@ -241,6 +241,8 @@ host_job host_canary_row "block: an installer's disk outlives it canary" drivers
     blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue
 host_job host_canary_row "block: a volume on a disk being erased canary" drivers-tests install-erase-mounted-canary \
     blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue
+host_job host_canary_row "block: repair writes any sector canary" drivers-tests repair-any-sector-canary \
+    blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue
 host_job host_canary_row "block queue: a disk's own server waits for it canary" drivers-tests blk-self-wait-canary \
     a_server_never_waits_itself
 host_job host_canary_row "block: an installer takes another disk's GUID canary" drivers-tests install-twin-named-canary \

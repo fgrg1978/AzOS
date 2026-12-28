@@ -122,9 +122,9 @@ fn two_senders(t: &mut Tap) {
     let (mut got, mut wrong, mut recv_stop, mut recv_waited) = ([0u32; 2], 0isize, 0i64, 0u32);
     let mut buf = [0u8; 2048];
     let d = Deadline::in_ms(40_000);
-    // One look more after both senders ended: a byte too many is there then.
+    // Taken bytes may still be on their way when both senders have ended. With every byte here, one look more: a byte too many is there then.
     loop {
-        let last = ENDED.load(Ordering::Acquire) == started;
+        let last = ENDED.load(Ordering::Acquire) == started && got.iter().all(|&n| n >= PAIR_BYTES);
         match sys::net::recv(&reader, &mut buf) {
             Ok(0) if last || d.expired() => break,
             Ok(0) => sys::yield_now(),

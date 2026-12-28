@@ -91,6 +91,11 @@ pub enum Grade {
 }
 
 impl Caps {
+    /// Does a corrected error raise an interrupt? `wanted`: Kconfig `X86_MCA_CMCI`. Without it only the look of each period finds one.
+    pub const fn interrupts(&self, wanted: bool) -> bool {
+        wanted && self.cmci
+    }
+
     pub fn decode(mcg_cap: u64, e7_ebx: u32, ident: CpuIdent) -> Self {
         let on = |bit: u32| mcg_cap >> bit & 1 != 0;
         let amd = matches!(ident.vendor, Vendor::Amd | Vendor::Hygon);

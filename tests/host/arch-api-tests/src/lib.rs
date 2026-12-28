@@ -1124,7 +1124,8 @@ mod aarch64_fp_tests {
 mod aarch64_cpu_tests {
     /// The core's own errata and no other's, up to the last affected revision, and what the build changes in the answer.
     ///
-    /// Mutation: drop the revision test, and a Pi 5 (Cortex-A76 r4p1) is told it needs repeated TLBIs.
+    /// Mutation: drop the revision test, and a Pi 5 (Cortex-A76 r4p1) is told it needs repeated TLBIs. **Mutant** `a53-build-unread`: red.
+    // covers: CONFIG_A64_ERRATUM_835769 test
     #[test]
     fn errata_follow_the_midr() {
         use crate::aarch64_cpu::{errata, Midr};
@@ -2592,6 +2593,29 @@ mod riscv_levels {
         assert!(Level::Rva22S64.tokens().iter().all(|t| Level::Rva23S64.tokens().contains(t)));
         assert_eq!(Level::Rv64Imac.lacks(|_| false), None);
         assert_eq!(Level::Rv64Gcv.lacks(|t| t != "v"), Some("v"));
+    }
+
+    /// The level the build names is the one the boot asks a hart for. **Mutants** `rv-level-rva23-lowered`, `rv-level-rva22-lowered`: red.
+    // covers: CONFIG_RISCV64_LEVEL_RVA22S64 test
+    // covers: CONFIG_RISCV64_LEVEL_RVA23S64 test
+    #[test]
+    fn named_level_is_asked_for() {
+        let of = |n: usize| Level::from_kconfig(n == 4, n == 3, n == 2, n == 1);
+        assert_eq!([of(0), of(1), of(2), of(3), of(4)], [Level::Rv64Imac, Level::Rv64Gc, Level::Rv64Gcv, Level::Rva22S64, Level::Rva23S64]);
+        let rva20 = |t: &str| ["f", "d", "zihintpause"].contains(&t);
+        assert!(of(1).lacks(rva20).is_none() && of(3).lacks(rva20).is_some() && of(4).lacks(rva20).is_some());
+    }
+
+    /// `satp.MODE` of the deepest walk a build allows. **Mutants** `satp-max-sv39-deeper`, `satp-max-sv48-lost`, `satp-max-sv57-lost`: red.
+    // covers: CONFIG_RV_SATP_MAX_SV39 test
+    // covers: CONFIG_RV_SATP_MAX_SV48 test
+    // covers: CONFIG_RV_SATP_MAX_SV57 test
+    #[test]
+    fn satp_limit_follows_the_choice() {
+        use azos_arch_api::isa::riscv64::{satp_max, SATP_MAX};
+        assert_eq!([satp_max(false, false), satp_max(true, false), satp_max(false, true)], [8, 9, 10]);
+        let built = if azos_limits::RV_SATP_MAX_SV57 { 10 } else if azos_limits::RV_SATP_MAX_SV48 { 9 } else { 8 };
+        assert_eq!(SATP_MAX, built);
     }
 }
 

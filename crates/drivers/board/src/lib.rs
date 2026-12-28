@@ -74,6 +74,11 @@ pub fn choose<T>(found: Option<T>, described: bool, configured: bool) -> Choice<
     }
 }
 
+/// Is the firmware's own console asked for (Kconfig `RV_DBCN`)? `no_uart`: no UART is driven.
+pub const fn asks_firmware_console(always: bool, never: bool, no_uart: bool) -> bool {
+    always || no_uart && !never
+}
+
 /// The RISC-V PLIC: where it is, how many sources it has, and each hart's supervisor context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plic {

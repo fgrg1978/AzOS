@@ -29,6 +29,12 @@ pub fn root_gate(binding: &Binding, strict: bool, chain: bool) -> Gate {
     }
 }
 
+/// Does an index vouch for the stop state on the medium? `wanted`: Kconfig `STOP_STATE_TPM`. An image that declares no measured
+/// chain has none: anybody could define it.
+pub const fn stop_anchor_kept(wanted: bool, chain: bool) -> bool {
+    wanted && chain
+}
+
 /// The floors never run on a vacuous binding, and (like the root) only where a measured chain covers the kernel.
 pub fn floor_gate(binding: &Binding, chain: bool) -> Gate {
     root_gate(binding, true, chain)

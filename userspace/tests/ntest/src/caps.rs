@@ -31,6 +31,7 @@ const TRIES_AFTER: u32 = 64;
 pub fn run(t: &mut Tap) {
     endpoint_copies(t);
     region_copy(t);
+    full_table(t);
     match lent_child() {
         Ok(mut dom) => {
             domain_copies(t, &dom);
@@ -172,6 +173,7 @@ fn region_copy(t: &mut Tap) {
         return;
     };
     let told = sys::mem::describe(&mem);
+    // covers: SYS_INVOKE good
     t.check(
         b"a region tells its pages, its access and that its owner borrows nothing",
         told.is_ok_and(|o| o.region.pages == 1 && o.region.writable && o.borrows == 0),
@@ -182,6 +184,7 @@ fn region_copy(t: &mut Tap) {
         return;
     };
     let rc = sys::mem::describe(&blind).map_or_else(|e| e.word(), |o| o.region.pages as isize);
+    // covers: SYS_INVOKE right
     t.check(b"a region tells nothing to a copy that may not read it", rc == st(Status::CapPerms), rc);
     let read = CapPerms::READ.union(CapPerms::MAP);
     let copy = sys::caps::narrow(mem.as_ref(), read, 0, 0);
@@ -193,6 +196,38 @@ fn region_copy(t: &mut Tap) {
     }
     let left = sys::caps::info(mem.as_ref());
     t.check(b"closing the copy leaves the region", left.is_ok_and(|i| i.rights & CapPerms::WRITE.bits() != 0), left.map_or_else(|e| e.word(), |i| i.rights as isize));
+}
+
+static HELD: [AtomicU64; azos_limits::MAX_CAPS_PER_TASK] = [const { AtomicU64::new(0) }; azos_limits::MAX_CAPS_PER_TASK];
+
+/// Copies of one region until the task's table is full: the refusal says so, and one closed copy makes room for one.
+fn full_table(t: &mut Tap) {
+    let Ok(mem) = sys::mem::create(1, sys::SHM_RW) else {
+        t.check(b"a region to fill the table with", false, -1);
+        return;
+    };
+    let copy = || sys::caps::narrow(mem.as_ref(), CapPerms::READ, 0, 0);
+    let mut end = 0;
+    for held in &HELD {
+        match copy() {
+            Ok(c) => held.store(c.into_raw() as u64, Ordering::Relaxed),
+            Err(e) => {
+                end = e.word();
+                break;
+            }
+        }
+    }
+    // covers: SYS_CAP_DERIVE exhaust
+    t.check(b"a copy past a full table is TableFull", end == st(Status::TableFull), end);
+    let close = |held: &AtomicU64| match held.swap(0, Ordering::Relaxed) {
+        0 => false,
+        raw => sys::caps::close(raw as azos_abi::cap::HandleWord).is_ok(),
+    };
+    let room = close(&HELD[0]) && copy().is_ok();
+    t.check(b"one closed copy makes room for one", room, isize::from(room));
+    for held in &HELD {
+        close(held);
+    }
 }
 
 // ── Revoke while another thread uses a copy ─────────────────────────────────

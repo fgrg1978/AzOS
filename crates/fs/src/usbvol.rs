@@ -267,6 +267,16 @@ pub fn eject() -> Option<Result<Ejected, ()>> {
     Some(left.and_then(|e| UsbDev.flush().map(|()| e).map_err(|_| ())))
 }
 
+/// [`eject`] by the task that mounted the volume, outside [`check`]: no other task retires one whose check never came or was cut.
+pub fn eject_own() -> Option<Result<Ejected, ()>> {
+    let left = eject();
+    if STATE.load(Ordering::Acquire) == STOPPING {
+        OWED.store(false, Ordering::Release);
+        let _ = retire(false);
+    }
+    left
+}
+
 /// `last`: the stick is there and the machine goes down, so dirty pages are sent first. `None` if nothing is mounted. `Err`: the pages or the volume did not reach the stick.
 fn retire(last: bool) -> Option<Result<Ejected, ()>> {
     let from: &[u8] = if last { &[MOUNTED] } else { &[MOUNTED, CHECKING, STOPPING] };

@@ -225,6 +225,34 @@ config BLK_DATA_DISKS
       Cost: per disk, NR_CPUS * BLK_QUEUE_DEPTH request slots and the names
       of its partitions; nothing on the boot disk's path.
 
+config BLK_REPAIR_TARGET
+    # cargo-feature: blk-repair-target
+    bool "A recovery medium may repair the system of the machine's own disk"
+    depends on BLK_DATA_DISKS != 0
+    depends on USB_STORAGE && USB_MSC_MEDIUM_CHANGE && USB_STORAGE_VOLUME
+    depends on X86_BOOT_EFI && BOOT_SLOTS && SECURE_BOOT_ENFORCED
+    default y
+    help
+      kernel/src/boot/repair_disk.rs, crates/core/ota/src/repair.rs: when the
+      machine was started from the image of `make recovery-medium`, the kernel
+      asks about each other disk with a FAT32 partition, on the trusted screen
+      or the board's UART: may its system be repaired? No program and no
+      remote session can ask or answer: a person at the machine types the code with Ctrl and
+      Alt held, as for BLK_INSTALL_TARGET, within BLK_INSTALL_ASK_S. Then the
+      signed set of the medium goes into the slot that disk does not start
+      from, and its EFI application is replaced last, in one rename. Only that
+      partition is written, no file of a person is touched, and the
+      disk keeps every rollback floor: a set older than its record or its TPM
+      says is refused, and so is a disk whose record is lost with no TPM to
+      vouch for its floors. A power cut leaves it starting as it did, or
+      repaired.
+
+      Any machine whose disk is signed by a key the medium trusts can be repaired, by whoever is
+      in front of it. n: the medium starts recovery and writes no other disk;
+      a machine that no longer starts is installed again.
+
+      Cost: nothing in a start from the machine's own disk.
+
 config BLK_INSTALL_TARGET
     # cargo-feature: blk-install-target
     bool "An installer may ask for a blank disk"

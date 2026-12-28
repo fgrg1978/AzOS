@@ -1545,9 +1545,10 @@ gate_rows_x86_lxrt_row() {
                 elif ! grep -aqF "[CAPTEST]   ok   filemap: the kernel reads the live mapping rc=" "$log" \
                      || ! grep -aqF "[CAPTEST]   ok   filemap: the revoked mapping is refused to the kernel rc=" "$log"; then
                     why="a shared file mapping did not end with the revoke of its file capability (no filemap ok line)"
-                elif ! grep -aqF "[IRQ] ring-3 line 1000 refused by the interrupt controller" "$log" \
-                     || ! grep -aqE "\[IRQ\] ring-3 line 1000 refused .*bindings left on the line: 0" "$log"; then
-                    why="the kernel did not refuse the absent line 1000 with no binding left"
+                # Line 1000 is past the descriptor table: refused before a binding is stored, with no kernel line.
+                elif ! grep -aqF "[CAPTEST]   ok   irq: the refused bind left no binding" "$log"; then
+                    why="captest did not see the refused bind of the absent line 1000 leave no binding"
+                else why="$(irq_refusal_evidence "$log" 1000)"
                 fi ;;
             *)
                 local tagw; tagw="$(printf '%s' "$which" | tr 'a-z' 'A-Z')"

@@ -77,11 +77,7 @@ mod keyset_dev {
 const OTA_SLOT_A_PATH: &[u8] = b"/fat/KERN_A.BIN";
 const OTA_SLOT_B_PATH: &[u8] = b"/fat/KERN_B.BIN";
 const OTA_SLOT_R_PATH: &[u8] = b"/fat/KERN_R.BIN";
-const OTA_META_PATH_A: &[u8] = b"/fat/BOOTMETA.A";
-const OTA_META_PATH_B: &[u8] = b"/fat/BOOTMETA.B";
-const OTA_META_PATH: &[u8] = b"/fat/BOOTMETA";
 const OTA_META_RECORD_MAX_BYTES: usize = META_RECORD_MAX_BYTES;
-const OTA_FLOOR_PATHS: [&[u8]; 2] = [b"/fat/FLOORS.A", b"/fat/FLOORS.B"];
 const OTA_RECV_BUF_SIZE: usize = 4096;
 const OTA_MAX_IMAGE_SIZE: usize = 8 << 20;
 
@@ -1275,6 +1271,18 @@ fn update_never_booted_unconfirmed() {
     }
     assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::RolledBack);
     assert_eq!(slots::ota_boot_validate().attested, RunningSlot::Attested(SLOT_A), "the record is back on what runs");
+}
+
+/// Mutant `own-kernel-set-unasked`: it is refused, and the machine starts in safe mode.
+#[test]
+fn own_kernel_runs_own_system() {
+    let _guard = reset();
+    own_kernel(EMBEDDED, b"the update");
+    let mut meta = switched_to(SLOT_B);
+    // Delivered in slot A: that one never had a set.
+    meta.sec_epoch_a = 0;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    assert_eq!(slots::ota_install_boot_set(), slots::BootSetOutcome::RootFiles);
 }
 
 #[test]

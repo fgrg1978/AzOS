@@ -122,8 +122,9 @@ $(SYSTEM_VOLUME_BASE_aarch64): $(IMAGE_ELF_PATHS_AARCH64_ON) $(SYSTEM_DATA) $(ca
 	$(system_volume_recipe)
 
 # With X86_BOOT_EFI the volume is the EFI system partition too, and carries the kernel twice (BOOTX64.EFI and slot A), and
-# once more in the recovery slot where signatures are enforced.
-X86_SYS_KIB = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(if $(filter y,$(call QEMU_CONFIG,SECURE_BOOT_ENFORCED)),98304,65536),32768)
+# once more in the recovery slot where signatures are enforced. Then it also has room for what a repair (BLK_REPAIR_TARGET)
+# writes before it replaces anything: the set of the idle slot, that slot's kernel and the next application.
+X86_SYS_KIB = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(if $(filter y,$(call QEMU_CONFIG,SECURE_BOOT_ENFORCED)),196608,65536),32768)
 X86_SYS_KIB_STAMP := $(OUT_BUILD)/disk-x86_64-system.kib
 $(X86_SYS_KIB_STAMP): FORCE
 	@mkdir -p $(OUT_BUILD)

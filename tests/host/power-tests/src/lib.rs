@@ -7,11 +7,29 @@
 
 #[path = "../../../../userspace/services/power/src/policy.rs"]
 pub mod policy;
+#[path = "../../../../userspace/services/power/src/lines.rs"]
+pub mod lines;
 #[path = "../../../../userspace/services/power/src/orders.rs"]
 pub mod orders;
 
 #[cfg(test)]
+mod mode_cost;
+#[cfg(test)]
 mod runtime_pm;
+
+/// The pieces of a line leave in one write, and what follows it starts the next; one that does not fit leaves in pieces.
+/// Mutant `power-line-in-pieces`.
+#[test]
+fn a_line_is_one_write() {
+    let line = lines::Line::<8>::new();
+    let mut out = Vec::new();
+    for piece in ["[p] ", "ab", "\nc", "\n", "0123456789\n"] {
+        line.push(piece.as_bytes(), |w| out.push(String::from_utf8(w.to_vec()).unwrap()));
+    }
+    assert_eq!(out, ["[p] ab\n", "c\n", "01234567", "89\n"]);
+    let source = include_str!("../../../../userspace/services/power/src/main.rs");
+    assert_eq!(source.matches("write_all(").count(), 1, "another way out would split the lines again");
+}
 
 /// A locked console turns the machine off or restarts it, and gives the tool no other order.
 #[test]

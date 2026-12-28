@@ -42,3 +42,4 @@ arch_api	22	mark_user_written takes &AtomicU64: the safe default method no longe
 arch_api	22	block 36: fixed-buffer block entries of the ring (minor 9), the peer-lost words, gate rows and fuzz targets (+1 -0 ~0)
 arch_api	22	block 38 (+11 -0 ~0)
 arch_api	23	Block 39: L3 decisions, ARM run mends, safe drivers (+3 -2 ~1)
+arch_api	24	block 41: the RISC-V level and page mode as functions of their choices (+2 -0 ~3)

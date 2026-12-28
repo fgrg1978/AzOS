@@ -53,6 +53,7 @@ fn run<'a, R: Remote>(a: &[&'a str], files: &mut Files<'_>, c: &mut PackagesClie
     (r, out)
 }
 
+// covers: CONFIG_USERSPACE_AZPKG test
 #[test]
 fn the_command_line_is_read_exactly() {
     fn parsed(a: &[&str]) -> Result<(), &'static str> {

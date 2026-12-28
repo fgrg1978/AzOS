@@ -596,6 +596,8 @@ fn item(tag: u8) -> Vec<u8> {
 
 /// Under load the network poller drains the ring and no push asks for a kick; once it sleeps, the next push does.
 /// Mutants `nicq-load-not-handed` (the poller is not told) and `nicq-poller-sleeps-silent` (a push after it slept asks for nothing).
+/// Mutant `nicq-wakeup-option-reversed`.
+// covers: CONFIG_NET_NICQ_NEED_WAKEUP test
 #[test]
 fn poller_takes_loaded_ring() {
     let s = scene();

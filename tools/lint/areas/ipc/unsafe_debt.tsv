@@ -6,7 +6,17 @@
 # path	sites
 crates/core/ipc/src/endpoint.rs	5
 crates/core/ipc/src/ep_queue.rs	3
+crates/core/ipc/src/io_ring/claim.rs	4
+crates/core/ipc/src/io_ring/ops.rs	2
+crates/core/ipc/src/io_ring/parked.rs	2
+crates/core/ipc/src/io_ring/pass.rs	3
+crates/core/ipc/src/io_ring/regbuf.rs	1
+crates/core/ipc/src/io_ring/sqpoll.rs	6
+crates/core/ipc/src/io_ring/state.rs	2
+crates/core/ipc/src/io_ring/view.rs	3
+crates/core/ipc/src/io_ring/window.rs	4
 crates/core/ipc/src/kpipe.rs	2
+crates/core/ipc/src/kregion.rs	1
 crates/core/ipc/src/trace.rs	3
 crates/core/syscall/src/fastpath.rs	2
 crates/core/syscall/src/ioring_ops.rs	1

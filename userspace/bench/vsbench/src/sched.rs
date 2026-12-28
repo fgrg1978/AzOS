@@ -4,7 +4,7 @@
 //! `sched-wake`: how late a sleeping thread runs after a wake while fair threads keep every CPU busy (schbench's p99 wake latency, one messenger and one worker).
 //! `hackbench`: groups of senders and receivers over pipes, threads in one address space (`hackbench -T -p`).
 //! `cyclic-load`: real-time threads on a 1 ms period against fair spinners (cyclictest with a background load).
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::bench_core::{rdtime, ticks_to_ns, Abi, Scale, Sched, Shell, Threads};
 use crate::sched_stats::{
@@ -20,13 +20,12 @@ const RT_MAX: usize = 4;
 const SLOTS: usize = HOG_SLOTS + RT_MAX;
 
 #[repr(C, align(16))]
-struct Stack([u8; STACK]);
-static mut STACKS: [Stack; SLOTS] = [const { Stack([0; STACK]) }; SLOTS];
+struct Stack([AtomicU8; STACK]);
+static STACKS: [Stack; SLOTS] = [const { Stack([const { AtomicU8::new(0) }; STACK]) }; SLOTS];
 static CTID: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 
 fn stack_top(slot: usize) -> usize {
-    // SAFETY: only the address of slot `slot` is taken, never a reference; `slot < SLOTS` at every call.
-    unsafe { (core::ptr::addr_of_mut!(STACKS[slot]) as usize) + STACK }
+    STACKS[slot].0.as_ptr_range().end as usize
 }
 
 fn spawn<A: Threads>(slot: usize, body: extern "C" fn() -> !) -> bool {

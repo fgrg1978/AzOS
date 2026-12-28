@@ -38,6 +38,7 @@
 =	InstallWhy	ErasedWhole	26
 =	InstallWhy	ErasedEdgesOnly	27
 =	InstallWhy	Changed	28
+=	InstallWhy	RepairAsked	29
 =	BootStage	Loader	1
 =	BootStage	Kernel	2
 =	BootStage	Config	3
@@ -577,6 +578,17 @@
 	NotRecovery	2
 	FloorLowered	3
 	Storage	4
+	OtherKey	5
+	RecordLost	6
+	OtherFormat	7
+	NotVouched	8
+	FloorUnknown	9
+	KeyRecords	10
+	Older	11
+	Set	12
+	OtherSystem	13
+	Volume	14
+	Changed	15
 @	clocksource subject	arch/x86_64/src/irq/encode.rs	pub enum Clocksource {	 =
 	Tsc	0
 	Hpet	1
@@ -757,6 +769,7 @@
 	Topology	1
 	Config	2
 	Image	3
+	Loader	4
 @	package-install step 61 detail	crates/core/ota/src/update.rs	pub enum Io {	,
 	Bundle	0
 	Dir	1

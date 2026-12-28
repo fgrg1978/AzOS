@@ -84,6 +84,7 @@ fn image_stays_in_first_window() {
 /// The random word reaches every place in every free range, each by an equal share of the words, and nothing else.
 ///
 /// Canary `place-lowest-canary`: the word is not used.
+// covers: CONFIG_KASLR_PHYSICAL test
 #[test]
 fn every_place_drawn() {
     let (half, bytes) = (MIB / 2, 8 * MIB);
@@ -119,6 +120,9 @@ fn freed_range_covered_whole() {
     assert_eq!(map::freed(&m[..40], STRIDE, GIB, GIB + 1), Err(Error::BadStride));
 }
 
+/// **Mutant** `efi-image-any-isa`: red.
+// covers: CONFIG_A64_EFI_ENTRY test
+// covers: CONFIG_RV_EFI_ENTRY test
 #[test]
 fn image_header_checked() {
     use azos_uefi::app::image_header;
@@ -134,6 +138,10 @@ fn image_header_checked() {
     assert_eq!(read(&image(2 * MIB, 4095)), Err("Image header"), "smaller than its own file");
     assert!(read(&image(2 * MIB + 1, 64 * MIB)).is_err() && read(&image(GIB, 64 * MIB)).is_err() && read(&image(0, GIB + 1)).is_err());
     assert!(image_header(&image(0, 4096), b"ARM\x64", GIB).is_err() && read(&[0; 63]).is_err());
+    let mut arm = image(0, 4096);
+    arm[0x38..0x3c].copy_from_slice(b"ARM\x64");
+    assert_eq!(image_header(&arm, b"ARM\x64", GIB), Ok((0, 4096)));
+    assert!(read(&arm).is_err(), "each application starts its own ISA's kernel alone");
 }
 
 #[test]

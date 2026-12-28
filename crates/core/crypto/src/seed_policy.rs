@@ -98,6 +98,18 @@ pub fn wait_in_steps(ms: u64, holds: bool, ends: bool, floor_needs_seed: impl Fn
 /// The waits for a seed that a source sits out, one per [`HeldWaits::sits_out`] call: the gate's late-seed builds.
 pub struct HeldWaits(core::sync::atomic::AtomicU32);
 
+/// Kconfig `ENTROPY_CPU_TEST_LATE`: the waits for a seed in which the CPU's instruction gives nothing. One is over in the
+/// clock floor's minute, two after it.
+pub const fn cpu_late_waits(after: bool, floor: bool) -> u32 {
+    if after {
+        2
+    } else if floor {
+        1
+    } else {
+        0
+    }
+}
+
 impl HeldWaits {
     pub const fn new(waits: u32) -> Self {
         Self(core::sync::atomic::AtomicU32::new(waits))

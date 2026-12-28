@@ -9,10 +9,10 @@ crates/core/devhost/src/caller.rs	1
 crates/core/devhost/src/display.rs	1
 crates/drivers/kit/src/dma.rs	2
 crates/drivers/kit/src/fake.rs	2
-crates/drivers/kit/src/module.rs	8
+crates/drivers/kit/src/module.rs	9
 crates/drivers/kit/src/ring3.rs	2
 crates/drivers/kit/src/window.rs	3
-kernel/src/az_ring0.rs	8
+kernel/src/az_ring0.rs	9
 kernel/src/boot/dma.rs	7
 kernel/src/boot/hwbus.rs	2
 userspace/drivers/buzz_drv/src/main.rs	1

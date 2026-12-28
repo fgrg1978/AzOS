@@ -787,7 +787,7 @@ ram_sweep_log() { # <log> <firmware markers> <managed MiB> <page shift> <refusal
 # driver (the canary of the rule; the boot then has no volume and is not judged further). A preset with no green boot row runs
 # too: a skip would leave its disks unproven for good.
 preset_disk_row() { # preset_disk_row <preset> <isa> <nvme|sata> [off]
-    local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}" PRESET_BOOT_ALL=1
+    local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}" PRESET_BOOT_ALL=1 PRESET_BOOT_NEEDS=CONFIG_DMA_MASTER_NEEDS_IOMMU=y
     preset_boot_row "$1" "$2"
 }
 preset_cell_kconfig_line() { # CONFIG_X=n is Kconfig's `# CONFIG_X is not set`
@@ -838,8 +838,8 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     preset_cell_lines "$cfg" "$log.make" "$lines" || { bad; echo "      $PRESET_WHY"; return; }
     if [ -n "$disk" ]; then
         local want_sym; want_sym="$( [ "$disk" = nvme ] && echo DRV_NVME || echo DRV_AHCI )"
-        grep -qx "CONFIG_${want_sym}=y" "$cfg" && grep -qx 'CONFIG_DMA_MASTER_NEEDS_IOMMU=y' "$cfg" \
-            || { bad; echo "      $preset on $isa lacks CONFIG_${want_sym}=y or CONFIG_DMA_MASTER_NEEDS_IOMMU=y"; return; }
+        grep -qx "CONFIG_${want_sym}=y" "$cfg" && grep -qx "$PRESET_BOOT_NEEDS" "$cfg" \
+            || { bad; echo "      $preset on $isa lacks CONFIG_${want_sym}=y or $PRESET_BOOT_NEEDS"; return; }
     fi
     if [ -n "$sweep" ]; then
         minimum="$(kconf_val "$cfg" BOOT_MIN_RAM_MIB)" && cap="$(kconf_val "$cfg" FW_MEM_CEILING_MIB)" &&
@@ -1038,6 +1038,7 @@ gate_rows_preset_disk_pd_preset_pd_isa() {
 
 # gate-slot: preset_disk_desktop_pd_isa_canary 10
 gate_rows_preset_disk_desktop_pd_isa_canary() {
+        # covers: CONFIG_DMA_MASTER_NEEDS_IOMMU boot
         par -s "preset boot: desktop $pd_isa (nvme, no IOMMU)" preset_disk_row desktop "$pd_isa" nvme off
 } # gate rows
 

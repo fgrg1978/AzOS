@@ -400,17 +400,12 @@ impl WindowMemory {
     /// # Safety
     /// The region is mapped, and nothing else in the program uses its window.
     pub unsafe fn slices(view: &View) -> Option<[WindowMemory; HC_MAX]> {
-        // SAFETY: the caller's. Slices do not overlap.
-        let all = core::array::from_fn(|k| unsafe { WindowMemory::new(view.slice(k), view.layout().slice_len()) });
+        // Slices do not overlap.
+        let all = core::array::from_fn(|k| {
+            let (base, pages) = (view.slice(k), view.layout().slice_len() / PAGE);
+            (base % PAGE == 0 && pages <= WINDOW_PAGES).then_some(WindowMemory { base, pages, used: [const { Cell::new(0) }; WINDOW_PAGES / 64], kept: Quarantine::new() })
+        });
         all.iter().all(|m| m.is_some()).then(|| all.map(|m| m.unwrap_or(WindowMemory { base: 0, pages: 0, used: [const { Cell::new(0) }; WINDOW_PAGES / 64], kept: Quarantine::new() })))
-    }
-
-    /// # Safety
-    /// `base` must be the start of `len` bytes of the mapped window, page
-    /// aligned, that nothing else in the program uses.
-    pub unsafe fn new(base: usize, len: usize) -> Option<WindowMemory> {
-        let pages = len / PAGE;
-        (base % PAGE == 0 && pages <= WINDOW_PAGES).then_some(WindowMemory { base, pages, used: [const { Cell::new(0) }; WINDOW_PAGES / 64], kept: Quarantine::new() })
     }
 
     fn taken(&self, p: usize) -> bool {

@@ -12,4 +12,4 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 .	4	11	1	0	0	-
 kernel	433	21	10	60	0	43
-@unsafe-share	349
+@unsafe-share	348

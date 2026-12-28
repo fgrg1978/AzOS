@@ -1588,6 +1588,8 @@ pkg-park-canary = ["azos_ota/pkg-park-canary"]
 disk-part-row = ["qemu", "use-robot", "azos_topology/disk-part-row"]
 # Kconfig BLK_INSTALL_TARGET: a blank disk is offered to a row that may ask a person for it.
 blk-install-target = ["azos_drv_block/install-target"]
+# Kconfig BLK_REPAIR_TARGET: a start of the recovery medium repairs the system of another disk.
+blk-repair-target = ["azos_drv_block/repair-target", "azos_ota/repair-target", "boot-slots", "usb-storage-volume"]
 # Gate row `block: an installer's blank disk`: the autorun row may ask for one.
 disk-install-row = ["qemu", "use-robot", "blk-install-target", "azos_topology/disk-install-row"]
 # Gate row (`block: a data disk's partition by its GUID`): the autorun row is granted

@@ -444,7 +444,6 @@ gate_rows_tpm_tis_rows() {
         return 0
     }
     tpm_tis_row() { # tpm_tis_row <label> <rv|arm|x86> <PASS|FAIL|CREDIT>
-        # On the two device-tree ISAs the probe is Kconfig TPM_TIS_MMIO_DT.
         local label="$1" isa="$2" expect="$3" why="" can="" via
         local stop='\[TPM\] PCR[0-9]+ read-back|TPM not used|no TPM 2\.0 answers|KERNEL PANIC'
         if ! command -v swtpm >/dev/null 2>&1; then
@@ -455,8 +454,8 @@ gate_rows_tpm_tis_rows() {
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
         local log="$CI_LOG_DIR/tis-${tag}.log" kimg="$CI_LOG_DIR/kernel-tis-${tag}"
         case "$isa" in
-        rv) kbuild "qemu" || { bad; echo "      riscv64 did not build"; return; }; cp "$KERNEL" "$kimg"; via="device tree tcg,tpm-tis-mmio" ;;
-        arm) a64_kbuild "qemu" || { bad; echo "      aarch64 did not build"; return; }; cp "$A64_IMG" "$kimg"; via="device tree tcg,tpm-tis-mmio" ;;
+        rv) kbuild "qemu,CONFIG_TPM_TIS_MMIO_DT=y" || { bad; echo "      riscv64 did not build"; return; }; cp "$KERNEL" "$kimg"; via="device tree tcg,tpm-tis-mmio" ;;
+        arm) a64_kbuild "qemu,CONFIG_TPM_TIS_MMIO_DT=y" || { bad; echo "      aarch64 did not build"; return; }; cp "$A64_IMG" "$kimg"; via="device tree tcg,tpm-tis-mmio" ;;
         x86) x86_kbuild "" "$kimg" || { bad; echo "      x86_64 did not build"; return; }; via="acpi TPM2, TIS" ;;
         esac
         local credited='\[ENTROPY\] (pool seeded: [0-9]+ bytes from the TPM \(credited\)|TPM source: [0-9]+ bytes mixed, credited)'
@@ -516,8 +515,8 @@ gate_rows_smbus_rows() {
     # QEMU puts eight blank memory-module EEPROMs behind it, and the boot must list all eight.
     # The canary sets every transaction up and never starts one, so none can answer.
     smbus_row() { # smbus_row <label> <PASS|FAIL>
-        local label="$1" expect="$2" feats="" why="" n
-        [ "$expect" = FAIL ] && feats=smbus-no-start-canary
+        local label="$1" expect="$2" feats="pci,CONFIG_SMBUS_I801=y" why="" n
+        [ "$expect" = FAIL ] && feats="$feats,smbus-no-start-canary"
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -538,6 +537,8 @@ gate_rows_smbus_rows() {
         if [ -z "$why" ]; then ok; rm -f "${log:?}"; return; fi
         bad; echo "      $why"; echo "      log kept: $log"
     }
+    # covers: CONFIG_SMBUS_I801 boot
     par "x86_64: SMBus lists the memory modules (q35)" smbus_row "x86_64: SMBus lists the memory modules (q35)" PASS
+    # covers: CONFIG_SMBUS_I801 red
     par "x86_64: SMBus lists the memory modules canary" smbus_row "x86_64: SMBus lists the memory modules canary" FAIL
 } # gate rows

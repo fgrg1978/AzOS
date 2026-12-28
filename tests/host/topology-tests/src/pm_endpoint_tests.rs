@@ -122,3 +122,19 @@ fn only_the_calling_grant_of_a_device_endpoint_carries_a_badge() {
     })
     .unwrap());
 }
+
+/// The row of the ring-3 random driver holds the device the build names, and a line only where ring 3 may have it.
+/// **Mutants** `rngdrv-pci-as-mmio`, `rngdrv-pci-with-a-line`: red.
+// covers: CONFIG_RNGDRV_PCI test
+#[test]
+fn rng_row_holds_its_device() {
+    use azos_topology::builder::{rng_device, RNGDRV_ROW};
+    assert_eq!(rng_device(true), (&b"mmio.pci:1af4:1044"[..], None));
+    assert_eq!(rng_device(false), (&b"mmio.virtio:4"[..], Some(&b"irq.virtio:4"[..])));
+    let topo = azos_topology::default_minimal();
+    let held: Vec<&str> = topo.tasks().iter().filter(|r| r.name.as_bytes() == b"RNGDRV.ELF")
+        .flat_map(|r| topo.caps_of(r).iter().filter(|c| c.kind == CapKind::Device).map(|c| c.target.as_str())).collect();
+    let (registers, line) = rng_device(azos_limits::RNGDRV_PCI);
+    let want: Vec<&str> = [Some(registers), line].into_iter().flatten().map(|t| core::str::from_utf8(t).unwrap()).collect();
+    assert_eq!(held, if RNGDRV_ROW { want } else { vec![] });
+}

@@ -44,6 +44,21 @@ mod tests {
         }
     }
 
+    /// The build's choice: the firmware's console when no UART is driven, always, or never.
+    /// **Mutants** `dbcn-fallback-lost`, `dbcn-never-ignored`, `dbcn-always-lost`: red.
+    // covers: CONFIG_RV_DBCN_FALLBACK test
+    // covers: CONFIG_RV_DBCN_NEVER test
+    // covers: CONFIG_RV_DBCN_ALWAYS test
+    #[test]
+    fn firmware_console_follows_the_choice() {
+        use azos_board::asks_firmware_console as asks;
+        for (name, always, never, driven, absent) in [("fallback", false, false, false, true), ("always", true, false, true, true), ("never", false, true, false, false)] {
+            assert_eq!([asks(always, never, false), asks(always, never, true)], [driven, absent], "{name}");
+        }
+        let boot = include_str!("../../../../kernel/src/entry/riscv64/boot_hooks.rs");
+        assert!(boot.contains("asks_firmware_console(azos_limits::RV_DBCN_ALWAYS, azos_limits::RV_DBCN_NEVER, no_uart)"));
+    }
+
     const QEMU_RV_AIA: &[u8] = include_bytes!("../../dtb-tests/fixtures/qemu-riscv64-virt-aia.dtb");
 
     #[test]

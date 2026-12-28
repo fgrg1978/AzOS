@@ -3,8 +3,9 @@
 //! Serves `endpoint.echo`. First word plus one. Runs at the endpoint's priority ceiling while a request is in hand.
 
 use azos_libsys::{self as sys, FastRequest};
+use azos_micro::kernel::StartInfo;
 
-pub extern "C" fn main(_region: usize, _info: usize) -> ! {
+pub extern "C" fn main(_region: usize, _info: &'static StartInfo) -> ! {
     let mut req = accept();
     loop {
         let w = req.words;

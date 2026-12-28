@@ -103,3 +103,4 @@ topology	53	a passphrase confirms one order over SSH; a stream ends with its cli
 topology	54	key policies name their algorithm: signature and public key lengths follow it (+10 -1 ~2)
 topology	55	Block 39: L3 decisions, ARM run mends, safe drivers (+3 -0 ~4)
 topology	56	block 40: signed device allowance judged after the topology, live update seats, answer pages over words (+2 -0 ~2)
+topology	56	block 41: the RISC-V level and page mode as functions of their choices (+2 -0 ~0)

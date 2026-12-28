@@ -10,7 +10,7 @@ use azos_abi::invoke::{SHM_END_READ, SHM_END_WRITE};
 use azos_rt_core::futex;
 pub use azos_bytepipe::End;
 pub use azos_rt_core::pipe_end::{PipeEnd, MAX_PIPES};
-use azos_bytepipe::{BytePipe, PipeError, SharedMap, Slept, Sys, HEADER_BYTES};
+use azos_bytepipe::{BytePipe, PipeError, Slept, Sys, HEADER_BYTES};
 use core::sync::atomic::AtomicU32;
 
 use azos_abi::call_error::{IoError, MemError};
@@ -132,18 +132,11 @@ pub fn adopt(handle: azos_abi::cap::HandleWord, end: End) -> Option<PipeEnd> {
         return t;
     }
     let i = with(|t| t.iter().position(|r| !r.used).inspect(|&i| t[i].used = true))?;
-    if !mem::keep_word(handle) {
-        with(|t| t[i] = FREE);
-        return None;
-    }
-    let mapped = mem::acquire(cap).and_then(|region| Ok((region.pages, mem::map(cap)?)));
-    let Ok((pages, va)) = mapped else {
-        mem::unrecord(handle);
+    let Ok((_, map)) = mem::map_whole(cap) else {
         with(|t| t[i] = FREE);
         return None;
     };
-    // SAFETY: `va` is the start of this process's mapping of `pages` pages, which only `let_go` unmaps from now on.
-    let Some(pipe) = unsafe { SharedMap::from_mapping(va.as_ptr() as usize, pages * page_size()) }.and_then(BytePipe::open) else {
+    let Some(pipe) = BytePipe::open(map) else {
         let _ = mem::let_go(handle);
         with(|t| t[i] = FREE);
         return None;

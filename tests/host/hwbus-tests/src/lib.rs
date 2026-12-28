@@ -1344,6 +1344,7 @@ fn firmware_memory_is_nobody_elses() {
 
 /// The kernel offers one page of configuration space, and what the firmware map says of the window does not take it back. A
 /// function that names a page of it gets nothing, nor does a page that is memory.
+// covers: CONFIG_X86_ACPI_PCI_CONFIG test
 #[test]
 fn config_page_is_offered() {
     let mut bus = checked_bus();

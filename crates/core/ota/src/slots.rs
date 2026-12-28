@@ -773,6 +773,15 @@ fn own_kernel() -> bool {
     *ENTRY.lock() != BootEntry::Loader
 }
 
+/// The digest of the kernel that runs, when the boot entry carried it.
+#[cfg(feature = "repair-target")]
+pub(crate) fn own_kernel_digest() -> Option<azos_crypto::sha256::Digest> {
+    match *ENTRY.lock() {
+        BootEntry::OwnKernel(digest) => digest,
+        BootEntry::Loader => None,
+    }
+}
+
 /// The slot files are hashed once a boot, with no lock held.
 fn own_kernel_slot(record_slot: u8, image: Option<azos_crypto::sha256::Digest>) -> Option<u8> {
     if OWN_SLOT.load(Ordering::Acquire) == OWN_UNASKED {
@@ -1242,7 +1251,7 @@ pub enum UpdateError {
 
 /// Manifest buffers, about 3.6 KiB, in `.bss` rather than on the caller's stack. Whoever writes a slot holds the claim: [`ota_update_switch`] for the whole call, a kernel install from its guard to its commit ([`SlotClaim`]).
 /// The volume I/O is long, so a second caller is refused instead of waited for, and no spinlock is held across it.
-static UPDATE_WORK: azos_sync::claim::Claim<update::Work> = azos_sync::claim::Claim::new(update::Work::new());
+pub(crate) static UPDATE_WORK: azos_sync::claim::Claim<update::Work> = azos_sync::claim::Claim::new(update::Work::new());
 
 /// Make the staged set the one that boots. The set is verified again here, against the key and the floors only this side holds. Anyone can have written the directory. The kernel and its signature are promoted and hashed where the boot will load them. Then one BOOTMETA record names the slot active with a fresh count ([`ota_switch_pure`]). Until that write, the old slot is still active.
 /// `clock` is the wall clock in UTC seconds (0 without one): a set past its `expires` is refused ([`update::Refusal::Expired`]).
@@ -1333,7 +1342,7 @@ pub fn ota_install_boot_set() -> BootSetOutcome {
         return BootSetOutcome::Refused { slot: meta.active_slot, why: update::Refusal::Io(update::Io::Read) };
     };
     let mut store = crate::vfs_store::VfsStore::new(boot_volume());
-    let running = loader_attestation(meta.active_slot);
+    let (meta, running) = pure::ota_own_set_pure(meta, loader_attestation(meta.active_slot), own_kernel());
     match update::boot_set(&mut store, &meta, running, &crate::trusted_keys(), &mut work,
         |_, slot| secure_boot::hash_slot_image(slot)) {
         Ok(None) => BootSetOutcome::RootFiles,

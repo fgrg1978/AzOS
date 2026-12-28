@@ -1760,14 +1760,14 @@ gate_rows_reclaim_row() {
 # nothing but ciphertext at rest; `kill-order` provokes the one memory kill (restores
 # with no back-off, HVF) and its pressure must come first. Each canary must turn its own check red; the pinned rows
 # make every Domain count as locked to the storm or to swap, and must be refused.
-reclaim_row() { # reclaim_row <riscv64|aarch64|x86_64> <scenario> <label>
+reclaim_row() { # reclaim_row <riscv64|aarch64|x86_64> <scenario> <label> [CONFIG_X=y the built cell must hold]
     local isa="$1" scenario="$2" label="$3" out
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     out="$CI_LOG_DIR/reclaim-$isa-$scenario.out"
     par_ready
     if AZOS_OUT="$AZOS_OUT" CI_LOG_DIR="$CI_LOG_DIR" GATE_PGROUP_DIR="$GATE_PGROUP_DIR" \
-        python3 "$REPO_ROOT/tools/gate/reclaim_row.py" "$isa" "$scenario" >"$out" 2>&1; then
+        python3 "$REPO_ROOT/tools/gate/reclaim_row.py" "$isa" "$scenario" ${4:+"$4"} >"$out" 2>&1; then
         ok; rm -f "$out"
     else
         bad; sed 's/^/      /' "$out"
@@ -1882,7 +1882,8 @@ gate_rows_reclaim_topology_rows() {
 # kernel's last resort leaves MEMPRESS alive. In both boots the shell answers.
 par -s "reclaim: aarch64 swap on an azvol volume" reclaim_row aarch64 swap-volume "reclaim: aarch64 swap on an azvol volume"
 par -s "reclaim: aarch64 swap on an azvol volume canary" reclaim_row aarch64 swap-volume-canary "reclaim: aarch64 swap on an azvol volume canary"
-par -s "reclaim: aarch64 last resort ends the listed Domain" reclaim_row aarch64 last-resort "reclaim: aarch64 last resort ends the listed Domain"
+# covers: CONFIG_PRESSURE_FREEZE_TEST test
+par -s "reclaim: aarch64 last resort ends the listed Domain" reclaim_row aarch64 last-resort "reclaim: aarch64 last resort ends the listed Domain" CONFIG_PRESSURE_FREEZE_TEST=y
 par -s "reclaim: aarch64 last resort canary" reclaim_row aarch64 last-resort-canary "reclaim: aarch64 last resort canary"
 } # gate rows
 

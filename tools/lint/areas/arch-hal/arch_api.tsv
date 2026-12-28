@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 23
+# api_level 24
 aging::const HARVEST_MAX_PAGES	const HARVEST_MAX_PAGES: usize = 64
 boot_table::fn BootTable::as_ptr	const fn as_ptr(&self) -> *mut T
 boot_table::fn BootTable::get_mut	fn get_mut<'a>(&'a self, _held: &'a mut BootToken) -> &'a mut T
@@ -36,7 +36,7 @@ contig::const A64_HINT	const A64_HINT: bool = azos_limits::A64_CONTIG_HINT
 contig::const MAX_RUN_PAGES	const MAX_RUN_PAGES: usize = 128
 contig::fn is_run	fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool
 contig::fn step_pages	fn step_pages(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> usize
-crate::const API_LEVEL	const API_LEVEL: u16 = 23
+crate::const API_LEVEL	const API_LEVEL: u16 = 24
 crate::const GUEST_FRAME_WORDS	const GUEST_FRAME_WORDS: usize = 56
 crate::const PAGE_SHIFT	const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") { 16 } else if cfg!(feature = "page-16k") { 14 } else { 12 }
 crate::const PAGE_SIZE	const PAGE_SIZE: usize = 1 <<PAGE_SHIFT
@@ -476,10 +476,10 @@ isa::riscv64::const AIA	const AIA: ExtPolicy = ext_policy!(RV_AIA_NEVER, RV_AIA_
 isa::riscv64::const CBQRI	const CBQRI: ExtPolicy = ext_policy!(RV_CBQRI_NEVER, RV_CBQRI_REQUIRE)
 isa::riscv64::const H	const H: ExtPolicy = ext_policy!(RV_H_NEVER, RV_H_REQUIRE)
 isa::riscv64::const IPI_IMSIC	const IPI_IMSIC: ExtPolicy = ext_policy!(RV_IPI_IMSIC_NEVER, RV_IPI_IMSIC_REQUIRE)
-isa::riscv64::const LEVEL	const LEVEL: Level = if azos_limits::RISCV64_LEVEL_RVA23S64 { Level::Rva23S64 } else if azos_limits:...#bcc1432d97
+isa::riscv64::const LEVEL	const LEVEL: Level = Level::from_kconfig(azos_limits::RISCV64_LEVEL_RVA23S64, azos_limits::RISCV64_L...#52c480e83a
 isa::riscv64::const LINEAR_HIGH	const LINEAR_HIGH: bool = azos_limits::RV_LINEAR_HIGH
 isa::riscv64::const PMU	const PMU: ExtPolicy = ext_policy!(RV_PMU_NEVER, RV_PMU_REQUIRE)
-isa::riscv64::const SATP_MAX	const SATP_MAX: u8 = if azos_limits::RV_SATP_MAX_SV39 { 8 } else if azos_limits::RV_SATP_MAX_SV48 { ...#fab633de83
+isa::riscv64::const SATP_MAX	const SATP_MAX: u8 = satp_max(azos_limits::RV_SATP_MAX_SV48, azos_limits::RV_SATP_MAX_SV57)
 isa::riscv64::const SENVCFG	const SENVCFG: ExtPolicy = ext_policy!(RV_SENVCFG_NEVER, RV_SENVCFG_REQUIRE)
 isa::riscv64::const SSCOFPMF	const SSCOFPMF: ExtPolicy = ext_policy!(RV_SSCOFPMF_NEVER, RV_SSCOFPMF_REQUIRE)
 isa::riscv64::const SSQOSID	const SSQOSID: ExtPolicy = ext_policy!(RV_SSQOSID_NEVER, RV_SSQOSID_REQUIRE)
@@ -506,9 +506,11 @@ isa::riscv64::enum Level/Rv64Gcv
 isa::riscv64::enum Level/Rv64Imac	
 isa::riscv64::enum Level/Rva22S64	
 isa::riscv64::enum Level/Rva23S64	
+isa::riscv64::fn Level::from_kconfig	const fn from_kconfig(rva23: bool, rva22: bool, gcv: bool, gc: bool) -> Self
 isa::riscv64::fn Level::lacks	fn lacks(self, has: impl Fn(&str) -> bool) -> Option<&'static str>
 isa::riscv64::fn Level::name	const fn name(self) -> &'static str
 isa::riscv64::fn Level::tokens	const fn tokens(self) -> &'static [&'static str]
+isa::riscv64::fn satp_max	const fn satp_max(sv48: bool, sv57: bool) -> u8
 isa::struct Ext	struct Ext
 isa::x86_64::const ADX	const ADX: ExtPolicy = ext_policy!(X86_ADX_NEVER, X86_ADX_REQUIRE)
 isa::x86_64::const AES	const AES: ExtPolicy = ext_policy!(X86_AES_NEVER, X86_AES_REQUIRE)

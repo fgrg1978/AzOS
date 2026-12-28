@@ -256,6 +256,10 @@ const RESOURCE_MMIO_RNG: &[u8] = b"mmio.virtio:4";
 const RESOURCE_IRQ_RNG: &[u8] = b"irq.virtio:4";
 /// The same device as a PCI function (Kconfig `RNGDRV_PCI`): no line of one is ring 3's, so the row grants none.
 const RESOURCE_PCI_RNG: &[u8] = b"mmio.pci:1af4:1044";
+/// The registers and the line of the device `RNGDRV.ELF` drives. `pci`: Kconfig `RNGDRV_PCI`.
+pub const fn rng_device(pci: bool) -> (&'static [u8], Option<&'static [u8]>) {
+    if pci { (RESOURCE_PCI_RNG, None) } else { (RESOURCE_MMIO_RNG, Some(RESOURCE_IRQ_RNG)) }
+}
 /// The ring-3 RTC driver's image, the name of its row.
 pub const TASK_RTCDRV_IMAGE: &[u8] = azos_safety_list::RTC.row;
 /// Does this topology declare the ring-3 RTC driver? Only when the chip is
@@ -879,6 +883,13 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // CAPTEST, UHELLO…) runs under this one, so it states what they
     // run at: one below the servers they call.
     const AUTORUN_BASE: &[CapSpec<'static>] = &[
+            // READ only: `CAPTEST.ELF` shows that no setter of the energy policy runs on it.
+            #[cfg(feature = "captest-row")]
+            CapSpec {
+                kind: CapKind::Endpoint,
+                perms: CapPerms::READ,
+                target: MaybeStr::from_bytes(b"energypolicy"), transfer: false, actuator: false, ops: 0,
+        },
             // The three hardware families — see the resource constants above
             // for why each target was chosen, and why the two motor-bound ones
             // are declared only under `cap-refusal-canary`.
@@ -1575,7 +1586,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // the public introspection region it finds the device's handle and line in,
     // and the endpoint it serves `DevicePower` on. Started at boot, restarted by the component manager.
     if RNGDRV_ROW {
-        let registers = if azos_limits::RNGDRV_PCI { RESOURCE_PCI_RNG } else { RESOURCE_MMIO_RNG };
+        let (registers, line) = rng_device(azos_limits::RNGDRV_PCI);
         let caps = [
             CapSpec {
                 kind: CapKind::Device,
@@ -1596,14 +1607,14 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             CapSpec {
                 kind: CapKind::Device,
                 perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(RESOURCE_IRQ_RNG), transfer: false, actuator: false, ops: 0,
+                target: MaybeStr::from_bytes(line.unwrap_or(RESOURCE_IRQ_RNG)), transfer: false, actuator: false, ops: 0,
             },
         ];
         topo.push_task_profiled(
             MaybeStr::from_bytes(TASK_RNGDRV_IMAGE),
             MaybeStr::from_bytes(NAME_HARD_RT),
             INADRV_PRIORITY,
-            &caps[..caps.len() - azos_limits::RNGDRV_PCI as usize],
+            &caps[..caps.len() - line.is_none() as usize],
             RNGDRV_RT,
         )
         .expect("default_minimal_topology: RNGDRV.ELF push failed");

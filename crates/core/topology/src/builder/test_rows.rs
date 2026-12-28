@@ -107,7 +107,8 @@ const ABICHILD_PLAIN: [CapSpec<'static>; 3] = [
         perms: CapPerms::EXEC,
         target: MaybeStr::from_bytes(TASK_ABICHILD_IMAGE), transfer: false, actuator: false, ops: 0,
     },
-    ROOT_RO,
+    // It moves a file it opened to its parent, which only a folder that may be lent lets it do.
+    ROOT_LENT,
     ENTROPY_READ,
 ];
 /// With the introspection regions: the task list an orphan watches its adoption in.

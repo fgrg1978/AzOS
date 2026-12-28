@@ -3,7 +3,7 @@
 //! What KASLR moves besides the image (Kconfig `KASLR_KSTACK`, `KASLR_MODULE`).
 
 use azos_arch::mmu::kaslr;
-use azos_crypto::placement::{word, Use};
+use azos_crypto::placement::boot_words;
 use azos_mm::kstack;
 use azos_records::kprintln;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -14,10 +14,9 @@ static MODULE_POOL: AtomicU64 = AtomicU64::new(0);
 /// Once, before the first task stack: draws every word and drops the seed. The stacks' word, `None` without a seed.
 pub(super) fn draw() -> Option<u64> {
     let seed = kaslr::BOOT_SEED.take()?;
-    if azos_limits::KASLR_MODULE {
-        MODULE_POOL.store(word(seed, Use::ModulePool), Ordering::Relaxed);
-    }
-    azos_limits::KASLR_KSTACK.then(|| word(seed, Use::TaskStacks))
+    let (stacks, module) = boot_words(seed, azos_limits::KASLR_KSTACK, azos_limits::KASLR_MODULE);
+    MODULE_POOL.store(module.unwrap_or(0), Ordering::Relaxed);
+    stacks
 }
 
 /// The step is printed where the slide is (Kconfig `KASLR_PRINT_SLIDE`).

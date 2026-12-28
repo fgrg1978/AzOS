@@ -97,7 +97,11 @@ fn start_child(mode: &[u8], meet: CapRef<'_, Endpoint>) -> Result<(Cap<Domain>, 
 fn accept_from(b: u32, what: u64, m: &mut MsgDesc) -> Option<u64> {
     let end = now_ns().saturating_add(WAIT_MS * 1_000_000);
     while now_ns() < end {
-        let Ok(Some(h)) = sys::ipc::accept_msg_taking(m, 1) else { continue };
+        // Polled: a blocking accept does not end with `end`.
+        let Ok(Some(h)) = sys::ipc::accept_msg_poll_taking(m, 1) else {
+            sys::sleep(1);
+            continue;
+        };
         if m.badge == u64::from(b) && m.words[0] == what {
             return Some(h);
         }
@@ -417,9 +421,10 @@ fn hello() -> (Cap<Endpoint>, [u64; 4]) {
 fn take(m: &mut MsgDesc, caps: u8) -> u64 {
     let end = now_ns().saturating_add(WAIT_MS * 1_000_000);
     while now_ns() < end {
-        if let Ok(Some(h)) = sys::ipc::accept_msg_taking(m, caps) {
+        if let Ok(Some(h)) = sys::ipc::accept_msg_poll_taking(m, caps) {
             return h;
         }
+        sys::sleep(1);
     }
     sys::exit(EXIT_NO_CALL)
 }

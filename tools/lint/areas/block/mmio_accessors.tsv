@@ -4,5 +4,5 @@
 # <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
 # register the ISA crate or the EL2 monitor reaches itself; a driver's register
 # goes through azos_drvkit::Mmio instead.
-3	crates/drivers/block/src/ahci.rs	the command list and tables, in our pages
+2	crates/drivers/block/src/ahci.rs	the command list and tables, in our pages
 5	crates/drivers/block/src/nvme.rs	submission and completion queue entries, in RAM

@@ -76,6 +76,8 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     crate::boot::seed_hold::create_task();
     #[cfg(feature = "tpm")]
     crate::boot::floor_loss::create_task();
+    #[cfg(feature = "blk-repair-target")]
+    crate::boot::repair_disk::create_task();
     #[cfg(feature = "key-rotation")]
     azos_sched::task_create("recovery-check", crate::boot::recovery_check_task, 0, azos_sched::DEFAULT_PRIORITY);
     #[cfg(all(feature = "qemu", feature = "use-robot"))]

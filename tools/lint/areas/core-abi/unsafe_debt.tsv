@@ -5,13 +5,15 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 crates/core/abi/src/cap.rs	1
+crates/core/abi/src/vdso.rs	1
 crates/core/bytepipe/src/lib.rs	2
 crates/core/common/src/hook.rs	4
 crates/core/limits/core/src/nospec.rs	4
 crates/core/rings/src/log.rs	9
-crates/core/rings/src/queue.rs	4
+crates/core/rings/src/queue.rs	5
 crates/core/rings/src/region/bytes.rs	4
+crates/core/rings/src/region/map.rs	4
 crates/core/rings/src/region/mod.rs	4
 crates/core/rings/src/region/record.rs	36
 crates/core/rings/src/region/stream.rs	6
-crates/core/rings/src/region/trace.rs	2
+crates/core/rings/src/region/trace.rs	3

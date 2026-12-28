@@ -151,11 +151,8 @@ static SHAPE: AtomicU64 = AtomicU64::new(Shape::word(&BlkDev::new()));
 static CAPACITY: AtomicU64 = AtomicU64::new(0);
 
 /// When a block device that times out is given up (Kconfig `BLK_LATCH_RESETS_SPENT`). Every block driver's rule.
-pub const BLOCK_LATCH: Latch = if azos_limits::BLK_LATCH_RESETS_SPENT {
-    Latch::ResetsWithin { resets: azos_limits::DEVICE_TIMEOUT_RESETS as u8, window_s: azos_limits::DEVICE_TIMEOUT_WINDOW_S as u32 }
-} else {
-    Latch::ResetsInRow(azos_limits::BLK_LATCH_RESETS_IN_ROW as u8)
-};
+pub const BLOCK_LATCH: Latch = Latch::of_blocks(azos_limits::BLK_LATCH_RESETS_SPENT, azos_limits::DEVICE_TIMEOUT_RESETS as u8,
+    azos_limits::DEVICE_TIMEOUT_WINDOW_S as u32, azos_limits::BLK_LATCH_RESETS_IN_ROW as u8);
 
 /// Set once `init_at` has completed and the queues are usable.
 static READY: AtomicBool = AtomicBool::new(false);

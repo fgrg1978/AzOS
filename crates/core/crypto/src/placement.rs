@@ -31,6 +31,11 @@ impl Use {
     }
 }
 
+/// The words of the kernel stacks and of the module pool, each only if the build moves it (Kconfig `KASLR_KSTACK`, `KASLR_MODULE`).
+pub fn boot_words(seed: u64, stacks: bool, module: bool) -> (Option<u64>, Option<u64>) {
+    (stacks.then(|| word(seed, Use::TaskStacks)), module.then(|| word(seed, Use::ModulePool)))
+}
+
 /// [`word_of`] the kernel's 64-bit boot seed.
 pub fn word(seed: u64, u: Use) -> u64 {
     let mut ikm = seed.to_le_bytes();

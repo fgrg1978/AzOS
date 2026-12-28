@@ -324,6 +324,104 @@ fn data_disks_are_reached_by_guid_and_die_alone() {
     data_disks::device_gone(next_stick);
     assert!(data_disks::room());
     a_blank_disk_is_written_on_a_persons_word_alone();
+    #[cfg(feature = "repair-target")]
+    a_repair_writes_one_partition();
+}
+
+/// Part of the test above, for its hooks. The kernel's repair of a used disk: only after the yes to that question, in its time, on the disk
+/// that was shown, inside one partition, and until it says it is over.
+/// Canary `repair-any-sector-canary`. Mutants `repair-old-yes`, `repair-any-stick`, `repair-over-ignored`, `repair-mounted-disk`, `repair-disk-left-open`.
+#[cfg(feature = "repair-target")]
+fn a_repair_writes_one_partition() {
+    use crate::blkdev::Medium;
+    use crate::data_disks;
+    use crate::install::{self, answer, answered, ask_repair, repair_due, repair_over, waiting, writing, Answer, Why};
+    use crate::queue::Bound;
+    use azos_drv_api::block::{DiskId, DiskPath};
+    install::reset_for_tests();
+    const ME: u32 = 11;
+    const END: u64 = 1000;
+    let name = DiskName { path: DiskPath::Pci { function: 0x30, port: None }, id: DiskId::serial(b"REPAIR ME           ").unwrap() };
+    let other = DiskName { path: DiskPath::Pci { function: 0x31, port: None }, ..name };
+    let found = || -> &'static Fake {
+        let d: &'static Fake = Box::leak(Box::new(Fake { name: Some(name), ..Fake::new(256, 8, 3) }));
+        let gpt = gpt_of(&[0xC7; 16]);
+        {
+            let mut g = d.inner.lock().unwrap();
+            g.cache[..gpt.len()].copy_from_slice(&gpt);
+            let head = &mut g.cache[40 * SECTOR..41 * SECTOR];
+            head[82..87].copy_from_slice(b"FAT32");
+            head[510..].copy_from_slice(&[0x55, 0xAA]);
+        }
+        data_disks::add(Bound::Host(d)).unwrap();
+        d
+    };
+    let gone = |d: &'static Fake| data_disks::device_gone(Bound::Host(d));
+    let d = found();
+    let ask_for = |name: &DiskName| ask_repair(name, ME, |_| false);
+    let asked = || ask_for(&name).unwrap().question;
+    let due = |now| repair_due(ME, now);
+
+    assert_eq!(ask_for(&other), Err(Why::NoDisk));
+    assert_eq!(ask_repair(&name, ME, |guid| *guid == [0xC7; 16]), Err(Why::Table), "a signed row uses the partition");
+    d.inner.lock().unwrap().cache[40 * SECTOR + 82] = 0;
+    assert_eq!(ask_for(&name), Err(Why::Table), "no FAT32 volume");
+    d.inner.lock().unwrap().cache[40 * SECTOR + 82] = b'F';
+    let first = asked();
+    assert!(waiting(first) && !waiting(first + 1));
+    assert_eq!((ask_for(&name), answered(), writing()), (Err(Why::Busy), Answer::Waiting, None));
+    assert!(due(0).is_none(), "before the answer");
+    assert!(!answer(first, false, END) && due(0).is_none());
+
+    assert!(answer(asked(), true, END));
+    assert!(repair_due(ME + 1, 0).is_none(), "another task's yes");
+    assert_eq!(due(END).map(|t| t.err()), Some(Some(name)), "an old yes");
+    assert!(answer(asked(), true, END));
+    d.arrivals.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(due(0).map(|t| t.err()), Some(Some(name)), "it was pulled after it was shown");
+
+    assert!(answer(asked(), true, END));
+    let disk = due(END - 1).unwrap().unwrap();
+    assert_eq!((answered(), writing().is_some(), disk.sectors(), disk.block_shift()), (Answer::Waiting, true, 256, 9));
+    let one = [7u8; SECTOR];
+    disk.read(1, &mut [0; SECTOR]).unwrap();
+    for at in [0, 39, 100, 255, u64::MAX] {
+        assert_eq!(disk.write(at, &one, 0), Err(BlockError::Refused), "outside the partition, at {at}");
+    }
+    assert_eq!(disk.write(99, &[7; 2 * SECTOR], 0), Err(BlockError::Refused), "over its end");
+    for at in [40, 99] {
+        disk.write(at, &one, 0).unwrap();
+        assert_eq!(d.medium(at, 1), one);
+    }
+    disk.flush().unwrap();
+    assert_eq!(d.durable(99, 1), one);
+    // Another stick in the same device, while it is written.
+    *d.now.lock().unwrap() = Some((Some(other), 256));
+    assert_eq!((disk.write(40, &one, 0), disk.read(40, &mut [0; SECTOR])), (Err(BlockError::NoDevice), Err(BlockError::NoDevice)));
+    *d.now.lock().unwrap() = None;
+    repair_over(ME + 1);
+    disk.write(40, &one, 0).unwrap();
+    repair_over(ME);
+    assert_eq!((disk.write(40, &one, 0), answered(), writing()), (Err(BlockError::NoDevice), Answer::None, None), "written after the repair");
+    assert_eq!(ask_for(&name), Err(Why::Used), "once in a start");
+    gone(d);
+
+    // The kernel put a volume on it between the yes and the repair.
+    let d = found();
+    assert!(answer(asked(), true, END));
+    let at = crate::registry::find(&[0xC7; 16]).unwrap().0;
+    let _volume = Medium::of(at).unwrap();
+    assert_eq!(due(0).map(|t| t.err()), Some(Some(name)));
+    gone(d);
+
+    // A start of the recovery medium: no row reaches the machine's disk, and a person can still be asked about it.
+    let d = found();
+    crate::registry::keep_data_disks_shut();
+    assert!(crate::registry::find(&[0xC7; 16]).is_none() && !crate::registry::grantable(&[0xC7; 16]));
+    assert!(!answer(asked(), false, END));
+    gone(d);
+    crate::registry::reset_for_tests();
+    install::reset_for_tests();
 }
 
 /// Part of the test above, for its hooks. An installer's disk: one with nothing on it that says which it is, only after the person's yes to

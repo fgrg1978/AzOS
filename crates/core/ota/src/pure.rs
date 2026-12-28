@@ -239,6 +239,17 @@ pub const MOD_FLOORS_MAX: usize = 8;
 pub const MOD_FLOOR_NAME_MAX: usize = 8;
 /// Room for the lines of a record this build does not know: a rewrite keeps them, and a record with more is refused.
 pub const META_KEPT_MAX: usize = 256;
+/// Dual boot records: the reader keeps the newer `seq` whose CRC holds, and the writer targets the older or invalid
+/// file so a torn write drops at most one generation.
+pub const OTA_META_PATH_A: &[u8] = b"/fat/BOOTMETA.A";
+pub const OTA_META_PATH_B: &[u8] = b"/fat/BOOTMETA.B";
+
+/// The file U-Boot imports: a projection of `.A`/`.B`. On a new volume it is the recipe's and says `factory=1`.
+pub const OTA_META_PATH: &[u8] = b"/fat/BOOTMETA";
+
+/// The floors the TPM's anchor vouches for ([`crate::floor_anchor`]), the same in both.
+pub const OTA_FLOOR_PATHS: [&[u8]; 2] = [b"/fat/FLOORS.A", b"/fat/FLOORS.B"];
+
 /// Largest BOOTMETA record: 656 bytes of fields, one line per module floor and the kept lines.
 pub const META_RECORD_MAX_BYTES: usize =
     656 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX) + META_KEPT_MAX;
@@ -1063,6 +1074,19 @@ pub fn ota_own_kernel_slot_pure(record_active: u8, mut holds_it: impl FnMut(u8) 
     [record_active, SLOT_A, SLOT_B, SLOT_R].into_iter().find(|&s| holds_it(s))
 }
 
+/// The record and the slot a start's signed set is judged by. A kernel the boot entry carried, found in the slot the record
+/// does not name, is one a repair was cut before it replaced: it runs with the set of its own slot. Recovery's is none of those.
+#[must_use]
+pub fn ota_own_set_pure(mut meta: BootMeta, running: RunningSlot, own_kernel: bool) -> (BootMeta, RunningSlot) {
+    match running {
+        RunningSlot::Mismatch { loader, .. } if own_kernel && !meta.refused && loader != SLOT_R => {
+            meta.active_slot = loader;
+            (meta, RunningSlot::Attested(loader))
+        }
+        _ => (meta, running),
+    }
+}
+
 /// Compare the loader's slot with `active_slot`. `require` means this build's loader always names it.
 #[must_use]
 pub fn ota_running_slot_pure(record_active: u8, loader: Option<u8>, require: bool) -> RunningSlot {
@@ -1120,7 +1144,8 @@ pub struct KnownFloors {
     pub mod_key_epoch: u32,
 }
 
-/// Why a repair of BOOTMETA was not made. Nothing is written.
+/// Why a repair was not made. The first four are of this volume's BOOTMETA and write nothing; the others, and `Storage`, are
+/// of the system of another disk ([`crate::repair`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairRefusal {
     /// BOOTMETA is not refused: an ordinary write keeps it.
@@ -1129,8 +1154,30 @@ pub enum RepairRefusal {
     NotRecovery = 2,
     /// The record would hold a floor below one the boot can still read.
     FloorLowered = 3,
-    /// A floor could not be read, or the record did not read back.
+    /// A floor could not be read, or what was written did not read back.
     Storage = 4,
+    /// No slot of that disk is signed by a key this start trusts: another owner's, or no system of this kind.
+    OtherKey = 5,
+    /// Its boot record is lost, and no TPM vouches for its floors.
+    RecordLost = 6,
+    /// Its boot record is of another version.
+    OtherFormat = 7,
+    /// Its floors are not the ones the TPM vouches for: an old copy was put back.
+    NotVouched = 8,
+    /// The TPM does not say its floors in this start.
+    FloorUnknown = 9,
+    /// Its update keys were changed by records this start does not follow.
+    KeyRecords = 10,
+    /// The set to repair with is older than that disk's floors.
+    Older = 11,
+    /// The set to repair with cannot be used: [`crate::update::Refusal`] says why.
+    Set = 12,
+    /// The set to repair with is not of the kernel that runs, or carries no application that starts it.
+    OtherSystem = 13,
+    /// The disk has no FAT32 partition that can be written, or another volume has its place.
+    Volume = 14,
+    /// The disk is not the one the person was asked about any more, or the yes was too old.
+    Changed = 15,
 }
 
 /// The record a recovery boot writes over a refused BOOTMETA: this format, recovery active and last good, floors at

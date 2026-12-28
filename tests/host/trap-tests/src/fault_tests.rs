@@ -404,6 +404,7 @@ fn hw_error_ends_one_task() {
 
 /// The kernel's read of a task's memory met the error: the copy goes on at its refusal, the frame is told, nothing ends or halts.
 /// An error at any other instruction, or without its address, is the kernel's.
+// covers: CONFIG_RAS_USER_COPY test
 #[test]
 fn hw_error_fails_user_copy() {
     let kernel = |sepc, stval| {

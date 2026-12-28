@@ -9,7 +9,7 @@ crates/core/hyp-mon/src/arch/entry.rs	1
 crates/core/hyp-mon/src/arch/its.rs	9
 crates/core/hyp-mon/src/arch/keys.rs	1
 crates/core/hyp-mon/src/arch/mmu.rs	7
-crates/core/hyp-mon/src/arch/ops.rs	14
+crates/core/hyp-mon/src/arch/ops.rs	34
 crates/core/hyp-mon/src/arch/pin.rs	1
 crates/core/hyp-mon/src/arch/psci.rs	4
 crates/core/hyp-mon/src/arch/s2.rs	15

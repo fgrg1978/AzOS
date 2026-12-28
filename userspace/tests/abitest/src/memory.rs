@@ -80,8 +80,9 @@ pub(crate) fn check_views() {
     ]) {
         expect_true(name, sys::call_error::word_of(sys::caps::find::<sys::targets::Shm>(*k)) < 0);
     }
-    let tasks = shared::tree()
-        .map(|v| v.with(azos_inspect_lib::Source::Public, |r| r.lookup("sched/tasks")).ok().flatten().is_some());
+    let tasks = shared::with_tree(|v| {
+        Some(v.with(azos_inspect_lib::Source::Public, |r| r.lookup("sched/tasks")).ok().flatten().is_some())
+    });
     expect_true(b"views: the public region names no task", tasks == Some(false));
     // The task list (admin) shows this task and a child it starts.
     let child = spawn_child(&[b"nap", b"2000"]);
@@ -167,9 +168,9 @@ fn check_shadow_stack() {
     expect_true(b"cfi: a return to another address ends as the hwcap says", got == pid && st == want);
 }
 
-/// A word the linker places in the RELRO segment.
-#[link_section = ".data.rel.ro"]
-static RELRO_WORD: u64 = 0x5245_4c52_4f5f_5744;
+static RELRO_TARGET: AtomicU8 = AtomicU8::new(0);
+/// In the RELRO segment of a position-independent image, as every constant that holds an address.
+static RELRO_WORD: &AtomicU8 = &RELRO_TARGET;
 
 /// An image's RELRO is read-only for good (security). Its page cannot be made writable, set `PROT_NONE` (which
 /// would free it for a writable zero page) or unmapped, and a store to it faults. Canary `relro-writable-canary`
@@ -177,7 +178,7 @@ static RELRO_WORD: u64 = 0x5245_4c52_4f5f_5744;
 pub(crate) fn check_relro_sealed() {
     use azos_abi::call_error::MemError;
     let bytes = sys::page_size();
-    let word = core::hint::black_box(&RELRO_WORD as *const u64 as usize);
+    let word = core::hint::black_box(core::ptr::from_ref(&RELRO_WORD) as usize);
     let Some(page) = core::ptr::NonNull::new((word & !(bytes - 1)) as *mut u8) else { return };
     let denied = Err(MemError::Denied);
     // SAFETY: RELRO is sealed: no access changes and no page goes.
@@ -187,7 +188,7 @@ pub(crate) fn check_relro_sealed() {
     expect_true(b"relro: mprotect to read-write is refused", opened == denied);
     expect_true(b"relro: PROT_NONE is refused", dropped == denied);
     expect_true(b"relro: munmap is refused", unmapped == denied);
-    expect_true(b"relro: the word is still there", *core::hint::black_box(&RELRO_WORD) == RELRO_WORD);
+    expect_true(b"relro: the word is still there", core::ptr::eq(*core::hint::black_box(&RELRO_WORD), &RELRO_TARGET));
     let pid = spawn_child(&[b"store-relro"]);
     let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
     out(b"[ABITEST] relro: the store child status=");

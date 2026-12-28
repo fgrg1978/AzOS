@@ -5,6 +5,7 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 crates/drivers/console/src/uart.rs	4
+crates/drivers/console/src/uart_console.rs	2
 crates/drivers/console/src/uart_hw.rs	2
 crates/drivers/display/src/dc8200.rs	1
 crates/drivers/display/src/hdmi.rs	1

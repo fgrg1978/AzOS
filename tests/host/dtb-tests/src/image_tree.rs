@@ -103,6 +103,7 @@ fn devices(blob: &[u8]) -> Vec<(String, u64)> {
 
 /// The firmware's RAM, kept memory and seed are in the tree; its devices, addresses and command line are not.
 /// Canary `dt-image-window-ignored` is in `ram_outside_image_is_refused`.
+// covers: CONFIG_DTB_FROM_IMAGE test
 #[test]
 fn only_firmware_facts_are_taken() {
     let (m, tree, fw) = joined(&image(), &firmware()).unwrap();

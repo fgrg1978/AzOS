@@ -426,13 +426,13 @@ fn read_into_code() -> ! {
 }
 
 /// Opens the file of [`FILE_BACK_PATH`] and moves it to its parent by a call on the endpoint lent as its first grant.
-/// 0: moved, and its own word reads no more; 1: no file, no endpoint, or the call failed; 2: its word still reads.
+/// 0: moved, and its own word reads no more; 1: no file; 2: its word still reads; 3: no endpoint; 4: the call was refused.
 fn file_back() -> ! {
     let Ok(file) = sys::fs::open_root(FILE_BACK_PATH, sys::OpenFlags::READ) else { sys::exit(1) };
     let word = file.raw();
-    let Ok(parent) = sys::roles::cap::<sys::targets::Endpoint>(sys::roles::Role::Grant(0)) else { sys::exit(1) };
+    let Ok(parent) = sys::roles::cap::<sys::targets::Endpoint>(sys::roles::Role::Grant(0)) else { sys::exit(3) };
     if sys::ipc::call_moving(parent, [FILE_BACK_MAGIC, 0, 0, 0], file).is_err() {
-        sys::exit(1);
+        sys::exit(4);
     }
     let still = sys::CapRef::from_raw(word).is_some_and(|f| sys::fs::read_at(f, 0, &mut [0u8; 1]).is_ok());
     sys::exit(if still { 2 } else { 0 })
@@ -777,6 +777,15 @@ unsafe extern "C" fn foreign_probe_handler(frame: *mut Frame) -> ! {
     sys::exit(14)
 }
 
+/// This process hosts a foreign program from here on, or exits: [`FORK_NO_PERSONALITY`] when the kernel has no such call.
+fn register_entry() {
+    // SAFETY: the entry above, written for the state the kernel leaves at a foreign call.
+    let rc = unsafe { azos_lx_sys::foreign_entry(foreign_probe_entry as *const () as usize as u64) };
+    if rc != 0 {
+        sys::exit(if rc as isize == -(sys::Status::Unsupported as isize) { FORK_NO_PERSONALITY } else { 17 });
+    }
+}
+
 fn foreign() -> ! {
     // Own stack for the foreign program. The start frame sets pc and sp; every other register stays zero.
     #[repr(C, align(16))]
@@ -785,11 +794,7 @@ fn foreign() -> ! {
     }
     static mut PROBE_STACK: ProbeStack = ProbeStack { _bytes: [0; 4096] };
 
-    // SAFETY: the entry above, written for the state the kernel leaves at a foreign call.
-    let rc = unsafe { azos_lx_sys::foreign_entry(foreign_probe_entry as *const () as usize as u64) };
-    if rc != 0 {
-        sys::exit(if rc as isize == -(sys::Status::Unsupported as isize) { 10 } else { 17 });
-    }
+    register_entry();
     let mut f = Frame::ZERO;
     f.pc = foreign_probe_prog as *const () as usize as u64;
     // A static nothing else uses.

@@ -589,7 +589,7 @@ impl Loan {
 #[cfg(target_pointer_width = "64")]
 impl Drop for Loan {
     fn drop(&mut self) {
-        unsafe { syscall3(SYS_MO_UNMAP, 0, self.base() as u64, self.bytes as u64) };
+        let _ = unmap_pages(Pages { base: self.base, bytes: self.bytes, open: false });
     }
 }
 

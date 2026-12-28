@@ -18,7 +18,7 @@ const UPTIME_CALL: [usize; 6] =
 const SCHED: &str = include_str!("../../../../micro/topology/SCHED.TOM");
 const CAPS: &str = include_str!("../../../../micro/topology/CAPS.in");
 
-extern "C" fn nop(_: usize, _: usize) -> ! {
+extern "C" fn nop(_: usize, _: &'static StartInfo) -> ! {
     loop {}
 }
 
