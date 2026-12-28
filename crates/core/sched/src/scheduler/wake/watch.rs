@@ -28,7 +28,7 @@ pub fn counts() -> (u32, u32) {
 /// Before the placement: is this a watched wake, with the CPU idle?
 pub(super) fn home_idle(task: &Task) -> bool {
     let home = HOME.load(Relaxed);
-    TID.load(Relaxed) == task.tid() && task.context.tp as usize == home && fairq::look_at(home) == Look::Idle
+    TID.load(Relaxed) == task.tid() && task.last_cpu() == home && fairq::look_at(home) == Look::Idle
 }
 
 /// After it, the task not queued yet. The CPU has to be idle still: another task may have come while the placement looked.

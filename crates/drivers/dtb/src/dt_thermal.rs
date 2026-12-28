@@ -354,10 +354,8 @@ impl ThermalNode {
 /// Read `/thermal-zones` by position (these nodes have no `compatible`): zones, their trips and cooling-maps, every CPU phandle and `reg`, and every `pwm-fan`. Phandles stay unresolved.
 /// Not read: `thermal-sensors` past the first entry, `contribution`, `coefficients`, `sustainable-power`, and `cooling-device` entries past the second of a map.
 /// `None` only when the blob cannot be read. No `thermal-zones` node yields an empty [`DtThermal`].
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_thermal(tree: Dtb<'_>) -> Option<DtThermal> {
+    let mut c = tree.cursor();
     let mut out = DtThermal::EMPTY;
     let mut st = [ThermalNode::EMPTY; ENERGY_SCAN_DEPTH];
     let mut depth = 0usize;

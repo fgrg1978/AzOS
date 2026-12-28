@@ -82,6 +82,9 @@ pub mod waitqueue {
         pub fn wait_if_for_ns(&self, _site: crate::waitstat::Site, _max_ns: u64, should_sleep: impl Fn() -> bool) {
             if should_sleep() { std::thread::yield_now(); }
         }
+        pub fn wait_if_up_to(&self, _ns: u64, should_sleep: impl Fn() -> bool) {
+            if should_sleep() { std::thread::yield_now(); }
+        }
         pub fn wake_all(&self) -> usize { 0 }
     }
 }

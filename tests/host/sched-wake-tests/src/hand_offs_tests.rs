@@ -31,3 +31,12 @@ fn unexplained_fallback_is_told() {
     assert_eq!(judged(8, 0, 7), Some(false), "hand-offs refused for no known cause passed");
     assert_eq!(judged(0, 0, 0), Some(false));
 }
+
+#[test]
+fn exchange_prefers_idle_hart() {
+    let pick = |harts: &[(usize, bool)]| hand_offs::exchange_cpu(harts.iter().copied());
+    assert_eq!(pick(&[(0, false), (2, true), (3, false)]), 2);
+    assert_eq!(pick(&[(0, true), (2, false)]), 0);
+    assert_eq!(pick(&[(0, true), (2, true)]), 2);
+    assert_eq!(pick(&[(0, false)]), 0);
+}

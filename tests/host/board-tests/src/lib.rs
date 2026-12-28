@@ -7,12 +7,7 @@ mod tests {
     use azos_board::{Board, BoardError, BoardSource, Console, ConsoleKind, Dtb};
 
     fn probe(blob: &[u8]) -> Board {
-        // Aligned copy: the parser may read the blob in place.
-        let mut buf = vec![0u64; blob.len().div_ceil(8)];
-        let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, blob.len()) };
-        bytes.copy_from_slice(blob);
-        // SAFETY: `buf` holds the whole tree for the probe.
-        unsafe { Dtb::new(buf.as_ptr() as *const u8) }.probe().expect("the fixture parses")
+        Dtb::new(Some(azos_dtb::check(blob).expect("a whole tree"))).probe().expect("the fixture parses")
     }
 
     const QEMU_RV: &[u8] = include_bytes!("../../dtb-tests/fixtures/qemu-riscv64-virt.dtb");
@@ -114,11 +109,8 @@ mod tests {
 
     #[test]
     fn no_tree_is_no_board() {
-        // SAFETY: a null pointer is the "no firmware table" case.
-        assert_eq!(unsafe { Dtb::new(core::ptr::null()) }.probe(), Err(BoardError::Absent));
-        let junk = [0u8; 64];
-        // SAFETY: 64 readable bytes, a header the parser refuses.
-        assert_eq!(unsafe { Dtb::new(junk.as_ptr()) }.probe(), Err(BoardError::Malformed));
+        assert_eq!(Dtb::new(None).probe(), Err(BoardError::Absent));
+        assert_eq!(Dtb::new(azos_dtb::check(&[0u8; 64]).ok()).probe(), Err(BoardError::Absent), "junk is no tree");
     }
 
     #[test]

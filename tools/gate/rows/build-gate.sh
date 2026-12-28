@@ -626,6 +626,7 @@ gate_rows_fresh_tree_pb_isa() {
 
 # gate-slot: host_cfg_row 990
 gate_rows_preset_server_nossh_canaries() {
+host_job mutant_row "SMT: default follows preset" smt-default-by-preset
 host_job mutant_row "preset boot: SSH server awaited with SSHD off canary" preset-boot-sshd-always
 host_job mutant_row "preset boot: SSH server started with SSHD off unseen canary" preset-boot-sshd-off-unseen
 host_job mutant_row "preset boot: option off written raw canary" preset-cell-off-line-raw

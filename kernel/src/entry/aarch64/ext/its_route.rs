@@ -21,11 +21,9 @@ static FIRMWARE_MAP: azos_sync::SpinLock<Option<FirmwareMap>> = azos_sync::SpinL
 
 /// Resolve the PCI host selected by boot and the ITSes the boot brings up.
 #[cfg(all(feature = "fw-device-tree", not(feature = "hyp-monitor")))]
-pub(crate) fn note_firmware(dtb_pa: usize) {
-    if dtb_pa == 0 { return; }
-    let blob = azos_mm::addr::phys_to_virt(dtb_pa) as *const u8;
-    // SAFETY: this is the firmware DTB already validated during early boot.
-    let map = unsafe {
+pub(crate) fn note_firmware() {
+    let Some(blob) = crate::boot::dt_tree::tree() else { return };
+    let map = {
         let Some(host) = azos_dtb::dtb_pci_host(blob) else { return };
         let (mut bridge, mut its) = (None, [None; MAX_ITS]);
         let mut ambiguous = false;
@@ -204,14 +202,12 @@ pub(crate) mod ring3 {
         LPI_DOMAIN.alloc(1, 0).map(|r| r.first)
     }
 
-    /// An LPI some function may still raise is kept.
+    pub(crate) fn unroute(rid: u32, vector: u32) -> bool {
+        let Some((which, dev)) = place(rid) else { return false };
+        crate::boot_hooks::with_its(which, |its| its.unroute(dev, LPI_INTID_BASE + vector)).is_some_and(|r| r.is_ok())
+    }
+
     pub(crate) fn free(vector: u32) {
-        for i in 0..MAX_ITS {
-            if let Some(Err(e)) = crate::boot_hooks::with_its(i, |its| its.unroute(LPI_INTID_BASE + vector)) {
-                azos_records::kwarn!("[ITS] vector {} stays with its function: {:?}", vector, e);
-                return;
-            }
-        }
         LPI_DOMAIN.free(MsiRange { first: vector, count: 1 });
     }
 

@@ -818,6 +818,7 @@ mod tests {
             supported: || true,
             alloc: || Some(40),
             free: |_| {},
+            unroute: |_, _| true,
             enable: |_, cpu| cpu < 4,
             message: |id, cpu, _| Some((0xFEE0_0000 + u64::from(cpu) * 0x1000, id)),
         });
@@ -827,9 +828,10 @@ mod tests {
         let m = lines::irq_move_cpu(&CHIP, 1, 2, false);
         assert_eq!((m.lines, m.msis, m.failed), (0, 1, 0));
         assert!(fake::take_log().is_empty(), "an MSI reached the controller");
-        let mut out = [(0, 0, 0, 0, 0); 4];
+        let serial = lines::message_where(|entry| entry.irq == b.irq).unwrap().serial;
+        let mut out = [(0, 0, 0, 0, 0, 0); 4];
         assert_eq!(lines::take_moved(&mut out, &mut 0), 1);
-        assert_eq!(out[0], (9, 0, 0x77, 0x8000_0003, 2));
+        assert_eq!(out[0], (9, 0, 0x77, 0x8000_0003, 2, serial));
         assert_eq!(lines::take_moved(&mut out, &mut 0), 0, "told twice");
         assert_eq!(lines::irq_move_cpu(&CHIP, 2, 7, false).failed, 1, "a CPU the vector cannot reach");
     }

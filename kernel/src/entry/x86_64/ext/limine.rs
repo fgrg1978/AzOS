@@ -4,8 +4,9 @@
 //! Responses live only in the loader's map, so they are copied before the switch. The image's map entry is not RAM.
 
 use core::cell::UnsafeCell;
-use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
+use core::ptr::{addr_of, read_volatile, write_volatile};
 
+use azos_arch_api::{BootTable, BootToken};
 use azos_arch::firmware::bootinfo::{HvmStartInfo, MemEntry, ModEntry, MAX_MEM_ENTRIES, MAX_MODULES, PVH_MAGIC, START_INFO_LIMINE};
 use azos_arch::firmware::limine::{self as lm, FbInfo, Responses, Snapshot, VirtMem};
 use azos_arch::mmu::{image_phys, set_image_slide, slide_for, DIRECT_MAP_BASE, KERNEL_VA_OFFSET};
@@ -136,11 +137,11 @@ static HANDOFF: BootCell<Handoff> =
 
 // Symbols boot.S and the linker script define.
 unsafe extern "C" {
-    static mut boot_pml4: [u64; 512];
-    static mut boot_pdpt: [u64; 512];
-    static mut boot_pdpt_hi: [u64; 512];
-    static mut boot_pd: [[u64; 512]; azos_arch::mmu::BOOT_MAP_GIB];
-    static mut pvh_start_info: u32;
+    safe static boot_pml4: BootTable<[u64; 512]>;
+    safe static boot_pdpt: BootTable<[u64; 512]>;
+    safe static boot_pdpt_hi: BootTable<[u64; 512]>;
+    safe static boot_pd: BootTable<[[u64; 512]; azos_arch::mmu::BOOT_MAP_GIB]>;
+    safe static pvh_start_info: BootTable<u32>;
     static _text_start: u8;
     static _kernel_end: u8;
 }
@@ -252,6 +253,7 @@ fn map_error_text(e: azos_arch::smp::InstallError) -> &'static str {
         E::Image(M::OutsideWindow) => "the kernel image leaves the first GiB of the top 2 GiB",
         E::Image(M::NotAligned) => "the kernel image or its slide is not page-aligned",
         E::Image(M::Empty) | E::NoTrampolinePage => "the kernel image is empty",
+        E::TablesHeld => "the boot tables are already held",
     }
 }
 
@@ -293,9 +295,8 @@ pub extern "C" fn limine_prepare() -> u64 {
 
     // 2. Where the image is: record it, then map it.
     set_image_slide(slide_for(text_start, snap.image_phys));
-    // SAFETY: boot CPU, sole execution; the statics are ours, in the image's
-    // .bss (zero from the loader).
-    let image_pd = match unsafe { azos_arch::smp::build_image_map(text_start as usize, image_end as usize) } {
+    let Some(mut held) = BootToken::take() else { refuse("the boot tables are already held", None) };
+    let image_pd = match azos_arch::smp::build_image_map(&mut held, text_start as usize, image_end as usize) {
         Ok(pa) => pa,
         Err(e) => {
             dump_memmap(snap.memmap());
@@ -306,9 +307,7 @@ pub extern "C" fn limine_prepare() -> u64 {
     // 3. boot.S's page tables, in Rust (the same maps, `boot.S` section 3):
     //    PML4[0] and PML4[DMB slot] -> the 1:1 PDPT (PA 0..BOOT_MAP_GIB GiB), PML4[KVA
     //    slot] -> PDPT_HI -> the image directory.
-    // SAFETY: boot CPU, sole execution; the statics are boot.S's own, in the
-    // image's .bss (zero from the loader).
-    let cr3 = unsafe { build_tables(image_pd) };
+    let cr3 = build_tables(&mut held, image_pd);
 
     // The PVH-shaped record. It lives in the image; the platform code reads
     // it by physical address through the 1:1 map, and `pvh_start_info` is a
@@ -337,7 +336,7 @@ pub extern "C" fn limine_prepare() -> u64 {
             reserved: 0,
         };
         h.e820_dropped = dropped;
-        write_volatile(addr_of_mut!(pvh_start_info), record_pa as u32);
+        write_volatile(pvh_start_info.as_ptr(), record_pa as u32);
     }
     cr3
 }
@@ -357,35 +356,29 @@ fn hand_over_efi_seed(snap: &mut Snapshot) {
 /// Fill boot.S's tables; the CR3 value (physical address of the PML4).
 /// `image_pd` is the physical address of the image directory
 /// (`smp::build_image_map`), which the KVA slot's PDPT names.
-///
-/// # Safety
-/// Boot CPU, once, before the tables are used.
-unsafe fn build_tables(image_pd: u64) -> u64 {
+fn build_tables(held: &mut BootToken, image_pd: u64) -> u64 {
     const KVA_ROOT_SLOT: usize = ((KERNEL_VA_OFFSET >> 39) & 511) as usize;
     const DMB_ROOT_SLOT: usize = ((DIRECT_MAP_BASE >> 39) & 511) as usize;
     const KVA_PDPT_SLOT: usize = ((KERNEL_VA_OFFSET >> 30) & 511) as usize;
     const PRESENT_RW: u64 = 0x3;
     const LEAF_2M: u64 = 0x83; // P | RW | PS
 
-    let pa = |p: *const u64| image_phys(p as u64);
-    let pml4 = addr_of_mut!(boot_pml4) as *mut u64;
-    let pdpt = addr_of_mut!(boot_pdpt) as *mut u64;
-    let pdpt_hi = addr_of_mut!(boot_pdpt_hi) as *mut u64;
-    let pd = addr_of_mut!(boot_pd) as *mut u64;
-    // SAFETY (all writes): inside the statics' extents, the caller's contract.
-    unsafe {
-        write_volatile(pml4, pa(pdpt) | PRESENT_RW);
-        write_volatile(pml4.add(KVA_ROOT_SLOT), pa(pdpt_hi) | PRESENT_RW);
-        write_volatile(pml4.add(DMB_ROOT_SLOT), pa(pdpt) | PRESENT_RW);
-        for i in 0..azos_arch::mmu::BOOT_MAP_GIB {
-            write_volatile(pdpt.add(i), (pa(pd) + 4096 * i as u64) | PRESENT_RW);
-        }
-        write_volatile(pdpt_hi.add(KVA_PDPT_SLOT), image_pd | PRESENT_RW);
-        for j in 0..azos_arch::mmu::BOOT_MAP_GIB * 512 {
-            write_volatile(pd.add(j), ((j as u64) << 21) | LEAF_2M);
-        }
+    let pml4 = image_phys(boot_pml4.as_ptr() as u64);
+    let pdpt = image_phys(boot_pdpt.as_ptr() as u64);
+    let pdpt_hi = image_phys(boot_pdpt_hi.as_ptr() as u64);
+    let pd = image_phys(boot_pd.as_ptr() as u64);
+    let root = boot_pml4.get_mut(held);
+    root[0] = pdpt | PRESENT_RW;
+    root[KVA_ROOT_SLOT] = pdpt_hi | PRESENT_RW;
+    root[DMB_ROOT_SLOT] = pdpt | PRESENT_RW;
+    for (i, e) in boot_pdpt.get_mut(held).iter_mut().take(azos_arch::mmu::BOOT_MAP_GIB).enumerate() {
+        *e = (pd + 4096 * i as u64) | PRESENT_RW;
     }
-    pa(pml4)
+    boot_pdpt_hi.get_mut(held)[KVA_PDPT_SLOT] = image_pd | PRESENT_RW;
+    for (j, e) in boot_pd.get_mut(held).as_flattened_mut().iter_mut().enumerate() {
+        *e = ((j as u64) << 21) | LEAF_2M;
+    }
+    pml4
 }
 
 

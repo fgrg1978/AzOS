@@ -10,16 +10,13 @@ use azos_soc::NodeId;
 #[test]
 fn every_device_the_enumerator_lists_names_its_own_node() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut seen = 0;
-    // SAFETY: `blob` is a complete tree the builder wrote.
-    let n = unsafe {
-        azos_dtb::dtb_devices(blob.as_ptr(), &mut |d: &azos_dtb::DtDevice<'_>| {
-            let node = NodeId(d.dt_node);
-            assert_eq!(fdt.name(node).map(str::as_bytes), Some(d.name), "node {} is not {:?}", d.dt_node, d.name);
-            seen += 1;
-        })
-    };
+    let n = azos_dtb::dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &azos_dtb::DtDevice<'_>| {
+        let node = NodeId(d.dt_node);
+        assert_eq!(fdt.name(node).map(str::as_bytes), Some(d.name), "node {} is not {:?}", d.dt_node, d.name);
+        seen += 1;
+    });
     assert_eq!(n, Some(seen));
     assert!(seen >= 4, "the fixture lists the UART, the clock controller, the PMU and the pad controller");
 }
@@ -29,16 +26,13 @@ fn the_uart_device_resolves_its_clock_from_the_node_the_enumerator_reported() {
     use azos_soc::clk::ClockTree;
     use azos_soc::consumer::Sel;
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut node = None;
-    // SAFETY: as above.
-    unsafe {
-        azos_dtb::dtb_devices(blob.as_ptr(), &mut |d: &azos_dtb::DtDevice<'_>| {
-            if d.name == b"serial@10000000" {
-                node = Some(NodeId(d.dt_node));
-            }
-        })
-    };
+    azos_dtb::dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &azos_dtb::DtDevice<'_>| {
+        if d.name == b"serial@10000000" {
+            node = Some(NodeId(d.dt_node));
+        }
+    });
     assert_eq!(node, Some(uart(&fdt)));
     // `NoProvider` confirms the consumer property was found using the reported node offset.
     let tree = ClockTree::new();
@@ -135,7 +129,7 @@ fn soc_over<'p>(st: &'p mut Storage<Win>, fdt: &Fdt<'_>, log: &Rc<Log>, fam: Fam
 #[test]
 fn the_boot_builder_registers_every_framework_the_tree_describes() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let (mut soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -159,7 +153,7 @@ fn the_boot_builder_registers_every_framework_the_tree_describes() {
 #[test]
 fn an_image_without_the_family_builds_only_the_generic_providers() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let (soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, GENERIC);
@@ -175,7 +169,7 @@ fn the_inputs_of_a_controller_get_slots_before_unrelated_fixed_clocks() {
     let room = azos_soc::clk::MAX_PROVIDERS - 4;
     let strangers = (room + 6) as u32;
     let blob = vf2(strangers);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let (mut soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -188,7 +182,7 @@ fn the_inputs_of_a_controller_get_slots_before_unrelated_fixed_clocks() {
 #[test]
 fn the_register_windows_are_mapped_once_each_and_a_generic_image_maps_none() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut asked = Vec::new();
     let log = Log::new();
@@ -208,7 +202,7 @@ fn the_register_windows_are_mapped_once_each_and_a_generic_image_maps_none() {
 #[test]
 fn providers_stay_in_their_windows() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let (mut soc, _bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -229,7 +223,7 @@ fn providers_stay_in_their_windows() {
 #[test]
 fn a_provider_whose_window_was_refused_is_dropped_and_no_register_of_it_is_touched() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let bus = TraceBus::new(&log);
@@ -252,7 +246,7 @@ fn a_provider_whose_window_was_refused_is_dropped_and_no_register_of_it_is_touch
 #[test]
 fn the_always_on_rail_is_recorded_before_anything_else_and_no_register_is_touched() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let (_soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -268,7 +262,7 @@ fn the_always_on_rail_is_recorded_before_anything_else_and_no_register_is_touche
 #[test]
 fn a_consumer_change_after_boot_is_recorded_before_the_register_write() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let (mut soc, bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -313,7 +307,7 @@ fn a_consumer_change_after_boot_is_recorded_before_the_register_write() {
 #[test]
 fn a_refused_effect_leaves_the_hardware_alone() {
     let blob = vf2(0);
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let bus = TraceBus::new(&log);
@@ -403,7 +397,7 @@ mod thermal {
     #[test]
     fn the_cluster_clock_is_the_one_the_first_cpu_node_names() {
         let blob = vf2(0);
-        let fdt = Fdt::parse(&blob).unwrap();
+        let fdt = azos_dtb::check(&blob).unwrap().fdt();
         let log = Log::new();
         let mut st = Storage::new();
         let (soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -413,7 +407,7 @@ mod thermal {
     #[test]
     fn heat_pulls_the_cluster_down_through_the_clock_framework_and_each_step_is_recorded_first() {
         let blob = vf2(0);
-        let fdt = Fdt::parse(&blob).unwrap();
+        let fdt = azos_dtb::check(&blob).unwrap().fdt();
         let log = Log::new();
         let mut st = Storage::new();
         let (mut soc, bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -457,7 +451,7 @@ mod thermal {
     #[test]
     fn a_sink_that_refuses_the_cap_leaves_the_clock_alone_and_the_runtime_raises_the_level() {
         let blob = vf2(0);
-        let fdt = Fdt::parse(&blob).unwrap();
+        let fdt = azos_dtb::check(&blob).unwrap().fdt();
         let log = Log::new();
         let mut st = Storage::new();
         let (mut soc, bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -484,7 +478,7 @@ mod thermal {
     #[test]
     fn an_unmoved_supply_never_carries_a_clock_above_the_boot_rate() {
         let blob = vf2(0);
-        let fdt = Fdt::parse(&blob).unwrap();
+        let fdt = azos_dtb::check(&blob).unwrap().fdt();
         let log = Log::new();
         let mut st = Storage::new();
         let (mut soc, bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
@@ -629,7 +623,7 @@ mod k1 {
     #[test]
     fn the_rail_and_the_clock_move_in_order_and_each_write_is_recorded_first() {
         let cpu_blob = vf2(0);
-        let cpu_fdt = Fdt::parse(&cpu_blob).unwrap();
+        let cpu_fdt = azos_dtb::check(&cpu_blob).unwrap().fdt();
         let log = Log::new();
         let mut st = Storage::new();
         let (mut soc, bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
@@ -685,7 +679,7 @@ mod k1 {
     #[test]
     fn a_voltage_over_the_rails_own_constraints_is_refused_before_the_clock_moves() {
         let cpu_blob = vf2(0);
-        let cpu_fdt = Fdt::parse(&cpu_blob).unwrap();
+        let cpu_fdt = azos_dtb::check(&cpu_blob).unwrap().fdt();
         let log = Log::new();
         let mut st = Storage::new();
         let (mut soc, bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
@@ -713,7 +707,7 @@ mod k1 {
     #[test]
     fn a_sink_that_refuses_the_rail_leaves_the_clock_where_it_was() {
         let cpu_blob = vf2(0);
-        let cpu_fdt = Fdt::parse(&cpu_blob).unwrap();
+        let cpu_fdt = azos_dtb::check(&cpu_blob).unwrap().fdt();
         let log = Log::new();
         let mut st = Storage::new();
         let (mut soc, bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);

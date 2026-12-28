@@ -26,10 +26,10 @@ board (`config/axes/Kconfig.build`):
 
 | Kconfig symbol | Default | Turns on |
 |----------------|---------|----------|
-| `SECURE_BOOT_ENFORCED` | `y` unless `BUILD_TYPE_DEV` in the General posture; forced on `BUILD_TYPE_CERTIFIABLE` | Refusing an unverified kernel image at boot and at OTA install |
+| `SECURE_BOOT_ENFORCED` | With `BOOT_SLOTS` and `OTA_SIG_MANDATORY`, `y` unless `BUILD_TYPE_DEV` in the General posture; forced on `BUILD_TYPE_CERTIFIABLE` | Refusing an unverified slot image at boot |
 | `LINK_PROVISIONING_ENFORCED` | `y` unless `BUILD_TYPE_DEV` in the General posture (robot domain only; forced on in certifiable builds) | No boot without a link key, no handshake on an unseeded pool; on a robot the kernel initialises the UART line itself (whether or not the network is built), latches the e-stop when the SoC UART does not answer, and takes only e-stop frames from it |
 | `CONSOLE_LOCKDOWN` | `y` unless `DEV_RELAXED_ACCESS`, `MICRO` or `CONSOLE_PROGRAM_NONE` (the kernel shell is then the console by choice) | No recovery console; the user shell is unprivileged |
-| `CONSOLE_LOGIN` | `y` unless `DEV_RELAXED_ACCESS`, where the native shell is the console program | The shell starts only after a secure-attention login once somebody is enrolled |
+| `CONSOLE_LOGIN` | `y` for a native shell console outside `DEV_RELAXED_ACCESS` and `MICRO` | The shell starts after a secure-attention login on a gated console |
 | `CONSOLE_FIRST_USER` | `y` in every posture above General, with `CONSOLE_LOGIN` | With nobody enrolled the console takes one thing, the device's first user, made with the code on the device's label; off, the shell opens |
 | `CONSOLE_LOGIN_SOUND` | `y` in the desktop, laptop and ia presets at the General and Hardened levels, else `n` | A person who logged in at a locked console may play sound; nobody else, and nobody records |
 | `SSHD` | `y` in the server preset with `CONSOLE_FIRST_USER`, else `n` | The SSH server; its port stays closed while nobody has a key. Without `CONSOLE_FIRST_USER`, admission refuses a topology that starts its row with no `[login.NAME]` row |
@@ -37,7 +37,7 @@ board (`config/axes/Kconfig.build`):
 | `MCP_OPERATOR_WARRANT_CONSOLE` | `n`; `y` in the development profile | The MCP operator's warrant printed on the console at boot |
 | `DEV_RELAXED_ACCESS` | `y` on `BUILD_TYPE_DEV` with the general posture; not available otherwise | The development profile of the four rows above, announced by a `[SECURITY] DEVELOPMENT ACCESS` banner at every boot |
 | `TOPOLOGY_SOURCE` | signed required unless `BOARD_QEMU` below Separation, where a missing set boots the built-in topology | Where task grants come from |
-| `KASLR` | `probe`; `require` in every posture above General and on certifiable builds | Kernel image randomization |
+| `KASLR` | Where `KASLR_AVAILABLE` holds, `probe`; `require` in every posture above General and on certifiable builds | Kernel image randomization |
 
 `BUILD_TYPE_CERTIFIABLE` is the build posture shaped for safety-certification evidence (no certificate is claimed).
 
@@ -60,8 +60,11 @@ cargo canary feature is refused at build time outside `BUILD_TYPE_DEV`:
 image cannot carry it.
 
 **Secure by default.** The doors an automated attacker tries first start shut.
-A release image has no kernel console (`CONSOLE_LOCKDOWN`), puts the shell
-behind a login (`CONSOLE_LOGIN`), has no SSH server outside the server preset
+A release build defaults to `CONSOLE_LOCKDOWN` except with `MICRO` or
+`CONSOLE_PROGRAM_NONE`. Where the native shell is the console program,
+`CONSOLE_LOGIN` defaults to on. The login service gates the shell when users
+are enrolled. `CONSOLE_FIRST_USER` gates it even with no account and defaults
+to on above General. A release build has no SSH server outside the server preset
 unless asked, and prints no MCP operator warrant on the console. Where the SSH server is
 on, its port stays closed until somebody has a key: a `[login.NAME]` row of the
 signed topology, or the key that the device's first user sets at the console
@@ -340,7 +343,8 @@ own capability. The recovery console is seeded with `WRITE` on the `power`,
 every build. A command that asks for a check and has no row is refused. The
 console's `crash clear`, `swap` and `dhcp` have no endpoint to be checked
 against yet. Under
-Kconfig `CONSOLE_LOCKDOWN` (default `y` outside the development profile) the
+Kconfig `CONSOLE_LOCKDOWN` (defaults to `y` with a console program outside
+the development profile and `MICRO`) the
 recovery console is left out entirely, but for a start held without a seed that a person opened
 (`ENTROPY_HOLD_CONSOLE`).
 
@@ -427,13 +431,13 @@ Source: `arch/aarch64/src/cpu/cfi.rs`,
 (`cfi_rustflags`), `crates/core/topology/Kconfig.topology` (section "Hardware control-flow
 integrity"), `config/arch/Kconfig.isa`.
 
-The model is the same on every ISA: forward edges (an indirect call or jump may
-only land on a landing pad) and backward edges (a return address is signed or
-kept on a shadow stack). Each extension is a per-ISA `make config` choice of
-`n` / `probe` / `require` (`ExtPolicy` in `arch/api/src/isa.rs`).
-Any policy but `n` makes the kernel and the user images compile with the pads,
-which are no-ops on a CPU without the extension; the boot then uses the
-extension when the CPU has it (`probe`) or refuses the CPU (`require`).
+Forward-edge checks use landing pads for indirect branches. Backward-edge
+checks use signed return addresses or a shadow stack. The `n` / `probe` /
+`require` choices control extension detection and boot admission. `require`
+refuses a CPU without the extension. Enforcement depends on the ISA and the
+build options below. Aarch64 guards kernel text only with `A64_BTI_ENFORCE`,
+which defaults to off. On riscv64, `RV_ZICFILP` and `RV_ZICFISS` only detect
+the extensions and govern boot admission.
 
 | ISA | Forward edge | Backward edge |
 |-----|--------------|---------------|
@@ -480,11 +484,17 @@ windows nest). A stray kernel store into a word of the kernel root's own tables 
 
 | ISA | Key | State |
 |-----|-----|-------|
-| x86_64 | `X86_PKS`: PKS (key 1 in PTE bits 62:59, `CR4.PKS`, `IA32_PKRS`; the window is two WRMSRs) | built; default `probe` in the Hardened posture, `n` elsewhere; the boot line says whether the CPU has PKS. PKS is on Xeon from Sapphire Rapids; a guest of the hosted hypervisor never sees the CPUID bit |
-| aarch64 | `A64_POE`: stage-1 permission overlays (index 1 in leaf bits 62:60, `TCR2_EL1.POE`, `POR_EL1`; the window is a `POR_EL1` write and an ISB each way). The boot trampoline grants EL1 `HCRX_EL2.TCR2En` and the `nPOR_EL1` bit of `HFGRTR_EL2`/`HFGWTR_EL2` | built; default `probe` in the Hardened posture where `HV` is off, `n` elsewhere. Not used with the split monitor or the hypervisor. FEAT_S1POE is Armv8.9: a Cortex-A76 (Raspberry Pi 5) has none |
+| x86_64 | `X86_PKS`: PKS (key 1 in PTE bits 62:59, `CR4.PKS`, `IA32_PKRS`; the window is two WRMSRs) | The boot line says whether the CPU has PKS. PKS is on Xeon from Sapphire Rapids; a guest of the hosted hypervisor never sees the CPUID bit |
+| aarch64 | `A64_POE`: stage-1 permission overlays (index 1 in leaf bits 62:60, `TCR2_EL1.POE`, `POR_EL1`; the window is a `POR_EL1` write and an ISB each way). The boot trampoline grants EL1 `HCRX_EL2.TCR2En` and the `nPOR_EL1` bit of `HFGRTR_EL2`/`HFGWTR_EL2` | `probe` and `require` are unavailable with `HV`. The split monitor protects the pool at EL2. FEAT_S1POE is Armv8.9: a Cortex-A76 (Raspberry Pi 5) has none |
 | riscv64 | none | `PT_PROTECTION_SOFT` (below) |
 
-Where a Hardened image ends with no key (a CPU without it, the hypervisor on aarch64, riscv64) the pool is still built, a kernel page-table write pays one range compare and nothing is protected. The configuration says it first: the line `MISSING AT THIS LEVEL` under the posture in `make config`, printed too by `make defconfig` and `make olddefconfig`, names the ISA or the option in the way (`PT_PROTECTION_GAP`). The boot records which: a `hardening-fallback` record with subject 9 and a `why` code (Documentation/observability.md), an admit when the protection holds. `Documentation/domain-matrix.md` lists the coverage per domain and ISA, and `tools/lint/domain_constraints.tsv` fixes it so a change of default shows. This is bug hardening, not a boundary: user roots and DMA are not covered.
+Where selectable, both options default to `probe` in Hardened. The same
+default applies in Separation-static outside the Industrial and Automotive presets. The other
+defaults are `n`. Outside the split monitor, `PT_PROTECTION` builds the pool
+when a hardware key policy is enabled or `PT_PROTECTION_SOFT` is on. A build
+with `probe` keeps the pool even if the CPU lacks the extension.
+`PT_PROTECTION_GAP` reports a configuration that expects protection but has
+neither window configured. The boot records whether protection engaged.
 
 `PT_PROTECTION_SOFT` (default `n`) is the window for a CPU with no key, on any ISA: the pool is read-only in the direct map and the funnel flips the one page writable for the store, interrupts off, one window at a time. The leaves of the pool's pages are re-homed out of the pool at engage if an earlier split put them there. On aarch64 and riscv64 the close flushes every CPU's translation of the page; on x86_64 the flush is local and the boot line says which CPUs the protection covers. `A64_POE` and the hypervisor (`HV`) exclude each other: the world switch does not save `TCR2_EL1` and `POR_EL1`.
 
@@ -687,10 +697,11 @@ Source: `arch/api/src/kaslr.rs`,
 `config/kernel/Kconfig.hardening` (the `KASLR` choice), `tools/image/kaslr_image.sh`,
 `tools/gate/kaslr_boot_row.sh`.
 
-Kconfig `KASLR` is `n` / `probe` / `require` (default `probe` on every build
-type, development included, so a layout bug shows where it is written; `require`
-in every posture above General and on certifiable builds, and it refuses to boot without
-a seed; a debugger or a trace that needs fixed addresses sets `n` by hand). Any
+Kconfig offers `KASLR` on aarch64, on riscv64 outside the Embedded hardware
+class, and on x86_64 with loaders other than Limine. `require` is the default
+above General and on certifiable builds, and refuses to boot without a seed.
+Other builds with KASLR available default to `probe`. A fixed-address build
+can select `n` where the configuration offers it. Any
 policy but `n` links the kernel as a static position-independent
 executable: `kernel/build.rs` adds the link flags from the same configuration
 the policy is compiled from, so no build command line can drop them, and a
@@ -735,8 +746,10 @@ riscv64's identity), so a slid image is a second mapping of its own frames:
 map's alias of the text and read-only data is made read-only and not
 executable. The direct-map base is not randomized: it would turn every
 `phys_to_virt` into a load. Not slid: riscv64 on a small board (no MMU) and the
-x86_64 Limine image. A development image prints the base on the `[KASLR]` line;
-other builds print only the entropy bits. Gate rows: `kaslr: slid` and
+x86_64 Limine image. A slid image prints its base on the `[KASLR]` line only
+with `KASLR_PRINT_SLIDE`, which defaults to on in General development builds
+where sliding is enabled. Otherwise the line still gives the entropy bits.
+Gate rows: `kaslr: slid` and
 `kaslr: plain` per ISA, with a canary; the `plain` rows set `n` by hand
 (`tools/image/kaslr_image.sh`), as no defconfig does. `kaslr: gate ktest kernel
 (rv|arm)` takes the kernel the ktest rows boot, as the gate builds it: its ELF
@@ -979,7 +992,7 @@ key, verifies no artefact:
 
 | Artefact | Format | Verified by | Key |
 |----------|--------|-------------|-----|
-| Kernel image of a slot | `RSIG` sidecar file (`KERN_A.SIG`, `KERN_B.SIG`, `KERN_R.SIG`): magic, algorithm id, signature length, id of the signing key, payload size, firmware version (48 bytes), then the signature (64 bytes for Ed25519, 112 bytes in all) | `secure_boot_verify_slot_detailed` at boot | Firmware key |
+| Kernel image of a slot | `RSIG` sidecar file (`KERN_A.SIG`, `KERN_B.SIG`, `KERN_R.SIG`): magic, algorithm id, signature length, id of the signing key, payload size, firmware version (48 bytes), then the signature (64 bytes for Ed25519, 112 bytes in all) | `secure_boot_verify_slot_detailed` at boot with `BOOT_SLOTS` | Firmware key |
 | Whole-system update | Manifest `AZUM` with per-part SHA-256; the head names the algorithm and the signature's length ([update.md](update.md)) | `update::verify_set` at stage and again at switch | Firmware key |
 | Livepatch blob (Kconfig `LIVEPATCH`, default `n`) | `RSIG` + `APCH` payload ([update.md](update.md)) | `kernel/src/boot/livepatch.rs` | Firmware key |
 | Native driver module (Kconfig `AZ_MODULES`) | `NAME.AZ`: `RSIG` (domain tag `azos-rsig-amod-1`, `fw_version` the module's rollback epoch) + binding record + object ([drivers.md](drivers.md#native-modules-az)) | `azos_azmod::kernel_verdict`, `DOMAIN_MODULE_VERIFY` | Module key: the genesis entry of the module role of the key set; never the update, topology or root key |
@@ -999,15 +1012,17 @@ is rejected whether or not the signature is mathematically valid. The result is 
 `BootTrustReason`. The comparison uses constant-time equality. The recovery slot takes only a signature for that
 role, and no other slot, update or transfer takes one: the reason is then `WrongRole` ([update.md](update.md)).
 
-With the compile-time feature `secure-boot-enforced` (Kconfig
+The kernel checks slot images only with `BOOT_SLOTS`. With `IMAGE_TRUST_LOADER`
+it relies on the loader for the kernel image. With the compile-time feature
+`secure-boot-enforced` (Kconfig
 `SECURE_BOOT_ENFORCED`; no runtime flag can relax it), `kernel_main` verifies
 the running slot before SMP bring-up and refuses to continue unless the result
 is `Verified`. Before halting it tries to steer the next boot to the recovery
 slot, and only when that slot's own signature verifies and the steer read back
 off the volume, so this cannot become a reset loop. It also verifies the slots
 it is not running and records a failing one as unfit, so a later rollback will
-not select it. Without the feature, verification still runs and the state is
-printed, and boot continues. The OTA receiver
+not select it. With slots enabled and enforcement off, verification still runs
+and the state is printed, and boot continues. The OTA receiver
 (`crates/core/recovery/src/lib.rs`) refuses a staged image whose signature is
 present and does not verify on every build, and one with no usable signature
 (no sidecar, or no trusted key) when `secure-boot-enforced` is compiled in or
@@ -1503,14 +1518,16 @@ tool labels as such when it is at the export's very end. The orderly power-off s
 have the seal on the volume (the page's `next` past it), unless `logd`'s heartbeat
 on the page stopped; a thermal critical shutdown skips both.
 
-**What seals it, by board class.** The backend is what the boot found, never
-what Kconfig asked for, and every record says which:
+**What seals it.** Kconfig defaults to `SEC_LOG_SEAL_TPM_NV` when `TPM` is
+enabled and to `SEC_LOG_SEAL_FORWARD` otherwise. Forward-only sealing can be
+selected even with a TPM. A boot that cannot use the configured TPM backend
+falls back to forward-only sealing. The records identify the backend used.
 
-| Board class | Seal | Link to the previous boot | What it guarantees |
-|-------------|------|----------------------------|-----------------------------|
+| Backend and prerequisites | Seal | Link to the previous boot | What it guarantees |
+|---------------------------|------|----------------------------|--------------------|
 | A TPM 2.0 (x86_64 ACPI `TPM2`; a `tcg,tpm_tis-spi` node on riscv64 and aarch64), `SEC_LOG_SEAL_TPM_NV`, indexes in the owner hierarchy | each seal: `TPM2_NV_Increment` of a `TPM_NT_COUNTER` index (`0x01500004`), `TPM2_NV_Extend` of an extend index (`0x01500003`) with the seal's data, the extend index read back | the extend index's value at boot is the previous boot's last seal the TPM took | a removed seal, a removed boot or a cut tail, (the live counter, and the counter in every seal, follow one by one) |
 | The same, with both indexes undeletable in the platform hierarchy (records flagged `undeletable`) | as above | as above | also a rewritten record: the indexes cannot be reset |
-| No TPM: QEMU, the VF2, the K1, the Raspberry Pi 3 and 5, a microVM | forward-only: each seal is printed on the console (`seclog: seal <n> through <seq> counter 0 nonce <hex> head <hex> anchor <hex> <backend>`) for a receiver to keep; the records say the seal is local | none on the device (the anchor is zero and the boot nonce can repeat); the receiver keeps the boot order | the receiver's copy of the seal lines |
+| `SEC_LOG_SEAL_FORWARD` or TPM fallback | forward-only: each seal is printed on the console (`seclog: seal <n> through <seq> counter 0 nonce <hex> head <hex> anchor <hex> <backend>`) for a receiver to keep; the records say the seal is local | none on the device (the anchor is zero and the boot nonce can repeat); the receiver keeps the boot order | the receiver's copy of the seal lines |
 
 The anchor and the counter are owner-hierarchy indexes with an empty auth value. Their policy allows `TPM2_NV_Extend` (anchor) or `TPM2_NV_Increment` (counter) only once the TPM root's board PCRs (`KEYSTORE_TPM_NV_PCRS`) hold the values the index was defined at, so software that holds the TPM only through its commands, and cannot reproduce the PCR values, cannot extend the anchor or move the counter. Who can still write: the running kernel, a device on the TPM's bus (it can extend the anchor or increment the counter under its own policy session), and any OS under the same Secure Boot authority when the mask is the default `0x80`. The kernel reads the bound PCRs with an unauthenticated `PCR_Read` when it defines the indexes. Where nothing external measured those PCRs the binding is weak: the seals still go to the TPM, the boot records the weak binding (`hardening-fallback`, subject 12), and with `KEYSTORE_TPM_NV_VACUOUS_REFUSE`, or with no declared measured chain (`KEYSTORE_TPM_CHAIN`), the boot seals forward-only instead (reason `unmeasured`, `hardening-fallback` subject 13); `unmeasured` is therefore also a pure configuration fact. An index of the kernel's shape bound to other PCR values (a loader, firmware or, on a chained board, kernel update) is reason `binding-changed` at every boot until the indexes are reprovisioned (undefine and reboot; Documentation/update.md); an index of any other definition, a password index of an earlier build included, is `index-unusable`: it is never trusted and never undefined by the kernel. The verifier counts all three as evidence when they follow a boot sealed by the TPM. What remains: whoever sends owner commands (the owner auth is empty) can undefine the index and define it again, so a rewritten record is not detected unless the indexes are provisioned undeletable in the platform hierarchy before the OS runs (board integration material); the kernel adopts such indexes and flags the records `undeletable`. `NV_Increment` and `NV_SetBits` run under a policy session, whose answer is not authenticated: the kernel reads the value back under the salted session and records what the TPM proved (a counter that did not rise is an integrity failure); while the entropy pool is unseeded (`hardening-fallback` subject 8) the commands use password authorization and the read-back is not authenticated.
 

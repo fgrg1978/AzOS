@@ -48,6 +48,7 @@ azos_robot = { workspace = true, optional = true }
 azos_cam_ring = { workspace = true, optional = true }
 
 [features]
+block-sectors-unopened-canary = []
 # Partition scope canary, never in a real build: `block_host::scope` adds the
 # partition's start but drops the end check, so a `block` endpoint reaches
 # every sector past its partition. The host tests

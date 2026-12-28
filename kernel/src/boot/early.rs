@@ -130,7 +130,7 @@ fn reserve_fdt(start: usize, end: usize) {
 /// stripped of device windows, before `pmm::init` sizes its descriptor array
 /// from it; a claim that cannot hold the image halts.
 fn vet_ram(mem: &azos_arch::FirmwareMemory, (start, size): (usize, usize), image: (usize, usize),
-           map: Option<&azos_dtb::BootMemMap>, fw_table: usize) -> (usize, usize)
+           map: Option<&azos_dtb::BootMemMap>, tree: Option<azos_dtb::Dtb<'_>>) -> (usize, usize)
 {
     let vet = mem.source.vetted(azos_limits::FW_MEM_VET);
     let ceiling = (azos_limits::FW_MEM_CEILING_MIB as u64) << 20;
@@ -141,8 +141,7 @@ fn vet_ram(mem: &azos_arch::FirmwareMemory, (start, size): (usize, usize), image
         // Bank by bank: a device between two banks is not a claim on RAM.
         for &(lo, hi) in map.ram().iter().filter(|b| b.1 > start as u64 && b.0 < end) {
             let free = windows.get_mut(found..).unwrap_or(&mut []);
-            // SAFETY: the tree `early_main` parsed; every read is bounded by its header.
-            match unsafe { azos_dtb::dtb_mem_windows(fw_table as *const u8, lo, hi, free) } {
+            match tree.and_then(|tree| azos_dtb::dtb_mem_windows(tree, lo, hi, free)) {
                 Some(n) => found += n,
                 None => azos_records::kwarn!("[MM] the device tree is damaged: the device windows read before it are used"),
             }
@@ -189,7 +188,9 @@ fn vet_ram(mem: &azos_arch::FirmwareMemory, (start, size): (usize, usize), image
 /// Console, trap vector, firmware table, memory map, page tables (W^X/NX,
 /// guards), heap, then the ISA's interrupt controller, console interrupt,
 /// timer and self-tests. Returns what `kernel_main` needs past this point.
-pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
+/// # Safety
+/// Called once on the boot CPU with its loader-owned firmware mapping.
+pub(crate) unsafe fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     azos_records::open_early();
     super::entropy_pool::install_pool();
     let a = &ARCH_ENTRY;
@@ -197,19 +198,12 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // (`boot_hw_id`: riscv64's `mhartid`, 0 on the other ISAs): the hooks
     // below that name a CPU take the logical id.
     let hart_id = crate::boot::BOOT_CPU;
-    let (fw_table, own_disk) = super::dt_source::select(fw_table);
-    // The device tree, when the firmware handed one (`dtb_parse` checks the
-    // FDT magic first, so a non-FDT table such as x86_64's PVH start_info
-    // parses to `None`). Read before the console: it may say which device the
-    // console is and what memory is RAM (aarch64's `pre_console`). The walk
-    // takes no lock.
-    // With it, the digest of the image, from an entry that carries the kernel itself.
-    let (dt, _own_image) = if cfg!(feature = "fw-device-tree") && fw_table != 0 {
-        let p = fw_table as *const u8;
-        unsafe { (azos_dtb::dtb_parse(p), azos_dtb::dtb_root_child_prop(p, b"chosen", b"azos,image-sha256")) }
-    } else {
-        (None, None)
-    };
+    // SAFETY: the entry ABI supplies the firmware table, writable for the image merge.
+    let (fw_table, checked, own_disk) = unsafe { super::dt_source::select(fw_table) };
+    let tree = checked.ok();
+    super::dt_tree::set_early(tree);
+    let dt = tree.and_then(azos_dtb::dtb_parse);
+    let _own_image = tree.and_then(|tree| azos_dtb::dtb_root_child_prop(tree, b"chosen", b"azos,image-sha256"));
     a.pre_console(fw_table, dt.as_ref());
 
     // Which device is the console, chosen here rather than hardcoded at every
@@ -252,7 +246,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         azos_decision::set_lineage(task_lineage);
     }
 
-    super::dt_source::report(fw_table);
+    super::dt_source::report(checked, fw_table);
 
     // ---- Firmware table: interrupt controller, timer and CPU extensions are
     // chosen from it (`dt`, parsed above) BEFORE `pmm::init` (the page
@@ -287,19 +281,12 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // The boot protocol, from the table itself: an FDT (riscv64, aarch64) or
     // not (x86_64's PVH start_info). Only an FDT has a `totalsize` to keep
     // out of pstore's way below.
-    let fw_is_fdt = dt.is_some();
-    let fw_range = if cfg!(feature = "fw-device-tree") && fw_is_fdt {
-        // SAFETY: dtb_parse validated the header and bounded totalsize.
-        unsafe { azos_dtb::dtb_probe(fw_table as *const u8) }
-            .and_then(|(_, total)| Some((fw_table, fw_table.checked_add(total as usize)?)))
-    } else {
-        None
-    };
-    // SAFETY: dtb_parse validated the firmware blob and its declared size; the boot mapping is still live.
-    let fw_blob = fw_range.map(|(start, end)| unsafe { core::slice::from_raw_parts(start as *const u8, end - start) });
+    let fw_is_fdt = tree.is_some();
+    let fw_blob = tree.map(|tree| tree.blob());
+    let fw_range = fw_blob.and_then(|blob| Some((fw_table, fw_table.checked_add(blob.len())?)));
     // Memory placement from the tree, which also turns its RAM claim into the span of every memory node.
     let mut dt = dt;
-    let mut numa = fw_blob.and_then(super::numa::from_device_tree);
+    let mut numa = tree.and_then(super::numa::from_device_tree);
     if let (Some(n), Some(info)) = (&numa, dt.as_mut()) {
         n.claim(info);
     }
@@ -340,24 +327,18 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // The tree's RAM banks and what the firmware keeps in them, read through
     // the boot's own mapping of the blob, before anything is allocated.
     let mut tree_ram = azos_dtb::BootMemMap::EMPTY;
-    if fw_is_fdt {
-        super::dt_ram::read(fw_table, &mut tree_ram, (mem.source == MemorySource::Kconfig).then_some((mem_start, mem_size)));
+    if let Some(tree) = tree {
+        super::dt_ram::read(tree, &mut tree_ram, (mem.source == MemorySource::Kconfig).then_some((mem_start, mem_size)));
     }
     let dt_map = fw_is_fdt.then_some(&tree_ram);
     // The PCI host bridge's ECAM and `ranges`, for `kernel_main`'s PCI block.
     // Read now, through the boot's own mapping of the blob: on aarch64 the low
     // half stops mapping it once it holds devices only.
-    let pci_host = if cfg!(feature = "fw-device-tree") && fw_table != 0 {
-        unsafe { azos_dtb::dtb_pci_host(fw_table as *const u8) }
-    } else {
-        None
-    };
+    let pci_host = tree.and_then(azos_dtb::dtb_pci_host);
     // Trigger types (edge/level) for ring-3 lines, read now for
     // the same reason, on every ISA.
-    if cfg!(feature = "fw-device-tree") && fw_table != 0 {
-        if let Some(ctl) = a.irq_trigger_controller() {
-            a.irq_triggers(unsafe { azos_dtb::dtb_irq_triggers(fw_table as *const u8, ctl) });
-        }
+    if let (Some(tree), Some(ctl)) = (tree, a.irq_trigger_controller()) {
+        a.irq_triggers(azos_dtb::dtb_irq_triggers(tree, ctl));
     }
     a.firmware_done(fw_table, num_cpus);
 
@@ -374,19 +355,12 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     let kernel_start_va = unsafe { &crate::_text_start as *const u8 as usize };
     let kernel_start_pa = azos_mm::addr::virt_to_phys(kernel_start_va);
     kprintln!("[MM] Kernel end:  {:#x} (aligned: {:#x})", kernel_end, kernel_end_aligned);
-    let fw_range = if cfg!(feature = "fw-device-tree") && fw_is_fdt {
-        // SAFETY: dtb_parse validated the header and bounded totalsize.
-        unsafe { azos_dtb::dtb_probe(fw_table as *const u8) }
-            .and_then(|(_, total)| Some((fw_table, fw_table.checked_add(total as usize)?)))
-    } else {
-        None
-    };
     let (mem_start, mem_size) = match dt_map {
         Some(map) => super::dt_ram::from_image_bank(map, mem_start, mem_size, (kernel_start_pa, kernel_end_pa)),
         None => (mem_start, mem_size),
     };
     let (mem_start, mem_size) =
-        vet_ram(&mem, (mem_start, mem_size), (kernel_start_pa, kernel_end_pa), dt_map, fw_table);
+        vet_ram(&mem, (mem_start, mem_size), (kernel_start_pa, kernel_end_pa), dt_map, tree);
     // Where the frame descriptors may go: past the image, and past what the
     // tree reserves there.
     let (mem_size, tables_pa) = match dt_map {
@@ -458,13 +432,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
             stack_start, stack_end, (stack_end - stack_start) >> 10);
     }
 
-    // The device tree blob, out of the page allocator on every ISA that boots
-    // with one: `kernel_main` parses it again long after this (the SoC
-    // frameworks, hwbus, entropy, the framebuffer, energy, thermal, the CPU
-    // topology), and the firmware leaves it in RAM the allocator manages
-    // (OpenSBI near the top of RAM, QEMU's aarch64 `virt` past the image,
-    // U-Boot at its `fdt_addr`). Runtime canary `fdt-reserve-skip`: nothing
-    // is reserved (ktest `mm_fdt_reserved`).
+    // Late readers borrow these pages after the final map is installed.
+    // The fdt-reserve-skip canary leaves them unreserved for mm_fdt_reserved.
     let reserved_fdt = fw_range.filter(|_| !canary!("fdt-reserve-skip"));
     if let Some((start, end)) = reserved_fdt {
         reserve_fdt(start, end);
@@ -513,6 +482,9 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     } else {
         fw_table
     };
+    let retained = tree.filter(|_| reserved_fdt.is_some() || dtb_ptr != fw_table)
+        .map(|t| (t.layout(), t.seed_range()));
+    super::dt_tree::set_early(None);
     kprintln!("[MM] PMM: {} total pages, {} free, {} used, {} MiB of RAM, {} KiB of frame descriptors",
         azos_mm::pmm::total_pages(),
         azos_mm::pmm::free_pages(),
@@ -542,8 +514,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         if canary!("kernel-l1-copy") {
             azos_mm::vmm::canary_kernel_l1_copy();
         }
-        match azos_mm::vmm::init(mem_start, mem_size) {
-            Ok(()) => kprintln!("[MM] VMM initialized (megapages), kernel PT created"),
+        match azos_mm::vmm::init(mem_start, mem_size, kernel_start_pa..kernel_end_pa) {
+            Ok(()) => kprintln!("[MM] VMM initialized (direct map), kernel PT created"),
             Err(e) => {
                 azos_records::kerr!("[MM] VMM init FAILED: {:?}", e);
                 halt();
@@ -795,7 +767,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         None => kprintln!("[KASAN] no free run for the shadow: not checking"),
     }
     #[cfg(feature = "fw-device-tree")]
-    if let Some((source_start, source_end)) = reserved_fdt {
+    if let (Some((source_start, source_end)), Some((_, Some(seed)))) = (reserved_fdt, &retained) {
         let start = dtb_ptr;
         let end = start + (source_end - source_start);
         // The boot tables and the frame descriptors, the reserved prefix's only other content.
@@ -804,19 +776,25 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         if start >= mem_start && end <= crate::mem_range_end(mem_start, mem_size)
             && clear_of(kernel_start_pa, kernel_end_pa) && clear_of(tables_pa, descriptors_end)
         {
-            let ptr = azos_mm::addr::phys_to_virt(start) as *mut u8;
-            // SAFETY: the boot CPU owns the retained FDT in the writable RAM map.
-            let blob = unsafe { core::slice::from_raw_parts_mut(ptr, end - start) };
+            // SAFETY: the early handles have retired. Only the checked seed value
+            // in reserved, writable RAM is borrowed before the permanent tree is published.
+            let value = unsafe { core::slice::from_raw_parts_mut(
+                (azos_mm::addr::phys_to_virt(start) + seed.start) as *mut u8, seed.len()) };
             if start == source_start {
-                super::entropy::install_dt_seed(blob);
+                super::entropy::install_dt_seed(value);
             } else {
-                // The original seed cannot be erased outside owned RAM.
-                azos_dtb::dtb_take_rng_seed(blob, &mut []);
+                value.fill(0);
                 azos_records::kwarn!("[ENTROPY] original device tree outside reserved writable RAM, skipping rng-seed");
             }
         } else {
             azos_records::kwarn!("[ENTROPY] device tree outside reserved writable RAM, skipping rng-seed");
         }
+    }
+    if let Some((layout, _)) = retained {
+        // SAFETY: retain_dtb kept or copied the full checked extent. Only its
+        // seed value could change, and the final RAM mapping lives for the boot.
+        let tree = unsafe { layout.relocated(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) };
+        super::dt_tree::publish(tree);
     }
     super::entropy::install_jitter();
     azos_mm::kheap::init(crate::HEAP_SIZE);
@@ -856,6 +834,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         supported: msi.supported,
         alloc: msi.alloc,
         free: msi.free,
+        unroute: msi.unroute,
         enable: msi.enable,
         message: msi.message,
     });
@@ -871,7 +850,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     a.boot_selftests();
 
     let ram = (mem_start as u64, crate::mem_range_end(mem_start, mem_size) as u64);
-    EarlyBoot { num_cpus, pci_host, ram, dtb_ptr }
+    EarlyBoot { num_cpus, pci_host, ram }
 }
 
 // Where the image has a second address in the RAM map, no page of the alias of

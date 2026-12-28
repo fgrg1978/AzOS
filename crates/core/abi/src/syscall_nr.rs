@@ -497,14 +497,14 @@ pub const SYS_STOP: u64 = 9;
 /// Foundational case 1 (the caller's identity is a kernel fact).
 pub const SYS_GETPID: u64 = 10;
 
-/// `DOMAIN_SUBREAPER` op: read the mark.
-pub const SUBREAPER_GET: u64 = 0;
+/// `DOMAIN_ADOPT_ORPHANS` op: read the mark.
+pub const ADOPT_ORPHANS_GET: u64 = 0;
 
-/// `DOMAIN_SUBREAPER` op: mark the caller.
-pub const SUBREAPER_SET: u64 = 1;
+/// `DOMAIN_ADOPT_ORPHANS` op: mark the caller.
+pub const ADOPT_ORPHANS_SET: u64 = 1;
 
-/// `DOMAIN_SUBREAPER` op: clear the mark.
-pub const SUBREAPER_CLEAR: u64 = 2;
+/// `DOMAIN_ADOPT_ORPHANS` op: clear the mark.
+pub const ADOPT_ORPHANS_CLEAR: u64 = 2;
 
 /// The record of `DOMAIN_TASKINFO`. It grows at the end only: a kernel with a
 /// longer one takes any buffer from this size up, writes what fits and answers
@@ -1083,19 +1083,13 @@ pub const SYS_RING_SETUP: u64 = 25;
 pub const SYS_RING_ENTER: u64 = 26;
 
 /// `SYS_PORT_WAIT` — wait on an event port: `a0` the port handle (`READ`), `a1`
-/// a user buffer of [`PORT_WAIT_EVENT_BYTES`] for the event, `a2` the deadline, absolute
-/// nanoseconds on the time counter (`u64::MAX`: none; an instant already
-/// passed polls). Returns [`PORT_WAIT_EVENT_BYTES`] with the event written, 0 when the deadline passed
-/// with nothing ready (the buffer is untouched), or a negative status:
-/// `Invalid` (null buffer), the handle's `CapStale` (also for a word past
-/// 32 bits) / `CapKind` / `CapPerms`, `Fault` (checked before anything is dequeued), `CapStale`
-/// when the port is destroyed during the wait, `TableFull` when the port has its
-/// maximum number of waiters, `Busy` when the scheduler refused to block.
-///
-/// `a3` is reserved for how many events the buffer at `a1` holds. 0 is one event,
-/// the only form served; anything else is `Invalid` ([`args_named`]). The result
-/// stays the bytes written, so the number of events taken is the result over
-/// [`PORT_WAIT_EVENT_BYTES`] in both forms.
+/// a user buffer, `a2` the absolute deadline in monotonic nanoseconds (a past
+/// instant polls, `u64::MAX` waits indefinitely), and `a3` the buffer capacity
+/// in events (zero means one). The kernel bounds each batch by its port queue
+/// capacity and waits only for the first event. The result is bytes copied,
+/// a multiple of [`PORT_WAIT_EVENT_BYTES`], or zero on timeout. A copy fault
+/// retains the failed event and returns the completed prefix, or `Fault` if
+/// empty. Capability and wait refusals return their negative status.
 ///
 /// Foundational case 2 (block/wake: sleeps until a port event).
 pub const SYS_PORT_WAIT: u64 = 27;
@@ -1840,7 +1834,8 @@ pub const fn args_named(num: u64, a: &[u64; 6], bits: u32) -> u8 {
         SYS_CAP_CLOSE | SYS_CAP_REVOKE | SYS_FOREIGN_RESUME => first(1),
         SYS_SLEEP_UNTIL => first(if bits < 64 { 3 } else { 2 }),
         SYS_IPC_REPLY_DELEGATE | SYS_FOREIGN_ENTRY => first(2),
-        SYS_SPAWN_EX | SYS_MO_CREATE | SYS_RING_SETUP | SYS_RING_ENTER | SYS_PORT_WAIT => first(3),
+        SYS_SPAWN_EX | SYS_MO_CREATE | SYS_RING_SETUP | SYS_RING_ENTER => first(3),
+        SYS_PORT_WAIT => first(4),
         SYS_CAP_DERIVE | SYS_THREAD_CREATE | SYS_STOP => first(5),
         SYS_CAP_INFO => match a[1] {
             CAP_INFO_LOOKUP => first(4) & !first(1),

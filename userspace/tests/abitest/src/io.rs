@@ -74,7 +74,7 @@ pub(crate) fn check_ioports() {
     const E_NODEV: isize = -(sys::Status::NoDevice as isize);
     const E_CAPSTALE: isize = -(sys::Status::CapStale as isize);
     let forged = azos_abi::cap::CapHandle::pack_checked(sys::ty::IOPORT, 0x3F, 0x1FF).expect("a slot that fits").to_word();
-    let has_ports = cfg!(target_arch = "x86_64");
+    let has_ports = azos_limits::X86_IOPORT_BITMAP_PORTS != 0;
     expect_eq(b"ioport: enable on a forged port handle [NoDevice without a port space]",
               word(sys::device::ioport_enable(sys::CapRef::from_raw(forged).expect("an IOPORT word"))),
               if has_ports { E_CAPSTALE } else { E_NODEV });

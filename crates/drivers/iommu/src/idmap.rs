@@ -243,7 +243,10 @@ impl<U: IommuUnit, I: DeviceIds> IommuUnit for Behind<U, I> {
         }
     }
 
-    fn msi_unroute(&mut self, id: u32) -> Result<(), IommuError> {
-        self.unit.msi_unroute(id)
+    fn msi_unroute(&mut self, rid: u32, id: u32) -> Result<(), IommuError> {
+        match self.ids.route(rid) {
+            Route::Unit(dev) => self.unit.msi_unroute(dev, id),
+            Route::Direct | Route::Shared => Err(PAST),
+        }
     }
 }

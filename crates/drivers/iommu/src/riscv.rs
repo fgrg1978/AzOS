@@ -582,9 +582,8 @@ impl<M: Mmio + Send> IommuUnit for RiscvIommu<M> {
         Ok(IntrMsi { address: w.at + i as u64 * PAGE, data: 1 })
     }
 
-    fn msi_unroute(&mut self, id: u32) -> Result<(), IommuError> {
-        for n in 0..TAGS {
-            let Some(Held { dev, window: w, .. }) = self.windows[n] else { continue };
+    fn msi_unroute(&mut self, dev: u32, id: u32) -> Result<(), IommuError> {
+        if let Some(w) = self.window_of(dev) {
             if let Some(i) = self.msi_entry(w.table, Some(id)) {
                 self.set_msi_pte(dev, w.table, i, None)?;
             }

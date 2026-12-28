@@ -209,6 +209,10 @@ pub struct MsiEntry {
     /// Deliveries dropped since the last throttle, still waiting on [`msi_dropped`].
     pub msi_dropped: u32,
     pub domain: u32,
+    /// Live ACK handles. A binding awaiting its first handle has zero.
+    handles: u32,
+    /// The last handle went. The retirement runs outside capability table locks.
+    retiring: bool,
     /// The number of a function's message ([`slot_function`]); 0 for a slot the topology names.
     pub gen: u32,
     /// The vector or identity.
@@ -229,7 +233,7 @@ pub struct MsiEntry {
 impl MsiEntry {
     pub const fn empty() -> Self {
         Self {
-            active: false, serial: 0, irq: 0, home: 0, throttled: false, throttled_at: 0, moved: false, msi_dropped: 0, domain: 0, gen: 0, hw: 0, owner: 0, port: 0,
+            active: false, serial: 0, irq: 0, home: 0, throttled: false, throttled_at: 0, moved: false, msi_dropped: 0, domain: 0, handles: 0, retiring: false, gen: 0, hw: 0, owner: 0, port: 0,
             epoch: 0, key: 0, cpu: 0, budgeted: false, shared: false, place: 0, lost: false,
         }
     }
@@ -342,6 +346,11 @@ impl BindingTable {
     /// Owner, route and reservation of the binding at table index `i`, if there is one.
     pub fn facts(&self, i: usize) -> Option<Spec> {
         if i < WIRED_LINES { self.wired[i].facts() } else { self.msis[i - WIRED_LINES].facts() }
+    }
+
+    /// The most recent binding serial, including entries since removed.
+    pub fn last_serial(&self) -> u64 {
+        self.last_serial
     }
 
     /// The serial of the binding at table index `i`, if there is one.
@@ -554,6 +563,14 @@ pub fn generation_live(irq: u32, serial: u64) -> bool {
     table.sweeping != Some(irq) && table.wired(irq).is_some_and(|e| e.serial == serial)
 }
 
+/// Validate a named binding while its ACK handle is being minted under the capability table lock.
+pub fn message_generation_live(slot: u32, serial: u64) -> bool {
+    let table = IRQ_BINDINGS.lock_irqsave();
+    table.sweeping != Some(MESSAGE_SWEEP) && table.msis.iter().any(|m| {
+        m.active && !m.retiring && m.gen != 0 && m.irq == slot && m.serial == serial
+    })
+}
+
 /// The number the last function's message took, for a host test of the wrap.
 #[cfg(not(target_os = "none"))]
 pub fn set_messages_taken_for_tests(n: u32) {
@@ -563,6 +580,24 @@ pub fn set_messages_taken_for_tests(n: u32) {
 /// A copy of the first live message-signalled binding `f` accepts.
 pub fn message_where(f: impl Fn(&IrqBinding) -> bool) -> Option<IrqBinding> {
     IRQ_BINDINGS.lock_irqsave().msis.iter().filter(|m| m.active).map(MsiEntry::view).find(|b| f(b))
+}
+
+/// Account for a newly stored or cleared ACK handle. Only the last one orders retirement.
+pub fn message_handle_delta(gen: u32, change: i32) -> bool {
+    let mut bindings = IRQ_BINDINGS.lock_irqsave();
+    let Some(m) = bindings.msis.iter_mut().find(|m| m.active && !m.retiring && gen != 0 && m.gen == gen) else { return false };
+    if change > 0 {
+        m.handles += 1;
+    } else if m.handles != 0 {
+        m.handles -= 1;
+        m.retiring = m.handles == 0;
+    }
+    m.retiring
+}
+
+/// A binding whose final ACK handle was cleared, tagged against a concurrent rebind.
+pub fn retiring_message() -> Option<IrqBinding> {
+    IRQ_BINDINGS.lock_irqsave().msis.iter().find(|m| m.active && m.retiring).map(MsiEntry::view)
 }
 
 /// Return the replaced binding and the new binding's capability generation and kernel serial. A wired line's generation is its descriptor's
@@ -621,6 +656,9 @@ pub fn store_with_wrap(
         bindings = IRQ_BINDINGS.lock_irqsave();
         bindings.sweeping = None;
         if message {
+            for m in &mut bindings.msis {
+                m.gen = 0;
+            }
             bindings.last_message = 0;
         }
         if message && !existing && bindings.serial(i).is_some() {
@@ -771,7 +809,7 @@ pub fn ack_delivered<C: IrqChip>(chip: &C, tid: u32, port: u32) -> usize {
 /// [`Ack::Held`] while the owner's reservation is throttled and messages are dropped.
 pub fn ack_message(gen: u32) -> Result<Ack, StaleBinding> {
     let bindings = IRQ_BINDINGS.lock_irqsave();
-    let e = bindings.msis.iter().find(|m| m.active && gen != 0 && m.gen == gen).ok_or(StaleBinding)?;
+    let e = bindings.msis.iter().find(|m| m.active && !m.retiring && gen != 0 && m.gen == gen).ok_or(StaleBinding)?;
     Ok(if e.throttled { Ack::Held } else { Ack::Unmask })
 }
 
@@ -1069,6 +1107,8 @@ pub struct MsiOps {
     pub supported: fn() -> bool,
     pub alloc: fn() -> Option<u32>,
     pub free: fn(u32),
+    /// Retire the translation for this requester and identity; keep the identity reserved on failure.
+    pub unroute: fn(rid: u32, id: u32) -> bool,
     /// Make vector `id` deliverable on CPU `cpu`. `false` if it cannot (riscv64: an IMSIC file is enabled by its own hart only).
     pub enable: fn(u32, u32) -> bool,
     /// Address and data the function with requester id `rid` writes to raise `id` on `cpu`.
@@ -1195,8 +1235,8 @@ pub fn irq_move_cpu<C: IrqChip>(chip: &C, from: u32, to: u32, back: bool) -> Mov
 }
 
 /// Up to `out.len()` MSI bindings [`irq_move_cpu`] moved since the last call, from table index `*at` on, then cleared; `*at` follows the
-/// scan. Each tuple is `(port, epoch, key, slot, cpu)`. The port side tells the owner that its device still holds the old message.
-pub fn take_moved(out: &mut [(u32, u32, u64, u32, u32)], at: &mut usize) -> usize {
+/// scan. Each tuple is `(port, epoch, key, slot, cpu, serial)`. The port side tells the owner that its device still holds the old message.
+pub fn take_moved(out: &mut [(u32, u32, u64, u32, u32, u64)], at: &mut usize) -> usize {
     let mut n = 0;
     let mut bindings = IRQ_BINDINGS.lock_irqsave();
     *at = (*at).max(WIRED_LINES);
@@ -1205,7 +1245,7 @@ pub fn take_moved(out: &mut [(u32, u32, u64, u32, u32)], at: &mut usize) -> usiz
         *at += 1;
         if m.active && m.moved {
             m.moved = false;
-            out[n] = (m.port, m.epoch, m.key, m.irq, m.cpu);
+            out[n] = (m.port, m.epoch, m.key, m.irq, m.cpu, m.serial);
             n += 1;
         }
     }
@@ -1250,7 +1290,7 @@ pub enum VectorDelivery {
 
 pub fn deliver_vector(hw: u32, sharers: bool) -> VectorDelivery {
     let mut bindings = IRQ_BINDINGS.lock_irqsave();
-    let Some(m) = bindings.msis_mut().find(|m| m.hw == hw && (!m.shared || sharers)) else { return VectorDelivery::Nobody };
+    let Some(m) = bindings.msis_mut().find(|m| !m.retiring && m.hw == hw && (!m.shared || sharers)) else { return VectorDelivery::Nobody };
     if m.throttled {
         msi_drop(m);
         return VectorDelivery::Dropped(m.owner);

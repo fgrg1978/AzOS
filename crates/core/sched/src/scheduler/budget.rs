@@ -855,7 +855,7 @@ pub fn task_row(tid: u32) -> Option<TaskRow> {
 }
 
 /// What `read` finds of the one task slot `i` holds, with its TID: `None` when the slot is another's by the end of the read.
-fn task_at<T>(i: usize, read: impl FnOnce(u32, &Task) -> T) -> Option<T> {
+pub(super) fn task_at<T>(i: usize, read: impl FnOnce(u32, &Task) -> T) -> Option<T> {
     let t = TASKS.get(i, Ordering::Acquire)?;
     let tid = t.tid();
     // Pairs with `publish_tid`: a new TID comes with what was written before it.
@@ -916,7 +916,7 @@ pub fn task_census() -> (u32, u32, u32, [u32; MAX_CPUS], u32, u32, [u32; 5]) {
                     let c = if let Some(p) = t.pinned() {
                         p.min(ncpu() - 1)
                     } else {
-                        (t.context.tp as usize).min(ncpu() - 1)
+                        t.last_cpu().min(ncpu() - 1)
                     };
                     per_cpu[c] += 1;
                 }
@@ -951,7 +951,7 @@ pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], crate::task::ready
             let home = if let Some(p) = t.pinned() {
                 p as u32
             } else {
-                t.context.tp as u32
+                t.last_cpu() as u32
             };
             let mut name = [0u8; 8];
             for (d, s) in name.iter_mut().zip(t.name.iter()) { *d = *s; }

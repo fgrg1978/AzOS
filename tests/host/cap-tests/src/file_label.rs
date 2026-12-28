@@ -156,9 +156,7 @@ fn file_push_requires_server_consent() {
     use crate::cap::targets::Endpoint;
     use crate::cap::{Caveats, Stamp};
     let _g = wguard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let a = wtask(44);
     let serving: Cap<Endpoint> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 22).unwrap();
     let lend = CapPerms::WRITE.union(CapPerms::TRANSFER);
@@ -181,9 +179,7 @@ fn files_word_is_the_servers() {
     use crate::cap::targets::Endpoint;
     use crate::cap::{Caveats, Stamp};
     let _g = wguard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let (a, b) = (wtask(44), wtask(45));
     let serving: Cap<Endpoint> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 24).unwrap();
     let files = Stamp { files: true, ..Stamp::NONE };

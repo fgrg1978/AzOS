@@ -62,6 +62,7 @@ import glob
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -72,9 +73,12 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../gate"))
 import azos_tools  # noqa: E402
 import host_skips  # noqa: E402
+import nightly_rows  # noqa: E402
 import out_dir  # noqa: E402
+import row_args  # noqa: E402
 
 MUTANTS = "tools/test/mutants.tsv"
 COLS = ("id", "file", "snippet", "replacement", "suite", "test", "args")
@@ -87,9 +91,12 @@ HEADER = ("# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
 MIRROR_SKIP = ("third_party/",)
 MIRRORED = ("third_party/patches/sunset/",)  # ours to break: copied like any other crate
 ROW_FILES = ("tools/gate/rows/**/*.sh", "tools/gate/ci/**/*.sh", "tools/gate/ci/*.in")
-NIGHTLY_ROWS = "tools/gate/rows/nightly/*.tsv"
+NIGHTLY_ROWS = "tools/gate/rows/nightly"
 NIGHTLY_JOB = "tools/gate/nightly_mutants.py"
-ROW_RE = re.compile(r'\bmutant_row\s+("[^"]*"|[^\s"]+)\s+([^\s;&|]+)')
+NIGHTLY_COMMAND = re.compile(r"\s*(?:nice\s+(?:-n\s+-?\d+\s+)?)?"
+                             r"(?:tools/build/build_slot\.sh\s+(?:l1|agent|land)\s+)?"
+                             r"python3\s+" + re.escape(NIGHTLY_JOB) + r"\s*")
+ROW_ID = re.compile(r'''(['"]?)([a-z0-9][a-z0-9-]*)\1''')
 # A gate row that hands its mutant a configuration: any other run of that mutant is on the default one, where its test may be blind.
 ROW_CONFIG_RE = re.compile(r'\bKCONFIG_CONFIG=\S+\s+(?:host_job\s+)?mutant_row\s+(?:"[^"]*"|\S+)\s+([^\s;&|]+)')
 # A row's args word naming the Kconfig lines its test needs (tools/test/host_env.sh HOST_ENV_LINES).
@@ -177,8 +184,17 @@ def read_code(root, pattern):
 
 
 def gate_row_ids(root):
-    """{mutant id: label} of every `mutant_row` a gate row calls."""
-    return {m[2]: m[1].strip('"') for p in ROW_FILES for m in ROW_RE.finditer(read_code(root, p))}
+    """{mutant id: label} for literal IDs in shell calls to `mutant_row`."""
+    ids = {}
+    for pattern in ROW_FILES:
+        for path in sorted(glob.glob(os.path.join(root, pattern), recursive=True)):
+            for _, words in row_args.Lexer(Path(path).read_text(encoding="utf-8")).commands:
+                call = row_args.called(words, {"mutant_row"})
+                if call and len(call[1]) >= 2:
+                    label, ident = call[1][:2]
+                    if match := ROW_ID.fullmatch(ident):
+                        ids[match[2]] = label.strip("\"'")
+    return ids
 
 
 def without_row(root):
@@ -188,8 +204,8 @@ def without_row(root):
 
 
 def nightly_job(root):
-    """Does a nightly row (tools/gate/nightly_rows.py) start the job of the mutants with no gate row?"""
-    return any(NIGHTLY_JOB in ln.split("\t")[1].split() for ln in read_code(root, NIGHTLY_ROWS).split("\n") if ln.count("\t") == 2)
+    """Does a nightly row run the entire job of the mutants with no gate row?"""
+    return any(NIGHTLY_COMMAND.fullmatch(command) for _, command, _ in nightly_rows.rows(Path(root, NIGHTLY_ROWS)))
 
 
 def is_python(suite):
@@ -593,12 +609,13 @@ def known_tests(root):
 
 def run_by_nothing(root):
     """A mutant neither a gate row nor the nightly job runs, and a gate row that names no mutant."""
-    ids = set(group(read_mutants(root)))
+    ids = group(read_mutants(root))
+    rowed = gate_row_ids(root)
     out = ["gate row %r names mutant %s, which %s lacks" % (label, i, MUTANTS)
-           for i, label in gate_row_ids(root).items() if i not in ids and "$" not in i]
+           for i, label in rowed.items() if i not in ids]
     if not nightly_job(root):
-        out += ["%s: nothing runs it: no `mutant_row` gate row, and no row of %s starts %s" % (i, NIGHTLY_ROWS, NIGHTLY_JOB)
-                for i in without_row(root)]
+        out += ["%s: nothing runs it: no `mutant_row` gate row, and no row of %s/*.tsv starts %s" % (i, NIGHTLY_ROWS, NIGHTLY_JOB)
+                for i in ids if i not in rowed]
     return out
 
 

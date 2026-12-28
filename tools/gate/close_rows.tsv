@@ -97,3 +97,6 @@ rc: stick canary (arm)	out	the radio-control link and its e-stop
 geofence: outside refuses motors (arm)	out	the geofence of a drone
 geofence: a drone outside lands, motors on (arm)	out	the geofence of a drone
 geofence: no-fence canary (arm)	out	the geofence of a drone
+safe mode: shell launch grant canary (rv)	in	safe mode after failed boots (boot-good), a shared piece
+safe mode: shell launch grant canary (arm)	in	safe mode after failed boots (boot-good), a shared piece
+safe mode: shell launch grant canary (x86)	in	safe mode after failed boots (boot-good), a shared piece

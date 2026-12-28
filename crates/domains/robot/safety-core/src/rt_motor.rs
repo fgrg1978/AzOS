@@ -120,6 +120,7 @@ pub fn rt_motor_task(_: usize) {
     // A stop, or its release, holds both wheels at 0 under a manual override until both sticks are neutral: from boot, across a stop or a containment, and after the signed release. The companion's own zeros never do: the sticks stay above the engine.
     let mut sticks_held = true;
     loop {
+        azos_sched::rt::stop_turn();
         #[cfg(feature = "loop-stall-smoke")]
         while STALLED.load(Ordering::Acquire) {
             azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + RT_MOTOR_TICK_INTERVAL));

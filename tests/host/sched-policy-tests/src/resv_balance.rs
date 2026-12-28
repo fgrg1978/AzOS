@@ -57,7 +57,7 @@ fn callers_ask_band_here() {
         assert!(b.contains("band_here(c)"), "{name} does not ask band_here");
         assert!(!b.contains("rt_cpu("), "{name} asks rt_cpu");
     }
-    let b = body(WAKE, "unsafe fn eas_wake_cpu(");
+    let b = body(WAKE, "fn eas_wake_cpu(");
     assert!(b.contains("fairq::band_here(c)") && !b.contains("fairq::rt_cpu"), "EAS candidates ask rt_cpu");
 }
 

@@ -1205,33 +1205,35 @@ const GP: u32 = 0x8000_0B0D;
 #[test]
 fn cr4_pke_gp_without_exit() {
     let _g = serial();
-    let mut r = Rig::new(1, &[0xF4]);
-    r.m.cpu
-        .then(|v, regs| {
-            regs.g.rcx = PAE | PKE;
-            v.f.insert(field::GUEST_RIP, ENTRY + 0x10);
-            exit_with(v, reason::CR_ACCESS, 4 | 1 << 8, 3);
-            true
-        })
-        .then(|v, _| {
-            assert_eq!(v.get(field::GUEST_RIP), ENTRY + 0x10, "a fault: RIP stays on the MOV");
-            assert_eq!(v.get(field::ENTRY_INT_INFO), GP as u64);
-            assert_eq!(v.get(field::ENTRY_ERROR_CODE), 0);
-            v.f.insert(field::ENTRY_INT_INFO, 0);
-            // The same through RSP, which lives in the VMCS.
-            v.f.insert(field::GUEST_RSP, PKE);
-            exit_with(v, reason::CR_ACCESS, 4 | 4 << 8, 3);
-            true
-        })
-        .then(|v, _| {
-            assert_eq!(v.get(field::ENTRY_INT_INFO), GP as u64);
-            assert_eq!(v.get(field::GUEST_CR4) & PKE, 0);
-            exit_with(v, reason::HLT, 0, 1);
-            true
-        });
-    assert_eq!(r.enter(), Exit::Wait);
-    assert_eq!(r.m.cpu.launched, vec![false, true, true], "inline: one VMLAUNCH");
-    assert_eq!(r.img().vmcb.rd64(off::CR4) & PKE, 0);
+    for bit in [PKE, 1 << 24] {
+        let mut r = Rig::new(1, &[0xF4]);
+        r.m.cpu
+            .then(move |v, regs| {
+                regs.g.rcx = PAE | bit;
+                v.f.insert(field::GUEST_RIP, ENTRY + 0x10);
+                exit_with(v, reason::CR_ACCESS, 4 | 1 << 8, 3);
+                true
+            })
+            .then(move |v, _| {
+                assert_eq!(v.get(field::GUEST_RIP), ENTRY + 0x10, "a fault: RIP stays on the MOV");
+                assert_eq!(v.get(field::ENTRY_INT_INFO), GP as u64);
+                assert_eq!(v.get(field::ENTRY_ERROR_CODE), 0);
+                v.f.insert(field::ENTRY_INT_INFO, 0);
+                // The same through RSP, which lives in the VMCS.
+                v.f.insert(field::GUEST_RSP, bit);
+                exit_with(v, reason::CR_ACCESS, 4 | 4 << 8, 3);
+                true
+            })
+            .then(move |v, _| {
+                assert_eq!(v.get(field::ENTRY_INT_INFO), GP as u64);
+                assert_eq!(v.get(field::GUEST_CR4) & bit, 0);
+                exit_with(v, reason::HLT, 0, 1);
+                true
+            });
+        assert_eq!(r.enter(), Exit::Wait);
+        assert_eq!(r.m.cpu.launched, vec![false, true, true], "inline: one VMLAUNCH");
+        assert_eq!(r.img().vmcb.rd64(off::CR4) & bit, 0);
+    }
 }
 
 #[test]

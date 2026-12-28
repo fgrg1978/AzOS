@@ -140,9 +140,20 @@ pub enum HotplugReason {
 }
 
 impl HotplugReason {
+    /// Every reason, in the order of its number (1 first).
+    pub const ALL: &'static [Self] = &[
+        Self::NotPossible, Self::NoChange, Self::BootCpu, Self::LastCpu, Self::CallerCpu, Self::RealTime,
+        Self::Isolated, Self::Pinned, Self::NotAtPrefixEdge, Self::NoFirmware, Self::Busy, Self::Timeout,
+        Self::FirmwareRefused, Self::NeverStopped, Self::InterruptStays,
+    ];
+
     /// The number the interface and the record carry.
     pub const fn code(self) -> u32 {
         self as u32
+    }
+
+    pub fn of(code: u32) -> Option<Self> {
+        Self::ALL.iter().copied().find(|r| r.code() == code)
     }
 
     /// A name, for the console line.

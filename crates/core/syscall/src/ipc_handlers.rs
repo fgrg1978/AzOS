@@ -580,17 +580,20 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         if ty != PORT_SRC_DOORBELL && ty != PORT_SRC_TIMER && offset != 0 {
             return Err(Refusal::Status(Status::Invalid));
         }
-        // A pressure bind whose source is not `DOMAIN_SELF` names another Domain by a capability.
-        let observed = if ty == PORT_SRC_PRESSURE && source != azos_abi::invoke::DOMAIN_SELF.to_word() as u64 {
-            if source == 0 || !azos_limits::DOMAIN_CAP {
-                return Err(Refusal::Status(Status::Invalid));
-            }
+        let resolve_domain = || {
             let c: Cap<Domain> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::DOMAIN, CapError::Stale))?);
             let key = table.get_op(c, CapPerms::READ, bind_op(ty::DOMAIN)).map_err(|e| Refusal::Source(ty::DOMAIN, e))?;
             if !azos_sched::domain::held(key) {
                 return Err(Refusal::Source(ty::DOMAIN, CapError::Stale));
             }
-            Some(key)
+            Ok(key)
+        };
+        // A pressure bind whose source is not `DOMAIN_SELF` names another Domain by a capability.
+        let observed = if ty == PORT_SRC_PRESSURE && source != azos_abi::invoke::DOMAIN_SELF.to_word() as u64 {
+            if source == 0 || !azos_limits::DOMAIN_CAP {
+                return Err(Refusal::Status(Status::Invalid));
+            }
+            Some(resolve_domain()?)
         } else {
             None
         };
@@ -628,24 +631,16 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 let e = table.get_op(c, CapPerms::READ, bind_op(ty::ENDPOINT)).map_err(|e| Refusal::Source(ty::ENDPOINT, e))?;
                 if ty == PORT_SRC_CALLS { Source::Calls(e) } else { Source::Endpoint(e) }
             }
-            PORT_SRC_OBJECT => {
+            PORT_SRC_OBJECT | PORT_SRC_DOORBELL => {
                 let c: Cap<Shm> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::SHM, CapError::Stale))?);
-                Source::Object(table.get_op(c, CapPerms::READ, bind_op(ty::SHM)).map_err(|e| Refusal::Source(ty::SHM, e))?)
-            }
-            PORT_SRC_DOORBELL => {
-                let c: Cap<Shm> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::SHM, CapError::Stale))?);
-                Source::Doorbell(table.get_op(c, CapPerms::READ, bind_op(ty::SHM)).map_err(|e| Refusal::Source(ty::SHM, e))?)
+                let obj = table.get_op(c, CapPerms::READ, bind_op(ty::SHM)).map_err(|e| Refusal::Source(ty::SHM, e))?;
+                if ty == PORT_SRC_OBJECT { Source::Object(obj) } else { Source::Doorbell(obj) }
             }
             PORT_SRC_DOMAIN => {
                 if !DOMAIN_BIND {
                     return Err(Refusal::Status(Status::Invalid));
                 }
-                let c: Cap<Domain> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::DOMAIN, CapError::Stale))?);
-                let key = table.get_op(c, CapPerms::READ, bind_op(ty::DOMAIN)).map_err(|e| Refusal::Source(ty::DOMAIN, e))?;
-                if !azos_sched::domain::held(key) {
-                    return Err(Refusal::Source(ty::DOMAIN, CapError::Stale));
-                }
-                Source::Domain(key)
+                Source::Domain(resolve_domain()?)
             }
             // The Domain's own budget: nothing to resolve, only to name.
             PORT_SRC_PRESSURE if source == azos_abi::invoke::DOMAIN_SELF.to_word() as u64 => Source::Pressure,
@@ -837,7 +832,7 @@ fn is_manager(tid: u32) -> bool {
 /// `SYS_PORT_WAIT`: a0=cap (`Cap<Port>`), a1=out_ptr,
 /// a2=deadline (absolute nanoseconds on the time counter; `u64::MAX` none; a
 /// passed instant polls). The multi-source wait with a deadline:
-/// returns `PORT_WAIT_EVENT_BYTES` with the event written, 0 when the
+/// writes up to a3 events (zero requests one) and returns their byte length, 0 when the
 /// deadline passed with nothing ready (nothing written), or `-Status`.
 ///
 /// The checks and their order are: the buffer, the capability, the buffer's mapping. The wait is
@@ -847,11 +842,11 @@ fn is_manager(tid: u32) -> bool {
 /// — and take an event in the hold that deregisters. Turns are not counted:
 /// the deadline bounds them. A block the scheduler refuses that
 /// brings nothing answers `Busy` at once, instead of spinning to the deadline.
-pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
+pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64, capacity: u64) -> i64 {
     use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
     use azos_caps::cap::{targets::Port, Cap};
-    use azos_ipc::port::PortCapError;
+    use azos_ipc::port::{self, PortCapError};
     use azos_sched::{task_block_killable, BlockOutcome};
 
     if out_ptr == 0 {
@@ -867,17 +862,22 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
         Some(Err(e)) => return errno_for_port_err(PortCapError::Cap(e)),
         None => return Status::Invalid.to_syscall_ret(),
     };
-    if let Err(e) = azos_sched::UserSlice::<u8>::new(out_ptr, PORT_WAIT_EVENT_BYTES).prepare_write() {
+    let limit = capacity.clamp(1, port::PORT_MAX_SOURCES as u64) as usize;
+    let bytes = limit * PORT_WAIT_EVENT_BYTES;
+    if out_ptr.checked_add(bytes as u64).is_none() {
+        return Status::Fault.to_syscall_ret();
+    }
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(out_ptr, bytes).prepare_write() {
         return e.to_syscall_ret();
     }
     azos_ipc::irq_bind::irq_ack_on_wait(&azos_irq::CHIP, r, tid);
     let mut refused = UserError::Fault;
-    let waited = azos_ipc::port::port_wait_deliver(r, tid, deadline_ns, port_now_ns, |until| {
+    let waited = port::port_wait_batch(r, tid, deadline_ns, limit, port_now_ns, |until| {
         task_block_killable(port_block_reason(r, until)) == BlockOutcome::Refused
-    }, |e| copy_port_event_out(out_ptr, e, &mut refused));
+    }, |i, e| copy_port_event_out(out_ptr + (i * PORT_WAIT_EVENT_BYTES) as u64, e, &mut refused));
     match waited {
-        Ok(Some(true)) => PORT_WAIT_EVENT_BYTES as i64,
-        Ok(Some(false)) => refused.to_syscall_ret(),
+        Ok(Some(0)) => refused.to_syscall_ret(),
+        Ok(Some(n)) => (n * PORT_WAIT_EVENT_BYTES) as i64,
         Ok(None) => 0,
         Err(e) => errno_for_port_err(e),
     }

@@ -291,7 +291,7 @@ pub(crate) fn raise() {
 mod ktests {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    use azos_arch::cpu::{cli, sti, wrmsr};
+    use azos_arch::cpu::{cli, sti, wrmsr_listed};
     use azos_arch::ext::mce::{self, mcg, st, Bank};
 
     use azos_arch::fork_regs::gpr;
@@ -307,10 +307,13 @@ mod ktests {
     /// An uncorrected error in the page at `pa`, with the class bits `class` and the error code `code`.
     fn fill(bank: u32, pa: usize, class: u64, code: u64) {
         let at = mce::status_msr(bank);
-        wrmsr(at + 1, pa as u64);
-        wrmsr(at + 2, 2 << 6 | 12);
-        wrmsr(at, st::VAL | st::UC | st::EN | st::MISCV | st::ADDRV | class | code);
-        wrmsr(mce::MSR_MCG_STATUS, mcg::RIPV | mcg::EIPV | mcg::MCIP);
+        let words = [
+            (at + 1, pa as u64),
+            (at + 2, 2 << 6 | 12),
+            (at, st::VAL | st::UC | st::EN | st::MISCV | st::ADDRV | class | code),
+            (mce::MSR_MCG_STATUS, mcg::RIPV | mcg::EIPV | mcg::MCIP),
+        ];
+        assert!(words.into_iter().all(|(msr, v)| wrmsr_listed(msr, v)), "a bank word is off the list of writable MSRs");
     }
 
     static WENT_ON: AtomicBool = AtomicBool::new(false);

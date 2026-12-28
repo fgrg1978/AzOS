@@ -355,9 +355,7 @@ fn the_strike_that_reaches_the_limit_bans_for_the_configured_time() {
 #[test]
 fn a_strike_is_remembered_for_the_configured_window_and_no_longer() {
     use azos_usb::usbcore::budget::{key, Failed, PortBudget};
-    if STRIKES < 2 {
-        return;
-    }
+    host_needs!(STRIKES >= 2, "CONFIG_USB_FAULT_STRIKES=3");
     let k = key(1, 0);
     let series = |b: &mut PortBudget| {
         for i in 0..STRIKES as u64 - 1 {

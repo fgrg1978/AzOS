@@ -609,7 +609,7 @@ mod dt {
 
     fn model_of(name: &str) -> Option<Result<EnergyModel, ModelFault>> {
         let blob = fixture(name);
-        let dt = unsafe { dtb_energy(blob.as_ptr()) }.expect("readable blob");
+        let dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).expect("readable blob");
         from_dt(&dt, &crate::by_reg)
     }
 
@@ -628,10 +628,7 @@ mod dt {
         let run = run.expect("run asym_dtb.sh (requires fdtget and fdtput)");
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
         let blob = blob.unwrap();
-        // SAFETY: the complete FDT returned by fdtput lives through both reads.
-        let (topo, dt) = unsafe {
-            (dtb_cpu_topology(blob.as_ptr()).unwrap(), dtb_energy(blob.as_ptr()).unwrap())
-        };
+        let (topo, dt) = (dtb_cpu_topology(azos_dtb::check(&blob).expect("a whole tree")).unwrap(), dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap());
         assert!(topo.has_cpu_map && !topo.truncated && !dt.truncated);
         assert_eq!((topo.cpus().len(), dt.cpus().len(), dt.tables().len()), (n, n, 2));
         let model = from_dt(&dt, &crate::by_reg).unwrap().unwrap();
@@ -683,7 +680,7 @@ mod dt {
     #[test]
     fn raw_tables_of_the_two_cluster_fixture() {
         let blob = fixture("energy-2cluster.dtb");
-        let dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         assert_eq!((dt.cpus().len(), dt.tables().len(), dt.idle_states().len(), dt.truncated), (4, 2, 2, false));
         // The disabled OPP is not read; the order is the document's.
         let hz: Vec<u64> = dt.tables()[0].opps[..dt.tables()[0].n_opps as usize].iter().map(|o| o.hz).collect();
@@ -723,7 +720,7 @@ mod dt {
     #[test]
     fn domain_masks_follow_the_logical_cpu_map_not_the_document_order() {
         let blob = fixture("energy-2cluster.dtb");
-        let dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let booted_on_2 = |reg: u64| match reg { 2 => Some(0), 0 => Some(1), 1 => Some(2), 3 => Some(3), _ => None };
         let m = from_dt(&dt, &booted_on_2).unwrap().unwrap();
         let d = m.domains();
@@ -742,7 +739,7 @@ mod dt {
     #[test]
     fn a_disabled_cpu_node_is_not_a_cpu_of_the_model() {
         let blob = fixture("energy-disabled.dtb");
-        let dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let regs: Vec<u64> = dt.cpus().iter().map(|c| c.reg).collect();
         assert_eq!(regs, [1, 2, 3, 4]);
         // Harts 1..4 are logical 0..3 (booted on hart 1).
@@ -754,14 +751,14 @@ mod dt {
     #[test]
     fn suspend_params_and_timer_stop_are_read_per_idle_state() {
         let blob = fixture("energy-suspend.dtb");
-        let dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let got: Vec<(Option<u32>, bool)> =
             dt.idle_states().iter().map(|s| (s.suspend_param, s.local_timer_stop)).collect();
         assert_eq!(got, [(Some(0), false), (Some(0x0001_0001), true), (None, false), (None, false)]);
         // Four listed states plus implicit wfi exceed MAX_IDLE_STATES, so the DTB gets no model.
         assert_eq!(from_dt(&dt, &crate::by_reg).unwrap().unwrap_err(), ModelFault::TooManyIdleStates { domain: 0 });
         let blob = fixture("energy-2cluster.dtb");
-        let dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         assert!(dt.idle_states().iter().all(|s| s.suspend_param.is_none() && !s.local_timer_stop));
     }
 
@@ -831,7 +828,7 @@ mod dt {
     fn qemu_dtbs_carry_no_model() {
         for (f, cpus) in [("qemu-riscv64-virt.dtb", 4), ("qemu-riscv64-virt-aia.dtb", 4), ("qemu-aarch64-virt.dtb", 2)] {
             let blob = std::fs::read(format!("{}/../dtb-tests/fixtures/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-            let dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+            let dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
             assert_eq!((dt.cpus().len(), dt.tables().len(), dt.idle_states().len()), (cpus, 0, 0), "{f}");
             assert!(from_dt(&dt, &crate::by_reg).is_none(), "{f}");
         }
@@ -840,7 +837,7 @@ mod dt {
     #[test]
     fn partial_and_dangling_tables_are_refused() {
         let blob = fixture("energy-2cluster.dtb");
-        let mut dt = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let mut dt = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let mut partial = dt;
         partial.cpus[3].opp_table = 0;
         assert_eq!(from_dt(&partial, &crate::by_reg), Some(Err(ModelFault::DtPartialTables)));
@@ -850,9 +847,7 @@ mod dt {
 
     #[test]
     fn garbage_is_not_a_blob() {
-        let junk = [0u8; 64];
-        assert!(unsafe { dtb_energy(junk.as_ptr()) }.is_none());
-        assert!(unsafe { dtb_energy(core::ptr::null()) }.is_none());
+        assert_eq!(azos_dtb::check(&[0u8; 64]).err(), Some(azos_dtb::Damage::Magic));
     }
 }
 

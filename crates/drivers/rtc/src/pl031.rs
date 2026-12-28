@@ -64,7 +64,9 @@ impl<M: Mmio> Alarm for Pl031<M> {
         self.m.write32(RTCIMSC, 0);
         self.m.write32(RTCMR, at);
         self.m.write32(RTCICR, 1);
-        self.m.write32(RTCIMSC, 1);
+        if !cfg!(feature = "rtc-alarm-not-armed-canary") {
+            self.m.write32(RTCIMSC, 1);
+        }
         if self.m.read32(RTCDR) >= at && !cfg!(feature = "rtc-late-arm-canary") {
             self.clear_alarm()?;
             return Err(Error::Range);

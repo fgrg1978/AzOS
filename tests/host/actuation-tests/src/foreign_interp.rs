@@ -29,15 +29,15 @@ fn exec_loop_coalesces_by_digest() {
     b[31] = 1;
     set_test_time(1);
     for _ in 0..20 {
-        record_foreign_interp(&a);
+        record_interp_refusal(&a);
     }
-    record_foreign_interp(&b);
+    record_interp_refusal(&b);
     logger_flusher_pass();
     assert!(counts().is_empty());
 
     set_test_time(TIMER_FREQ);
-    record_foreign_interp(&a);
-    record_foreign_interp(&a);
+    record_interp_refusal(&a);
+    record_interp_refusal(&a);
     logger_flusher_pass();
     let head = 0x01020304;
     assert_eq!(counts(), [(head, 1), (head, 20)]);
@@ -56,9 +56,9 @@ fn drain_retries_interp_refusals() {
     for _ in 0..ORDINARY_QUEUE_LIMIT {
         assert!(log_safety_violation_admitted(SAFETY_EXEC_REFUSED, 9, 0));
     }
-    record_foreign_interp(&[0x42; 32]);
+    record_interp_refusal(&[0x42; 32]);
     set_test_time(TIMER_FREQ);
-    record_foreign_interp(&[0x42; 32]);
+    record_interp_refusal(&[0x42; 32]);
     assert!(!logger_drain(&|| true, &|| {}));
     assert!(counts().is_empty());
 
@@ -78,7 +78,7 @@ fn inactive_recorder_owes_no_refusal() {
     let _g = fresh();
     set_test_time(1);
     logger_shutdown();
-    record_foreign_interp(&[0x42; 32]);
+    record_interp_refusal(&[0x42; 32]);
     assert!(logger_drain(&|| false, &|| panic!("waited for a recorder that is not open")));
     logger_init().unwrap();
     logger_drain(&|| true, &|| {});
@@ -94,13 +94,13 @@ fn refusal_table_stays_small() {
     set_test_time(1);
     let dropped = logger_analytics().events_dropped;
     for i in 0..20u8 {
-        record_foreign_interp(&[i; 32]);
+        record_interp_refusal(&[i; 32]);
     }
     assert_eq!(logger_analytics().events_dropped, dropped + 4);
     set_test_time(TIMER_FREQ);
     logger_flusher_pass();
     assert_eq!(counts().len(), 16);
-    record_foreign_interp(&[0x55; 32]);
+    record_interp_refusal(&[0x55; 32]);
     assert_eq!(logger_analytics().events_dropped, dropped + 4, "a published row is free again");
     clear_test_time();
 }

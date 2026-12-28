@@ -10,6 +10,7 @@
 =	DenialWhy	QuotaCopied	34
 =	DenialWhy	StaleStop	35
 =	DenialWhy	LaunchTableFull	36
+=	DenialWhy	TreeTableFull	37
 =	Revoked	Asked	0
 =	Revoked	Descendant	1
 =	Revoked	ForwardFull	2

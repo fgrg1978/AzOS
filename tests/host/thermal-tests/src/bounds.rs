@@ -13,7 +13,7 @@ const MAX: i32 = BOUNDS.critical_max_mdeg;
 fn tree() -> DtThermal {
     let mut blob = include_bytes!("../fixtures/thermal-2zone.dtb").to_vec();
     blob.extend_from_slice(&[0; 8]);
-    let mut dt = unsafe { dtb_thermal(blob.as_ptr()) }.expect("readable blob");
+    let mut dt = dtb_thermal(azos_dtb::check(&blob).expect("a whole tree")).expect("readable blob");
     dt.n_zones = 1;
     dt
 }

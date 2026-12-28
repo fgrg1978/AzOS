@@ -37,6 +37,8 @@ numbers! {
         StaleStop = 35,
         /// A launch grant names an image or a package past the table that interns them.
         LaunchTableFull = 36,
+        /// A directory grant names a root past the table of seeded trees.
+        TreeTableFull = 37,
     }
     /// `cap-revoke` third number.
     Revoked {

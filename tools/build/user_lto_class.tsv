@@ -60,6 +60,7 @@ rng_drv.elf	drivers-hot
 rpcquic.elf	net-stack
 rpcsrv.elf	net-stack
 rtc_drv.elf	other
+sdkdir.elf	other
 sdktest.elf	other
 sh.elf	other
 sshd.elf	other

@@ -163,7 +163,7 @@ fn cpu_core(fdt: &Fdt<'_>, soc: &Soc<'_>, cpu: usize) -> Clk {
 macro_rules! rig {
     ($blob:ident, $fdt:ident, $log:ident, $st:ident, $bus:ident, $fx:ident, $chip:ident, $soc:ident) => {
         let $blob = jupiter();
-        let $fdt = Fdt::parse(&$blob).unwrap();
+        let $fdt = azos_dtb::check(&$blob).unwrap().fdt();
         let $log = Log::new();
         let mut $st = Storage::new();
         let $bus = booted(&$log);
@@ -178,7 +178,7 @@ macro_rules! rig {
 #[test]
 fn the_tree_gives_one_clock_complex_with_three_windows_and_the_pmic_bucks() {
     let blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let log = Log::new();
     let bus = booted(&log);
@@ -203,7 +203,7 @@ fn the_tree_gives_one_clock_complex_with_three_windows_and_the_pmic_bucks() {
 #[test]
 fn a_provider_whose_window_is_refused_takes_the_whole_complex_with_it() {
     let blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let log = Log::new();
     let bus = booted(&log);
@@ -220,7 +220,7 @@ fn a_provider_whose_window_is_refused_takes_the_whole_complex_with_it() {
 #[test]
 fn without_an_i2c_master_the_pmic_rails_are_not_providers() {
     let blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let bus = booted(&log);
@@ -488,7 +488,7 @@ fn a_pmic_that_does_not_answer_is_a_hardware_error_and_nothing_else_moves() {
 #[test]
 fn the_always_on_pass_does_not_write_a_buck_the_firmware_left_on() {
     let blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let bus = booted(&log);
@@ -515,7 +515,7 @@ fn the_always_on_pass_does_not_write_a_buck_the_firmware_left_on() {
 #[test]
 fn one_dead_rail_does_not_keep_the_others_off() {
     let blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let bus = booted(&log);
@@ -533,7 +533,7 @@ fn one_dead_rail_does_not_keep_the_others_off() {
 #[test]
 fn rails_behind_a_master_not_attached_yet_are_deferred_not_failed_and_pinned_later() {
     let blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let bus = booted(&log);
@@ -566,7 +566,7 @@ fn rails_behind_a_master_not_attached_yet_are_deferred_not_failed_and_pinned_lat
 fn the_window_the_hardware_bus_attaches_is_the_master_the_buck_names() {
     // The bus names a master by `azos_dtb`'s `base`. The buck uses the `reg` of its master's node. A `ranges` translation on only one of those leaves the rail unreachable, and nothing says why.
     let mut blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut buck1 = None;
     fdt.walk(|n| {
         if fdt.name(n) == Some("buck1") {
@@ -577,15 +577,12 @@ fn the_window_the_hardware_bus_attaches_is_the_master_the_buck_names() {
     let buck = azos_soc::k1::P1Buck::from_dt(&fdt, buck1).expect("a P1 buck");
     blob.extend_from_slice(&[0; 8]);
     let mut i2c_bases = Vec::new();
-    // SAFETY: a well-formed tree, padded.
-    unsafe {
-        azos_dtb::dtb_devices(blob.as_ptr(), &mut |d: &azos_dtb::DtDevice<'_>| {
-            if d.compatible.starts_with(b"spacemit,k1-i2c") {
-                i2c_bases.push(d.base);
-            }
-        })
-        .unwrap();
-    }
+    azos_dtb::dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &azos_dtb::DtDevice<'_>| {
+        if d.compatible.starts_with(b"spacemit,k1-i2c") {
+            i2c_bases.push(d.base);
+        }
+    })
+    .unwrap();
     assert!(i2c_bases.contains(&buck.ctrl()), "the buck's master {:#x} is not among the buses {i2c_bases:#x?}", buck.ctrl());
     assert_eq!(buck.ctrl(), I2C8);
 }
@@ -593,7 +590,7 @@ fn the_window_the_hardware_bus_attaches_is_the_master_the_buck_names() {
 fn energy(blob: &[u8]) -> azos_dtb::DtEnergy {
     let mut v = blob.to_vec();
     v.extend_from_slice(&[0; 8]);
-    unsafe { dtb_energy(v.as_ptr()) }.expect("readable blob")
+    dtb_energy(azos_dtb::check(&v).expect("a whole tree")).expect("readable blob")
 }
 
 /// The energy model the tree describes: one domain per cluster, in CPU order.
@@ -674,7 +671,7 @@ fn a_model_whose_frequencies_are_not_the_trees_is_counted_not_silently_refused()
 fn a_cluster_with_no_rail_is_left_out_and_untouched() {
     // No PMIC bus, so no buck provider, no `cpu-supply`, and no cluster can be driven.
     let blob = jupiter();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let mut st = Storage::new();
     let bus = booted(&log);

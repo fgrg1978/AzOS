@@ -14,6 +14,7 @@ compmgr_up_row	clock	it counts the manager's wakeups over a time
 contained_clear_scenario	clock	the peer's silence must outlast the engine's cycles
 debug_row	dir	the system it debugs is built in the gate's directory; its debugger port is a free one
 drvcontain_row	clock	it bounds the time from the fault to the stop
+early_floor_row	dir	its kernel and the two signed sets are built in the gate's directory
 estop_release_authority_enforced_link_boot	clock	the peer drives and stops for a number of seconds
 estop_release_authority_scenario	clock	the peer drives and stops for a number of seconds
 fat_lat_canary_row	clock	a wake-up latency against its bound

@@ -48,17 +48,18 @@ pub mod msix_selftest {
     // arch-only: the riscv64 AIA route; x86_64 and aarch64 routes are the kernel's (entry/<isa>/ext).
     #[cfg(target_arch = "riscv64")]
     pub struct AiaRoute {
+        rid: u32,
         hart: u32,
         first: u32,
         count: u32,
         /// No device raises the identity through the IOMMU any more. `false`: one still may, and it is not given back.
-        unrouted: fn(u32) -> bool,
+        unrouted: fn(u32, u32) -> bool,
     }
 
     #[cfg(target_arch = "riscv64")]
     impl AiaRoute {
-        pub fn new(hart: u32, unrouted: fn(u32) -> bool) -> Self {
-            AiaRoute { hart, first: 0, count: 0, unrouted }
+        pub fn new(hart: u32, rid: u32, unrouted: fn(u32, u32) -> bool) -> Self {
+            AiaRoute { hart, rid, first: 0, count: 0, unrouted }
         }
     }
 
@@ -82,7 +83,7 @@ pub mod msix_selftest {
         fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
             (self.first..self.first + self.count).for_each(disarm);
             // No message can come any more before its handler is retired, and only then may the identity be another's.
-            let unrouted = (self.first..self.first + self.count).fold(true, |all, id| (self.unrouted)(id) && all);
+            let unrouted = (self.first..self.first + self.count).fold(true, |all, id| (self.unrouted)(self.rid, id) && all);
             for id in self.first..self.first + self.count {
                 let end = azos_time::now().saturating_add(azos_irq::desc::leave_ticks(azos_time::TIMER_FREQ));
                 if !azos_irq::desc::retire(id, || azos_time::now() >= end) {

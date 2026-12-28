@@ -2,15 +2,20 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What acts and has no entry of its own in [`super::below`]: a Domain takes a share of the entries and no more, and what is past it is
 //! counted in the Domain's record here. A record says what is above any of its items: the links that are there and the names of those
-//! that went. So a revoke waits for the items of a Domain that had something below that grant, and for no other's.
+//! that went. So a revoke waits for the items of a Domain that had something below that grant, and for another's only when they share
+//! the common one.
 //!
 //! The links of a table that found no mark have a record too, with where they hung. Whoever finds one of them gone is held by it: what
 //! that record says is so for its items, and nothing the holder says is so for the others that record holds. With no place to say who
 //! holds it, it copies what they say.
 //!
-//! There is a record for every table, and a free one serves for any. When none is, the first is everybody's. One that is full goes on in
-//! another while half of them are free and its Domain has no more than its share. Without one, it names a Domain as a whole ([`whole`])
-//! instead of its links.
+//! There is a record for every table, and a free one serves for any. When none is, each place of a table keeps one for its items and one
+//! for its lost links, which no other Domain shares while that one has something in it; only a Domain whose place still holds another's
+//! goes to the first, which is everybody's. One that is full goes on in another while half of them are free and its Domain has no more
+//! than its share. Without one, it names a Domain as a whole ([`whole`]) instead of its links.
+//!
+//! A name that found no place anywhere is kept by its Domain in [`Rests::above`], and the record it left keeps the place of that Domain:
+//! only the records a Domain was crowded out of answer for it.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -20,8 +25,11 @@ use azos_sched::task::MAX_TASKS;
 
 use crate::cap::WARRANT_DEPTH_MAX;
 
-const RESTS: usize = MAX_TASKS + 1;
+/// The common one, those any Domain takes, then two kept for each place.
+const KEPT: usize = 1 + MAX_TASKS;
+const RESTS: usize = KEPT + 2 * MAX_TASKS;
 const COMMON: usize = 0;
+const PLACES: usize = MAX_TASKS.div_ceil(64);
 /// `of` of the common one: the key of no Domain.
 const EVERYBODY: u32 = u32::MAX;
 /// Links above the items of a record that are there.
@@ -60,8 +68,8 @@ pub(super) struct Rest {
     /// The Domain whose items it counts, or whose links hung as it says; [`domain::NONE`] free.
     of: u32,
     links: bool,
-    /// Some of its names are in [`Rests::above`].
-    crowd: bool,
+    /// The places of the Domains whose names it put in [`Rests::above`].
+    crowd: [u64; PLACES],
     /// It holds something nothing is known of: every revoke waits.
     adrift: bool,
     /// The next of those that belong together, in a ring: what is said in one is so for the items of each.
@@ -78,7 +86,7 @@ pub(super) struct Rest {
 
 impl Rest {
     const FREE: Self =
-        Rest { of: domain::NONE, links: false, crowd: false, adrift: false, next: 0, n: 0, lost: 0, up: [0; UPS], past: [0; NAMES], under: [0; UNDER] };
+        Rest { of: domain::NONE, links: false, crowd: [0; PLACES], adrift: false, next: 0, n: 0, lost: 0, up: [0; UPS], past: [0; NAMES], under: [0; UNDER] };
 
     pub fn used(&self) -> bool {
         self.of != domain::NONE
@@ -98,6 +106,32 @@ impl Rest {
     pub fn of_domain(&self, key: u32) -> bool {
         self.past.iter().any(|&p| p != 0 && (p >> 32) as u32 == key)
     }
+
+    fn crowded(&self) -> bool {
+        self.crowd != [0; PLACES]
+    }
+
+    /// Was a name of the place of `name`'s Domain crowded out of it? Of a place past the table, whether any was.
+    fn crowd_has(&self, name: u64) -> bool {
+        let i = place_of(name);
+        if i >= MAX_TASKS {
+            return self.crowded();
+        }
+        self.crowd[i / 64] >> (i % 64) & 1 != 0
+    }
+
+    fn crowd_add(&mut self, name: u64) {
+        let i = place_of(name);
+        if i >= MAX_TASKS {
+            self.crowd = [u64::MAX; PLACES];
+            return;
+        }
+        self.crowd[i / 64] |= 1 << (i % 64);
+    }
+}
+
+fn place_of(name: u64) -> usize {
+    domain::index((name >> 32) as u32)
 }
 
 /// A set of Domains: by the place of the table, the key of the one there. `shared`: more than one had that place.
@@ -228,13 +262,27 @@ impl Rests {
     pub fn of(&mut self, key: u32, links: bool) -> usize {
         let mine = |r: &Rest| r.of == key && r.links == links && if links { r.lost != 0 } else { r.n != 0 };
         let found = self.at[rests()].iter().position(mine);
-        if let Some(i) = found.or_else(|| self.take(key, links)) {
+        if let Some(i) = found.or_else(|| self.take(key, links)).or_else(|| self.kept(key, links)) {
             return i;
         }
         if !self.at[COMMON].used() {
             self.claim(COMMON, EVERYBODY, true);
         }
         COMMON
+    }
+
+    /// The record the place of `key`'s table keeps for its items or its `links`, unless another Domain had that place and has it yet.
+    /// One of lost links that was covered may be held still: what it says goes on for those that hold it, of the same Domain.
+    fn kept(&mut self, key: u32, links: bool) -> Option<usize> {
+        let place = domain::index(key);
+        if place >= MAX_TASKS {
+            return None;
+        }
+        let i = KEPT + 2 * place + usize::from(links);
+        if !self.at[i].used() {
+            self.claim(i, key, links);
+        }
+        (self.at[i].of == key).then_some(i)
     }
 
     /// Where the links of the table of `key` hung that found no mark.
@@ -248,7 +296,8 @@ impl Rests {
     fn extend(&mut self, r: usize) -> Option<usize> {
         let of = self.at[r].of;
         let mine = self.at[rests()].iter().filter(|o| o.of == of).count();
-        if RESTED.load(Ordering::SeqCst) as usize * 2 >= room() || mine >= (room() / SHARE).max(1) {
+        let taken = self.at[1..=room()].iter().filter(|o| o.used()).count();
+        if taken * 2 >= room() || mine >= (room() / SHARE).max(1) {
             return None;
         }
         let more = self.take(self.at[r].of, self.at[r].links)?;
@@ -312,7 +361,7 @@ impl Rests {
         let from = self.at[l];
         self.copy.push_above(&from);
         from.past.iter().filter(|&&p| p != 0).for_each(|&p| self.pass(r, p, true));
-        self.at[r].crowd |= from.crowd;
+        self.at[r].crowd.iter_mut().zip(from.crowd).for_each(|(c, f)| *c |= f);
         self.at[r].adrift |= from.adrift;
         Some(from.up)
     }
@@ -320,7 +369,7 @@ impl Rests {
     /// What `name` names is gone, and the items of `r` were below it. Of a link that was not revoked only the Domain counts.
     pub fn pass(&mut self, r: usize, name: u64, revoked: bool) {
         let says = |p: u64| p == name || p == whole(name) || !revoked && p != 0 && p >> 32 == name >> 32;
-        if self.ring(r).any(|i| self.at[i].past.iter().any(|&p| says(p)) || self.at[i].crowd && self.above.has(name)) {
+        if self.ring(r).any(|i| self.at[i].past.iter().any(|&p| says(p)) || self.at[i].crowd_has(name) && self.above.has(name)) {
             return;
         }
         if let Some(i) = self.place(r, |r| r.past.contains(&0)) {
@@ -343,7 +392,7 @@ impl Rests {
             }
             // The first that came: what is nearer to the items goes before what is above it.
             _ => {
-                at.crowd = true;
+                at.crowd_add(at.past[0]);
                 self.above.add(at.past[0]);
                 at.past.rotate_left(1);
                 at.past[NAMES - 1] = name;
@@ -368,8 +417,12 @@ impl Rests {
 
     /// Whoever waits by the Domain of `old` waits by that of `new` too.
     pub fn also(&mut self, old: u64, new: u64) {
-        if self.above.has(old) {
-            self.above.add(new);
+        if !self.above.has(old) {
+            return;
+        }
+        self.above.add(new);
+        for at in self.at[rests()].iter_mut().filter(|at| at.crowd_has(old)) {
+            at.crowd_add(new);
         }
     }
 
@@ -402,14 +455,14 @@ impl Rests {
         let mut crowd = false;
         for i in rests() {
             if self.at[i].used() && !self.walk.has(i) {
-                crowd |= self.at[i].crowd;
+                crowd |= self.at[i].crowded();
                 self.at[i] = Rest::FREE;
                 RESTED.fetch_sub(1, Ordering::SeqCst);
             }
         }
         let used = self.at[rests()].iter().rposition(Rest::used).map_or(0, |last| last + 1);
         TOP.store(used as u32, Ordering::SeqCst);
-        if crowd && !self.at[rests()].iter().any(|r| r.crowd) {
+        if crowd && !self.at[rests()].iter().any(Rest::crowded) {
             self.above.at.fill(domain::NONE);
             self.above.shared.fill(0);
         }
@@ -418,12 +471,12 @@ impl Rests {
     /// Does an item act that is below what `name` names? Only what is said of its own ring and of the records that hold it counts.
     pub fn act(&mut self, name: u64) -> bool {
         let above = &self.above;
-        let says = |r: &Rest| r.adrift || r.past.iter().any(|&p| p == name || p == whole(name)) || r.crowd && above.has(name);
+        let says = |r: &Rest| r.adrift || r.past.iter().any(|&p| p == name || p == whole(name)) || r.crowd_has(name) && above.has(name);
         self.walk.reach(&self.at, |r| r.n != 0, says)
     }
 }
 
-/// Records there is room for, the common one apart.
+/// Records any Domain takes, the common one and those kept for each place apart.
 #[cfg(target_os = "none")]
 fn room() -> usize {
     MAX_TASKS

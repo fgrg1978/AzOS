@@ -1041,14 +1041,16 @@ CARGO_ELF_DEPS_userspace/tests/abichild := $(wildcard \
 
 CARGO_ELF_DEPS_userspace/tests/abitest := $(wildcard \
     .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
-    crates/core/abi/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
+    crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
+    crates/core/azos-config/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
     crates/core/crypto/crng/Cargo.toml crates/core/crypto/crng/src/*.rs crates/core/crypto/crng/src/lib.rs crates/core/devif/Cargo.toml \
     crates/core/devif/src/*.rs crates/core/devif/src/lib.rs crates/core/idl-macros/Cargo.lock crates/core/idl-macros/Cargo.toml \
     crates/core/idl-macros/src/*.rs crates/core/idl-macros/src/lib.rs crates/core/idl/Cargo.lock crates/core/idl/Cargo.toml \
     crates/core/idl/src/*.rs crates/core/idl/src/lib.rs crates/core/inspect/Cargo.toml crates/core/inspect/src/*.rs \
     crates/core/inspect/src/lib.rs crates/core/ktest/Cargo.toml crates/core/ktest/src/*.rs crates/core/ktest/src/lib.rs \
     crates/core/libsys-macros/Cargo.lock crates/core/libsys-macros/Cargo.toml crates/core/libsys-macros/src/*.rs crates/core/libsys-macros/src/lib.rs \
-    crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs crates/core/rings/Cargo.toml \
+    crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs crates/core/limits/core/../group_build.rs \
+    crates/core/limits/core/Cargo.toml crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs crates/core/rings/Cargo.toml \
     crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs crates/core/rt-core/Cargo.toml \
     crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml \
     userspace/lib/inspect/Cargo.lock userspace/lib/inspect/Cargo.toml userspace/lib/inspect/src/*.rs userspace/lib/inspect/src/lib.rs \
@@ -1184,7 +1186,7 @@ CARGO_ELF_DEPS_userspace/tests/sdktest := $(wildcard \
     crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
     crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs rust-toolchain.toml \
     userspace/.cargo/config.toml userspace/tests/sdktest/Cargo.lock userspace/tests/sdktest/Cargo.toml userspace/tests/sdktest/src/*.rs \
-    userspace/tests/sdktest/src/main.rs \
+    userspace/tests/sdktest/src/main.rs userspace/tests/sdktest/src/sdkdir.rs \
 )
 
 CARGO_ELF_DEPS_userspace/tests/stress := $(wildcard \

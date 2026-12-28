@@ -740,6 +740,17 @@ host_job mutant_row "mm: leaked bytes kept canary" leaked-bytes-kept
 host_job mutant_row "mm: frame words any address canary" frame-words-any-address
 host_job mutant_row "mm: peek past frame canary" peek-past-frame
 host_job mutant_row "mm: cut frees twice canary" cut-frees-twice
+host_job host_feature_row "mm: split object freed once" syscall-tests "" split_object_freed_once
+host_job host_feature_row "mm: pinned chunk survives cut" syscall-tests "" pinned_chunk_survives_cut
+host_job host_feature_row "mm: split child shares one twin" syscall-tests "" split_child_shares_one_twin
+host_job host_feature_row "mm: wrapped object refused" syscall-tests "" wrapped_object_is_refused
+host_job mutant_row "mm: object range clamped canary" anon-range-clamped
+host_job mutant_row "mm: anonymous pin refused canary" anon-pin-refused
+host_job mutant_row "mm: final object held canary" anon-final-ref-kept
+host_job mutant_row "mm: pinned chunk detached canary" anon-pin-chunk-detached
+host_job host_feature_row "mm: partial chunk keeps slots" syscall-tests "" partial_chunk_keeps_slots
+host_job mutant_row "mm: covered chunk detached canary" anon-covered-chunk-detached
+host_job mutant_row "mm: split twin lost canary" fork-split-twin-lost
 host_job mutant_row "mm: fork twin kept canary" fork-twin-kept
 host_job mutant_row "mm: object quota one over canary" memobj-quota-one-over
 # Two write-backs at once: the second sees the page the first took from the leaf still in flight, until the first has written it.
@@ -902,7 +913,7 @@ host_job host_canary_row "anon: failed store, leaf after slot (model) canary" mm
 
 # gate-slot: domain_host_row 240
 gate_rows_anon_fork_hold_no_restore_canary() {
-host_job zpool_host_canary_row "anon: fork hold, no restore canary" fork-hold-canary \
+host_job zpool_host_canary_row "anon: fork hold, no restore canary" clone-hold-canary \
     a_page_compressed_at_the_fork_is_the_childs_though_a_sibling_restores_it
 } # gate rows
 
@@ -1743,6 +1754,7 @@ host_row_reclaim_judge() {
     if out="$(python3 "$REPO_ROOT/tools/gate/reclaim_row.py" --self-test 2>&1)"; then ok; else bad; printf '%s\n' "$out" | sed 's/^/      /'; fi
 }
 par "reclaim: the row's judge" host_row_reclaim_judge
+par -s "reclaim: x86_64 RAM floor canary" reclaim_row x86_64 ram-floor-canary "reclaim: x86_64 RAM floor canary"
 par -s "reclaim: aarch64 compaction clears a block" reclaim_row aarch64 compact "reclaim: aarch64 compaction clears a block"
 par -s "reclaim: aarch64 compaction canary" reclaim_row aarch64 compact-canary "reclaim: aarch64 compaction canary"
 } # gate rows
@@ -1829,17 +1841,40 @@ gate_rows_compact_pass_canaries() {
 # gate-slot: host_cfg_row 350
 gate_rows_file_page_under_the_old_name_canary() {
 host_job mutant_row "file: a page read under the old name is kept canary" memobj-fill-of-the-old-name
+host_job mutant_row "pmm: shared run past its holder canary" shared-run-asks-one-page
+host_job mutant_row "mm: unmap includes faults canary" charge-unmap-includes-fault
+host_job mutant_row "mm: exit timed before lock canary" exit-timed-before-lock
+host_job mutant_row "mm: exit holds summed canary" exit-holds-summed
+host_job mutant_row "mm: exit counts partial window canary" exit-counts-partial-window
 } # gate rows
 
 # gate-slot: reclaim_topology_rows 10
 gate_rows_reclaim_topology_rows() {
 # The reclaim cell with rows added to its signed topology (tools/gate/reclaim_row.py TOPOLOGY_ROWS), one boot each.
 # swap-volume: swap on the fixed extents of an azvol volume on a GPT partition of the boot disk; every check of the
-# plain row but the file at rest; its canary flips what the medium gives back. last-resort: a [pressure_service] row
-# whose PRESSD.ELF never starts, MEMPRESS.ELF its list: the kernel ends MEMPRESS.ELF itself, records it and ends
-# nothing else; its canary (`last-resort-skip`) takes the rule away.
+# plain row but the file at rest; its canary flips what the medium gives back.
+# Last resort: PRESSD parks and MEMPRESS holds critical pressure. Skipping the
+# kernel's last resort leaves MEMPRESS alive. In both boots the shell answers.
 par -s "reclaim: aarch64 swap on an azvol volume" reclaim_row aarch64 swap-volume "reclaim: aarch64 swap on an azvol volume"
 par -s "reclaim: aarch64 swap on an azvol volume canary" reclaim_row aarch64 swap-volume-canary "reclaim: aarch64 swap on an azvol volume canary"
 par -s "reclaim: aarch64 last resort ends the listed Domain" reclaim_row aarch64 last-resort "reclaim: aarch64 last resort ends the listed Domain"
 par -s "reclaim: aarch64 last resort canary" reclaim_row aarch64 last-resort-canary "reclaim: aarch64 last resort canary"
+} # gate rows
+
+# gate-slot: host_cfg_row 351
+gate_rows_decided_memory() {
+    host_job mutant_row "mm: spawn census misses shared text canary" template-hit-invisible
+    host_job mutant_row "mm: direct map ignores CPU leaf support canary" direct-map-ignores-leaf-support
+    host_job mutant_row "mm: a zero run consumes cache frames canary" kept-image-keeps-zeros
+    host_job mutant_row "mm: lease index loses its high bit canary" lease-index-bit-short
+    host_job mutant_row "mm: device window covers a live stack canary" window-over-live-stack
+    host_job mutant_row "mm: cached text misses the drawn address canary" template-misses-destination
+    host_job mutant_row "mm: cached text skips private read-only data canary" template-skips-readonly
+    host_job mutant_row "mm: cached text loses its content stamp canary" template-skips-verification
+    host_job mutant_row "mm: image draw omits the upper band canary" image-omits-upper-band
+    host_job mutant_row "mm: device window covers a moved image canary" window-over-moved-image
+    host_job mutant_row "mm: large leaves cost an extra table canary" direct-pool-counts-extra-table
+    host_job mutant_row "mm: direct map skips supported large leaves canary" direct-map-skips-gigapages
+    host_job mutant_row "mm: partial hole drops its neighbours canary" direct-hole-drops-neighbours
+    host_job mutant_row "mm: exhausted lease slot is reused canary" lease-reuses-exhausted-slot
 } # gate rows

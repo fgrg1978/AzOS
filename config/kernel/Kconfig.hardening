@@ -154,11 +154,12 @@ choice USER_ASLR
       The kernel relocates writable words only, and a system image's read-only
       ones before any process maps them.
 
-      Room: the image sits under the end of the low area (32 MiB), so the
-      places are `(32 MiB - image end) / step + 1`. A 1 MiB image linked at
-      2 MiB has about 7400 places at a 4 KiB page (~13 bits), 464 at a 64 KiB
-      page (~9 bits), and 15 at 2 MiB (~4 bits). A larger low area, or an
-      image linked lower, adds bits; this option does not move the area.
+      Native programs can also use a second band above the 32 MiB device
+      slot, up to 64 MiB or the module window, whichever comes first.
+      Only whole placements above the last device block in that band count.
+      On all three ISAs a 1 MiB image linked at 2 MiB has 14,850 places
+      with the default clear band at 4 KiB (13.86 bits), 3,714 at 16 KiB
+      (11.86), 930 at 64 KiB (9.86), and 30 with a 2 MiB step (4.91).
       The stack and the mmap area have 14 bits each at a 4 KiB page, 12 or
       more at 16 KiB, 10 or more at 64 KiB, and 6 in steps of 2 MiB; the
       vDSO at most 7. A system image has about 7400 places at a 4 KiB page
@@ -167,9 +168,8 @@ choice USER_ASLR
       (Documentation/contracts/image-placement.md). A build whose page policy
       leaves the stack or the mmap area under 9 bits fails.
 
-      A verified image kept for faster spawns holds frames at the linked
-      address, so an image is not kept while this is on: its spawns read and
-      verify the file again.
+      A cache hit reuses verified native text frames at the drawn addresses.
+      Private segments are read and relocated for this spawn.
 
       n: every image runs at its linked address. page: steps of the kernel
       page size. 2mib: steps of 2 MiB (a program linked on 2 MiB boundaries

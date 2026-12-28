@@ -316,7 +316,7 @@ fn find_candidate(
 // parent's table. Its seal covers the row, the topology, and every entry. A
 // changed entry fails the seal; the template is dropped and rebuilt from the
 // minters, never served (canaries
-// `foreign-fork-template-tamper-canary`, `foreign-fork-template-noseal-canary`).
+// `foreign-fork-template-tamper-canary`, `row-template-noseal-canary`).
 
 /// Row capabilities a template can hold; a longer row is minted every time.
 const TMAX: usize = 64;
@@ -364,7 +364,7 @@ fn template_get(row: usize) -> Option<Template> {
     let mut g = TEMPLATES.lock();
     let i = g.t.iter().position(|t| t.row == key)?;
     let t = g.t[i];
-    if !cfg!(feature = "foreign-fork-template-noseal-canary")
+    if !cfg!(feature = "row-template-noseal-canary")
         && seal_of(t.row, t.n, &t.ents[..t.n as usize]) != t.seal
     {
         g.t[i] = TEMPLATE_NONE;

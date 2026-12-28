@@ -832,131 +832,18 @@ pub use azos_abi::syscall_nr::{
 /// a0 the status, a1..a4 the reply's words.
 #[inline(always)]
 pub(crate) fn fast_call_regs(endpoint: azos_abi::cap::HandleWord, words: [u64; 4]) -> (isize, [u64; 4]) {
-    let ret: isize;
-    let r0: u64;
-    let r1: u64;
-    let r2: u64;
-    let r3: u64;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        azos_abi::syscall_asm!(riscv;
-            "jalr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_CALL),
-            in("a7") SYS_IPC_CALL,
-            inlateout("a0") endpoint as u64 => ret,
-            inlateout("a1") 0u64 => r0,
-            inlateout("a2") words[0] => r1,
-            inlateout("a3") words[1] => r2,
-            inlateout("a4") words[2] => r3,
-            inlateout("a5") words[3] => _,
-            // The kernel writes `a6` on every `SyscallOut` arm.
-            lateout("a6") _,
-            lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
-            lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            out("ra") _,
-        );
-        #[cfg(target_arch = "aarch64")]
-        azos_abi::syscall_asm!(aarch64;
-            "blr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_CALL),
-            in("x8") SYS_IPC_CALL,
-            inlateout("x0") endpoint as u64 => ret,
-            inlateout("x1") 0u64 => r0,
-            inlateout("x2") words[0] => r1,
-            inlateout("x3") words[1] => r2,
-            inlateout("x4") words[2] => r3,
-            inlateout("x5") words[3] => _,
-            lateout("x6") _,
-            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
-            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            out("x30") _,
-        );
-        #[cfg(target_arch = "x86_64")]
-        azos_abi::syscall_asm!(x86_64;
-            "lea r12, [rip + 2f]",
-            "jmp {entry}",
-            "2:",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_CALL),
-            inlateout("rax") SYS_IPC_CALL as isize => ret,
-            inlateout("rdi") endpoint as u64 => r2,
-            inlateout("rsi") 0u64 => r1,
-            inlateout("rdx") words[0] => r0,
-            inlateout("r10") words[1] => _,
-            inlateout("r8") words[2] => r3,
-            inlateout("r9") words[3] => _,
-            lateout("rcx") _,
-            lateout("r11") _,
-            out("r12") _,
-        );
-    }
-    (ret, [r0, r1, r2, r3])
+    let [w0, w1, w2, w3] = words;
+    // SAFETY: this register form passes only words and a handle.
+    unsafe { syscall_replies(SYS_IPC_CALL, [endpoint as u64, 0, w0, w1, w2, w3]) }
 }
 
 /// The register-form accept (`a0 = 0`): a0 the handle or -1, a1 the endpoint's word, a2..a5
 /// the words, a6 the handle a moved capability took.
 #[inline(always)]
 pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
-    let ret: isize;
-    let endpoint: u64;
-    let w0: u64;
-    let w1: u64;
-    let w2: u64;
-    let w3: u64;
-    let moved: u64;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        azos_abi::syscall_asm!(riscv;
-            "jalr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_ACCEPT),
-            in("a7") SYS_IPC_ACCEPT,
-            inlateout("a0") 0u64 => ret,
-            inlateout("a1") 0u64 => endpoint,
-            inlateout("a2") 0u64 => w0,
-            inlateout("a3") 0u64 => w1,
-            inlateout("a4") 0u64 => w2,
-            inlateout("a5") 0u64 => w3,
-            // a6 = the handle a moved capability took in THIS task's table, or 0.
-            lateout("a6") moved,
-            lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
-            lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            out("ra") _,
-        );
-        #[cfg(target_arch = "aarch64")]
-        azos_abi::syscall_asm!(aarch64;
-            "blr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_ACCEPT),
-            in("x8") SYS_IPC_ACCEPT,
-            inlateout("x0") 0u64 => ret,
-            inlateout("x1") 0u64 => endpoint,
-            inlateout("x2") 0u64 => w0,
-            inlateout("x3") 0u64 => w1,
-            inlateout("x4") 0u64 => w2,
-            inlateout("x5") 0u64 => w3,
-            lateout("x6") moved,
-            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
-            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            out("x30") _,
-        );
-        #[cfg(target_arch = "x86_64")]
-        azos_abi::syscall_asm!(x86_64;
-            "lea r12, [rip + 2f]",
-            "jmp {entry}",
-            "2:",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_ACCEPT),
-            inlateout("rax") SYS_IPC_ACCEPT as isize => ret,
-            inlateout("rsi") 0u64 => w0,
-            inlateout("rdx") 0u64 => endpoint,
-            inlateout("rdi") 0u64 => w1,
-            inlateout("r8") 0u64 => w2,
-            inlateout("r9") 0u64 => w3,
-            inlateout("r10") 0u64 => moved,
-            lateout("rcx") _,
-            lateout("r11") _,
-            out("r12") _,
-        );
-    }
+    // SAFETY: accept has no input words in this form.
+    let (ret, [endpoint, w0, w1, w2, w3, moved]) =
+        unsafe { azos_rt_core::syscall_registers(SYS_IPC_ACCEPT, [0; 6]) };
     (ret, endpoint, [w0, w1, w2, w3], moved)
 }
 
@@ -964,68 +851,11 @@ pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
 /// the results as [`fast_accept_regs`]'s.
 #[inline(always)]
 pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u64, [u64; 4], u64) {
-    let ret: u64;
-    let endpoint: u64;
-    let w0: u64;
-    let w1: u64;
-    let w2: u64;
-    let w3: u64;
-    let moved: u64;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        azos_abi::syscall_asm!(riscv;
-            "jalr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_REPLY_ACCEPT),
-            in("a7") SYS_IPC_REPLY_ACCEPT,
-            inlateout("a0") handle => ret,
-            inlateout("a1") 0u64 => endpoint,
-            inlateout("a2") words[0] => w0,
-            inlateout("a3") words[1] => w1,
-            inlateout("a4") words[2] => w2,
-            inlateout("a5") words[3] => w3,
-            // a6 is read, not discarded: a moved capability reaches a looping server here, and
-            // dropping it would leak authority.
-            lateout("a6") moved,
-            lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
-            lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            out("ra") _,
-        );
-        #[cfg(target_arch = "aarch64")]
-        azos_abi::syscall_asm!(aarch64;
-            "blr {entry}",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_REPLY_ACCEPT),
-            in("x8") SYS_IPC_REPLY_ACCEPT,
-            inlateout("x0") handle => ret,
-            inlateout("x1") 0u64 => endpoint,
-            inlateout("x2") words[0] => w0,
-            inlateout("x3") words[1] => w1,
-            inlateout("x4") words[2] => w2,
-            inlateout("x5") words[3] => w3,
-            lateout("x6") moved,
-            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
-            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            out("x30") _,
-        );
-        #[cfg(target_arch = "x86_64")]
-        azos_abi::syscall_asm!(x86_64;
-            "lea r12, [rip + 2f]",
-            "jmp {entry}",
-            "2:",
-            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_REPLY_ACCEPT),
-            inlateout("rax") SYS_IPC_REPLY_ACCEPT => ret,
-            inlateout("rdi") handle => w1,
-            inlateout("rsi") 0u64 => w0,
-            inlateout("rdx") words[0] => endpoint,
-            inlateout("r10") words[1] => moved,
-            inlateout("r8") words[2] => w2,
-            inlateout("r9") words[3] => w3,
-            lateout("rcx") _,
-            lateout("r11") _,
-            out("r12") _,
-        );
-    }
-    (ret as isize, endpoint, [w0, w1, w2, w3], moved)
+    let [w0, w1, w2, w3] = words;
+    // SAFETY: this register form passes only words and a handle.
+    let (ret, [endpoint, w0, w1, w2, w3, moved]) =
+        unsafe { azos_rt_core::syscall_registers(SYS_IPC_REPLY_ACCEPT, [handle, 0, w0, w1, w2, w3]) };
+    (ret, endpoint, [w0, w1, w2, w3], moved)
 }
 
 // Shared memory.

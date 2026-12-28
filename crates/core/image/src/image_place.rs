@@ -123,7 +123,7 @@ fn image_span(elf: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<Option<Span
 
 /// Where the image `elf` is loaded. The own group of a native `ET_DYN` image takes `p.aslr_delta` (checked against the null
 /// guard and the end of the low area), and its image group the place of the system image. A foreign `ET_DYN` image whose
-/// lowest segment lies under the null guard takes `p.foreign_dyn`'s base. Every other image: nowhere else.
+/// lowest segment lies under the null guard takes `p.guest_dyn`'s base. Every other image: nowhere else.
 /// The whole span `[base + lowest p_vaddr, base + highest p_vaddr + p_memsz)` is
 /// checked here, before the first segment is mapped, against the null guard
 /// and [`DynPlacement::ceiling`]: a segment accepted one at a time could still
@@ -132,14 +132,14 @@ fn image_span(elf: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<Option<Span
 pub fn load_slide(elf: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<Slide, SegReject> {
     let still = Ok(Slide::default());
     let images_moved = || p.sysimages.iter().flatten().any(|i| i.at as u64 != i.image.base);
-    if hdr.e_type != ET_DYN || (p.foreign_dyn.is_none() && p.aslr_delta == 0 && !images_moved()) {
+    if hdr.e_type != ET_DYN || (p.guest_dyn.is_none() && p.aslr_delta == 0 && !images_moved()) {
         return still;
     }
     let Some(span) = image_span(elf, hdr, p)? else { return still };
     if span.native {
         return native_slide(&span, p);
     }
-    let Some(place) = p.foreign_dyn else { return still };
+    let Some(place) = p.guest_dyn else { return still };
     if cfg!(feature = "lx-dyn-bias-canary") || span.hi == 0 || span.lo >= p.limits.guard_limit {
         return still;
     }
@@ -181,11 +181,12 @@ pub struct Places {
     pub count: usize,
     gap: usize,
     skip: usize,
+    upper: Option<(usize, usize)>,
 }
 
 impl Places {
     pub const fn every(step: usize, count: usize) -> Self {
-        Places { step, count, gap: count, skip: 0 }
+        Places { step, count, gap: count, skip: 0, upper: None }
     }
 
     /// The place `word`, 64 uniform bits, picks. 0 when there is none.
@@ -194,6 +195,9 @@ impl Places {
             return 0;
         }
         let k = pick_delta(word, 1, self.count);
+        if let Some((lower_count, first)) = self.upper {
+            if k >= lower_count { return (first + (k - lower_count)) * self.step; }
+        }
         (if k >= self.gap { k + self.skip } else { k }) * self.step
     }
 }
@@ -203,6 +207,11 @@ impl Places {
 /// system image the program runs on. `None` for a foreign or fixed-address image, and for one whose only place is its linked
 /// address. No places at all: the walk refuses the image.
 pub fn aslr_steps(elf: &[u8], hdr: ElfHeader, p: &ImageParams, want: usize) -> Option<Places> {
+    aslr_steps_above(elf, hdr, p, want, (0, 0))
+}
+
+/// Also use whole placements inside a free band above the linked-image area.
+pub fn aslr_steps_above(elf: &[u8], hdr: ElfHeader, p: &ImageParams, want: usize, upper: (usize, usize)) -> Option<Places> {
     if hdr.e_type != ET_DYN {
         return None;
     }
@@ -214,15 +223,22 @@ pub fn aslr_steps(elf: &[u8], hdr: ElfHeader, p: &ImageParams, want: usize) -> O
     let step = want.max(page).max(span.align).checked_next_power_of_two()?;
     let hi = page_up(span.hi, page);
     let all = p.limits.low_max.checked_sub(hi)? / step + 1;
-    let places = match span.sysimage.and_then(|i| i.group(page)) {
+    let mut places = match span.sysimage.and_then(|i| i.group(page)) {
         Some((from, to)) if !cfg!(feature = "sysimage-place-taken-canary") => {
             let gap = from.checked_sub(hi).map_or(0, |room| room / step + 1).min(all);
             let resume = to.saturating_sub(span.lo & !(page - 1)).div_ceil(step).clamp(gap, all);
-            Places { step, count: gap + (all - resume), gap, skip: resume - gap }
+            Places { step, count: gap + (all - resume), gap, skip: resume - gap, upper: None }
         }
         _ => Places::every(step, all),
     };
-    (places.count != 1 || places.gap == 0).then_some(places)
+    if upper.0 >= p.limits.low_max && upper.0 < upper.1 {
+        let first = upper.0.saturating_sub(span.lo & !(page - 1)).div_ceil(step);
+        if let Some(last) = upper.1.checked_sub(hi).map(|room| room / step).filter(|last| *last >= first) {
+            places.upper = Some((places.count, first));
+            places.count += last - first + 1;
+        }
+    }
+    (places.upper.is_some() || places.count != 1 || places.gap == 0).then_some(places)
 }
 
 /// Where the window of `file` goes for `word`, and out of how many places: a multiple of `want`, raised to the page size,

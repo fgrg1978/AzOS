@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::support::*;
-use azos_soc::fdt::{strings, Fdt};
+use azos_soc::fdt::strings;
 
 #[test]
 fn nodes_are_found_by_phandle_and_by_path() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let sys = fdt.by_phandle(SYSCRG).unwrap();
     assert_eq!(fdt.name(sys), Some("clock-controller@13020000"));
     assert_eq!(by_path(&fdt, "/soc/clock-controller@13020000"), Some(sys));
@@ -21,7 +21,7 @@ fn nodes_are_found_by_phandle_and_by_path() {
 #[test]
 fn properties_and_compatible() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let osc = fdt.by_phandle(OSC).unwrap();
     assert_eq!(fdt.u32_prop(osc, "clock-frequency"), Some(24_000_000));
     assert!(fdt.is_compatible(osc, "fixed-clock"));
@@ -34,7 +34,7 @@ fn properties_and_compatible() {
     b.begin("b").str("status", "okay").end();
     b.begin("c").str("status", "fail").end();
     let blob2 = b.finish();
-    let f2 = Fdt::parse(&blob2).unwrap();
+    let f2 = azos_dtb::check(&blob2).unwrap().fdt();
     assert!(!f2.is_available(by_path(&f2, "/a").unwrap()));
     assert!(f2.is_available(by_path(&f2, "/b").unwrap()));
     assert!(!f2.is_available(by_path(&f2, "/c").unwrap()));
@@ -43,7 +43,7 @@ fn properties_and_compatible() {
 #[test]
 fn reg_is_read_with_the_parents_cells() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     assert_eq!(fdt.reg(fdt.by_phandle(SYSCRG).unwrap()), Some((SYSCRG_BASE, 0x10000)));
     assert_eq!(fdt.reg(fdt.by_phandle(PMU).unwrap()), Some((PMU_BASE, 0x10000)));
     assert_eq!(fdt.reg(fdt.by_phandle(OSC).unwrap()), None);
@@ -60,7 +60,7 @@ fn reg_refuses_a_bus_that_translates() {
     b.begin("dev@20").cells("reg", &[0x20, 4]).end();
     b.end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     // This untranslated view must reject a range that needs translation rather than return the bare bus address.
     assert_eq!(fdt.reg(by_path(&fdt, "/bus/dev@10").unwrap()), None);
     // An explicitly empty ranges property gives identity translation.
@@ -70,7 +70,7 @@ fn reg_refuses_a_bus_that_translates() {
 #[test]
 fn ancestors_and_children() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let pins = fdt.by_phandle(UART0_PINS).unwrap();
     let anc = fdt.ancestors(pins).unwrap();
     assert_eq!(anc.as_slice().len(), 3); // root, soc, pinctrl
@@ -94,16 +94,17 @@ fn name_lists_keep_empty_entries() {
 #[test]
 fn a_damaged_blob_answers_none_and_never_panics() {
     let blob = board();
-    assert!(Fdt::parse(&blob[..30]).is_none());
+    assert!(azos_dtb::check(&blob[..30]).is_err());
     let mut bad = blob.clone();
     bad[0] ^= 0xff;
-    assert!(Fdt::parse(&bad).is_none());
+    assert!(azos_dtb::check(&bad).is_err());
     // Every truncation that still parses: no lookup may panic.
     for cut in 0..blob.len() {
         let mut t = blob.clone();
         // Keep the header’s totalsize honest for the cut.
         t.truncate(cut);
-        if let Some(fdt) = Fdt::parse(&t) {
+        if let Ok(tree) = azos_dtb::check(&t) {
+            let fdt = tree.fdt();
             let _ = fdt.by_phandle(SYSCRG);
             let _ = by_path(&fdt, "/soc/serial@10000000");
             for n in fdt.children(azos_soc::NodeId(0)) {
@@ -117,7 +118,8 @@ fn a_damaged_blob_answers_none_and_never_panics() {
     for i in 56..blob.len().min(56 + 600) {
         let mut t = blob.clone();
         t[i] = t[i].wrapping_add(0x55);
-        if let Some(fdt) = Fdt::parse(&t) {
+        if let Ok(tree) = azos_dtb::check(&t) {
+            let fdt = tree.fdt();
             let _ = fdt.by_phandle(SYSCRG);
             let _ = by_path(&fdt, "/soc/serial@10000000");
             for n in fdt.children(azos_soc::NodeId(0)) {

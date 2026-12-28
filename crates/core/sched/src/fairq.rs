@@ -20,7 +20,7 @@ use crate::domain::domain_cbs::Slice;
 use crate::eevdf_groups::{Ctx, Cur, GroupEnt, Groups, Weigh, TOP};
 use crate::eevdf_tree::{self, AtomicNodes, Unlink};
 use crate::wake_place::{fair_wake, Look};
-use crate::task::{CtxReg, TaskState, DEFAULT_PRIORITY, IDLE_PRIORITY, RT_PRIORITY_THRESHOLD};
+use crate::task::{TaskState, DEFAULT_PRIORITY, IDLE_PRIORITY, RT_PRIORITY_THRESHOLD};
 
 use super::balance::{self, Load, Moved, Params, Rq, Take};
 use crate::topo::Mask;
@@ -1190,7 +1190,7 @@ impl Rq for Queues {
             let t = task_mut(idx);
             // A reservation admitted since `take` pinned it, so it goes where it was pinned.
             let dst = if let Some(p) = t.pinned() { p.min(ncpu() - 1) } else { dst };
-            t.context.tp = dst as CtxReg;
+            t.set_last_cpu(dst);
             hist_reaccount(idx);
             t.ready_site.store(crate::task::ready_site::at(crate::task::ready_site::REBALANCE, dst), Relaxed);
             let queued = if dst == self.me { cpu_enqueue_locked::<false>(dst, idx) } else { enqueue_remote_aware::<false>(dst, idx) };
@@ -1370,7 +1370,7 @@ pub(super) unsafe fn misfit_take(cpu: usize, cur: usize, voluntary: bool) -> Opt
 pub(super) unsafe fn misfit_send(cpu: usize, idx: usize, to: usize) {
     let t = unsafe { task_mut(idx) };
     unsafe { sleep(cpu, idx) };
-    t.context.tp = to as CtxReg;
+    t.set_last_cpu(to);
     hist_reaccount(idx);
     t.ready_site.store(crate::task::ready_site::at(crate::task::ready_site::REBALANCE, to), Relaxed);
     if !unsafe { enqueue_remote_aware::<false>(to, idx) } {

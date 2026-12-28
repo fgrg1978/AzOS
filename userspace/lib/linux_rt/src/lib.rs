@@ -66,7 +66,7 @@
 //! (`azos_linux_abi::tid`: the native ABI gives a thread a handle, never a
 //! number). `gettid` names a thread by the stack the call is made on.
 //! `CLONE_CHILD_CLEARTID` is the native `ctid`, cleared and woken when the
-//! thread ends. `set_tid_address` is `DOMAIN_SET_CLEAR_TID`. `exit` ends the
+//! thread ends. `set_tid_address` is `DOMAIN_CLEAR_THREAD_ON_EXIT`. `exit` ends the
 //! calling thread (`SYS_THREAD_EXIT`) unless it is the last. `exit_group`
 //! ends the process. State belongs to the process and is shared by every
 //! thread. The signal mask and the pending set are shared too, so a signal
@@ -155,7 +155,7 @@ pub const RUNTIME_OPS: &[u16] = &[
     azos_abi::invoke::MEMOBJ_END_DROP,
     azos_abi::invoke::NODE_SEEK,
     azos_abi::invoke::DOMAIN_MPROTECT,
-    azos_abi::invoke::DOMAIN_SET_CLEAR_TID,
+    azos_abi::invoke::DOMAIN_CLEAR_THREAD_ON_EXIT,
     azos_abi::invoke::DOMAIN_CHILD_CAP,
     azos_abi::invoke::DOMAIN_TASKINFO,
 ];
@@ -364,7 +364,7 @@ pub trait Native: NativeIds {
     fn thread_create(&self, start: &ForeignFrame, newsp: u64, clear_tid: u64, tls: u64, tid: i32, settid: [u64; 2]) -> i64;
     /// `SYS_THREAD_EXIT`. End the calling thread only.
     fn thread_exit(&self, code: i32) -> !;
-    /// `DOMAIN_SET_CLEAR_TID`. Word the calling thread's end clears and wakes.
+    /// `DOMAIN_CLEAR_THREAD_ON_EXIT`. Word the calling thread's end clears and wakes.
     fn set_clear_tid(&self, addr: u64) -> i64;
     /// Calling thread's thread pointer. 0 where ring 3 cannot read it.
     fn thread_pointer(&self) -> u64;

@@ -33,6 +33,8 @@ pub struct SpawnPrepared {
     stack_top: usize,
     relro: azos_mm::image_frames::SealedPages,
     zero: (usize, usize),
+    aslr_delta: usize,
+    native: bool,
     wide_va: bool,
     startup_pages: usize,
     /// `Some`: the stack below its top page is reserved there, so a block written into it takes its pages first.
@@ -172,8 +174,9 @@ pub fn spawn_abort(mut child: SpawnPrepared) -> bool {
 
 pub enum ElfImage<'a> {
     Bytes(&'a [u8]),
+    WithText(&'a [u8], &'a azos_mm::image_frames::ImagePages),
     /// `fill(user_pt, aslr_delta)` copies the segments and checks they hash to the digest the spawn was planned by.
-    Streamed { hdr: &'a [u8], len: usize, digest: &'a [u8; 32], fill: &'a mut dyn FnMut(usize, usize) -> bool },
+    Streamed { hdr: &'a [u8], len: usize, digest: &'a [u8; 32], text: Option<&'a azos_mm::image_frames::ImagePages>, fill: &'a mut dyn FnMut(usize, usize) -> bool },
     /// Frames kept from an earlier spawn of the same bytes.
     Cached { pages: &'a azos_mm::image_frames::ImagePages, kept: KeptImage },
 }
@@ -186,18 +189,21 @@ pub(crate) fn kept_aux(kept: &KeptImage) -> azos_image::ImageAux {
 }
 
 /// Before anything writes into the child: the pages are still what the loader made of the verified bytes.
-/// Executable frames by reference, other pages as copies. `None` past `max_frames`, and under `USER_ASLR`: a kept
-/// image is mapped at its linked address.
+/// With ASLR only native text is kept. Private segments are filled and relocated anew.
 pub fn capture_image(
     child: &SpawnPrepared,
     hdr: &[u8],
     max_frames: u32,
 ) -> Option<(azos_mm::image_frames::ImagePages, KeptImage)> {
-    if crate::aslr_draw::STEP_BYTES != 0 {
-        return None;
-    }
-    let (lo, hi) = crate::process::image_page_range(hdr)?;
-    let pages = azos_mm::image_frames::capture(child.user_pt, lo, hi, child.zero, max_frames)?;
+    let pages = if crate::aslr_draw::STEP_BYTES != 0 {
+        if !child.native { return None; }
+        let header = crate::process::elf_bounds::parse_header(hdr, crate::process::EXPECTED_MACHINE)?;
+        let addresses = crate::process::text_pages(hdr, header, child.aslr_delta);
+        azos_mm::image_frames::capture_text(child.user_pt, addresses, max_frames)?
+    } else {
+        let (lo, hi) = crate::process::image_page_range(hdr)?;
+        azos_mm::image_frames::capture(child.user_pt, lo, hi, child.zero, max_frames)?
+    };
     let a = child.aux;
     Some((pages, KeptImage {
         entry: child.entry, brk: child.brk, stack: child.stack, relro: child.relro, zero: child.zero, wide_va: child.wide_va,
@@ -288,8 +294,13 @@ pub fn spawn_prepare(
             let aux = aux_of(b, ctx.aslr_delta);
             (ctx, aux)
         }
-        ElfImage::Streamed { hdr, len, digest, fill } => {
-            let ctx = crate::process::load_elf_hdr(hdr, len, digest).map_err(SpawnError::from)?;
+        ElfImage::WithText(b, pages) => {
+            let ctx = crate::process::load_bytes(b, Some(pages)).map_err(SpawnError::from)?;
+            let aux = aux_of(b, ctx.aslr_delta);
+            (ctx, aux)
+        }
+        ElfImage::Streamed { hdr, len, digest, fill, text } => {
+            let ctx = crate::process::load_elf_hdr(hdr, len, digest, text).map_err(SpawnError::from)?;
             if !fill(ctx.user_pt as usize, ctx.aslr_delta) {
                 vmm::destroy_user_pagetable(ctx.user_pt as usize);
                 return Err(SpawnError::BadImage);
@@ -299,7 +310,7 @@ pub fn spawn_prepare(
             (ctx, aux)
         }
         ElfImage::Cached { pages, kept } => (
-            crate::process::load_elf_cached(pages, kept.entry, kept.brk, kept.stack, kept.relro, kept.zero, kept.wide_va).ok_or(SpawnError::BadImage)?,
+            crate::process::load_elf_cached(pages, &kept).ok_or(SpawnError::BadImage)?,
             kept_aux(&kept),
         ),
     };
@@ -454,6 +465,8 @@ pub fn spawn_prepare(
         brk: ctx.brk,
         relro: ctx.relro,
         zero: ctx.zero,
+        aslr_delta: ctx.aslr_delta,
+        native: ctx.vdso_word,
         wide_va: ctx.wide_va,
         stack: ctx.stack,
         stack_top: ctx.areas.stack_top,

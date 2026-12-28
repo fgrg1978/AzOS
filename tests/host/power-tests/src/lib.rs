@@ -582,8 +582,9 @@ mod wire {
         for code in 1..=SUSPEND_REFUSED_GUEST_RUNS {
             assert_ne!(suspend_refusal_name(code), "unknown", "{code}");
         }
-        for code in 1..=HOTPLUG_REFUSED_NEVER_STOPPED {
+        for code in 1..HOTPLUG_REFUSED_COUNT {
             assert_ne!(hotplug_refusal_name(code), "unknown", "{code}");
         }
+        assert_eq!(hotplug_refusal_name(HOTPLUG_REFUSED_COUNT), "unknown");
     }
 }

@@ -683,6 +683,14 @@ impl ProvenanceRecord {
         }
     }
 
+    fn number_fields(&self, info: &crate::RuleInfo) -> [&'static str; 3] {
+        if self.rule == crate::Rule::HardeningFallback as u8 && self.subject == crate::Guard::SshKeyUncounted as u32 {
+            ["isa", "tries", "code"]
+        } else {
+            info.fields
+        }
+    }
+
     /// One line. Provenance fields are printed only when set.
     pub fn write_line(&self, w: &mut impl fmt::Write) -> fmt::Result {
         let Some(info) = crate::RULES.get(self.rule as usize) else {
@@ -693,7 +701,7 @@ impl ProvenanceRecord {
         if let Some(r) = self.receipt_refusal() {
             r.write_numbers(self.n[1], self.n[2], w)?;
         } else {
-            for (k, v) in info.fields.iter().zip(self.n) {
+            for (k, v) in self.number_fields(info).iter().zip(self.n) {
                 let k = self.alt(k);
                 // "-": not used by the rule. "?name": printed when not zero.
                 if let Some(opt) = k.strip_prefix('?') {
@@ -768,7 +776,7 @@ impl ProvenanceRecord {
             )?;
         } else {
             let mut any = false;
-            for (k, v) in info.fields.iter().zip(self.n) {
+            for (k, v) in self.number_fields(info).iter().zip(self.n) {
                 let k = self.alt(k);
                 if let Some(opt) = k.strip_prefix('?') {
                     if v != 0 {

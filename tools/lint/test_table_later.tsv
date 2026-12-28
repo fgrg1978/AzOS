@@ -3,6 +3,6 @@
 # Items of the test table another card rewrites: glob on the item, TAB, card, TAB, why (tools/lint/test_table.py).
 SYS_FOREIGN_*	lx-one-implementation	the foreign-program entry
 SYS_GETPID	lx-one-implementation	answers only a foreign program
-DOMAIN_SUBREAPER	lx-one-implementation	answers only a foreign program
+DOMAIN_ADOPT_ORPHANS	lx-one-implementation	answers only a foreign program
 CONFIG_PERSONALITY_*	lx-one-implementation	the Linux personality
 CONFIG_*LINUX*	lx-one-implementation	the Linux personality

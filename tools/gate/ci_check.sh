@@ -142,6 +142,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/usb-net.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace-shell.sh" || exit 2
+. "$CI_GATE_SRC/rows/userspace.d/agent_power.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.d/file_map_canary.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.d/power_off_x86.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.sh" || exit 2
@@ -3113,7 +3114,7 @@ otae2e_qemu() {
         netargs=()
         if [ -n "$net" ]; then
             OTAE2E_PORT="$(free_tcp_port)"
-            netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0)
+            netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0 -device virtio-rng-device)
         fi
         volume_vm "$isa" "$kernel" "$disk"
         "${VOLUME_VM[@]}" ${OTAE2E_APPEND:+-append "$OTAE2E_APPEND"} ${netargs[@]+"${netargs[@]}"} </dev/null >"$log" 2>&1 &
@@ -4447,6 +4448,9 @@ gate_rows_riscv64_guard_fault_row "$@"
 # forgets to rebuild inherits.
 kbuild "qemu"
 
+# What every ISA's kernel prints first on a stack overflow (`entry::say_stack_overflow`): the task that ran out and its
+# stack slot.
+KSTACK_OVERFLOW_LINE="kernel stack overflow: task [1-9][0-9]* 'kstack-probe', stack slot [0-9]+, pc 0x[0-9a-f]+, sp 0x[0-9a-f]+"
 gate_rows_aarch64_guard_fault_row "$@"
 gate_rows_kstack_overflow_row "$@"
 gate_rows_aarch64_console_route_row "$@"
@@ -4922,6 +4926,7 @@ gate_rows_fs_a_change_beneath_a_directory_asks_the_server_first_canary "$@"
 gate_rows_fs_the_tree_ops_do_not_tell_the_root_canary_syscall "$@"
 gate_rows_fs_the_descriptor_table_skips_0_2_canary "$@"
 gate_rows_file_page_under_the_old_name_canary "$@"
+gate_rows_decided_memory "$@"
 gate_rows_abi_a_typed_handle_that_copies_canary "$@"
 gate_rows_handles_identity_mask_canary "$@"
 gate_rows_handles_mask_host_rows "$@"
@@ -5179,6 +5184,8 @@ gate_rows_usb_mass_storage_give_up_uncharged_canary "$@"
 gate_rows_usb_cdc_network_give_up_uncharged_canary "$@"
 gate_rows_usb_uvc_camera_negotiation_give_up_uncharged_canary "$@"
 gate_rows_usb_hid_setup_timeout_uncharged_canary "$@"
+gate_rows_tools_mutant_rows "$@"
+gate_rows_borrowed_ring_host_canary "$@"
 # The strike, window and ban limits are Kconfig ints (USB_FAULT_STRIKES,
 # USB_FAULT_WINDOW_S, USB_FAULT_BAN_S). The host suites run with their defaults,
 # which the constants of the core also are, so these rows run the limit tests with
@@ -7024,9 +7031,13 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # the freeze ends. Canary: the freeze point parks nothing. No test is
     # expected to fail in this cell.
     SUSPEND_KTEST_KNOWN=""
+    # The sleep, and before it the suspend a program that does not stop refuses.
+    SUSPEND_KTEST_RE='^\[KTEST\] suspend: [2-9] CPU\(s\) online through [1-9]
+^\[KTEST\] suspend: undone after [1-9][0-9]* ms, a program did not stop'
     gate_rows_suspend_ktest_row "$@"
     gate_rows_ktest_gpio_two_controllers_rv "$@"
     gate_rows_ktest_freezer_timer_row_arm "$@"
+    gate_rows_rtc_alarm_wake "$@"
     gate_rows_ktest_gpio_two_controllers_arm "$@"
     # CPUs that differ (Kconfig SCHED_ASYM_CPUS): logic only, QEMU's CPUs do not
     # differ in speed. A DTB with `capacity-dmips-mhz` (tools/gate/asym_dtb.sh);
@@ -7118,6 +7129,13 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # cut core leaves a `core-dump` decision record; the canary builds with the core off (CRASHDUMP_CORE_N).
     KTEST_CORE_RE=$'^ok [0-9]+ - crash_core_file_is_an_elf_core$\n^ok [0-9]+ - crash_core_refusal_is_a_decision_record$'
     KTEST_CORE_OFF="crash_core_file_is_an_elf_core crash_core_refusal_is_a_decision_record"
+    # Fair wakes wait for the slice end or the tick: the fair hogs still trade by the slice, and every wake rings.
+    KTEST_FWOFF_RE=$'^ok [0-9]+ - fair_wake_takes_the_cpu # SKIP the fair wake rule is off$\n^ok [0-9]+ - fair_slice_ends_by_timer$'
+    # The Hardened cell of the ktest rows, as the test runner needs it (no signed slot, no link key, canary= armed), what its
+    # bad-free halt prints, and what a policy set below the level says.
+    KTEST_HARDENED=$'CONFIG_SECURITY_HARDENED=y\n# CONFIG_SECURE_BOOT_ENFORCED is not set\n# CONFIG_LINK_PROVISIONING_ENFORCED is not set'
+    KTEST_HALT_RE='^not ok [0-9]+ - mm_refused_free_halts # panic at .*pmm\.rs:[0-9]+'
+    KTEST_WEAKER_RE=$'\\[SECURITY\\] WEAKER THAN ITS LEVEL: FW_MEM_VET is set below\n\\[SECURITY\\] WEAKER THAN ITS LEVEL: SECURE_BOOT_ENFORCED is set below\n^ok [0-9]+ - security_weaker_is_recorded_once$'
     gate_rows_ktest_row_coreoff "$@"
     gate_rows_ktest_core_file_rv "$@"
     gate_rows_ktest_core_file_off_canary_rv "$@"
@@ -9596,7 +9614,7 @@ cat RTOUT.TXT"
             # that gains WRITE after it was sealed (LXHELLO's read-only root).
             # The first fork of the row records the template and the second,
             # lxhello's authority fork, is seeded from it:
-            # `foreign-fork-template-noseal-canary` serves the edited entry (that
+            # `row-template-noseal-canary` serves the edited entry (that
             # child's create under /fat is not refused with EACCES: `lx: fork
             # child holds only its row FAIL`), `foreign-fork-template-tamper-canary`
             # has the seal refuse it (dropped, minted again, said once: the run
@@ -9606,7 +9624,7 @@ cat RTOUT.TXT"
             # placeholder would keep. `handle-mask-not-inherited-canary`: the child
             # draws a handle mask of its own, so the handles in the memory it
             # copied name nothing.
-            for nfc in native-fork-no-inherit-canary handle-mask-not-inherited-canary foreign-fork-template-noseal-canary foreign-fork-template-tamper-canary; do
+            for nfc in native-fork-no-inherit-canary handle-mask-not-inherited-canary row-template-noseal-canary foreign-fork-template-tamper-canary; do
                 lx_rt_kn="$CI_LOG_DIR/kernel-lxrt-${nfc}-${ush_isa}"
                 if [ "$ush_isa" = rv ]; then
                     KCONFIG_CONFIG="$lx_rt_cfg" kbuild "$ush_feat,linux-abi-test,spawn-log,$nfc" && cp "$KERNEL" "$lx_rt_kn"
@@ -9615,7 +9633,7 @@ cat RTOUT.TXT"
                 fi || { printf "  %-26s" "linux: hosted fork canary $nfc ($ush_isa)..."; bad; echo "      the kernel with $nfc did not build"; continue; }
                 if [ "$nfc" = foreign-fork-template-tamper-canary ]; then
                     gate_rows_linux_hosted_fork_canary_nfc_ush_isa "$@"
-                elif [ "$nfc" = foreign-fork-template-noseal-canary ]; then
+                elif [ "$nfc" = row-template-noseal-canary ]; then
                     gate_rows_linux_hosted_fork_canary_nfc_ush_isa_2 "$@"
                 else
                     gate_rows_linux_hosted_fork_canary_nfc_ush_isa_3 "$@"
@@ -9705,6 +9723,7 @@ cat RTOUT.TXT"
     gate_rows_x86_acpi_service_unneeded_row "$@"
     gate_rows_usb_hid_ring3_without_a_controller "$@"
     gate_rows_sh_power_off_keeps_a_written_file_x86 "$@"
+    gate_rows_agent_power "$@"
     gate_rows_ntpd_boot_row "$@"
     for ush_isa in rv arm x86; do
         ush_feat=qemu; [ "$ush_isa" = x86 ] && ush_feat=spawn-log

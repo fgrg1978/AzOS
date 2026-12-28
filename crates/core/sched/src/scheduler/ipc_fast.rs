@@ -364,7 +364,7 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
         // One paired re-account for both transitions (this task's `Blocked` commit, the claimed task's `Running`): on a same-hart, same-bucket hand-off they cancel and the histogram is not touched.
         hist_reaccount_pair(cur, ti);
         set_current_task(cpu, ti, false);
-        next.context.tp = cpu as CtxReg;
+        next.set_last_cpu(cpu);
         if azos_sync::preempt::disabled() {
             preempt_audit::bump(&preempt_audit::SWITCH_WHILE_ATOMIC);
             azos_sync::preempt::force_zero_depth();
@@ -400,7 +400,7 @@ unsafe fn direct_claim_enqueue(ti: usize) {
     unsafe {
         let t = task_mut(ti);
         let target_cpu = ipc_wake_target_cpu(ti, t);
-        t.context.tp = target_cpu as CtxReg;
+        t.set_last_cpu(target_cpu);
         hist_reaccount(ti);
         if !wake_enqueue_preempting(target_cpu, ti, true) {
             WAKE_ENQ_REFUSED.fetch_add(1, Ordering::Relaxed);

@@ -41,10 +41,10 @@
 //! A chunk of slots leaves its object as a page with one owner. While a slot of the space is lent, none can be taken:
 //!
 //! ```compile_fail,E0502
-//! use azos_mm::{anon_obj, aspace::Space, pager::MmHeld};
-//! fn read_after_free(mm: &MmHeld<'_>, space: &mut Space) -> Option<u64> {
+//! use azos_mm::{anon_obj, aspace::Space};
+//! fn read_after_free(space: &mut Space, pin: &mut anon_obj::Owned) -> Option<u64> {
 //!     let slot = space.anon_at(0)?.1.slot(0)?;
-//!     anon_obj::free_chunk(0, anon_obj::take_chunk(mm, space, 0, 0)?);
+//!     anon_obj::free_chunk(0, anon_obj::take_chunk(space, pin, 0)?);
 //!     Some(slot.load(core::sync::atomic::Ordering::Relaxed))
 //! }
 //! ```
@@ -52,30 +52,32 @@
 //! And one that was freed is gone:
 //!
 //! ```compile_fail,E0382
-//! use azos_mm::{anon_obj, aspace::Space, pager::MmHeld};
-//! fn free_twice(mm: &MmHeld<'_>, space: &mut Space) -> Option<()> {
-//!     let chunk = anon_obj::take_chunk(mm, space, 0, 0)?;
+//! use azos_mm::{anon_obj, aspace::Space};
+//! fn free_twice(space: &mut Space, pin: &mut anon_obj::Owned) -> Option<()> {
+//!     let chunk = anon_obj::take_chunk(space, pin, 0)?;
 //!     anon_obj::free_chunk(0, chunk);
 //!     Some(anon_obj::free_chunk(0, chunk))
 //! }
 //! ```
 //!
-//! A reader without the space's lock has the group's `mm_lock`, so a chunk is not taken without it:
+//! The clearing walk cannot take storage while one of its own slot borrows is live:
 //!
-//! ```compile_fail,E0061
+//! ```compile_fail,E0502
 //! use azos_mm::{anon_obj, aspace::Space};
-//! fn take_under_a_reader(space: &mut Space) -> bool {
-//!     anon_obj::take_chunk(space, 0, 0).is_some()
+//! fn take_under_a_reader(space: &mut Space, pin: &mut anon_obj::Owned) -> Option<u64> {
+//!     let word = pin.slot(0)?;
+//!     anon_obj::free_chunk(0, anon_obj::take_chunk(space, pin, 0)?);
+//!     Some(word.load(core::sync::atomic::Ordering::Relaxed))
 //! }
 //! ```
 //!
 //! The control for the three, which must compile:
 //!
 //! ```no_run
-//! use azos_mm::{anon_obj, aspace::Space, pager::MmHeld};
-//! fn read_then_free(mm: &MmHeld<'_>, space: &mut Space) -> Option<u64> {
+//! use azos_mm::{anon_obj, aspace::Space};
+//! fn read_then_free(space: &mut Space, pin: &mut anon_obj::Owned) -> Option<u64> {
 //!     let seen = space.anon_at(0)?.1.slot(0)?.load(core::sync::atomic::Ordering::Relaxed);
-//!     anon_obj::free_chunk(0, anon_obj::take_chunk(mm, space, 0, 0)?);
+//!     anon_obj::free_chunk(0, anon_obj::take_chunk(space, pin, 0)?);
 //!     Some(seen)
 //! }
 //! ```
@@ -701,6 +703,10 @@ pub mod net_cap;
 #[path = "../../../../crates/core/syscall/src/victim_cap.rs"]
 pub mod victim_cap;
 
+#[cfg(all(test, feature = "ipc-endpoint-canary"))]
+#[path = "../../../../crates/core/sched/src/class.rs"]
+pub mod sched_class;
+
 #[path = "../../../../crates/core/syscall/src/sleep.rs"]
 pub mod sleep;
 
@@ -785,6 +791,9 @@ mod sysimage;
 mod sysimage_publish;
 #[cfg(all(test, feature = "sysimage"))]
 use sysimage_publish::{aslr_draw, process};
+
+#[cfg(test)]
+mod image_start_harness;
 
 mod handlers {
     #![expect(dead_code, unused_imports, reason = "The hosted dispatcher retains kernel helpers outside the exercised syscall paths")]
@@ -1038,9 +1047,9 @@ mod handlers {
         pub(super) use super::harness::serial;
         pub(super) use azos_abi::cap::CapPerms;
         pub(super) use azos_abi::error::Status;
-        pub(super) use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_SUBREAPER, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
+        pub(super) use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_ADOPT_ORPHANS, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
         pub(super) use azos_abi::ipc_msg::MsgDesc;
-        pub(super) use azos_abi::syscall_nr::SUBREAPER_GET;
+        pub(super) use azos_abi::syscall_nr::ADOPT_ORPHANS_GET;
         pub(super) const SELF: u64 = DOMAIN_SELF.to_wire();
     }
     #[cfg(any(test, fuzzing))]
@@ -1350,6 +1359,7 @@ mod handlers {
     mod typed_ipc {
         use super::*;
         include!("typed_ipc.rs");
+        include!("port_batch.rs");
 
         mod domain_bind_end {
             include!("domain_bind_end.rs");

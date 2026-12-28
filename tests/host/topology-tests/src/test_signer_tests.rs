@@ -46,9 +46,7 @@ fn fleet_key_drops_test_signer() {
 #[test]
 fn small_package_fits() {
     let mut t = Box::new(default_minimal());
-    if voice(&t, true, None) == Voice::NoVolume {
-        return;
-    }
+    host_needs!(voice(&t, true, None) != Voice::NoVolume, "CONFIG_PKG_VOLUME=y");
     let before = t.tasks_len();
     t.push_signer(MaybeStr::from_bytes(b"small"), OTHER, false, 64, &[MaybeStr::from_bytes(b"endpoint:endpoint.small")]).expect("room for a signer");
     let row = b"format = 1\n[task.SMALL.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\n\
@@ -74,7 +72,7 @@ fn test_signer_id_is_keys() {
 /// A topology naming the TEST key is admitted only by a build that trusts it, whatever the signer is called.
 #[test]
 fn named_test_key_follows_build() {
-    let Some(test) = key_id_of_test() else { return };
+    let Some(test) = key_id_of_test() else { host_lacks_tool!("tools/keys/test_pub.bin") };
     let mut t = Box::new(Topology::empty());
     let r = t.push_signer(MaybeStr::from_bytes(b"fleet"), test, false, 8, &[]);
     assert_eq!(r, if TRUSTED { Ok(()) } else { Err(AdmissionError::BadSigner) });
@@ -105,9 +103,7 @@ fn built_in_names_test_signer() {
 /// What the boot says for each set of signers of a signed topology with the package volume.
 #[test]
 fn boot_says_whose_packages() {
-    if MAX_VOLUMES == 0 {
-        return;
-    }
+    host_needs!(MAX_VOLUMES != 0, "CONFIG_TOPOLOGY_MAX_VOLUMES=4");
     let test = [0x3C; 32];
     let mut t = Box::new(Topology::empty());
     assert_eq!(voice(&t, true, Some(test)), Voice::NoVolume);

@@ -119,6 +119,7 @@ pub(crate) fn bench_boot_task(_arg: usize) {
         let dl = azos_time::now() + WCET_REPORT_INTERVAL_S * azos_time::freq();
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
         azos_wcet::wcet_report();
+        azos_sched::rt::report_stop_times();
         azos_wcet::jitter_report();
     }
 }

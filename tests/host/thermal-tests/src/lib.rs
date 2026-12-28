@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Deadline and WCET floors are never undercut; `thermal-floor-canary` must turn it red.
 
+#[cfg(test)] #[macro_use] #[path = "../../host_skip.rs"] mod host_skip;
+
 use azos_energy::model::{EnergyModel, IdleState, ModelSource, Opp, PerfDomain};
 
 /// One domain over CPU 0, 500 MHz..2 GHz, capacities 128..1024. `wcet_ref_khz` is the safety floor's reference (0 = undeclared).
@@ -550,14 +552,14 @@ mod dt {
 
     fn raw() -> DtThermal {
         let blob = fixture("thermal-2zone.dtb");
-        unsafe { dtb_thermal(blob.as_ptr()) }.expect("readable blob")
+        dtb_thermal(azos_dtb::check(&blob).expect("a whole tree")).expect("readable blob")
     }
 
     /// With FAN off the reader still sees `pwm-fan` nodes, but no fan is built and every entry naming one is a dropped cooler. The CPU map and the zone stay.
     #[cfg(not(feature = "fan"))]
     #[test]
     fn without_fan_the_fan_entries_are_dropped_coolers() {
-        let mut dt = unsafe { dtb_thermal(fixture("fan.dtb").as_ptr()) }.expect("readable blob");
+        let mut dt = dtb_thermal(azos_dtb::check(&fixture("fan.dtb")).expect("a whole tree")).expect("readable blob");
         assert_eq!(dt.fans().len(), 3);
         azos_thermal::dt::cpus_by_logical(&mut dt, &by_reg);
         let b = build(&dt, &crate::model(0), &crate::BOUNDS, |p, c| (p != 0 && c == 0).then_some(0));
@@ -602,22 +604,20 @@ mod dt {
     #[test]
     fn a_tree_without_thermal_zones_gives_none() {
         let blob = std::fs::read(format!("{}/../energy-tests/fixtures/energy-2cluster.dtb", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let dt = unsafe { dtb_thermal(blob.as_ptr()) }.unwrap();
+        let dt = dtb_thermal(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         assert_eq!(dt.zones().len(), 0);
         assert_eq!(dt.cpus().len(), 4, "the CPUs are read all the same");
     }
 
     #[test]
     fn a_garbage_blob_is_refused() {
-        let blob = [0u8; 64];
-        assert!(unsafe { dtb_thermal(blob.as_ptr()) }.is_none());
-        assert!(unsafe { dtb_thermal(core::ptr::null()) }.is_none());
+        assert_eq!(azos_dtb::check(&[0u8; 64]).err(), Some(azos_dtb::Damage::Magic));
     }
 
     #[test]
     fn zones_are_built_over_the_energy_model_and_what_cannot_be_is_counted() {
         let blob = fixture("thermal-2zone.dtb");
-        let e = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let e = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let model = from_dt(&e, &by_reg).expect("tables").expect("model");
         assert_eq!(model.domains().iter().map(|d| d.cpus).collect::<Vec<_>>(), [0b0011, 0b1100]);
         let dt = raw();
@@ -645,7 +645,7 @@ mod dt {
     #[test]
     fn coolers_resolve_to_the_domain_of_their_logical_cpu() {
         let blob = fixture("thermal-2zone.dtb");
-        let e = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let e = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let booted_on_2 = |reg: u64| match reg { 2 => Some(0), 0 => Some(1), 1 => Some(2), 3 => Some(3), _ => None };
         let model = from_dt(&e, &booted_on_2).unwrap().unwrap();
         assert_eq!(model.domains().iter().map(|d| d.cpus).collect::<Vec<_>>(), [0b0110, 0b1001]);
@@ -664,14 +664,12 @@ mod dt {
     #[test]
     fn a_cooler_on_a_cpu_past_the_domain_masks_is_dropped_not_a_shift_overflow() {
         let blob = fixture("thermal-2zone.dtb");
-        let e = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let e = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let model = from_dt(&e, &by_reg).unwrap().unwrap();
         let mut dt = raw();
         // A slice, not the array: a table of 8 makes the constant index `unconditional_panic` before the guard runs.
         let cpus: &mut [u32] = &mut dt.cpus[..];
-        if cpus.len() <= 33 {
-            return; // a build whose NR_CPUS cannot name CPU 32 has nothing to overflow
-        }
+        host_needs!(cpus.len() > 33, "CONFIG_NR_CPUS=64");
         // Make map 0's second cooler name a CPU numbered 32 and 33.
         let (a, b) = (0xAAAA_0001, 0xAAAA_0002);
         cpus[32] = a;
@@ -691,7 +689,7 @@ mod dt {
     fn a_zone_with_no_resolvable_sensor_is_dropped_and_one_without_a_model_keeps_its_trips() {
         let dt = raw();
         let blob = fixture("thermal-2zone.dtb");
-        let e = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
+        let e = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         let model = from_dt(&e, &by_reg).unwrap().unwrap();
         let b = build(&dt, &model, &crate::BOUNDS, |_, _| None);
         assert_eq!((b.thermal.zones().len(), b.zones_dropped), (0, 2));
@@ -725,7 +723,7 @@ mod construction {
 
     fn model_and_dt() -> (EnergyModel, azos_dtb::DtThermal, Vec<u8>) {
         let b = blob();
-        let e = unsafe { dtb_energy(b.as_ptr()) }.unwrap();
+        let e = dtb_energy(azos_dtb::check(&b).expect("a whole tree")).unwrap();
         let m = from_dt(&e, &by_reg).unwrap().unwrap();
         // The slowest OPP is the WCET reference, so heat may cap all the way down.
         let mut declared = EnergyModel::from_source(m.source);
@@ -734,7 +732,7 @@ mod construction {
             d.wcet_ref_khz = d.opps()[0].freq_khz;
             declared.push_domain(d).unwrap();
         }
-        let dt = unsafe { dtb_thermal(b.as_ptr()) }.unwrap();
+        let dt = dtb_thermal(azos_dtb::check(&b).expect("a whole tree")).unwrap();
         (declared, dt, b)
     }
 
@@ -2121,7 +2119,7 @@ mod k1_opp {
         let p = format!("{}/fixtures/k1-opp.dtb", env!("CARGO_MANIFEST_DIR"));
         let mut v = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
         v.extend_from_slice(&[0; 8]);
-        unsafe { dtb_energy(v.as_ptr()) }.expect("readable blob")
+        dtb_energy(azos_dtb::check(&v).expect("a whole tree")).expect("readable blob")
     }
 
     fn table(i: usize) -> K1Table {
@@ -2969,7 +2967,7 @@ mod k1_tsensor {
         let p = format!("{}/../soc-tests/fixtures/k1-jupiter.dtb", env!("CARGO_MANIFEST_DIR"));
         let mut blob = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
         blob.extend_from_slice(&[0; 8]);
-        let dt: DtThermal = unsafe { dtb_thermal(blob.as_ptr()) }.expect("readable blob");
+        let dt: DtThermal = dtb_thermal(azos_dtb::check(&blob).expect("a whole tree")).expect("readable blob");
         assert_eq!(dt.zones().len(), 5);
         let model = azos_energy::model::EnergyModel::from_source(azos_energy::model::ModelSource::Topology);
         // The board's resolver: `thermal-sensors = <&thermal N>` is channel N.
@@ -2989,8 +2987,8 @@ mod k1_tsensor {
         let p = format!("{}/../soc-tests/fixtures/k1-jupiter.dtb", env!("CARGO_MANIFEST_DIR"));
         let mut blob = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
         blob.extend_from_slice(&[0; 8]);
-        let dt: DtThermal = unsafe { dtb_thermal(blob.as_ptr()) }.expect("readable blob");
-        let energy = unsafe { dtb_energy(blob.as_ptr()) }.expect("readable blob");
+        let dt: DtThermal = dtb_thermal(azos_dtb::check(&blob).expect("a whole tree")).expect("readable blob");
+        let energy = dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).expect("readable blob");
         let model = azos_energy::dt::from_dt(&energy, &crate::by_reg).unwrap().unwrap();
         assert_eq!(model.domains().len(), 2);
         // Cluster 0 booted at 1.6 GHz, cluster 1 at 819 MHz (the OPP table has 819.0 MHz).

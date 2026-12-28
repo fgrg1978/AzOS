@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 22
+# api_level 23
 aging::const HARVEST_MAX_PAGES	const HARVEST_MAX_PAGES: usize = 64
+boot_table::fn BootTable::as_ptr	const fn as_ptr(&self) -> *mut T
+boot_table::fn BootTable::get_mut	fn get_mut<'a>(&'a self, _held: &'a mut BootToken) -> &'a mut T
+boot_table::fn BootTable::new	const fn new(v: T) -> Self
+boot_table::fn BootToken::pair	fn pair<'a, A, B>(&'a mut self, a: &'a BootTable<A>, b: &'a BootTable<B>) -> Option<(&'a mut A, &'a mut B)>
+boot_table::fn BootToken::take	fn take() -> Option<BootToken>
+boot_table::impl impl Drop for BootToken	
+boot_table::impl unsafe impl<T: Send> Sync for BootTable<T>	
+boot_table::struct BootTable	#[repr(transparent)] struct BootTable<T> @opaque
+boot_table::struct BootToken	struct BootToken @opaque
 clock_scale::const COUNTER_HZ_RANGE	const COUNTER_HZ_RANGE: core::ops::RangeInclusive<u64> = 1_000..=10_000_000_000
 clock_scale::const Scale::IDENTITY	const IDENTITY: Scale = Scale { mult: 1 <<32 }
 clock_scale::field Scale.mult	u64
@@ -27,7 +36,7 @@ contig::const A64_HINT	const A64_HINT: bool = azos_limits::A64_CONTIG_HINT
 contig::const MAX_RUN_PAGES	const MAX_RUN_PAGES: usize = 128
 contig::fn is_run	fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool
 contig::fn step_pages	fn step_pages(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> usize
-crate::const API_LEVEL	const API_LEVEL: u16 = 22
+crate::const API_LEVEL	const API_LEVEL: u16 = 23
 crate::const GUEST_FRAME_WORDS	const GUEST_FRAME_WORDS: usize = 56
 crate::const PAGE_SHIFT	const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") { 16 } else if cfg!(feature = "page-16k") { 14 } else { 12 }
 crate::const PAGE_SIZE	const PAGE_SIZE: usize = 1 <<PAGE_SHIFT
@@ -155,6 +164,7 @@ crate::fn arch_name	const fn arch_name(id: ArchId) -> &'static str
 crate::fn splitmix64	const fn splitmix64(x: u64) -> u64
 crate::fn ticks_to_us	fn ticks_to_us(ticks: u64, hz: u64) -> u64
 crate::mod aging	
+crate::mod boot_table	
 crate::mod clock_scale	
 crate::mod contig	
 crate::mod entropy	
@@ -305,6 +315,7 @@ crate::trait StageTableMem/fn write	fn write(&mut self, pa: u64, word: u64) @req
 crate::trait Vector	trait Vector: Send + Sync
 crate::trait Vector/fn dot_f32	fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 @req
 crate::use azos_percpu::CpuMask	
+crate::use boot_table::{BootTable, BootToken}	
 crate::use contract::VdsoSyscallEntry	
 crate::use contract::{ArchEntry, ArchPlatform, BootPartition, FirmwareMemory, MemorySource, MsiHooks, ThreadPointer, MSI_RID_NONE}	
 crate::use frame::{FaultKind, Frame, TrapClass}	
@@ -604,7 +615,6 @@ kaslr::fn Failure::text	const fn text(&self) -> &'static [u8]
 kaslr::fn Layout::is_valid	const fn is_valid(&self) -> bool
 kaslr::fn apply_relative	unsafe fn apply_relative(rela: *const u8, rela_bytes: usize, dest: *mut u8, len: u64, link_start: u6...#cf85ec6665
 kaslr::fn decide	const fn decide(policy: ExtPolicy, layout: &Layout, phase: u64, bytes: u64, entropy: Option<u64>) -> Outcome
-kaslr::fn fdt_size	unsafe fn fdt_size(blob: *const u8, max_bytes: usize) -> Option<usize>
 kaslr::fn image_blocks	const fn image_blocks(layout: &Layout, image_va: u64, image_pa: u64, bytes: u64) -> (u64, u64, u64)
 kaslr::fn mix	const fn mix(a: Option<u64>, b: Option<u64>) -> Option<u64>
 kaslr::fn overlaps	const fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool
@@ -613,7 +623,6 @@ kaslr::fn plan	const fn plan(layout: &Layout, link_va: u64, img_pa: u64, bytes: 
 kaslr::fn relocate_image	unsafe fn relocate_image(img: u64, img_end: u64, rela: u64, rela_end: u64, link_va: u64, delta: u64, ty: u32) -> Result<usize, RelocError>
 kaslr::fn slide_bits	const fn slide_bits(slots: u64) -> u32
 kaslr::fn slide_slots	const fn slide_slots(layout: &Layout, phase: u64, bytes: u64) -> u64
-kaslr::fn take_dt_seed	unsafe fn take_dt_seed(blob: *mut u8, max_bytes: usize) -> Option<u64>
 kaslr::struct BootSeed	struct BootSeed @opaque
 kaslr::struct Layout	struct Layout
 kaslr::struct Plan	struct Plan
@@ -639,8 +648,10 @@ lat::fn is_open	fn is_open(kind: Kind, hart: usize) -> bool
 lat::fn open	fn open(kind: Kind, hart: usize, now: u64, site: usize)
 lat::fn reset	fn reset()
 lat::fn set_new_max_hook	fn set_new_max_hook(f: NewMaxHook)
+lat::fn site	fn site(loc: &'static core::panic::Location<'static>) -> usize
 lat::fn summary	fn summary(kind: Kind, hart: usize) -> Summary
 lat::fn top_sites	fn top_sites(kind: Kind, out: &mut [SiteRecord]) -> usize
+lat::macro lat_irq_hooks	
 lat::struct SiteRecord	struct SiteRecord
 lat::struct Summary	struct Summary
 lat::type NewMaxHook	type NewMaxHook = fn(Kind, usize, u64, usize, usize)
@@ -1067,6 +1078,7 @@ vuln::trait Label/fn label	fn label(self) -> &'static str @req
 ~contract::field MsiHooks.free	fn(u32)
 ~contract::field MsiHooks.message	fn(vector: u32, cpu: u32, rid: u32) -> Option<(u64, u32)>
 ~contract::field MsiHooks.supported	fn() -> bool
+~contract::field MsiHooks.unroute	fn(rid: u32, id: u32) -> bool
 ~contract::field VdsoSyscallEntry.code	[u8; 8]
 ~contract::field VdsoSyscallEntry.fill	u8
 ~contract::field VdsoSyscallEntry.trap_pc	u64

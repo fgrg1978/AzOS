@@ -147,7 +147,7 @@ pub(super) fn dispatch_entry(
         OP_SQPOLL_START => Step::StartSqpoll,
         OP_BLOCK_READ | OP_BLOCK_WRITE => {
             let parked_free = parked < PARKED_SLOTS as u32;
-            dispatch_block(sqe, data, bufs, ops, owner_tid, owner_priv, may_block, worker, parked_free, deadline, &admitted)
+            dispatch_block(limits.ring, sqe, data, bufs, ops, owner_tid, owner_priv, may_block, worker, parked_free, deadline, &admitted)
         }
         OP_NET_ACCEPT => match (ops.net_accept)(owner_tid, sqe.handle()) {
             Some(Ok(handle)) => Step::Accepted(handle),
@@ -316,6 +316,7 @@ fn sqe_window<'p>(
 /// read it must write back first. Every try asks the seccomp question again, so an
 /// audited profile records each; it is the rare path.
 fn dispatch_block(
+    ring: usize,
     sqe: &SqEntry,
     data: SharedWindow<'_>,
     bufs: &RegBufSet,
@@ -349,7 +350,7 @@ fn dispatch_block(
     };
     let sector = sqe.block_sector();
     if !cfg!(feature = "ioring-block-gate-skipped-canary") {
-        if let Err(e) = (ops.block_gate)(owner_tid, write, sector) {
+        if let Err(e) = (ops.block_gate)(owner_tid, write, sector, &|| rt_writer::previous(ring)) {
             return Step::Done(Err(e));
         }
     }

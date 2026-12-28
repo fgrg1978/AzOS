@@ -5,6 +5,7 @@
 
     bench_alarm.py check  <isa> [--part] <log>...                           against tools/bench/base/<isa>.tsv
     bench_alarm.py diff   <isa> <log before> <log after>                    one run against another: a branch against its base
+    bench_alarm.py charge-fence <isa> <before.log> <after.log>              map, unmap and first-touch costs of block 26
     bench_alarm.py record <isa> --commit SHA --reason TEXT [--part] [--all] [--drop LANE]... <log>...
     bench_alarm.py canary <isa> <log>                                       the log of a kernel with `bench-slow-canary`
     bench_alarm.py time   <isa> <log> <log> <log>...                        host-timed boots against base/<isa>-time.tsv
@@ -360,6 +361,25 @@ def parse_record(args):
     return opts["--commit"], opts["--reason"], part, every, drop, logs
 
 
+def charge_fence(isa, before, after):
+    if os.path.samefile(before, after):
+        raise Refused("charge-fence needs two boots")
+    old, old_fails = read_log(before)
+    new, new_fails = read_log(after)
+    if old_fails or new_fails:
+        raise Refused("failed benchmark: " + (old_fails + new_fails)[0])
+    rc = 0
+    for lane in ("map-anon", "unmap-anon", "fault-anon"):
+        a, b = old.get((lane, "instr")), new.get((lane, "instr"))
+        if not a or not b:
+            raise Refused(f"{lane}: missing or zero measurement")
+        over = 100 * b > 102 * a
+        print(f"{isa} {lane}: {a} -> {b} ({100 * (b-a) / a:+.2f}%) {'OVER' if over else 'ok'}")
+        if over:
+            rc = 1
+    return rc
+
+
 def run(argv):
     if argv == ["--self-test"]:
         return self_test()
@@ -379,6 +399,8 @@ def run(argv):
                     print(f"bench_alarm: {isa} failed in both runs: {line}")
             known = {k: v for k, v in before.items() if v is not None}
             return report(isa, judge(known, seen), [f for f in fails if f not in old_fails], RED_DIFF)
+        if mode == "charge-fence" and len(rest) == 2:
+            return charge_fence(isa, *rest)
         if mode == "record":
             return record(isa, *parse_record(rest))
         if mode == "canary" and len(rest) == 1:
@@ -476,6 +498,15 @@ def self_test():
         case("--drop of a lane still measured is refused", 2, "record", "riscv64", *why, "--drop", "ipc-roundtrip", base)
         case("record a wide lane", 0, "record", "riscv64", *why, log("disk1", {"file-write 4K": 489383}))
         case("a gain inside a wide lane's noise is green", 0, "check", "riscv64", log("disk2", {"file-write 4K": 475842}))
+
+        costs = {"map-anon": 1000, "unmap-anon": 1000, "fault-anon": 1000}
+        old_cost = log("before-fences", costs)
+        for lane in costs:
+            args = ("charge-fence", "riscv64", old_cost)
+            case("two percent passes", 0, *args, log("at-limit", {**costs, lane: 1020}))
+            case("over two percent fails", 1, *args, log("over-limit", {**costs, lane: 1021}))
+            case("missing charge lane fails", 2, *args, log("no-lane", {**costs, lane: None}))
+        case("repeated boot fails", 2, *args, old_cost)
 
         def boots(name, *floors, **kw):
             return [log(f"{name}{i}", {"syscall-floor": v}, pmc=False, **kw) for i, v in enumerate(floors)]

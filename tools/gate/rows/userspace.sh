@@ -277,7 +277,7 @@ aarch64_abitest_row() { # aarch64_abitest_row <label> <cpu> <smp> <features> <PA
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu "$cpu" -smp "$smp" -nographic \
         -kernel "$img_copy" \
-        -global virtio-mmio.force-legacy=false \
+        -global virtio-mmio.force-legacy=false -device virtio-rng-device \
         -drive file="$disk_copy",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     local pid=$! i=0
@@ -314,6 +314,9 @@ aarch64_abitest_row() { # aarch64_abitest_row <label> <cpu> <smp> <features> <PA
         echo "      log kept: $log"; return
     fi
     local why; why="$(abitest_verdict "$log")"
+    if [ -z "$why" ] && ! grep -aqF '[ABITEST]   ok   file move: after its sender is reaped, the moved file reads its bytes' "$log"; then
+        why="abitest did not read the file moved by IPC after reaping its sender"
+    fi
     if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
     bad; echo "      $why"; echo "      log kept: $log"
 }
@@ -1109,6 +1112,8 @@ gate_rows_libsys_restore_requires_a_rekey() {
 host_job mutant_row "libsys: restore requires a rekey" process-generation-stale
 host_job mutant_row "libsys: startup slot wiped" process-startup-wipe
 host_job mutant_row "stdrt: refused rekey follows posture" process-hash-policy
+host_job host_feature_row "stdrt: held image matches path" stdrt-tests "" held_image_matches_path
+host_job mutant_row "stdrt: stat by handle refused canary" sdk-held-stat-refused
 host_job host_canary_row "stdrt: foreign stack is not main canary" stdrt-tests tls-foreign-main-canary foreign_stack_has_no_block
 host_job host_canary_row "stdrt: thread pointer checked canary" stdrt-tests tls-tp-unchecked-canary thread_pointer_is_a_cell
 host_job mutant_row "stdrt: weak seed taken canary" process-hash-weak-seed
@@ -1800,6 +1805,146 @@ args vk1 'vk 2'" 40 \
             "[VIRTIO-SND] " "beep: 12 of 12 periods played"
 } # gate rows
 
+# What the next sections type on every ISA.
+ush_daily="mkdir /fat/DAY
+cd /fat/DAY
+pwd > P.TXT
+cat P.TXT | wc
+pwd | tr a-z A-Z
+touch T.TXT
+stat T.TXT
+seq 3 > N.TXT
+seq 3 >> N.TXT
+tail -n 2 N.TXT | wc
+sort N.TXT | uniq | wc
+mv N.TXT M.TXT
+cat M.TXT | wc
+du -b M.TXT | wc
+df
+mkdir SUB
+ls
+rmdir SUB
+find . -type d | wc
+echo xyz | tee A.TXT | wc
+echo one:two | cut -d : -f 2 | tr a-z A-Z
+basename /q/leaf.txt .txt | tr a-z A-Z
+dirname /twig/leafy | tr a-z A-Z
+printf '<%04d>\n' 42
+type touch
+args one two
+uptime > U.TXT
+cut -d ' ' -f 1,3 U.TXT | tr ' ' =
+false
+echo false=\$?
+true
+echo true=\$?
+help"
+ush_daily_says=("1 1 9" "/FAT/DAY" "Type: file" "2 2 4" "3 3 6" "6 6 12" "1 2 9" "USE%" "SUB/" "1 1 2" "1 1 4" "TWO" "LEAF" "/TWIG" "<0042>"
+    "COREUTIL.ELF applet" "argv[2]=two" "up=s" "false=1" "true=0" "basic utilities (COREUTIL.ELF)")
+ush_uutils_each="mkdir /fat/UU
+cd /fat/UU
+seq 3 > N.TXT
+cat -n N.TXT | wc
+basename -a /q/oak7 /q/elm7 | tr a-z A-Z
+dirname /twig/leafy /bough/leaf | tr a-z A-Z
+pwd -P | tr a-z A-Z
+jail /fat/UU true | wc
+cd /
+cat fat/UU/N.TXT | wc
+cd /fat/UU
+type basename
+cat NONE.TXT | wc
+dirname
+echo bad=\$?"
+ush_uutils_each_says=("3 6 27" "OAK7" "ELM7" "/TWIG" "/BOUGH" "/FAT/UU" "0 0 0" "3 3 6" "BASENAME.ELF applet" "cat: NONE.TXT: No such file or directory"
+    "dirname: missing operand" "bad=1")
+ush_machine="fsck 0
+ntp
+log -n 3 | cut -c 1 | wc
+clock step 1800000000
+date
+history > /fat/H.TXT
+grep 'step 18' /fat/H.TXT | cut -d ' ' -f 2,3 | tr a-z A-Z
+sleep 3 &
+jobs
+wait
+echo waited=\$?
+echo quince > /fat/S1.TXT
+cp /fat/S1.TXT /fat/S2.TXT
+head -n 1 /fat/S2.TXT | tr a-z A-Z
+rm /fat/S2.TXT
+cat /fat/S2.TXT
+swapon NONE
+swapoff NONE
+vm x
+host
+ps
+inspect metrics/wake
+why
+why woke 3
+tracectl info
+input status
+beep
+power sched_hz 200
+config set log_level 2
+config get log_level"
+ush_machine_says=("volume 0: clean" "exchanges, " "3 3 6" "stepped to unix second 1800000000" "2027-01-15 08:0" "STEP 1800000000"
+    "running, tids" "waited=0" "QUINCE" "/fat/S2.TXT: no such file" "  TID  PPID PRI S NAME"
+    're:^ *[0-9]+ +[0-9]+ +[0-9]+ [A-Z] TERMD\.ELF' 're:^metrics/wake/total = [1-9]' "decisions since boot (why <id> for the chain)"
+    "wakes since boot, " 're:cpus=[0-9]+ entries=[0-9]+ policy=' "sak 0 pending 0" "12 of 12 periods played" "sched_hz set 200" "log_level=2")
+ush_sound="-audiodev none,id=a -device virtio-sound-device,audiodev=a"
+ush_wrong="cp
+mv
+touch
+stat
+rmdir
+mkdir
+rm
+basename
+dirname
+printf
+seq
+cut
+tr
+grep
+uniq -z
+sort -z
+head -z
+tail -f
+tee -z
+du -z
+df -z
+date -z
+find -z
+ps x
+host
+clock
+hold
+fsck -z
+ntp x
+sensors x
+log -z
+swapon
+swapoff
+sleep x
+cd /fat/NONE
+take %9
+inspect -z
+vm x
+why x
+config x
+echo config=\$?
+kill abc
+cat /fat/NONE
+echo cat=\$?
+ls /fat/NONE
+type zz
+wc < /fat/NONE
+args > /fat/NONE/A
+echo x > /fat/NONE/E
+false > /fat/NONE/F
+true > /fat/NONE/T"
+
 # gate-slot: input_focus_events_attention_key_ush_isa 10
 gate_rows_input_focus_events_attention_key_ush_isa() {
         USH_VKBD=1 USH_FORBID="$RECOVERY_PROMPT_RE|qxinput" par_row ushell_row "input: focus, events, attention key ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
@@ -1914,41 +2059,6 @@ chmod 644 /fat/Q1/F.TXT" 300 \
         # What a person types every day, each command with the answer it gives; then each one asked wrongly, which it says. The lines
         # carry none of the answers, and no kernel line does: the canary types the same words, what programs write to the console is
         # lost (runtime canary `console-answer-lost`), and not one answer may be there. The same rows run on x86_64 below.
-        ush_daily="mkdir /fat/DAY
-cd /fat/DAY
-pwd > P.TXT
-cat P.TXT | wc
-pwd | tr a-z A-Z
-touch T.TXT
-stat T.TXT
-seq 3 > N.TXT
-seq 3 >> N.TXT
-tail -n 2 N.TXT | wc
-sort N.TXT | uniq | wc
-mv N.TXT M.TXT
-cat M.TXT | wc
-du -b M.TXT | wc
-df
-mkdir SUB
-ls
-rmdir SUB
-find . -type d | wc
-echo xyz | tee A.TXT | wc
-echo one:two | cut -d : -f 2 | tr a-z A-Z
-basename /q/leaf.txt .txt | tr a-z A-Z
-dirname /twig/leafy | tr a-z A-Z
-printf '<%04d>\n' 42
-type touch
-args one two
-uptime > U.TXT
-cut -d ' ' -f 1,3 U.TXT | tr ' ' =
-false
-echo false=\$?
-true
-echo true=\$?
-help"
-        ush_daily_says=("1 1 9" "/FAT/DAY" "Type: file" "2 2 4" "3 3 6" "6 6 12" "1 2 9" "USE%" "SUB/" "1 1 2" "1 1 4" "TWO" "LEAF" "/TWIG" "<0042>"
-            "COREUTIL.ELF applet" "argv[2]=two" "up=s" "false=1" "true=0" "basic utilities (COREUTIL.ELF)")
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: daily commands ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "$ush_daily" 300 "${ush_daily_says[@]}"
         USH_NONE=1 USH_QEMU_EXTRA="-append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
@@ -1957,23 +2067,6 @@ help"
         # What the commands from uutils do that ours never did, and that each still gets its folder: `cat` reads in it, `pwd` names
         # it, `true` starts inside a jail it is not lent, and `type` names an image of the command's own. At `/`, `cat` holds no
         # folder and reads in the root the shell lends it.
-        ush_uutils_each="mkdir /fat/UU
-cd /fat/UU
-seq 3 > N.TXT
-cat -n N.TXT | wc
-basename -a /q/oak7 /q/elm7 | tr a-z A-Z
-dirname /twig/leafy /bough/leaf | tr a-z A-Z
-pwd -P | tr a-z A-Z
-jail /fat/UU true | wc
-cd /
-cat fat/UU/N.TXT | wc
-cd /fat/UU
-type basename
-cat NONE.TXT | wc
-dirname
-echo bad=\$?"
-        ush_uutils_each_says=("3 6 27" "OAK7" "ELM7" "/TWIG" "/BOUGH" "/FAT/UU" "0 0 0" "3 3 6" "BASENAME.ELF applet" "cat: NONE.TXT: No such file or directory"
-            "dirname: missing operand" "bad=1")
         # covers: CONFIG_UUTILS_EACH boot test
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: commands from uutils ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "$ush_uutils_each" 240 "${ush_uutils_each_says[@]}"
@@ -1993,98 +2086,12 @@ echo xyz | tee A.TXT | wc" 200 "Type: file"
         # What the machine says of itself, and what a person sets on it. The clock is put on a date of its own, so that `date` is right
         # for one reason only. The sound card is QEMU's, played to nobody. This machine has no swap row, guest or named host to show:
         # `swapon`, `swapoff`, `vm` and `host` are here for their complaint, which the canary loses too.
-        ush_machine="fsck 0
-ntp
-log -n 3 | cut -c 1 | wc
-clock step 1800000000
-date
-history > /fat/H.TXT
-grep 'step 18' /fat/H.TXT | cut -d ' ' -f 2,3 | tr a-z A-Z
-sleep 3 &
-jobs
-wait
-echo waited=\$?
-echo quince > /fat/S1.TXT
-cp /fat/S1.TXT /fat/S2.TXT
-head -n 1 /fat/S2.TXT | tr a-z A-Z
-rm /fat/S2.TXT
-cat /fat/S2.TXT
-swapon NONE
-swapoff NONE
-vm x
-host
-ps
-inspect metrics/wake
-why
-why woke 3
-tracectl info
-input status
-beep
-power sched_hz 200
-config set log_level 2
-config get log_level"
-        ush_machine_says=("volume 0: clean" "exchanges, " "3 3 6" "stepped to unix second 1800000000" "2027-01-15 08:0" "STEP 1800000000"
-            "running, tids" "waited=0" "QUINCE" "/fat/S2.TXT: no such file" "  TID  PPID PRI S NAME"
-            're:^ *[0-9]+ +[0-9]+ +[0-9]+ [A-Z] TERMD\.ELF' 're:^metrics/wake/total = [1-9]' "decisions since boot (why <id> for the chain)"
-            "wakes since boot, " 're:cpus=[0-9]+ entries=[0-9]+ policy=' "sak 0 pending 0" "12 of 12 periods played" "sched_hz set 200" "log_level=2")
-        ush_sound="-audiodev none,id=a -device virtio-sound-device,audiodev=a"
         USH_QEMU_EXTRA="$ush_sound" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" \
             par_row ushell_row "sh: the machine's own commands ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "$ush_machine" 420 "${ush_machine_says[@]}" "swapon: " "swapoff: " "vm: usage" "host: usage"
         USH_NONE=1 USH_QEMU_EXTRA="$ush_sound -append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
             par_row ushell_row "sh: the machine's own commands, answers lost canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
             "$ush_machine" 420 "${ush_machine_says[@]}" "swapon: " "swapoff: " "vm: usage" "host: usage"
-        ush_wrong="cp
-mv
-touch
-stat
-rmdir
-mkdir
-rm
-basename
-dirname
-printf
-seq
-cut
-tr
-grep
-uniq -z
-sort -z
-head -z
-tail -f
-tee -z
-du -z
-df -z
-date -z
-find -z
-ps x
-host
-clock
-hold
-fsck -z
-ntp x
-sensors x
-log -z
-swapon
-swapoff
-sleep x
-cd /fat/NONE
-take %9
-inspect -z
-vm x
-why x
-config x
-echo config=\$?
-kill abc
-cat /fat/NONE
-echo cat=\$?
-ls /fat/NONE
-type zz
-wc < /fat/NONE
-args > /fat/NONE/A
-echo x > /fat/NONE/E
-false > /fat/NONE/F
-true > /fat/NONE/T"
         # `args`, `echo`, `false` and `true` take any word: what can be wrong is where their answer goes.
         # covers: cmd:cd bad
         # covers: cmd:take bad
@@ -2745,15 +2752,17 @@ gate_rows_ush_safe_mode_row() {
     # LOGD.ELF, and must start no other row (the shell, whose start line is
     # forbidden as above), and the boot launcher must not refuse. Canary
     # `safe-set-canary` (the set admits every row): the shell starts, red.
-    ush_safe_mode_row() { # <rv|arm> [ok|canary|set|set-canary]
+    ush_safe_mode_row() { # <rv|arm|x86> [ok|canary|set|set-canary|plan]
         local isa="$1" mode="${2:-ok}" disk log n i pid missing="" want tag cfg="" short settle=24 tisa
         local label="sh: safe mode ($1)" feats="qemu,safe-mode-smoke"
+        local -a app=()
         case "$mode" in
         canary)     label="sh: safe mode canary ($1)"; feats="$feats,safe-mode-launch-canary" ;;
         set)        label="safe mode: signed minimal set ($1)" ;;
+        plan)       label="safe mode: shell launch grant canary ($1)"; app=(-append canary=safe-plan-canary) ;;
         set-canary) label="safe mode: signed minimal set canary ($1)"; feats="$feats,safe-set-canary" ;;
         esac
-        case "$mode" in set|set-canary) settle=60 ;; esac
+        case "$mode" in set|set-canary|plan) settle=60 ;; esac
         # The ok row and its canary run as parallel jobs: their disk and logs
         # must not share a path, or one row overwrites the other mid-boot.
         tag="$isa-$mode"
@@ -2762,11 +2771,13 @@ gate_rows_ush_safe_mode_row() {
         disk="$CI_LOG_DIR/ush-safe-mode-$tag.img"; rm -f "$disk" "$CI_LOG_DIR"/ush-safe-mode-"$tag"-boot*.log
         short=a64; tisa=aarch64
         [ "$isa" = rv ] && { short=rv; tisa=riscv64; }
+        [ "$isa" = x86 ] && { short=x86; tisa=x86_64; }
         case "$mode" in
-        set|set-canary)
+        set|set-canary|plan)
             cfg="$ROW_DIR/safe-set.config"
             cp "${REPO_ROOT}/config/defconfigs/$(gate_defc "$short" "$feats").config" "$cfg"
             printf 'CONFIG_SAFE_MODE_SET_SIGNED_MINIMAL=y\n' >>"$cfg"
+            if [ "$mode" = plan ]; then printf 'CONFIG_CANARY_RUNTIME=y\n' >>"$cfg"; fi
             if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
                 || ! grep -q '^CONFIG_SAFE_MODE_SET_SIGNED_MINIMAL=y$' "$cfg"; then
                 bad; echo "      $cfg: olddefconfig lost SAFE_MODE_SET_SIGNED_MINIMAL"; return
@@ -2776,6 +2787,10 @@ gate_rows_ush_safe_mode_row() {
             if [ -n "$cfg" ]; then KCONFIG_CONFIG="$cfg" kbuild "$feats"; else kbuild "$feats"; fi \
                 || { bad; echo "      the safe-mode-smoke kernel did not build"; return; }
             row_disk $AZOS_OUT/build/disk-sh.img "$disk"
+        elif [ "$isa" = x86 ]; then
+            local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg X86_64_KCONFIG=$cfg.full"
+            x86_kbuild "$feats" "$ROW_DIR/safe.kernel" && x86_kernel_check "$ROW_DIR/safe.kernel" \
+                && row_disk "$AZOS_OUT/build/disk-x86_64.img" "$disk" $X86_KBUILD_ARGS || { bad; return; }
         else
             if [ -n "$cfg" ]; then AARCH64_CONFIG="$cfg" a64_kbuild "$feats"; else a64_kbuild "$feats"; fi \
                 || { bad; echo "      the aarch64 safe-mode-smoke kernel did not build"; return; }
@@ -2783,7 +2798,7 @@ gate_rows_ush_safe_mode_row() {
         fi
         if [ -n "$cfg" ]; then
             par_shared "make topo-volume" || return 1
-            if ! make topo-volume TOPO_IMAGE="$disk" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
+            if ! make topo-volume TOPO_IMAGE="$disk" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" TOPO_KCONFIG_X86_64="$cfg" \
                     >"$ROW_DIR/topo.log" 2>&1; then
                 bad; echo "      make topo-volume failed; log kept: $ROW_DIR/topo.log"; return
             fi
@@ -2795,13 +2810,18 @@ gate_rows_ush_safe_mode_row() {
                 par_ready
                 "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot -smp 4 \
                     -global virtio-mmio.force-legacy=false \
-                    -drive file="$disk",if=none,format=raw,id=hd0 \
+                    ${app[@]+"${app[@]}"} -drive file="$disk",if=none,format=raw,id=hd0 \
+                    -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+            elif [ "$isa" = x86 ]; then
+                par_ready
+                "$QEMU_X86" -M microvm -cpu max -m 256M -nographic -no-reboot -kernel "$ROW_DIR/safe.kernel" \
+                    ${app[@]+"${app[@]}"} -drive file="$disk",if=none,format=raw,id=hd0 \
                     -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
             else
                 par_ready
                 "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -no-reboot \
                     -kernel "$A64_IMG" -global virtio-mmio.force-legacy=false \
-                    -drive file="$disk",if=none,format=raw,id=hd0 \
+                    ${app[@]+"${app[@]}"} -drive file="$disk",if=none,format=raw,id=hd0 \
                     -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
             fi
             pid=$!; i=0
@@ -2829,13 +2849,16 @@ gate_rows_ush_safe_mode_row() {
             grep -aqF "$want" "$log" && missing="$missing [forbidden: $want]"
         done
         case "$mode" in
-        set|set-canary)
+        set|set-canary|plan)
             grep -aqF "[compmgr] start LOGD.ELF" "$log" || missing="$missing [the set did not start LOGD.ELF]"
             grep -aqF "[DRVLAUNCH] REFUSED: safe mode" "$log" && missing="$missing [forbidden: the launcher refused]"
             for want in $(grep -aoE '\[compmgr\] start [A-Za-z0-9_]+\.ELF' "$log" | sed 's/.* start //' | sort -u); do
                 case "$want" in LOGD.ELF|NAMESD.ELF) ;; *) missing="$missing [forbidden: start $want]" ;; esac
             done ;;
         esac
+        if [ "$mode" = plan ]; then
+            grep -aqF "[compmgr] SH.ELF: no launch grant" "$log" || missing="$missing [shell launch grant refusal]"
+        fi
         if [ "$mode" = canary ] || [ "$mode" = set-canary ]; then
             case "$missing" in
             *"[forbidden: [compmgr] start SH.ELF]"*)
@@ -2854,6 +2877,9 @@ gate_rows_ush_safe_mode_row() {
     par "sh: safe mode (arm)" ush_safe_mode_row arm
     par "sh: safe mode canary (rv)" ush_safe_mode_row rv canary
     par "sh: safe mode canary (arm)" ush_safe_mode_row arm canary
+    par "safe mode: shell launch grant canary (rv)" ush_safe_mode_row rv plan
+    par "safe mode: shell launch grant canary (arm)" ush_safe_mode_row arm plan
+    par "safe mode: shell launch grant canary (x86)" ush_safe_mode_row x86 plan
     par "safe mode: signed minimal set (rv)" ush_safe_mode_row rv set
     par "safe mode: signed minimal set (arm)" ush_safe_mode_row arm set
     par "safe mode: signed minimal set canary (rv)" ush_safe_mode_row rv set-canary

@@ -686,12 +686,7 @@ fn offline_run(cpu: usize) -> Result<usize, Why> {
 }
 
 fn reason_of(code: u8) -> Why {
-    use Why::*;
-    [NotPossible, NoChange, BootCpu, LastCpu, CallerCpu, RealTime, Isolated, Pinned, NotAtPrefixEdge,
-     NoFirmware, Busy, Timeout, FirmwareRefused, NeverStopped, InterruptStays]
-        .into_iter()
-        .find(|w| w.code() == code as u32)
-        .unwrap_or(FirmwareRefused)
+    Why::of(code as u32).unwrap_or(Why::FirmwareRefused)
 }
 
 /// The `cpu-down` thread, pinned to the CPU it takes down. `arg` is the CPU and

@@ -11,12 +11,12 @@ use azos_abi::invoke::{
     NODE_ACCEPT, NODE_BIND, NODE_CONNECT, NODE_FSYNC, NODE_LISTEN, NODE_MCAST_JOIN, NODE_MCAST_LEAVE, NODE_READ, NODE_RECV, NODE_RECVFROM, NODE_SEND,
     NODE_MMAP, NODE_OPENAT, NODE_SEEK, NODE_SUBDIR, NODE_SENDTO, NODE_WRITE,
     DOMAIN_SUP_GIVE_UP,
-    DEVICE_IRQ_ACK, ENDPOINT_DERIVE, ENDPOINT_JOIN, ENDPOINT_LEAVE, EndpointDerive,
-    DOMAIN_MPROTECT, DOMAIN_SET_CLEAR_TID, DOMAIN_SET_THREAD_POINTER, DOMAIN_UPTIME, DOMAIN_VDSO_MAP, DOMAIN_WAIT,
+    DEVICE_IOPORT_ENABLE, DEVICE_IRQ_ACK, ENDPOINT_DERIVE, ENDPOINT_JOIN, ENDPOINT_LEAVE, EndpointDerive,
+    DOMAIN_MPROTECT, DOMAIN_CLEAR_THREAD_ON_EXIT, DOMAIN_SET_THREAD_POINTER, DOMAIN_UPTIME, DOMAIN_VDSO_MAP, DOMAIN_WAIT,
     MEMOBJ_ACQUIRE, MEMOBJ_DESCRIBE, MEMOBJ_END_DROP, MEMOBJ_RESTORE,
     PORT_BIND, PORT_DESTROY, PORT_POLL,
     DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT, DOMAIN_PLEDGE, DOMAIN_SET_FILTER,
-    DOMAIN_SUBREAPER,
+    DOMAIN_ADOPT_ORPHANS,
     is_domain_self, op, op_class, op_kind, op_of, LOG_CONSOLE_WAIT, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS, INVOKE_REG_WORDS,
 };
 #[cfg(feature = "az-modules")]
@@ -113,7 +113,11 @@ pub(crate) fn sys_invoke(
     if opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0 {
         return Status::Invalid.to_syscall_ret();
     }
-    let Some(handle) = open_invoke_handle(word) else {
+    // A machine without port space dispatches this refusal by the visible type alone.
+    let no_ports = azos_arch_api::ioport::PORTS == 0 && op_of(opw) == DEVICE_IOPORT_ENABLE
+        && crate::caps::wire_kind(word) == Some(ty::IOPORT.raw());
+    let opened = if no_ports { CapHandle::from_wire(word) } else { open_invoke_handle(word) };
+    let Some(handle) = opened else {
         return Status::CapStale.to_syscall_ret();
     };
     let regs = opw & INVOKE_REGS != 0;
@@ -301,7 +305,7 @@ pub(crate) fn thread_pointer_refusal(how: azos_arch_api::ThreadPointer, base: u6
 
 /// Ops on the caller's own domain. A self handle names no one else's.
 fn domain_self_op(c: &mut Call) -> i64 {
-    use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET};
+    use azos_abi::syscall_nr::{ADOPT_ORPHANS_CLEAR, ADOPT_ORPHANS_GET, ADOPT_ORPHANS_SET};
     if !is_domain_self(c.handle) {
         return Status::CapKind.to_syscall_ret();
     }
@@ -318,11 +322,11 @@ fn domain_self_op(c: &mut Call) -> i64 {
         DOMAIN_CREATE_ENDPOINT if !creation_words_ok(&w[..4], 0) => Status::Invalid.to_syscall_ret(),
         DOMAIN_CREATE_PORT => crate::ipc_handlers::sys_port_create_flagged(w[1]),
         DOMAIN_CREATE_ENDPOINT => crate::ipc_handlers::sys_endpoint_create_typed(),
-        DOMAIN_SUBREAPER if !(crate::handlers::hosts_foreign_program() || cfg!(feature = "native-subreaper-served-canary")) => UNKNOWN_OP,
-        DOMAIN_SUBREAPER => match w[0] {
-            SUBREAPER_GET => azos_sched::scheduler::task_subreaper(None) as i64,
-            SUBREAPER_SET => azos_sched::scheduler::task_subreaper(Some(true)) as i64,
-            SUBREAPER_CLEAR => azos_sched::scheduler::task_subreaper(Some(false)) as i64,
+        DOMAIN_ADOPT_ORPHANS if !(crate::handlers::hosts_guest_program() || cfg!(feature = "native-subreaper-served-canary")) => UNKNOWN_OP,
+        DOMAIN_ADOPT_ORPHANS => match w[0] {
+            ADOPT_ORPHANS_GET => azos_sched::scheduler::task_subreaper(None) as i64,
+            ADOPT_ORPHANS_SET => azos_sched::scheduler::task_subreaper(Some(true)) as i64,
+            ADOPT_ORPHANS_CLEAR => azos_sched::scheduler::task_subreaper(Some(false)) as i64,
             _ => Status::Invalid.to_syscall_ret(),
         },
         DOMAIN_SET_FILTER => azos_caps::seccomp::activate_profile(w[0]),
@@ -366,9 +370,9 @@ fn domain_self_op(c: &mut Call) -> i64 {
             r
         }
         DOMAIN_MPROTECT => crate::handlers::sys_mprotect(w[0], w[1], w[2]),
-        DOMAIN_SET_CLEAR_TID if !crate::handlers::hosts_foreign_program() => UNKNOWN_OP,
-        DOMAIN_SET_CLEAR_TID if w[0] & 3 != 0 => azos_abi::error::Status::Invalid.to_syscall_ret(),
-        DOMAIN_SET_CLEAR_TID => {
+        DOMAIN_CLEAR_THREAD_ON_EXIT if !crate::handlers::hosts_guest_program() => UNKNOWN_OP,
+        DOMAIN_CLEAR_THREAD_ON_EXIT if w[0] & 3 != 0 => azos_abi::error::Status::Invalid.to_syscall_ret(),
+        DOMAIN_CLEAR_THREAD_ON_EXIT => {
             azos_sched::group::set_current_clear_tid(w[0]);
             0
         }
@@ -487,8 +491,9 @@ fn port_bind_irq(c: &mut Call) -> i64 {
     }
     let w = c.w;
     let flags = w[0] & !0xFF;
-    let Some(line) = crate::caps::open_handle(c.tid, w[1]).ok().map(Cap::<targets::Irq>::from_raw) else {
-        return Status::Invalid.to_syscall_ret();
+    let line = match crate::caps::open_handle(c.tid, w[1]) {
+        Ok(handle) => Cap::<targets::Irq>::from_raw(handle),
+        Err(e) => return e,
     };
     if flags & !PORT_BIND_F_REMOVE != 0 || (flags != 0 && (w[2] != 0 || w[3] != 0)) {
         return Status::Invalid.to_syscall_ret();

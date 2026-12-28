@@ -255,7 +255,8 @@ fn seeded_sound_follows_the_session() {
 fn desktop_sound_needs_a_login() {
     let _g = crate::harness::serial();
     let topo = azos_topology::builder::default_minimal();
-    let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
+    host_needs!(crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX).is_some(), "CONFIG_USERSPACE_TOOLBOX=y");
+    let tb = crate::shipped_row(&topo, b"TOOLBOX.ELF");
     let row = topo.tasks().iter().position(|t| t.name == tb.name).unwrap();
     let locked = azos_limits::CONSOLE_LOCKDOWN;
     let declared = azos_topology::builder::AUDIOD_ROW && (!locked || azos_limits::CONSOLE_LOGIN_SOUND);

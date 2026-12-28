@@ -173,7 +173,8 @@ gate_rows_aarch64_ipctest_row() {
 # freshly-building aarch64 row without a short settle, and do not run it
 # beside a second concurrent QEMU.
 aarch64_ipctest_row() {
-    local label="${1:-aarch64 ipctest}"
+    local label="${1:-aarch64 ipctest}" mode="${2:-}" feats=qemu
+    [ "$mode" != borrowed-canary ] || feats+=,borrowed-ring-runs-canary
     local AARCH64_CONFIG="$AARCH64_CONFIG"
     case "$label" in
         *groups)
@@ -186,8 +187,8 @@ aarch64_ipctest_row() {
     printf "  %-26s" "${label}..."
     local log="$ROW_DIR/aarch64-ipctest.log"
     rm -f "$log"
-    if ! a64_kbuild "qemu"; then
-        bad; echo "      aarch64 kernel (--features qemu) did not build"; return
+    if ! a64_kbuild "$feats"; then
+        bad; echo "      aarch64 kernel ($feats) did not build"; return
     fi
     if ! try_disk $AZOS_OUT/build/disk-aarch64-ipctest.img; then
         bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
@@ -234,9 +235,24 @@ aarch64_ipctest_row() {
         echo "      log kept: $log"; return
     fi
     local fail_lines
-    fail_lines="$(grep -a '\[IPCTEST\]  FAIL  ' "$log" | sed 's/^\[IPCTEST\]  FAIL  //')"
+    fail_lines="$(grep -a '\[IPCTEST\]  FAIL  ' "$log" | tr -d '\r' | sed 's/^\[IPCTEST\]  FAIL  //')"
     case "$label" in *groups) grep -aqF "$IPC_GROUP_LINE" "$log" || fail_lines="$fail_lines
 no server group served: the log has no $IPC_GROUP_LINE" ;; esac
+    local borrow="Q/enter of a borrowed ring refused [CAP_PERMS]"
+    local owner="Q/the owner's entry ran at the owner's enter only"
+    if [ "$mode" = borrowed-canary ]; then
+        if [ "$fail_lines" = "$borrow rc=1
+$owner rc=6" ] && grep -aqF '[IPCTEST] FAILED: 2 check(s)' "$log"; then
+            ok; rm -f "$log"; return
+        fi
+        bad; echo "      expected only the borrowed enter and the consumed entry to fail; log kept: $log"; return
+    fi
+    if [ "$mode" = borrowed ] &&
+       { ! grep -aqF "[IPCTEST]   ok   $borrow rc=" "$log" ||
+         ! grep -aqF "[IPCTEST]   ok   $owner rc=0" "$log" ||
+         ! grep -aqF '[IPCTEST] ALL PASSED' "$log"; }; then
+        bad; echo "      ipctest did not prove that the borrowed enter left the entry for its owner; log kept: $log"; return
+    fi
     local fails
     fails="$(printf '%s\n' "$fail_lines" | grep -c .)"
     if [ "$fails" -eq 0 ]; then
@@ -253,6 +269,8 @@ no server group served: the log has no $IPC_GROUP_LINE" ;; esac
 par "aarch64 ipctest" aarch64_ipctest_row
 par "aarch64 ipctest masked handles" aarch64_ipctest_row "aarch64 ipctest masked handles"
 par "aarch64 ipctest server groups" aarch64_ipctest_row "aarch64 ipctest server groups"
+par_row aarch64_ipctest_row "io_ring: borrowed authority refused" borrowed
+par_row aarch64_ipctest_row "io_ring: borrowed authority canary" borrowed-canary
 } # gate rows
 
 # gate-slot: aarch64_ring3_drivers_row 10
@@ -922,7 +940,6 @@ gate_rows_kstack_overflow_row() {
 # ("kernel stack overflow") instead of faulting again forever. x86_64's row,
 # #DF on its IST stack, is with the x86_64 rows. Every ISA prints the same line first
 # (`entry::say_stack_overflow`): the task that ran out and its stack slot.
-KSTACK_OVERFLOW_LINE="kernel stack overflow: task [1-9][0-9]* 'kstack-probe', stack slot [0-9]+, pc 0x[0-9a-f]+, sp 0x[0-9a-f]+"
 kstack_overflow_row() { # kstack_overflow_row <label> <rv|arm> <ERE of the report>
     local label="$1" isa="$2" want="$3"
     printf "  %-26s" "${label}..."
@@ -1604,7 +1621,7 @@ gate_rows_x86_kstack_overflow_row() {
         printf "  %-26s" "${label}..."
         local log="$CI_LOG_DIR/x86-kstack-overflow.log" kimg="$CI_LOG_DIR/kernel-x86-kstack-overflow"
         x86_kbuild "kstack-overflow-probe" "$kimg" || { bad; echo "      x86_64 kernel did not build"; return; }
-        x86_qemu "$kimg" "$log" 60 "${KSTACK_OVERFLOW_LINE:?set by gate_rows_kstack_overflow_row}|PROBE FAILED" -smp 2 || true
+        x86_qemu "$kimg" "$log" 60 "$KSTACK_OVERFLOW_LINE|PROBE FAILED" -smp 2 || true
         rm -f "$kimg" "$kimg.features"
         if ! grep -aqF "[KSTACK] PROBE: recursing" "$log" 2>/dev/null; then
             bad; echo "      the probe task never ran"; echo "      log kept: $log"; return
@@ -2565,6 +2582,8 @@ gate_rows_x86_64_ipctest_masked_handles() {
 gate_rows_irq_shared_bindings() {
 # The ipc suite's own cell has IRQ_INTX_SHARE off: its sharer tests run, and break, only with the option on.
 host_job opt_host_row "irq: shared bindings with the option on" ipc-tests CONFIG_IRQ_INTX_SHARE=y irq_shared::tests
+host_job opt_host_row "irq: no sharer slot with the option off" ipc-tests CONFIG_IRQ_INTX_SHARE=n off_has_no_sharer_slot
+host_job mutant_row "irq: sharer slot with the option off mutant" intx-off-slot-taken
 host_job opt_canary_row "irq: shared binding delivered to all canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-mediator-deliver-all-canary only_the_raiser_is_queued
 host_job opt_canary_row "irq: false claim keeps the binding canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-false-claim-keeps-line-canary false_claim_costs_the_binding
 host_job opt_canary_row "irq: late answer of a left owner canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-ack-ignores-owner-canary late_answer_spares_new_owner
@@ -2592,7 +2611,7 @@ gate_rows_ntest_rv() {
 # line, which states how many checks passed: a check added, gone or no longer reached changes the count, and the count
 # changes in the rv, arm and x86 rows in the same commit as the check.
 make_disk "$AZOS_OUT/build/disk-ntest.img"
-par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 167 ok, 0 failed" 420 \
+par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 170 ok, 0 failed" 420 \
     -smp 4 -global virtio-mmio.force-legacy=false \
     -drive file=$AZOS_OUT/build/disk-ntest.img,if=none,format=raw,id=hd0 \
     -device virtio-blk-device,drive=hd0
@@ -2630,7 +2649,7 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
         -kernel "$img_copy" ${app[@]+"${app[@]}"} \
-        -global virtio-mmio.force-legacy=false \
+        -global virtio-mmio.force-legacy=false -device virtio-rng-device \
         -drive file="$disk_copy",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     local pid=$! i=0
@@ -2664,16 +2683,16 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     fi
     ok; rm -f "${log:?}"
 }
-par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 167 0
-par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 167 1 \
+par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 170 0
+par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 170 1 \
     call-timeout-strands-caps "ipc: the capability it moved is back in the caller"
-par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 167 + \
+par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 170 + \
     "" "memory: a clone and its source never see each other's stores"
-par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 167 + \
+par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 170 + \
     "" "sched: an admitted rt thread reads back as rt (fair is Busy)"
-par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 167 + \
+par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 170 + \
     "" "sched: rt threads fill every cpu at the first call"
-par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 167 + \
+par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 170 + \
     rt-ended-owes-nothing "sched: the share of an rt thread that spent its budget and ended is Busy, and free within a period"
 } # gate rows
 
@@ -2681,7 +2700,7 @@ par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest:
 gate_rows_x86_ntest_row() {
 # ntest on x86_64: the verdict of the arm row.
 x86_ntest_row() {
-    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 167 ok, 0 failed"
+    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 170 ok, 0 failed"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/x86-ntest.log" kimg="$CI_LOG_DIR/kernel-x86-ntest" disk="$CI_LOG_DIR/disk-x86-ntest.img"
@@ -2790,11 +2809,17 @@ file_moved_canary_row() { # file_moved_canary_row <label>
     fails="$(grep -a '\[ABITEST\]  FAIL  ' "$log" | sed 's/^\[ABITEST\]  FAIL  //; s/ rc=.*//')"
     if grep -aqE 'AARCH64-TRAP\] unhandled|KERNEL PANIC' "$log"; then why="$(grep -aE 'AARCH64-TRAP\] unhandled|KERNEL PANIC' "$log" | sed -n 1p)"
     elif grep -aqF '[ABITEST] ALL PASSED' "$log"; then why="abitest passed every check: the moved file outlived its sender with its label left behind"
-    elif ! grep -aqE 'ABITEST\] FAILED: [0-9]+ check' "$log"; then why="abitest never printed its closing line (ALL PASSED or FAILED: N)"
-    elif ! printf '%s\n' "$fails" | grep -qxF "$check"; then why="the moved file still read after its sender was reaped; failed instead: $(printf '%s\n' "$fails" | sed -n 1,4p | tr '\n' ';')"
+    elif ! grep -aqF '[ABITEST] FAILED: 1 check(s)' "$log" || [ "$fails" != "$check" ]; then
+        why="expected only the moved file read to fail; saw: $(printf '%s\n' "$fails" | sed -n 1,4p | tr '\n' ';')"
     fi
     if [ -z "$why" ]; then ok; echo "      canary failed as it must: [$check]"; rm -f "${log:?}"; return; fi
     bad; echo "      $why"; echo "      log kept: $log"
 }
 par "ipc: file moved by a call outlives its sender canary (arm)" file_moved_canary_row "ipc: file moved by a call outlives its sender canary (arm)"
+} # gate rows
+
+# gate-slot: opt_s_canary_row 9991
+gate_rows_borrowed_ring_host_canary() {
+# The host half of the borrowed ring's canary.
+host_job host_canary_row "io_ring: borrowed enter canary (host)" ipc-tests borrowed-ring-runs-canary borrowed_ring_refuses_entry
 } # gate rows

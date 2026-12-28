@@ -38,8 +38,8 @@ fn int_pin(fdt: &Fdt<'_>, spec: IntSpec) -> Option<u32> {
 }
 
 /// Find, probe and attach the MCP2515; a no-op without one.
-pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
-    let Some(Some((b, pin))) = super::dt_tree::with_tree(dtb_ptr, |fdt| {
+pub(crate) fn probe_mcp2515() {
+    let Some(Some((b, pin))) = super::dt_tree::with_tree(|fdt| {
         let node = find(fdt)?;
         let rate = |ph: u32| {
             let n = fdt.by_phandle(ph)?;

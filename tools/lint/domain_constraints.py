@@ -169,7 +169,7 @@ def lint_boards(kconf, boards):
 
 
 def table_pages(ram, page, levels):
-    """Pages of the direct map's tables; the twin of azos_mm::ptpool::pages_for without its margin."""
+    """Budget for the small-leaf fallback of azos_mm::ptpool::pages_for, before its margin."""
     entries = page // 8
     span, pages = page * entries, 1
     for _ in range(1, levels - 1):

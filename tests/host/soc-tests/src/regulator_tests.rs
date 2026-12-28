@@ -3,7 +3,6 @@
 use crate::support::*;
 use azos_drvkit::Mmio;
 use azos_soc::effect::{Class, Effect, Op, KIND_REGULATOR};
-use azos_soc::fdt::Fdt;
 use azos_soc::fixed::FixedRegulator;
 use azos_soc::regulator::{Constraints, Io, Reg, RegulatorOps, Regulators};
 use azos_soc::{Error, Result};
@@ -51,7 +50,7 @@ fn eff(op: Op, class: Class, reg: u8, value: u64) -> Ev {
 macro_rules! rig {
     ($blob:ident, $fdt:ident, $log:ident, $bus:ident, $fx:ident, $rg:ident, $u:ident) => {
         let $blob = board();
-        let $fdt = Fdt::parse(&$blob).unwrap();
+        let $fdt = azos_dtb::check(&$blob).unwrap().fdt();
         let $log = Log::new();
         let $bus = TraceBus::new(&$log);
         let mut $fx = Sink::new(&$log);
@@ -79,7 +78,7 @@ fn supplies_resolve_by_property_name_and_constraints_come_from_the_node() {
 #[test]
 fn a_supply_whose_rail_is_not_registered_is_no_provider() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut vdd = FixedRegulator::from_dt(&fdt, fdt.by_phandle(VDD).unwrap()).unwrap();
     let mut rg = Regulators::new();
     rg.add(&fdt, fdt.by_phandle(VDD).unwrap(), &mut vdd).unwrap();
@@ -163,7 +162,7 @@ fn a_node_without_a_voltage_range_is_not_adjustable() {
     b.begin("sw").ph(1).flag("regulator-always-on").end();
     b.begin("bad").cells("regulator-min-microvolt", &[2_000_000]).cells("regulator-max-microvolt", &[1_000_000]).end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let bus = TraceBus::new(&log);
     let mut fx = Sink::new(&log);
@@ -180,7 +179,7 @@ fn a_node_without_a_voltage_range_is_not_adjustable() {
 #[test]
 fn the_fixed_provider_reads_its_node() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     assert_eq!(FixedRegulator::from_dt(&fdt, fdt.by_phandle(VDD).unwrap()), Some(FixedRegulator::new(1_800_000, true)));
     // Not a regulator-fixed.
     assert_eq!(FixedRegulator::from_dt(&fdt, fdt.by_phandle(BUCK).unwrap()), None);
@@ -188,6 +187,6 @@ fn the_fixed_provider_reads_its_node() {
     let mut b = Builder::new();
     b.begin("r").str("compatible", "regulator-fixed").cells("regulator-min-microvolt", &[1]).cells("regulator-max-microvolt", &[2]).end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     assert_eq!(FixedRegulator::from_dt(&fdt, by_path(&fdt, "/r").unwrap()), None);
 }

@@ -140,6 +140,9 @@ fn report_grant(tid: u32, image: &str, grant: Grant<'_>, outcome: Option<SeedOut
                 cap.kind, target, cap.perms, tid,
             );
         }
+        Some(SeedOutcome::TreeTableFull) => azos_records::kwarn!(
+            "[AUTORUN][CAP-SEED] no room for tree {} tid={}", target, tid,
+        ),
         Some(SeedOutcome::Absent) => kprintln!("[AUTORUN][CAP-SEED] absent target={} tid={} — not on this machine", target, tid),
         Some(SeedOutcome::NoMinter) => kprintln!(
             "[AUTORUN][CAP-SEED] skipped kind={:?} target={} (no typed minter yet)", cap.kind, target,

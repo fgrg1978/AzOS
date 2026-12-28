@@ -39,6 +39,7 @@ use azos_drv_api::recovery::{Class, Latch, Recovery, Verdict};
 use azos_drv_base::kit_irq::OneVector;
 use azos_records::kprintln;
 use azos_sync::kmutex::{Mutex, MutexGuard};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 pub use azos_virtio_proto::blk::SECTOR_SIZE;
@@ -219,14 +220,74 @@ const _: () = assert!(core::mem::offset_of!(BlkDma, status) % azos_arch_api::PAG
     && core::mem::offset_of!(BlkDma, buf) % azos_arch_api::PAGE_SIZE == 0
     && core::mem::size_of::<BlkDma>() % azos_arch_api::PAGE_SIZE == 0);
 
-static mut BLK_DMA: BlkDma = BlkDma {
+/// The staging memory. The CPU writes slot `t`'s part only through an [`Idle`] of `t`, and reads it back only after the
+/// device returned the slot's chain.
+struct Staging(UnsafeCell<BlkDma>);
+
+// SAFETY: as the doc says: an `Idle` exists only for a slot its holder claimed and the device holds none of, and a
+// command's holder is alone on its slot until `release`.
+unsafe impl Sync for Staging {}
+
+static BLK_DMA: Staging = Staging(UnsafeCell::new(BlkDma {
     _hdr_page: [],
     hdr: [const { Padded(BlkReqHdr { req_type: 0, reserved: 0, sector: 0 }) }; SLOTS],
     _status_page: [],
     status: [const { Padded(proto::S_PENDING) }; SLOTS],
     _buf_page: [],
     buf: [const { DmaBuf([0u8; BLK_DMA_BYTES]) }; SLOTS],
-};
+}));
+
+impl Staging {
+    fn at(&self, field: usize) -> *mut u8 {
+        self.0.get().cast::<u8>().wrapping_add(field)
+    }
+
+    /// The headers', status bytes' and buffers' first bytes, as the DMA domain maps them.
+    fn arrays(&self) -> (*const u8, *const u8, *const u8) {
+        use core::mem::offset_of;
+        (self.at(offset_of!(BlkDma, hdr)), self.at(offset_of!(BlkDma, status)), self.at(offset_of!(BlkDma, buf)))
+    }
+
+    fn hdr(&self, t: usize) -> *mut BlkReqHdr {
+        self.arrays().0.cast_mut().wrapping_add(t * HDR_STRIDE as usize).cast()
+    }
+
+    fn status(&self, t: usize) -> *mut u8 {
+        self.arrays().1.cast_mut().wrapping_add(t * STATUS_STRIDE as usize)
+    }
+
+    fn buf(&self, t: usize) -> *mut u8 {
+        self.arrays().2.cast_mut().wrapping_add(t * BUF_STRIDE as usize)
+    }
+}
+
+/// Slot `t` while its holder (`claim` to `release`) has no command of it in the device: its staging bytes are the CPU's.
+struct Idle(usize);
+
+impl Idle {
+    fn of(t: usize) -> Option<Idle> {
+        let inflight = SLOT_INFLIGHT.get(t).is_some_and(|f| f.load(Ordering::Acquire));
+        proto::staging_open(SLOT_BUSY.load(Ordering::Acquire), inflight, t, SLOTS).then_some(Idle(t))
+    }
+
+    /// `false`, and nothing written, past the slot's buffer.
+    fn put(&self, off: usize, src: &[u8]) -> bool {
+        if off.checked_add(src.len()).is_none_or(|e| e > BLK_DMA_BYTES) {
+            return false;
+        }
+        // SAFETY: inside this slot's buffer (above), which neither the device nor another holder reaches (`Idle`).
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), BLK_DMA.buf(self.0).add(off), src.len()) };
+        true
+    }
+
+    fn head(&self, req_type: u32, sector: u64) {
+        // SAFETY: this slot's header and status byte, the CPU's (`Idle`).
+        unsafe {
+            BLK_DMA.hdr(self.0).write(BlkReqHdr { req_type, reserved: 0, sector });
+            BLK_DMA.status(self.0).write(proto::S_PENDING);
+        }
+    }
+}
 
 const HDR_STRIDE:    u64 = core::mem::size_of::<Padded<BlkReqHdr>>() as u64;
 const STATUS_STRIDE: u64 = core::mem::size_of::<Padded<u8>>() as u64;
@@ -640,88 +701,83 @@ fn init_on(at: Option<usize>, find: impl FnOnce() -> Result<(Link, Dma), ()>) ->
     dev.link = link;
     dev.dma = dma;
 
-    // SAFETY: of the staging statics only the addresses are taken, for the device's DMA domain.
-    unsafe {
-        let f = begin(&link, WANTED, dma.translated()).map_err(|e| {
-            azos_records::kerr!("[VIRTIO-BLK] Failed to initialize VirtIO device: {:?}", e);
-        })?;
-        let (offered, accepted) = (f.offered as u32, f.accepted as u32);
+    let f = begin(&link, WANTED, dma.translated()).map_err(|e| {
+        azos_records::kerr!("[VIRTIO-BLK] Failed to initialize VirtIO device: {:?}", e);
+    })?;
+    let (offered, accepted) = (f.offered as u32, f.accepted as u32);
 
-        // Config offset 0 is the capacity in sectors.
-        dev.capacity = link.config64(0).ok_or_else(|| {
-            azos_records::kerr!("[VIRTIO-BLK] the device keeps changing its size");
-        })?;
-        dev.block_shift = block_shift_of(&link, accepted).ok_or_else(|| {
-            azos_records::kerr!("[VIRTIO-BLK] logical blocks of {} bytes: not driven", link.config32(proto::CFG_BLK_SIZE));
-            link.write_status(VIRTIO_STATUS_FAILED);
-        })?;
-        dev.accepted = f.accepted;
-        dev.readonly = accepted & proto::F_RO != 0;
-        dev.flush    = accepted & proto::F_FLUSH != 0;
-        // Two lines, so a log can tell a device that offered no flush from one the driver did not take.
-        if dev.flush {
-            kprintln!("[VIRTIO-BLK] flush: negotiated (write cache is volatile until T_FLUSH)");
-        } else if offered & proto::F_FLUSH == 0 {
-            kprintln!("[VIRTIO-BLK] flush: not offered by the device; a flush reports Unsupported");
-        }
-        if dev.readonly {
-            kprintln!("[VIRTIO-BLK] device is read-only (VIRTIO_BLK_F_RO)");
-        }
-
-        let mq = accepted & proto::F_MQ != 0;
-        let offered_queues = if mq {
-            proto::num_queues_of(link.config32(proto::CFG_NUM_QUEUES_WORD))
-        } else {
-            1
-        };
-        dev.queues = proto::queues_used(mq, offered_queues, MAXQ, azos_limits::NR_CPUS);
-        dev.discard_max = if accepted & proto::F_DISCARD != 0 {
-            proto::max_discard(
-                true,
-                link.config32(proto::CFG_MAX_DISCARD_SECTORS),
-                link.config32(proto::CFG_MAX_DISCARD_SEG),
-            )
-        } else {
-            0
-        };
-
-        // Map every buffer the device can touch, through its DMA domain.
-        dev.hdr_bus = dma.map(
-            (&raw const BLK_DMA.hdr) as *const u8, SLOTS * HDR_STRIDE as usize, Direction::ToDevice)
-            .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] request headers not mappable"))?;
-        dev.status_bus = dma.map(
-            (&raw const BLK_DMA.status) as *const u8, SLOTS * STATUS_STRIDE as usize, Direction::FromDevice)
-            .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] status bytes not mappable"))?;
-        dev.buf_bus = dma.map(
-            (&raw const BLK_DMA.buf) as *const u8, SLOTS * BUF_STRIDE as usize, Direction::Bidirectional)
-            .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] staging buffers not mappable"))?;
-
-        let mut entries = QUEUE_ENTRIES;
-        for (q, lock) in QLOCK.iter().enumerate().take(dev.queues) {
-            let mut queue = lock.lock();
-            let vq = &mut queue.vq;
-            vq.init_sized(&link, q as u32, QUEUE_ENTRIES, &dma).map_err(|_| {
-                azos_records::kerr!("[VIRTIO-BLK] Failed to initialize queue {}", q);
-            })?;
-            // What the device granted, which may be less.
-            entries = entries.min(vq.num() as usize);
-        }
-        dev.slots = proto::slots_usable(SLOTS, dev.queues, entries).ok_or_else(|| {
-            azos_records::kerr!("[VIRTIO-BLK] a queue of {} entries holds no request: not driven", entries);
-            link.write_status(VIRTIO_STATUS_FAILED);
-        })?;
-        // `capacity` is device-supplied. Near `u64::MAX` the byte conversion
-        // overflows, and overflow checks panic in release. Saturate.
-        kprintln!("[VIRTIO-BLK] Disk: {} sectors ({} MB), {} of {} queues, {} slots, discard {}, block {}, {} entries a queue",
-            dev.capacity,
-            dev.capacity.saturating_mul(SECTOR_SIZE as u64) / (1024 * 1024),
-            dev.queues, offered_queues, dev.slots,
-            if dev.discard_max != 0 { "yes" } else { "no" }, 1u32 << dev.block_shift, entries);
-        dma.enable()?;
-        publish(&dev);
-
-        link.driver_ok();
+    // Config offset 0 is the capacity in sectors.
+    dev.capacity = link.config64(0).ok_or_else(|| {
+        azos_records::kerr!("[VIRTIO-BLK] the device keeps changing its size");
+    })?;
+    dev.block_shift = block_shift_of(&link, accepted).ok_or_else(|| {
+        azos_records::kerr!("[VIRTIO-BLK] logical blocks of {} bytes: not driven", link.config32(proto::CFG_BLK_SIZE));
+        link.write_status(VIRTIO_STATUS_FAILED);
+    })?;
+    dev.accepted = f.accepted;
+    dev.readonly = accepted & proto::F_RO != 0;
+    dev.flush    = accepted & proto::F_FLUSH != 0;
+    // Two lines, so a log can tell a device that offered no flush from one the driver did not take.
+    if dev.flush {
+        kprintln!("[VIRTIO-BLK] flush: negotiated (write cache is volatile until T_FLUSH)");
+    } else if offered & proto::F_FLUSH == 0 {
+        kprintln!("[VIRTIO-BLK] flush: not offered by the device; a flush reports Unsupported");
     }
+    if dev.readonly {
+        kprintln!("[VIRTIO-BLK] device is read-only (VIRTIO_BLK_F_RO)");
+    }
+
+    let mq = accepted & proto::F_MQ != 0;
+    let offered_queues = if mq {
+        proto::num_queues_of(link.config32(proto::CFG_NUM_QUEUES_WORD))
+    } else {
+        1
+    };
+    dev.queues = proto::queues_used(mq, offered_queues, MAXQ, azos_limits::NR_CPUS);
+    dev.discard_max = if accepted & proto::F_DISCARD != 0 {
+        proto::max_discard(
+            true,
+            link.config32(proto::CFG_MAX_DISCARD_SECTORS),
+            link.config32(proto::CFG_MAX_DISCARD_SEG),
+        )
+    } else {
+        0
+    };
+
+    // Map every buffer the device can touch, through its DMA domain.
+    let (hdr, status, buf) = BLK_DMA.arrays();
+    dev.hdr_bus = dma.map(hdr, SLOTS * HDR_STRIDE as usize, Direction::ToDevice)
+        .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] request headers not mappable"))?;
+    dev.status_bus = dma.map(status, SLOTS * STATUS_STRIDE as usize, Direction::FromDevice)
+        .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] status bytes not mappable"))?;
+    dev.buf_bus = dma.map(buf, SLOTS * BUF_STRIDE as usize, Direction::Bidirectional)
+        .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] staging buffers not mappable"))?;
+
+    let mut entries = QUEUE_ENTRIES;
+    for (q, lock) in QLOCK.iter().enumerate().take(dev.queues) {
+        let mut queue = lock.lock();
+        let vq = &mut queue.vq;
+        vq.init_sized(&link, q as u32, QUEUE_ENTRIES, &dma).map_err(|_| {
+            azos_records::kerr!("[VIRTIO-BLK] Failed to initialize queue {}", q);
+        })?;
+        // What the device granted, which may be less.
+        entries = entries.min(vq.num() as usize);
+    }
+    dev.slots = proto::slots_usable(SLOTS, dev.queues, entries).ok_or_else(|| {
+        azos_records::kerr!("[VIRTIO-BLK] a queue of {} entries holds no request: not driven", entries);
+        link.write_status(VIRTIO_STATUS_FAILED);
+    })?;
+    // `capacity` is device-supplied. Near `u64::MAX` the byte conversion
+    // overflows, and overflow checks panic in release. Saturate.
+    kprintln!("[VIRTIO-BLK] Disk: {} sectors ({} MB), {} of {} queues, {} slots, discard {}, block {}, {} entries a queue",
+        dev.capacity,
+        dev.capacity.saturating_mul(SECTOR_SIZE as u64) / (1024 * 1024),
+        dev.queues, offered_queues, dev.slots,
+        if dev.discard_max != 0 { "yes" } else { "no" }, 1u32 << dev.block_shift, entries);
+    dma.enable()?;
+    publish(&dev);
+
+    link.driver_ok();
 
     READY.store(true, Ordering::Release);
     kprintln!("[VIRTIO-BLK] Block device ready");
@@ -863,11 +919,10 @@ pub fn release(base: usize) -> Result<(), ()> {
 /// nothing submits.
 fn remap_and_unpark(dev: &mut BlkDev) -> Result<(), ()> {
     let dma = dev.dma;
-    // SAFETY: only the addresses are taken.
-    let (hdr, status, buf) = unsafe { (&raw const BLK_DMA.hdr, &raw const BLK_DMA.status, &raw const BLK_DMA.buf) };
-    dev.hdr_bus = dma.map(hdr as *const u8, SLOTS * HDR_STRIDE as usize, Direction::ToDevice).map_err(|_| ())?;
-    dev.status_bus = dma.map(status as *const u8, SLOTS * STATUS_STRIDE as usize, Direction::FromDevice).map_err(|_| ())?;
-    dev.buf_bus = dma.map(buf as *const u8, SLOTS * BUF_STRIDE as usize, Direction::Bidirectional).map_err(|_| ())?;
+    let (hdr, status, buf) = BLK_DMA.arrays();
+    dev.hdr_bus = dma.map(hdr, SLOTS * HDR_STRIDE as usize, Direction::ToDevice).map_err(|_| ())?;
+    dev.status_bus = dma.map(status, SLOTS * STATUS_STRIDE as usize, Direction::FromDevice).map_err(|_| ())?;
+    dev.buf_bus = dma.map(buf, SLOTS * BUF_STRIDE as usize, Direction::Bidirectional).map_err(|_| ())?;
     for q in QLOCK.iter().take(dev.queues) {
         q.lock().vq.remap(&dma)?;
     }
@@ -940,7 +995,7 @@ fn timed_out(late: u32, now: u64) {
     let first = late.trailing_zeros() as usize;
     // SAFETY: the slot's command is in the device; its header was written at
     // start and is not written again until the slot is released.
-    let sector = unsafe { core::ptr::read_volatile(&raw const BLK_DMA.hdr[first].0.sector) };
+    let sector = unsafe { core::ptr::read_volatile(&raw const (*BLK_DMA.hdr(first)).sector) };
     let budget = proto::budget_us(SLOT_OP[first].load(Ordering::Relaxed));
     let waited_ms = budget / 1000 + now.saturating_sub(SLOT_DEADLINE[first].load(Ordering::Relaxed))
         * 1000 / azos_time::TIMER_FREQ;
@@ -1046,11 +1101,11 @@ fn drain(q: usize, bq: &mut BlkQueue) {
         // SAFETY: the device returned slot `t`'s chain, so it writes neither its status byte nor its buffer any more.
         let status = unsafe {
             // Behind a non-coherent device, drop lines over the status byte and any read data it wrote.
-            dev.dma.sync_for_cpu((&raw const BLK_DMA.status[t]) as *const u8, 1, Direction::FromDevice);
+            dev.dma.sync_for_cpu(BLK_DMA.status(t), 1, Direction::FromDevice);
             if ch.read_len != 0 {
-                dev.dma.sync_for_cpu((&raw const BLK_DMA.buf[t]) as *const u8, ch.read_len, Direction::FromDevice);
+                dev.dma.sync_for_cpu(BLK_DMA.buf(t), ch.read_len, Direction::FromDevice);
             }
-            core::ptr::read_volatile(&raw const BLK_DMA.status[t].0)
+            core::ptr::read_volatile(BLK_DMA.status(t))
         };
         let st = proto::status_for_written(status, ch.read_len, written);
         SLOT_STATUS[t].store(st, Ordering::Relaxed);
@@ -1091,6 +1146,7 @@ pub static VIRTIO_BLK: VirtioBlk = VirtioBlk;
 
 /// Put the chain of slot `t` on its queue: `data` is the bytes of its staging buffer and whether the device writes them. The slot is the caller's (`claim`).
 fn send(t: usize, rtype: u32, op: u8, sector: u64, data: Option<(usize, bool)>, budget: u64) -> Result<(), ()> {
+    let idle = Idle::of(t).ok_or(())?;
     let q = proto::queue_of(t, Shape::now().queues);
     let mut queue = QLOCK[q].lock();
     if !READY.load(Ordering::Acquire) || RECOVERY.dead() || queue.vq.num() == 0 {
@@ -1132,21 +1188,16 @@ fn send(t: usize, rtype: u32, op: u8, sector: u64, data: Option<(usize, bool)>, 
     let (d_hdr, d_status) = (descs[0], descs[n - 1]);
 
     let dma = dev.dma;
-    // SAFETY: `QLOCK[q]` is held and the slot is this caller's: the device has none of its staging memory.
+    idle.head(rtype, sector);
+    // Behind a non-coherent device, push the header and the sentinel
+    // status to RAM. Clean the buffer when the device reads it, and
+    // flush it for a read so a stale line is not written back over the device.
+    // SAFETY: this slot's staging bytes, the CPU's (`Idle`), inside their arrays.
     unsafe {
-        BLK_DMA.hdr[t].0.req_type = rtype;
-        BLK_DMA.hdr[t].0.reserved = 0;
-        BLK_DMA.hdr[t].0.sector   = sector;
-        BLK_DMA.status[t].0           = proto::S_PENDING;
-        // Behind a non-coherent device, push the header and the sentinel
-        // status to RAM. Clean the buffer when the device reads it, and
-        // flush it for a read so a stale line is not written back over the device.
-        dma.sync_for_device((&raw const BLK_DMA.hdr[t]) as *const u8,
-            core::mem::size_of::<BlkReqHdr>(), Direction::ToDevice);
-        dma.sync_for_device((&raw const BLK_DMA.status[t]) as *const u8, 1, Direction::FromDevice);
+        dma.sync_for_device(BLK_DMA.hdr(t).cast::<u8>(), core::mem::size_of::<BlkReqHdr>(), Direction::ToDevice);
+        dma.sync_for_device(BLK_DMA.status(t), 1, Direction::FromDevice);
         if let Some((len, dev_writes)) = data {
-            dma.sync_for_device((&raw const BLK_DMA.buf[t]) as *const u8, len,
-                if dev_writes { Direction::FromDevice } else { Direction::ToDevice });
+            dma.sync_for_device(BLK_DMA.buf(t), len, if dev_writes { Direction::FromDevice } else { Direction::ToDevice });
         }
     }
 
@@ -1278,14 +1329,11 @@ impl HwQueue for VirtioBlk {
                     return Err(());
                 }
                 if write {
-                    // SAFETY: the slot is this caller's (`claim`), and its
-                    // previous command, if any, completed: the device does not
-                    // own the staging buffer. `bytes <= BLK_DMA_BYTES`.
+                    let idle = Idle::of(t).ok_or(())?;
                     let mut off = 0;
                     for s in cmd.segs {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                s.as_ptr(), ((&raw mut BLK_DMA.buf[t]) as *mut u8).add(off), s.len());
+                        if !idle.put(off, s) {
+                            return Err(());
                         }
                         off += s.len();
                     }
@@ -1318,10 +1366,8 @@ impl HwQueue for VirtioBlk {
                 // `unmap` again, which the device must refuse.
                 #[cfg(feature = "blk-discard-unmap-canary")]
                 let seg = { let mut s = seg; s[12] = 1; s };
-                // SAFETY: as for a write's staging copy; the segment is 16 bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        seg.as_ptr(), (&raw mut BLK_DMA.buf[t]) as *mut u8, proto::DISCARD_SEG_BYTES);
+                if !Idle::of(t).is_some_and(|idle| idle.put(0, &seg[..proto::DISCARD_SEG_BYTES])) {
+                    return Err(());
                 }
                 // The segment is the data descriptor. The header sector is unused.
                 (proto::T_DISCARD, OP_DISCARD, 0, Some((proto::DISCARD_SEG_BYTES, false)),
@@ -1373,16 +1419,17 @@ impl HwQueue for VirtioBlk {
 
     fn copy_out(&self, tag: u8, off: usize, dst: &mut [u8]) {
         let t = tag as usize;
-        if t >= SLOTS || off.checked_add(dst.len()).map_or(true, |e| e > BLK_DMA_BYTES) {
+        let done = SLOT_DONE.get(t).is_some_and(|d| d.load(Ordering::Acquire));
+        let inflight = SLOT_INFLIGHT.get(t).is_some_and(|f| f.load(Ordering::Acquire));
+        if !proto::staging_returned(SLOT_BUSY.load(Ordering::Acquire), inflight, done, t, SLOTS)
+            || off.checked_add(dst.len()).is_none_or(|e| e > BLK_DMA_BYTES)
+        {
             return;
         }
         // SAFETY: the device posted this slot's completion (`drain`
         // synchronised the buffer for the CPU), so it is done with the staging
         // buffer; the slot is still the caller's until `release`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                ((&raw const BLK_DMA.buf[t]) as *const u8).add(off), dst.as_mut_ptr(), dst.len());
-        }
+        unsafe { core::ptr::copy_nonoverlapping(BLK_DMA.buf(t).add(off), dst.as_mut_ptr(), dst.len()) };
     }
 
     fn parked(&self) -> bool {

@@ -559,12 +559,12 @@ mod tests {
 
     /// An op on `DOMAIN_SELF`. The one word is the time. None ended is `Pending`, and a sleeping wait with no child is `NotHeld`.
     #[test]
-    fn a_reap_of_any_child_answers_its_id_and_code() {
+    fn child_exit_reports_id_code() {
         kernel(&[41, -(Status::TimedOut as isize), -(Status::NotChild as isize)]);
         set(|k| k.exit_code = 9);
-        assert_eq!(domain::reap_any(0).map(|(t, n)| (t.raw(), n)), Ok((41, azos_abi::exit_note::ExitNote::Exited(9))));
-        assert_eq!(domain::reap_any(0), Err(WaitError::Pending));
-        assert_eq!(domain::reap_any(5), Err(WaitError::NotHeld));
+        assert_eq!(domain::next_child_exit(0).map(|(t, n)| (t.raw(), n)), Ok((41, azos_abi::exit_note::ExitNote::Exited(9))));
+        assert_eq!(domain::next_child_exit(0), Err(WaitError::Pending));
+        assert_eq!(domain::next_child_exit(5), Err(WaitError::NotHeld));
         let c = calls();
         assert_eq!(c[0].1, [DOMAIN_SELF.to_wire(), DOMAIN_WAIT as u64, 0, 0, 0, 0]);
         assert_eq!(c[2].1[2], 5, "the time is the one word");
@@ -2162,6 +2162,18 @@ mod rings_ports_calls {
         assert_eq!(calls().len(), 1, "only the create reached the kernel");
         assert_eq!(port::bind(port.as_ref(), timer, PORT_KEY_LIBRARY - 1), Ok(()));
         let _ = port.into_raw();
+    }
+
+    #[test]
+    fn batch_counts_wire_records() {
+        let port = CapRef::<targets::Port>::from_raw(word::<targets::Port>(1)).unwrap();
+        let mut buf = [[0; PORT_WAIT_EVENT_BYTES]; 3];
+        kernel(&[(2 * PORT_WAIT_EVENT_BYTES) as isize]);
+        assert_eq!(port::wait_batch(port, 7, &mut []), Ok(0));
+        assert_eq!(port::wait_batch(port, 7, &mut buf), Ok(2));
+        let c = calls();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0], (SYS_PORT_WAIT, [port.raw() as u64, buf.as_mut_ptr() as u64, 7, 3, 0, 0]));
     }
 
     #[test]

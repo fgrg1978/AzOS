@@ -126,8 +126,7 @@ fn kernel_reads_described_machine() {
     assert_eq!(k.ram(), [(GIB + MIB, GIB + 12 * MIB), (GIB + 13 * MIB, GIB + 14 * MIB), (4 * GIB, 5 * GIB)]);
     assert!(k.keeps(GIB + 11 * MIB, GIB + 12 * MIB), "the ACPI tables stay");
     assert!(!k.keeps(GIB + 10 * MIB, GIB + 11 * MIB), "boot services give theirs up");
-    // SAFETY: the tree is whole.
-    let info = unsafe { dtb_parse(out.as_ptr()) }.unwrap();
+    let info = dtb_parse(azos_dtb::check(&out).expect("a whole tree")).unwrap();
     assert_eq!(azos_dtb::dtb_compatible_str(&info), b"azos,acpi-machine");
 }
 
@@ -135,11 +134,9 @@ fn kernel_reads_described_machine() {
 fn origin_and_gaps_named() {
     let t = tree(&memory(&[(7, GIB, GIB, 0)])).unwrap();
     let chosen = (0..t.len() as u32).step_by(4).find(|&n| {
-        // SAFETY: the tree is whole; the reader bounds the node offset.
-        unsafe { dtb_node_prop(t.as_ptr(), n, b"azos,described-by") }.is_some()
+        dtb_node_prop(azos_dtb::check(&t).expect("a whole tree"), n, b"azos,described-by").is_some()
     }).expect("marked");
-    // SAFETY: as above.
-    let prop = |name: &[u8]| unsafe { dtb_node_prop(t.as_ptr(), chosen, name) }.map(<[u8]>::to_vec);
+    let prop = |name: &[u8]| dtb_node_prop(azos_dtb::check(&t).expect("a whole tree"), chosen, name).map(<[u8]>::to_vec);
     assert_eq!(prop(b"azos,described-by").unwrap(), b"acpi\0");
     assert_eq!(prop(b"azos,acpi-rsdp").unwrap(), 0x1_2345_6000u64.to_be_bytes());
     let missing = prop(b"azos,missing").unwrap();

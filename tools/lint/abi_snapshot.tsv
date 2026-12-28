@@ -5,12 +5,15 @@
 # `@break`: a major a frozen surface took for a security fix, and why.
 # Regenerate with `python3 tools/lint/abi_snapshot.py --write`; flipping a status is a reviewed edit.
 syscall	@status	provisional
-syscall	const ABI	version::Version=version::Version::new(1,8)
+syscall	const ABI	version::Version=version::Version::new(1,9)
 syscall	const ABI_NOTE	AbiNote=AbiNote{namesz:ABI_NOTE_NAME.len()as u32,descsz:4,ty:ABI_NOTE_TYPE,name:*b"AZOS\0\0\0\0",desc:ABI_VERSION}
 syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
 syscall	const ABI_NOTE_TYPE	u32=2
 syscall	const ABI_NOTE_TYPE_PRE_V1	u32=1
 syscall	const ABI_VERSION	u32=ABI.to_word()
+syscall	const ADOPT_ORPHANS_CLEAR	u64=2
+syscall	const ADOPT_ORPHANS_GET	u64=0
+syscall	const ADOPT_ORPHANS_SET	u64=1
 syscall	const CALL_NOTICE_BUDGET	u16=crate::error::Status::Quota as u16
 syscall	const CAP_INFO_ENDPOINT	u64=3
 syscall	const CAP_INFO_LAUNCH	u64=4
@@ -145,9 +148,6 @@ syscall	const STAT_OFF_MTIME	usize=24
 syscall	const STAT_OFF_RIGHTS	usize=12
 syscall	const STAT_OFF_SIZE	usize=0
 syscall	const STOP_LOANS_LEFT	u64=2
-syscall	const SUBREAPER_CLEAR	u64=2
-syscall	const SUBREAPER_GET	u64=0
-syscall	const SUBREAPER_SET	u64=1
 syscall	const SYSCALL_ABI_CANARY_A1	u64=0x0CA1_1EE5
 syscall	const SYSCALL_CASE	[u8;SYS_NR_RESERVED_UPPER as usize]={let mut t=[0u8;SYS_NR_RESERVED_UPPER as usize];t[SYS_CAP_INFO as usize]=CASE_AUTHORITY;t[SYS_CAP_CLOSE as usize]=CASE_AUTHORITY;t[SYS_CAP_DERIVE as usize]=CASE_AUTHORITY;t[SYS_CAP_REVOKE as usize]=CASE_AUTHORITY;t[SYS_SPAWN_EX as usize]=CASE_AUTHORITY;t[SYS_THREAD_CREATE as usize]=CASE_AUTHORITY;t[SYS_THREAD_EXIT as usize]=CASE_AUTHORITY;t[SYS_EXIT as usize]=CASE_AUTHORITY;t[SYS_STOP as usize]=CASE_AUTHORITY;t[SYS_GETPID as usize]=CASE_AUTHORITY;t[SYS_YIELD as usize]=CASE_BLOCK_WAKE;t[SYS_SLEEP_UNTIL as usize]=CASE_BLOCK_WAKE;t[SYS_SCHEDCTL as usize]=CASE_AUTHORITY;t[SYS_MO_CREATE as usize]=CASE_AUTHORITY;t[SYS_MO_MAP as usize]=CASE_AUTHORITY;t[SYS_MO_UNMAP as usize]=CASE_AUTHORITY;t[SYS_IPC_REPLY_ACCEPT as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_CALL as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_ACCEPT as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_REPLY as usize]=CASE_BLOCK_WAKE;t[SYS_IPC_REPLY_DELEGATE as usize]=CASE_BLOCK_WAKE;t[SYS_RING_SETUP as usize]=CASE_AUTHORITY;t[SYS_RING_ENTER as usize]=CASE_BLOCK_WAKE;t[SYS_PORT_WAIT as usize]=CASE_BLOCK_WAKE;t[SYS_FUTEX_WAIT as usize]=CASE_BLOCK_WAKE;t[SYS_FUTEX_WAKE as usize]=CASE_BLOCK_WAKE;t[SYS_FOREIGN_ENTRY as usize]=CASE_AUTHORITY;t[SYS_FOREIGN_RESUME as usize]=CASE_AUTHORITY;t[SYS_INVOKE as usize]=CASE_AUTHORITY;t[SYS_FOREIGN_FORK as usize]=CASE_AUTHORITY;t}
 syscall	const SYSIMAGE_NOTE_DESC_LEN	usize=48
@@ -237,7 +237,7 @@ syscall	names SYS_IPC_REPLY_DELEGATE	first(2)
 syscall	names SYS_MO_CREATE	first(3)
 syscall	names SYS_MO_MAP	first(if a[0]==0{5}else{2})
 syscall	names SYS_MO_UNMAP	first(if a[0]==0{3}else{1})
-syscall	names SYS_PORT_WAIT	first(3)
+syscall	names SYS_PORT_WAIT	first(4)
 syscall	names SYS_RING_ENTER	first(3)
 syscall	names SYS_RING_SETUP	first(3)
 syscall	names SYS_SCHEDCTL/SCHEDCTL_CLASS_FAIR	first(3)|1<<5
@@ -288,7 +288,9 @@ invoke	const DEVICE_WINDOW_CONFIG	u64=7
 invoke	const DMA_BIDIRECTIONAL	u64=2
 invoke	const DMA_FROM_DEVICE	u64=1
 invoke	const DMA_TO_DEVICE	u64=0
+invoke	const DOMAIN_ADOPT_ORPHANS	u16=op(CapKind::Domain,CLASS_ADMIN,7)
 invoke	const DOMAIN_CHILD_CAP	u16=op(CapKind::Domain,CLASS_ADMIN,54)
+invoke	const DOMAIN_CLEAR_THREAD_ON_EXIT	u16=op(CapKind::Domain,CLASS_CTL,50)
 invoke	const DOMAIN_CREATE_ENDPOINT	u16=op(CapKind::Domain,CLASS_CTL,5)
 invoke	const DOMAIN_CREATE_PORT	u16=op(CapKind::Domain,CLASS_CTL,4)
 invoke	const DOMAIN_HANDOVER	u16=op(CapKind::Domain,CLASS_ADMIN,55)
@@ -307,11 +309,9 @@ invoke	const DOMAIN_NARROW_NO_PORTS	u64=2
 invoke	const DOMAIN_NET_GETIP	u16=op(CapKind::Domain,CLASS_READ,18)
 invoke	const DOMAIN_PLEDGE	u16=op(CapKind::Domain,CLASS_ADMIN,9)
 invoke	const DOMAIN_SELF	CapHandle=CapHandle::pack_checked(CapType::new(CapKind::Domain,1),0,0).expect("handle fields fit")
-invoke	const DOMAIN_SET_CLEAR_TID	u16=op(CapKind::Domain,CLASS_CTL,50)
 invoke	const DOMAIN_SET_FILTER	u16=op(CapKind::Domain,CLASS_ADMIN,8)
 invoke	const DOMAIN_SET_THREAD_POINTER	u16=op(CapKind::Domain,CLASS_CTL,56)
 invoke	const DOMAIN_SOCKET	u16=op(CapKind::Domain,CLASS_NET,28)
-invoke	const DOMAIN_SUBREAPER	u16=op(CapKind::Domain,CLASS_ADMIN,7)
 invoke	const DOMAIN_SUP_GIVE_UP	u16=op(CapKind::Domain,CLASS_ADMIN,51)
 invoke	const DOMAIN_TASKINFO	u16=op(CapKind::Domain,CLASS_READ,17)
 invoke	const DOMAIN_TRIM	u16=op(CapKind::Domain,CLASS_ADMIN,58)
@@ -472,7 +472,9 @@ invoke	shape DEVICE_DMA_UNMAP	&[Value]
 invoke	shape DEVICE_IOPORT_ENABLE	&[Value,Value,Value,Value]
 invoke	shape DEVICE_IRQ_ACK	&[]
 invoke	shape DEVICE_MMIO_MAP	&[Value,Value,Value,Value]
+invoke	shape DOMAIN_ADOPT_ORPHANS	&[Value]
 invoke	shape DOMAIN_CHILD_CAP	&[Value]
+invoke	shape DOMAIN_CLEAR_THREAD_ON_EXIT	&[Place]
 invoke	shape DOMAIN_CREATE_ENDPOINT	&[Value,Value,Value,Value]
 invoke	shape DOMAIN_CREATE_PORT	&[Value,Value,Value,Value]
 invoke	shape DOMAIN_HANDOVER	&[Value;MSG_WORDS_MAX]
@@ -486,11 +488,9 @@ invoke	shape DOMAIN_MPROTECT	&[Place,Len,Value]
 invoke	shape DOMAIN_NARROW	&[Value,Value,Value]
 invoke	shape DOMAIN_NET_GETIP	&[]
 invoke	shape DOMAIN_PLEDGE	&[Value]
-invoke	shape DOMAIN_SET_CLEAR_TID	&[Place]
 invoke	shape DOMAIN_SET_FILTER	&[Value]
 invoke	shape DOMAIN_SET_THREAD_POINTER	&[Place]
 invoke	shape DOMAIN_SOCKET	&[Value,Reads,Len]
-invoke	shape DOMAIN_SUBREAPER	&[Value]
 invoke	shape DOMAIN_SUP_GIVE_UP	&[Value]
 invoke	shape DOMAIN_TASKINFO	&[Writes,Len,Value]
 invoke	shape DOMAIN_TRIM	&[Value,Value]
@@ -580,7 +580,9 @@ invoke	words DEVICE_DMA_UNMAP	1
 invoke	words DEVICE_IOPORT_ENABLE	4
 invoke	words DEVICE_IRQ_ACK	0
 invoke	words DEVICE_MMIO_MAP	4
+invoke	words DOMAIN_ADOPT_ORPHANS	1
 invoke	words DOMAIN_CHILD_CAP	1
+invoke	words DOMAIN_CLEAR_THREAD_ON_EXIT	1
 invoke	words DOMAIN_CREATE_ENDPOINT	4
 invoke	words DOMAIN_CREATE_PORT	4
 invoke	words DOMAIN_HANDOVER	MSG_WORDS_MAX
@@ -594,11 +596,9 @@ invoke	words DOMAIN_MPROTECT	3
 invoke	words DOMAIN_NARROW	3
 invoke	words DOMAIN_NET_GETIP	0
 invoke	words DOMAIN_PLEDGE	1
-invoke	words DOMAIN_SET_CLEAR_TID	1
 invoke	words DOMAIN_SET_FILTER	1
 invoke	words DOMAIN_SET_THREAD_POINTER	1
 invoke	words DOMAIN_SOCKET	3
-invoke	words DOMAIN_SUBREAPER	1
 invoke	words DOMAIN_SUP_GIVE_UP	1
 invoke	words DOMAIN_TASKINFO	3
 invoke	words DOMAIN_TRIM	2
@@ -1993,6 +1993,7 @@ abi_types	enum NodeKind	repr(Rust)
 abi_types	enum Place	repr(Rust)
 abi_types	enum RenameMode	repr(u64)
 abi_types	enum ResourceKind	repr(u8)
+abi_types	enum TextError	repr(Rust)
 abi_types	enum VersionError	repr(Rust)
 abi_types	field Booked.d	#2 u64
 abi_types	field Booked.density_ppm	#3 u32
@@ -2126,6 +2127,7 @@ abi_types	fn ns_to_ticks_ceil	pub const fn ns_to_ticks_ceil(ns:u64,freq_hz:u64)-
 abi_types	fn permit_check	pub const fn permit_check(id:u32)->Result<(),PermitRefused>
 abi_types	fn permit_check_tail	pub const fn permit_check_tail(tail:[u8;PERMIT_ID_BYTES])->Result<(),PermitRefused>
 abi_types	fn permit_served	pub const fn permit_served()->bool
+abi_types	fn read_text	pub fn read_text(value:&[u8])->Result<(u64,u16),TextError>
 abi_types	fn served	pub const fn served(class:u64)->bool
 abi_types	fn stop_args_ok	pub const fn stop_args_ok(how:u64,flags:u64,a4:u64)->bool
 abi_types	fn tai_minus_utc	pub fn tai_minus_utc(leaps:impl IntoIterator<Item=(u64,u16)>,unix_secs:u64)->Option<u16>
@@ -2188,6 +2190,11 @@ abi_types	variant RenameMode::NoReplace	=1
 abi_types	variant RenameMode::Replace	=0
 abi_types	variant ResourceKind::Kmem	=2
 abi_types	variant ResourceKind::Memory	=1
+abi_types	variant TextError::BadValue	#0
+abi_types	variant TextError::TooLong	#3
+abi_types	variant TextError::Unsupported	#4
+abi_types	variant TextError::Unterminated	#2
+abi_types	variant TextError::WriteAsString	#1
 abi_types	variant VersionError::Major	#0
 abi_types	variant VersionError::Minor	#1
 abi_types	variant VersionError::Newer	#3
@@ -2201,7 +2208,9 @@ abi_power	@status	report
 abi_power	const HOTPLUG_REFUSED_BOOT_CPU	u32=3
 abi_power	const HOTPLUG_REFUSED_BUSY	u32=11
 abi_power	const HOTPLUG_REFUSED_CALLER_CPU	u32=5
+abi_power	const HOTPLUG_REFUSED_COUNT	u32=16
 abi_power	const HOTPLUG_REFUSED_FIRMWARE_REFUSED	u32=13
+abi_power	const HOTPLUG_REFUSED_INTERRUPT_STAYS	u32=15
 abi_power	const HOTPLUG_REFUSED_ISOLATED	u32=7
 abi_power	const HOTPLUG_REFUSED_LAST_CPU	u32=4
 abi_power	const HOTPLUG_REFUSED_NEVER_STOPPED	u32=14
@@ -2940,6 +2949,7 @@ libsys	fn msi_bind	pub fn msi_bind(dev:&Device,vector:u16,port:CapRef<'_,Port>,k
 libsys	fn msi_unbind	pub fn msi_unbind(dev:&Device,vector:u16,port:CapRef<'_,Port>)->Result<(),DeviceError>
 libsys	fn name_beneath	pub fn name_beneath<'p>(at:&[u8],path:&'p[u8])->Option<&'p[u8]>
 libsys	fn narrow	pub fn narrow<T:CapTarget>(cap:CapRef<'_,T>,rights:CapPerms,classes:u16,expiry_ns:u64)->Result<Cap<T>,TableError>
+libsys	fn next_child_exit	pub fn next_child_exit(timeout_ns:u64)->Result<(TaskId,ExitNote),WaitError>
 libsys	fn nicq	pub fn nicq(resource:u32)->Result<CapRef<'static,NicQueue>,DeviceError>
 libsys	fn nicq_attach	pub fn nicq_attach(queue:CapRef<'static,NicQueue>,slots:u32)->Result<NicRings,DeviceError>
 libsys	fn nicq_join	pub fn nicq_join(rings:&NicRings,mac:[u8;6])->Result<(),DeviceError>
@@ -2976,7 +2986,6 @@ libsys	fn read_at	pub fn read_at(file:CapRef<'_,File,impl Has<Read>>,offset:u64,
 libsys	fn read_dir	pub fn read_dir(dir:CapRef<'_,Dir>,name:&[u8],cookie:u64,buf:&mut[u8])->Result<DirRead,FsError>
 libsys	fn read_next	pub fn read_next(file:CapRef<'_,File,impl Has<Read>>,at:&mut u64,buf:&mut[u8])->Result<usize,IoError>
 libsys	fn ready	pub fn ready(p:PipeEnd)->Option<Ready>
-libsys	fn reap_any	pub fn reap_any(timeout_ns:u64)->Result<(TaskId,ExitNote),WaitError>
 libsys	fn recv	pub fn recv(stream:impl Names<NetStream>,buf:&mut[u8])->Result<usize,NetError>
 libsys	fn recv_from	pub fn recv_from(port:impl Names<NetDatagram>,buf:&mut[u8],from:Option<&mut SockAddr>)->Result<usize,NetError>
 libsys	fn region_of	pub fn region_of(p:PipeEnd)->Result<(azos_abi::cap::HandleWord,End),IoError>
@@ -3071,6 +3080,7 @@ libsys	fn verify	pub fn verify(file:&[u8],name:&[u8])->Result<u64,Status>
 libsys	fn victim	pub fn victim(index:usize)->Result<CapRef<'static,azos_abi::cap::targets::Domain>,TableError>
 libsys	fn victim_wait_ms	pub fn victim_wait_ms()->Result<u32,TableError>
 libsys	fn wait	pub fn wait(port:CapRef<'_,Port>,deadline_ns:u64)->Result<Option<Event>,PortError> | pub fn wait(task:CapRef<'_,Domain,impl Has<Read>>,timeout_ns:u64)->Result<ExitNote,WaitError>
+libsys	fn wait_batch	pub fn wait_batch(port:CapRef<'_,Port>,deadline_ns:u64,out:&mut[[u8;PORT_WAIT_EVENT_BYTES]])->Result<usize,PortError>
 libsys	fn wait_subtree	pub fn wait_subtree(task:CapRef<'_,Domain,impl Has<Read>>,timeout_ns:u64)->Result<ExitNote,WaitError>
 libsys	fn write	pub fn write(p:PipeEnd,buf:&[u8])->Result<usize,IoError> | pub fn write(role:Role,buf:&[u8])->Result<usize,IoError>
 libsys	fn write_all	pub fn write_all(role:Role,mut buf:&[u8])->Result<(),IoError>
@@ -3906,6 +3916,7 @@ records	const record::FLAG_CLOCK_UNCALIBRATED	u8=0x80
 records	const record::HDR_BYTES	usize=192
 records	const record::MAGIC	u32=u32::from_le_bytes(*b"REC1")
 records	const record::MAX_RINGS	usize=8
+records	const record::Merge::EMPTY	Self=Self{region:Region{rings:0,ts_hz:0,geom:[Geom::NONE;MAX_RINGS]},cursor:[0;MAX_RINGS],have:[false;MAX_RINGS],env:[Envelope::EMPTY;MAX_RINGS],buf:[[0;P];MAX_RINGS],lost:[0;MAX_RINGS],stale:[0;MAX_RINGS],}
 records	const record::REPLAY_PAYLOAD_MAX	usize=512
 records	const record::RING_HDR_BYTES	usize=64
 records	const record::SOURCE_DECISION	u8=2
@@ -3915,7 +3926,7 @@ records	const record::SOURCE_SECURITY	u8=4
 records	const record::SOURCE_TELEMETRY	u8=3
 records	const record::SURFACE	&str="records"
 records	const record::VERSION	u32=VERSION_OF.major as u32|(VERSION_OF.minor as u32)<<16
-records	const record::VERSION_OF	Version=Version::new(2,0)
+records	const record::VERSION_OF	Version=Version::new(2,1)
 records	field record::Envelope.clock	#2 u8
 records	field record::Envelope.cpu	#6 u16
 records	field record::Envelope.flags	#7 u8
@@ -4507,7 +4518,7 @@ image	tag azos.slot=	domain
 topology	@status	report
 topology	const ACTUATOR_ROW_MINOR	u16=Minor::ActuatorKeys.number()
 topology	const CAPS_FORMAT_MAX	u8=1
-topology	const CAPS_FORMAT_MINOR	u16=37
+topology	const CAPS_FORMAT_MINOR	u16=38
 topology	const CONFIG_SIG_DOMAIN	[u8;16]=*b"AZOS-CFG-SIG-v02"
 topology	const CONFIG_SIG_LEN	usize=4+1+1+2+crate::device_record::DEVICE_ID_LEN+8+SIG_LEN
 topology	const CONFIG_SIG_MAGIC	[u8;4]=*b"KCFG"
@@ -4607,6 +4618,7 @@ topology	kw fallback	key
 topology	kw filled_by	key
 topology	kw firmware	key
 topology	kw floor_now	key
+topology	kw fork_children	key
 topology	kw format	key
 topology	kw guest	key
 topology	kw has_exit	key
@@ -4779,6 +4791,7 @@ topology	variant Minor::DeviceAllow	=13
 topology	variant Minor::DeviceOps	=24
 topology	variant Minor::EarlyFloor	=19
 topology	variant Minor::FolderClasses	=31
+topology	variant Minor::ForkChildren	=38
 topology	variant Minor::ImageKey	=7
 topology	variant Minor::InstallKeys	=8
 topology	variant Minor::IrqThreads	=29
@@ -4828,7 +4841,7 @@ topology	variant SourcePolicy::SignedOrBuiltin	#1 {invalid_halts:bool,}
 topology	variant SourcePolicy::SignedRequired	#2
 ext_api	@status	report
 ext_api	const API_LEVEL	u16=1
-ext_api	const API_MINOR	u16=0
+ext_api	const API_MINOR	u16=1
 ext_api	enum BootHook	repr(Rust)
 ext_api	field EffectLoop.body	#1 fn(usize)
 ext_api	field EffectLoop.name	#0 &'static str
@@ -4865,6 +4878,7 @@ ext_api	variant BootHook::Enforcer	#5 (&'static Enforcer)
 ext_api	variant BootHook::RecoveryCommand	#8 (&'static RecoveryCommand)
 ext_api	variant BootHook::SecurityReport	#7 (fn())
 ext_api	variant BootHook::Tasks	#3 (fn(EnableLine))
+ext_api	variant BootHook::Unhealthy	#9 (fn()->Option<&'static str>)
 hyp	@status	report
 hyp	const hyp::ABI_MINOR	u64=0
 hyp	const hyp::ABI_VERSION	u64=1
@@ -6129,6 +6143,7 @@ kconfig	PRESET_WEARABLE	bool
 kconfig	PRESSD_ACT_PERMILLE	int
 kconfig	PRESSD_PROBE_MS	int
 kconfig	PRESSD_TRIM_PAGES	int
+kconfig	PRESSURE_FREEZE_TEST	bool
 kconfig	PRESSURE_SERVICE_DEADLINE_MS	int
 kconfig	PROFILER	bool
 kconfig	PROFILER_DEPTH	int
@@ -6831,6 +6846,7 @@ kconfig	USERSPACE_FD	bool
 kconfig	USERSPACE_KIBI	bool
 kconfig	USERSPACE_PWD	bool
 kconfig	USERSPACE_RG	bool
+kconfig	USERSPACE_SDKTEST	bool
 kconfig	USERSPACE_TRUE	bool
 kconfig	USERSPACE_UUTILS	bool
 kconfig	USER_ALLOC_BLOCK_KB	int

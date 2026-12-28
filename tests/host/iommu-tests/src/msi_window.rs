@@ -114,12 +114,25 @@ fn msi_route_moves_and_goes() {
     let m = u.msi_route(DEV, 70, FILE[0]).unwrap();
     assert_eq!(u.msi_route(DEV, 70, FILE[1]), Ok(m), "the device keeps its message");
     assert_eq!(raised(dc(leaf, DEV), m.address, 1), Some((70, FILE[1])));
-    u.msi_unroute(70).unwrap();
+    u.msi_unroute(DEV, 70).unwrap();
     assert_eq!(raised(dc(leaf, DEV), m.address, 1), None);
     let tag = (dc(leaf, DEV)[2] >> 12) as u16;
     let gvma = cmds(mem.page(0), 256).iter().filter(|c| **c == riscv::cmd_iotinval_gvma_gscid(tag)).count();
     assert_eq!(gvma, 4, "with the attach, the first route, the move and the end");
     assert_eq!(u.msi_route(DEV, 71, FILE[0]).unwrap(), m, "the page is free again");
+}
+
+#[test]
+fn unroute_preserves_other_requester() {
+    let (_, mut u, leaf) = unit();
+    for dev in [DEV, DEV + 1] {
+        u.msi_window(dev, AT).unwrap();
+        u.attach(dev, ON).unwrap();
+        u.msi_route(dev, 70, FILE[0]).unwrap();
+    }
+    u.msi_unroute(DEV, 70).unwrap();
+    assert_eq!(raised(dc(leaf, DEV), AT, 1), None);
+    assert_eq!(raised(dc(leaf, DEV + 1), AT, 1), Some((70, FILE[0])));
 }
 
 #[test]
@@ -153,7 +166,7 @@ fn msi_table_reused_only_idle() {
     u.msi_route(0x20, 70, FILE[0]).unwrap();
     u.attach(0x20, DomainMode::Block).unwrap();
     assert!(u.msi_window(0x20 + n, AT).is_err(), "its messages may still be routed");
-    u.msi_unroute(70).unwrap();
+    u.msi_unroute(0x20, 70).unwrap();
     assert_eq!(u.msi_window(0x20 + n, AT), Ok(Some(MSI_WINDOW_BYTES)));
     assert!(u.msi_route(0x20, 71, FILE[0]).is_err(), "the first has none now");
     assert!(u.msi_window(0x20, AT).is_err(), "nor does it take back one whose attach is to come");
@@ -265,7 +278,7 @@ fn kernel_devices_raise_only_own() {
     assert_eq!(a.message((FILE[1], 70)), Ok(first));
     assert_eq!(reachable(w, DEV), [(70, FILE[1])]);
     assert_eq!(a.message((AT + 4 * MSI_WINDOW_BYTES, 70)), Ok(first), "a file past the window too");
-    w.unit.lock().unwrap().msi_unroute(70).unwrap();
+    w.unit.lock().unwrap().msi_unroute(DEV, 70).unwrap();
     assert!(reachable(w, DEV).is_empty(), "the identity can be another's");
 }
 
@@ -277,7 +290,7 @@ fn lost_window_stops_the_enable() {
     d.message((FILE[0], 70)).unwrap();
     {
         let mut u = w.unit.lock().unwrap();
-        u.msi_unroute(70).unwrap();
+        u.msi_unroute(DEV, 70).unwrap();
         u.attach(DEV, DomainMode::Block).unwrap();
         assert!((0x20..0x2000).any(|other| u.msi_window(other, AT).is_err()), "every window is another device's");
     }

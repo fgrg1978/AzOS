@@ -69,6 +69,8 @@ mod exec_turn;
 pub mod psi;
 pub mod runnable_count;
 pub mod stop_loops;
+#[cfg(feature = "wcet")]
+mod stop_timing;
 pub mod group;
 mod group_table;
 pub mod futex;

@@ -6,5 +6,5 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-486	crates/core/topology/src/parser.rs	crates/core/topology/src/parser.rs
 346	crates/core/topology/src/types.rs	crates/core/topology/src/types.rs
+278	crates/core/topology/src/parser.rs	crates/core/topology/src/parser.rs

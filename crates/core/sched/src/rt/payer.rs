@@ -64,7 +64,7 @@ impl lend::Tasks for Kernel {
     }
 
     fn home(&self, s: usize) -> usize {
-        task_ref(s).context.tp as usize
+        task_ref(s).last_cpu()
     }
 
     fn woken(&self, t: usize, cpu: usize) -> bool {

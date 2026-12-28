@@ -87,10 +87,8 @@ impl TopoNode {
 /// Where `/cpus/cpu-map` puts each CPU, and its `capacity-dmips-mhz`.
 /// `socketN` / `clusterN` / `coreN` / `threadN` (riscv64 and arm). A leaf's `cpu` property is a phandle. Ordinals are document order, so equal ordinals share a level. A leaf directly in a cluster (the binding does not allow it) is a core of its own. No map means every level is [`DT_TOPO_NONE`].
 /// CPUs match `device_type`. The map matches node names (it has no `compatible`). A CPU with no `phandle`, or none a leaf names, is not in the map.
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_cpu_topology(ptr: *const u8) -> Option<DtTopology> {
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_cpu_topology(tree: Dtb<'_>) -> Option<DtTopology> {
+    let mut c = tree.cursor();
     let mut out = DtTopology::EMPTY;
     // Leaves of the map: (phandle, socket, cluster, core).
     let mut leaves = [(0u32, DT_TOPO_NONE, DT_TOPO_NONE, DT_TOPO_NONE); DT_TOPO_CPUS];

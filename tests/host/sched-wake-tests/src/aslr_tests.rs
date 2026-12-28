@@ -193,6 +193,52 @@ fn places_follow_the_room() {
     assert_eq!(aslr_steps(&img, hdr, &tight, PAGE), None, "no room for a second place");
 }
 
+#[test]
+fn upper_places_clear_devices() {
+    let upper = (LOW_MAX + BLOCK, 2 * LOW_MAX);
+    for m in MACHINES {
+        let img = native(m, &[], &[], &[]);
+        let hdr = parse_header(&img, m).unwrap();
+        let p = params(m, true);
+        let places = super::elf_bounds::aslr_steps_above(&img, hdr, &p, PAGE, upper).unwrap();
+        assert!(places.count > 1 << 13);
+        let mut previous = None;
+        for k in 0..places.count {
+            let word = ((k as u128) << 64).div_ceil(places.count as u128) as u64;
+            let d = places.pick(word);
+            assert!(previous.is_none_or(|v| d > v));
+            assert!(LINK_END + d <= LOW_MAX || TABLE_VA as usize + d >= upper.0);
+            assert!(LINK_END + d <= upper.1);
+            previous = Some(d);
+        }
+        let delta = places.pick(u64::MAX);
+        let mut placed = at(m, delta);
+        placed.limits.low_max = upper.1;
+        let mut walk = SegWalk::new(&img, img.len(), hdr, placed);
+        assert!(walk.by_ref().all(|s| s.is_ok()));
+        let end = walk.finish();
+        assert!(end.entry_ok);
+        assert_eq!(end.entry, TEXT_VA + delta as u64);
+    }
+}
+
+#[test]
+fn cached_text_reloads_data() {
+    for m in MACHINES {
+        let img = native(m, &[(WORD_VA, TEXT_VA)], &[], &[]);
+        let hdr = parse_header(&img, m).unwrap();
+        let delta = 8 * PAGE;
+        let mut pages = std::collections::BTreeSet::new();
+        assert!(super::elf_bounds::fill_runs(&img, img.len(), hdr, at(m, delta), 0..img.len(), true, |page, _, _, _| {
+            pages.insert(page);
+            true
+        }));
+        assert_eq!(pages.into_iter().collect::<Vec<_>>(), [TABLE_VA as usize + delta, DATA_VA as usize + delta]);
+        let (mem, _) = moved(&img, m, delta).unwrap();
+        assert_eq!(word(&mem, WORD_VA), TEXT_VA + delta as u64);
+    }
+}
+
 /// **A draw maps to a multiple of the step inside the places**, every place reachable.
 ///
 /// **Mutation.** Take `word % count` of the high bits only, or `count` places instead of `count - 1` steps: the

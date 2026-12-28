@@ -22,7 +22,7 @@ const STACK_FLOOR: usize = 0x7000_0000;
 const VDSO: usize = 0x2000_0000;
 
 fn placed(m: u16, ceiling: usize) -> ImageParams {
-    ImageParams { foreign_dyn: Some(DynPlacement { base: BASE, ceiling }), ..params(m, true) }
+    ImageParams { guest_dyn: Some(DynPlacement { base: BASE, ceiling }), ..params(m, true) }
 }
 
 fn walk(img: &[u8], m: u16, p: ImageParams) -> (Vec<Result<Segment, WalkReject>>, WalkEnd) {
@@ -139,7 +139,7 @@ fn pie_span_overflow_refused() {
             assert_eq!(walk(&img, m, placed(m, MMAP_FLOOR)).0, vec![Err(WalkReject::Segment(SegReject::Span))]);
         }
         let mut low = placed(m, MMAP_FLOOR);
-        low.foreign_dyn = Some(DynPlacement { base: 0x8000, ceiling: MMAP_FLOOR });
+        low.guest_dyn = Some(DynPlacement { base: 0x8000, ceiling: MMAP_FLOOR });
         let img = pie(m, ET_DYN, &PIE_PHS);
         assert_eq!(walk(&img, m, low).0, vec![Err(WalkReject::Segment(SegReject::Span))], "a base under the guard");
     }

@@ -290,7 +290,7 @@ impl Proc for AzosAbi {
         // A forked child has no handle, so it is reaped by the wait for any child. This task has one child at a time. Another id is a notice an earlier lane left.
         // `NotHeld` means there is no child, and polling will not create one.
         for _ in 0..POLL_BOUND {
-            match sys::domain::reap_any(0) {
+            match sys::domain::next_child_exit(0) {
                 Ok((t, _)) if t.raw() == child as u32 => return Ok(()),
                 Ok(_) => return Err(LANE_OTHER_CHILD),
                 // Notices are kept until reaped, so this is a real loss, not a slow child.

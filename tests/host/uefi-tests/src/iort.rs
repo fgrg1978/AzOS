@@ -88,8 +88,7 @@ fn messages_cross_smmu() {
     assert!(devices(&t).contains(&("arm,smmu-v3".into(), 0x905_0000, 0x2_0000, None, 106, false)));
     assert_eq!(words(&prop(&t, SMMU, b"interrupts").unwrap()), [0, 74, 1, 0, 75, 1, 0, 76, 1, 0, 77, 1]);
     assert_eq!(prop(&t, SMMU, b"interrupt-names").unwrap(), b"eventq\0priq\0cmdq-sync\0gerror\0");
-    // SAFETY: the tree is whole.
-    assert_eq!(unsafe { dtb_pci_host(t.as_ptr()) }.unwrap().dma_mask, (1 << 40) - 1);
+    assert_eq!(dtb_pci_host(azos_dtb::check(&t).expect("a whole tree")).unwrap().dma_mask, (1 << 40) - 1);
 }
 
 /// Canary `iort-count-trusted`: some firmware writes the count where the table wants it less one.

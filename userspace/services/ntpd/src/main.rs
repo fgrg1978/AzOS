@@ -166,7 +166,8 @@ fn round(sock: sys::HandleWord, servers: &mut Servers, clock: &mut ClockClient<E
         Err(sys::dev::outcome::REFUSED) => "refused",
         _ => "failed",
     };
-    say(format_args!("[ntpd] {} servers agree; {:?} offset {} ns: {}", chosen.survivors, servers.addr(chosen.id as usize), chosen.offset_ns, how));
+    say(format_args!("[ntpd] {} servers agree; {:?} offset {} ns: {} ({} of {} servers answered)",
+        chosen.survivors, servers.addr(chosen.id as usize), chosen.offset_ns, how, n, servers.len()));
     true
 }
 

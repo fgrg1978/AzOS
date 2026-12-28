@@ -566,7 +566,7 @@ fn the_tree_parses_back_with_the_kernels_own_parser() {
     for (isa, cpus) in [(Isa::Riscv64, 4), (Isa::Aarch64, 3), (Isa::Riscv64, 1), (Isa::Aarch64, 16)] {
         let c = cfg(isa, cpus, &ALL, b"console=hvc0 quiet");
         let (blob, _) = tree_of(&c);
-        let info = unsafe { azos_dtb::dtb_parse(blob.as_ptr()) }.unwrap_or_else(|| panic!("{isa:?} did not parse"));
+        let info = azos_dtb::dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).unwrap_or_else(|| panic!("{isa:?} did not parse"));
         assert_eq!((info.mem_base as u64, info.mem_size as u64), (c.ram_base, c.ram_bytes), "{isa:?}");
         assert_eq!(info.num_cpus, cpus, "{isa:?}");
         if isa == Isa::Riscv64 {
@@ -574,10 +574,10 @@ fn the_tree_parses_back_with_the_kernels_own_parser() {
             assert_eq!(info.plic_base as u64, dtb::platform(isa).intc_base);
         }
         let mut regs = [u64::MAX; 16];
-        assert_eq!(unsafe { azos_dtb::dtb_cpu_regs(blob.as_ptr(), &mut regs) }, Some(cpus));
+        assert_eq!(azos_dtb::dtb_cpu_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut regs), Some(cpus));
         assert_eq!(&regs[..cpus], &(0..cpus as u64).collect::<Vec<_>>()[..], "hart ids / MPIDR affinities");
         let mut args = [0u8; 64];
-        let n = unsafe { azos_dtb::dtb_bootargs(blob.as_ptr(), &mut args) }.unwrap();
+        let n = azos_dtb::dtb_bootargs(azos_dtb::check(&blob).expect("a whole tree"), &mut args).unwrap();
         assert_eq!(&args[..n], b"console=hvc0 quiet");
     }
 }
@@ -591,13 +591,11 @@ fn every_virtio_device_of_the_row_has_a_node_at_the_window_and_line_the_model_se
         let (blob, _) = tree_of(&cfg(isa, 2, &devices, b""));
         let p = dtb::platform(isa);
         let mut seen = Vec::new();
-        let n = unsafe {
-            azos_dtb::dtb_devices(blob.as_ptr(), &mut |d| {
-                if d.compatible.starts_with(b"virtio,mmio") {
-                    seen.push((d.name.to_vec(), d.base, d.size, d.irq));
-                }
-            })
-        };
+        let n = azos_dtb::dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d| {
+            if d.compatible.starts_with(b"virtio,mmio") {
+                seen.push((d.name.to_vec(), d.base, d.size, d.irq));
+            }
+        });
         assert!(n.is_some());
         let want: Vec<_> = [0usize, 2, 3]
             .iter()
@@ -846,7 +844,7 @@ fn a_riscv_or_arm_guest_gets_its_tree_below_the_kernel_and_its_address() {
         let kernel = if isa == Isa::Riscv64 { base + 0x20_0010 } else { base + 0x8_0010 };
         assert_eq!(entry, Entry { pc: kernel, arg: base }, "the tree is where firmware would be");
         let blob = ram.get(entry.arg, ram.bytes.len() - (entry.arg - base) as usize).to_vec();
-        let info = unsafe { azos_dtb::dtb_parse(blob.as_ptr()) }.unwrap();
+        let info = azos_dtb::dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         assert_eq!((info.mem_base as u64, info.mem_size as u64, info.num_cpus), (base, 64 * MIB, 2));
         // The tree does not overlap the kernel.
         let total = u32::from_be_bytes(blob[4..8].try_into().unwrap()) as u64;
@@ -862,7 +860,7 @@ fn a_guest_asked_for_less_memory_is_told_so_and_its_kernel_must_fit_in_it() {
         let mut view = crate::ctl::Limited::new(&mut full, 16 * MIB);
         let entry = life::prepare(&mut Bytes::new(file.clone()), &mut view, &setup(Isa::Riscv64, 1, b""), &mut scratch()).unwrap();
         let blob = view_get(&view, entry.arg);
-        let info = unsafe { azos_dtb::dtb_parse(blob.as_ptr()) }.unwrap();
+        let info = azos_dtb::dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
         assert_eq!((info.mem_base as u64, info.mem_size as u64), (base, 16 * MIB), "the tree names the smaller memory");
     }
     // A kernel linked above the visible memory is refused as one outside RAM.
@@ -888,7 +886,7 @@ fn the_tree_goes_above_the_kernel_when_nothing_is_free_below_it() {
     let e = Elf::new(Isa::Riscv64, base, vec![Seg::new(base, pattern(0x2100, 8))]);
     let entry = life::prepare(&mut Bytes::new(e.build()), &mut ram, &setup(Isa::Riscv64, 1, b""), &mut scratch()).unwrap();
     assert_eq!(entry.arg, base + 0x3000, "page-aligned, right above the image");
-    assert!(unsafe { azos_dtb::dtb_parse(ram.get(entry.arg, 4096).as_ptr()) }.is_some());
+    assert!(azos_dtb::dtb_parse(azos_dtb::check(&ram.get(entry.arg, 4096)).expect("a whole tree")).is_some());
     // And with no room above it either, the guest is not started.
     let mut ram = Mem::new(base, 0x2800);
     let e = Elf::new(Isa::Riscv64, base, vec![Seg::new(base, pattern(0x2100, 8))]);

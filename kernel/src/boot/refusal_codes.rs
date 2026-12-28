@@ -43,4 +43,6 @@ const _: () = {
     assert!(HotplugReason::Timeout.code() == HOTPLUG_REFUSED_TIMEOUT);
     assert!(HotplugReason::FirmwareRefused.code() == HOTPLUG_REFUSED_FIRMWARE_REFUSED);
     assert!(HotplugReason::NeverStopped.code() == HOTPLUG_REFUSED_NEVER_STOPPED);
+    assert!(HotplugReason::InterruptStays.code() == HOTPLUG_REFUSED_INTERRUPT_STAYS);
+    assert!(HotplugReason::ALL.len() as u32 + 1 == HOTPLUG_REFUSED_COUNT);
 };

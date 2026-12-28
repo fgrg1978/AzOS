@@ -9,6 +9,8 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
+mod image_stat;
+
 use azos_libsys as azos;
 
 use std::collections::HashMap;
@@ -19,9 +21,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn main() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("lent-dir") {
-        return std::process::ExitCode::from(if lent_dir_child() { 0 } else { 1 });
-    }
     println!("[sdktest] std on AzOS");
     std::process::ExitCode::from(azos::utest::run())
 }
@@ -375,17 +374,11 @@ fn fs_reaches_the_kernel_and_holds_its_edges() -> Result<(), &'static str> {
             if &magic != b"\x7fELF" {
                 return Err("the first bytes are not an ELF header");
             }
-            match f.metadata() {
-                Err(e) if e.kind() == Unsupported => {}
-                _ => return Err("a handle answers a stat"),
-            }
             let listed = std::fs::read_dir("/fat").map_err(|_| "read_dir")?.filter_map(Result::ok).any(|e| e.file_name() == "SDKTEST.ELF");
             if !listed {
                 return Err("SDKTEST.ELF is not in /fat");
             }
-            if std::fs::metadata("/fat/SDKTEST.ELF").map_err(|_| "stat")?.len() == 0 {
-                return Err("an empty image");
-            }
+            image_stat::check(&f, std::path::Path::new("/fat/SDKTEST.ELF"))?;
         }
         Err(_) => return Err("the read-only root was refused"),
     }
@@ -523,34 +516,11 @@ fn net_edges_and_udp_timeouts() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn lent_dir_child() -> bool {
-    let Some(dir) = azos::fs::startup_dir() else { return false };
-    if azos::arg(1) != Some(&b"lent-dir"[..]) || azos::fs::root().ok().map(|d| d.raw()) != Some(dir.raw()) {
-        return false;
-    }
-    let Ok(native) = azos::fs::open_root(b"/CONFIG.INI\0", azos::OpenFlags::READ) else { return false };
-    let mut native_bytes = [0; 16];
-    let Ok(n) = azos::fs::read_at(native.as_ref(), 0, &mut native_bytes) else { return false };
-    use std::io::Read;
-    let mut std_bytes = [0; 16];
-    let Ok(mut file) = std::fs::File::open("/CONFIG.INI") else { return false };
-    if n == 0 || n > std_bytes.len() || file.read_exact(&mut std_bytes[..n]).is_err() || native_bytes[..n] != std_bytes[..n] {
-        return false;
-    }
-    if std::env::args().nth(2).as_deref() == Some("pipe") {
-        use std::io::Write;
-        let mut out = std::io::stdout();
-        if out.write_all(b"std ").is_err() || out.flush().is_err() { return false; }
-        if azos::roles::write_all(azos::Role::Out, b"native").is_err() { return false; }
-    }
-    true
-}
-
 #[azos::test]
 fn std_sees_lent_directory() -> Result<(), &'static str> {
-    if azos::caps::launch(b"SDKTEST.ELF").is_err() { return Ok(()) }
+    if azos::caps::launch(b"SDKDIR.ELF").is_err() { return Ok(()) }
     use std::process::{Command, Stdio};
-    let out = Command::new("/fat/SDKTEST.ELF")
+    let out = Command::new("/fat/SDKDIR.ELF")
         .args(["lent-dir", "pipe"])
         .current_dir("/fat")
         .stdin(Stdio::null())

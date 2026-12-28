@@ -4,6 +4,8 @@
 
 # gate-slot: host_cfg_row 700
 gate_rows_trap_expected_kernel_fault_model_crypto_ota() {
+host_job mutant_row "signed version: metadata float accepted canary" signed-meta-float
+host_job mutant_row "signed version: index rejects quoted minor canary" signed-index-bare-only
 host_job mutant_row "entropy: jitter cycles dropped canary" jitter-cycles-dropped
 } # gate rows
 

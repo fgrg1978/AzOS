@@ -214,6 +214,7 @@ pub fn system_wdt_task(_: usize) {
         azos_sched::task_block(azos_sched::WaitReason::Timer(
             check_start + check_interval));
 
+        azos_sched::rt::stop_turn();
         // A timer interrupt that stops outright stops this pass too. The hardware watchdog covers that (`CONTROL_HEARTBEAT`, `ENFORCE_HEARTBEAT`). This check is a timer that stalls between wakes.
 
         // Before the rest of the pass: the sweep is lock-free and bounded by the watch table.

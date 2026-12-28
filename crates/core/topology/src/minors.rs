@@ -68,11 +68,13 @@ pub enum Minor {
     SignerClasses = 35,
     /// The `[login.NAME]` key `admin`.
     LoginAdmin = 37,
+    /// The task key `fork_children`.
+    ForkChildren = 38,
 }
 
 impl Minor {
     /// Every minor in use, in number order.
-    pub const ALL: [Minor; 27] = [
+    pub const ALL: [Minor; 28] = [
         Minor::LazyStart,
         Minor::PeerMeasurement,
         Minor::SafeKey,
@@ -100,6 +102,7 @@ impl Minor {
         Minor::FolderClasses,
         Minor::SignerClasses,
         Minor::LoginAdmin,
+        Minor::ForkChildren,
     ];
 
     /// The newest minor: the one this parser reads and the emitter writes.
@@ -139,6 +142,7 @@ impl Minor {
             Minor::CpuShareKeys => "[task.NAME] cpu_weight, cpu_max_us and cpu_period_us",
             Minor::FolderClasses => "perm on a directory and [task.NAME] sees_origin",
             Minor::SignerClasses => "[signer.NAME] classes",
+            Minor::ForkChildren => "[task.NAME] fork_children",
             Minor::LoginAdmin => "[login.NAME] admin",
         }
     }

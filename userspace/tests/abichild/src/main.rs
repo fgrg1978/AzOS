@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as AO};
 mod shared;
 use shared::*;
 
-mod fork;
+mod linux_fork_probe;
 
 /// Exit code when the orphan saw `want` adopt it.
 const ORPHAN_ADOPTED: i32 = 0x5A;
@@ -107,7 +107,7 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
         b"mmap-stale" => mmap_stale(),
         b"udp-server" => udp_server(num(2) as u32, num(3) as u16),
         b"foreign" => foreign(),
-        b"foreign-fork" => fork::run(),
+        b"foreign-fork" => linux_fork_probe::run(),
         b"orphan-mid" => {
             let pid = spawn_child(&[b"orphan-leaf", arg(2)]);
             sys::exit(if pid > 0 { 0 } else { 1 })

@@ -195,7 +195,7 @@ fn block_window_checks_whole_blocks() {
 }
 
 fn kernel_root() -> usize {
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     azos_mm::vmm::kernel_pagetable()
 }
 

@@ -123,6 +123,7 @@ fn kill_switch_task(_: usize) {
     let mut kept: Option<u32> = None;
     let mut edges_seen = gpio::gpio_edge_stamp().1;
     loop {
+        azos_sched::rt::stop_turn();
         let pin = azos_actuation::estop_pin::wanted(
             azos_config::CFG_ESTOP_GPIO_PIN.load(Ordering::Relaxed), kept, azos_actuation::fault_stop::live());
         if asked != Some(pin) {

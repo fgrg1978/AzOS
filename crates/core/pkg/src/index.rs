@@ -292,7 +292,7 @@ fn walk<'a>(
         let Some(o) = open.as_mut() else {
             match (top, key) {
                 (0, b"format") => {
-                    if uint(val) != Some(BODY_FORMAT) {
+                    if azos_abi::version::read_text(val) != Ok((u64::from(BODY_FORMAT), BODY_FORMAT_MINOR as u16)) {
                         return Err(IndexWhy::BodyFormat);
                     }
                 }

@@ -116,17 +116,13 @@ impl DmaHole {
 }
 
 /// Masters with neither `iommus` nor `iommu-map`. `None` when [`dtb_devices`] refuses the blob.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_dma_hole(ptr: *const u8) -> Option<DmaHole> {
+pub fn dtb_dma_hole(tree: Dtb<'_>) -> Option<DmaHole> {
     let mut hole = DmaHole::default();
     let mut each = |d: &DtDevice<'_>| {
         if let Some(kind) = dma_master_class(d.compatible, d.pci_host).filter(|_| !d.has_iommu) {
             hole.add(kind);
         }
     };
-    // SAFETY: the caller's precondition.
-    unsafe { dtb_devices(ptr, &mut each) }?;
+    dtb_devices(tree, &mut each)?;
     Some(hole)
 }

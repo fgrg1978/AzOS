@@ -63,11 +63,15 @@ The SC belongs to its task. The tree does not transfer budget from one SC to ano
 
 `SYS_SCHEDCTL` with `SCHEDCTL_HINT_QOS` records a QoS hint (0..=3) in the caller's SC; it grants nothing and needs no capability. It picks the fair slice (see [Fair class: EEVDF](#fair-class-eevdf)). The timer-sleeper heap reads it too: `sc::timer_slack_us` returns how long a timer armed by a task may fire after its deadline. Only the fair class has slack; stop, deadline, real-time and idle tasks get 0 whatever their hint, row or mode. `SlackMode` is `Off`, `Rows` (only a task whose topology row says `timer_slack = true`, recorded in `SC_FLAG_TIMER_SLACK`) or `All`. The heap arms a slack-tolerant sleeper at an instant it already wakes for, inside `[deadline, deadline + slack]` (`TimerHeap::coalesce_target`). Kconfig: `QOS_TIMER_TOLERANCE` (off: `Off`), `QOS_TIMER_TOLERANCE_ROWS_ONLY` (`Rows` instead of `All`; the default of the robot, industrial and automotive presets). `QOS_SLACK_DEFAULT_US` (the tier of a task that set no hint) is 50 us on the desktop and server presets and 0 elsewhere; the tolerance is on by default for the server preset too.
 
+The timer interrupt pops due Stop, DL and RT sleepers before any ordinary sleeper. The tickless comparator uses the earliest deadline across both heaps.
+
 Source: `crates/core/sched-core/src/sc.rs`, `crates/core/sched/src/timer_heap.rs`, `crates/core/sched/src/timer_sleepers.rs`, `crates/core/abi/src/syscall_nr.rs` (`SCHEDCTL_HINT_QOS`, `QOS_*`), `crates/core/syscall/src/schedctl.rs`.
 
 ## Stop class
 
 The stop class holds the kernel safety loops marked with `rt::exempt_from_band_cap(idx)`. They declare no budget, are outside the response-time analysis of the band, and their SC is `Class::Stop`.
+
+A build with the `wcet` feature reports the shortest observed start-to-start interval and the longest observed on-CPU iteration for each safety loop, in timebase ticks. The recovery console's `wcet stop` command and the boot benchmark report these samples. CPU time includes interrupts during a running slice and excludes time switched out. The kill switch can wake on a GPIO edge and containment on a level change, so their timer settings give no minimum arrival interval.
 
 On a hart that holds real-time state (a reservation, a declared task, or a charge or demotion still pending: `rt::active`) the exempt loops are the stop class of the dispatch: `rt_core::stop_pick` keeps a running exempt loop, or takes a queued one past any running task, ahead of every reservation and band task; between two exempt loops the more urgent level wins, a tie keeps the running one. On a hart without that state the stop step passes and an exempt loop is dispatched as a band task, by its priority level.
 

@@ -353,8 +353,9 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   it is behind or below a security floor; `pkg upgrade [NAME | --all]` installs
   the newer build the index pins through the normal signed path, never a
   downgrade and never below the floor. With Kconfig `PKG_SEC_FLOOR_ENFORCE`
-  (default on outside development builds) the kernel refuses to launch a program
-  of a package installed below its floor, with a `Rule::ExecGrant` record. The
+  (defaults to off in General development builds and on elsewhere when
+  `USERSPACE_PKGD` is enabled) the kernel refuses to launch a program of a
+  package installed below its floor, with a `Rule::ExecGrant` record. The
   `Packages` interface is at level 2
   ([Documentation/services.md](Documentation/services.md)).
   Installing a package needs the package volume (Kconfig `PKG_VOLUME`).
@@ -378,15 +379,18 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   periods and drains; a capture stream also needs the `mic` effect. The toolbox's
   `beep [MS]` plays a tone through it. `SYS_MO_CREATE` accepts the kind
   `SHM_KIND_CONTIG` from ring 3. ([Documentation/drivers.md](Documentation/drivers.md))
-- Console login (Kconfig `CONSOLE_LOGIN`, default n): the terminal server's secure-attention
+- Console login (`CONSOLE_LOGIN`, on by default for the native shell outside
+  `DEV_RELAXED_ACCESS`). The terminal server's secure-attention
   key (Ctrl+Alt+Del, or `^]` on a serial line) ends the session and runs a login prompt that
   no other program can read; the credential is checked by the kernel's new `login` op of
   `keys` against the user's `[login.NAME]` row (a verifier made from the board's root, not a
   password hash); success arms a one-shot grant that the login service (`LOGIND.ELF`) spends
   with `SPAWN_F_USER` to start the shell in a Domain subtree owned by the user
   (`owner_root`, inherited down the subtree).
-  Every attempt is a `login` decision record, durable whatever the verdict. With nobody enrolled the
-  console is unchanged and recorded. The `login_enroll` host tool (`tests/host/logind-tests`, built from the kernel's own derivation) computes a verifier.
+  Every attempt is a `login` decision record, durable whatever the verdict.
+  With nobody enrolled, `CONSOLE_FIRST_USER` keeps the console locked and
+  allows first-user enrollment with the device's code. It defaults to on
+  above General when console login is enabled.
 - SpacemiT K1 GPIO and PWM: the `k1` build no longer refuses to compile for
   them. `spacemit,k1-gpio` (four banks of 32 pins, a level write is one store
   to a set or clear register) and `spacemit,k1-pwm` (one controller per channel,

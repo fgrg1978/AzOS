@@ -5,6 +5,11 @@
 //! memory, which here is the test's: every buffer below is a host buffer.
 
 #[cfg(test)]
+#[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
+
+#[cfg(test)]
 mod tests {
     use azos_abi::foreign::{ForeignFrame, REG_NUMBER, REG_RESULT};
     use azos_linux_abi as lx;
@@ -1158,7 +1163,7 @@ mod tests {
     #[test]
     fn a_handler_runs_on_a_frame_and_rt_sigreturn_restores_the_interrupted_registers() {
         if lx::Arch::native().is_none() {
-            return;
+            host_lacks_tool!("a-native-signal-frame");
         }
         use azos_abi::foreign::REG_SP;
         let r = rt();

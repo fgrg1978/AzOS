@@ -165,14 +165,20 @@ static WAKE_ORDER: [core::sync::atomic::AtomicU32; azos_limits::MAX_TASKS] = [co
 static WAKE_NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 #[cfg(feature = "ktest")]
-pub(crate) fn ktest_note_timer_wake(slot: usize) {
+static WAKE_FROM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "ktest")]
+pub(crate) fn ktest_note_timer_wake(slot: usize, now: u64) {
     use core::sync::atomic::Ordering::Relaxed;
-    WAKE_ORDER[slot].store(WAKE_NEXT.fetch_add(1, Relaxed), Relaxed);
+    if now >= WAKE_FROM.load(Relaxed) {
+        WAKE_ORDER[slot].store(WAKE_NEXT.fetch_add(1, Relaxed), Relaxed);
+    }
 }
 
 #[cfg(feature = "ktest")]
-pub fn ktest_wake_order_reset() {
+pub fn ktest_wake_order_reset(from: u64) {
     use core::sync::atomic::Ordering::Relaxed;
+    WAKE_FROM.store(from, Relaxed);
     for o in &WAKE_ORDER {
         o.store(0, Relaxed);
     }

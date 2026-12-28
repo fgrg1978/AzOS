@@ -86,26 +86,9 @@ mod app {
         "5:",
     );
 
-    #[panic_handler]
-    fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-        halt()
-    }
-
     // The PE/COFF linker emits a base relocation for this address: firmware may refuse an image with none.
     #[used]
     static RELOCATION: unsafe extern "efiapi" fn(Handle, *const SystemTable) -> Status = efi_main;
-
-    // SAFETY: the image handle and system table are supplied by UEFI StartImage.
-    #[unsafe(no_mangle)]
-    unsafe extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status {
-        // SAFETY: the firmware's entry contract; boot services are live until `boot` leaves them.
-        let Ok((system, stay)) = (unsafe { SystemTable::get(system).map(|s| (s, boot(image, s))) }) else { return LOAD_ERROR };
-        match stay {
-            Err(Stay::Refused(why)) => say(system, &["\r\n[EFI] refusing to boot: ", why, "\r\n"]),
-            Err(Stay::Lost) => halt(),
-        }
-        LOAD_ERROR
-    }
 
     /// # Safety
     /// The arguments of [`efi_main`].

@@ -19,7 +19,7 @@ const PF_W: u32 = 2;
 fuzz_target!(|elf: &[u8]| {
     for machine in [EM_RISCV, EM_AARCH64, EM_X86_64] {
         for refuse_exec_headers in [false, true] {
-            walk(elf, ImageParams { machine, isa_flags: 0x5, limits: LIM, refuse_exec_headers, abi_note_type: 2, abi_note_type_pre_v1: 1, abi: azos_abi::version::ABI_V1, sysimage_note_type: 3, sysimages: [None; 2], foreign_dyn: Some(DynPlacement { base: 0x40_0000, ceiling: 0x0200_0000 }), aslr_delta: 0 });
+            walk(elf, ImageParams { machine, isa_flags: 0x5, limits: LIM, refuse_exec_headers, abi_note_type: 2, abi_note_type_pre_v1: 1, abi: azos_abi::version::ABI_V1, sysimage_note_type: 3, sysimages: [None; 2], guest_dyn: Some(DynPlacement { base: 0x40_0000, ceiling: 0x0200_0000 }), aslr_delta: 0 });
         }
     }
 });
@@ -72,7 +72,7 @@ fn walk(elf: &[u8], params: ImageParams) {
         let mut off = 0usize;
         while off < elf.len() {
             let n = chunk.min(elf.len() - off);
-            let ok = fill_runs(elf, elf.len(), hdr, params, off, n, |page, in_page, src, len| {
+            let ok = fill_runs(elf, elf.len(), hdr, params, off..off + n, false, |page, in_page, src, len| {
                 assert!(len > 0 && in_page + len <= PAGE_SIZE && src + len <= n, "a run leaves its page or its chunk");
                 let at = page + in_page;
                 let file = off + src;

@@ -36,6 +36,9 @@ mod restrict;
 #[path = "io_ring/left.rs"]
 mod left;
 pub(crate) use left::{let_go, shed, unread};
+#[path = "io_ring/rt_writer.rs"]
+mod rt_writer;
+pub use rt_writer::realtime_left;
 #[path = "io_ring/dispatch.rs"]
 mod dispatch;
 #[path = "io_ring/pass.rs"]

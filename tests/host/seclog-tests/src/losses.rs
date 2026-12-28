@@ -177,12 +177,23 @@ fn losses_wait_for_their_batch() {
 fn logd_claims_with_its_batch() {
     let logd = include_str!("../../../../userspace/services/logd/src/main.rs");
     let body = |head: &str| logd.split(head).nth(1).and_then(|f| f.split("\n    }\n").next()).unwrap_or_else(|| panic!("no {head}"));
-    let flush = body("    fn flush(&mut self) -> bool {\n");
+    let flush = body("    fn flush(&mut self, output: &mut Output) -> bool {\n");
     let (taken, refused) = flush.split_once("        } else {\n").unwrap();
     assert!(taken.contains("p.commit(&mut self.lost, self.rd.cursor(i))"));
     assert!(refused.contains("self.rd = self.committed;") && refused.contains("self.lost.clear();"));
-    assert!(body("    fn drain(&mut self) {\n").contains("if (self.n + LINE_MAX > BATCH || self.lost.is_full()) && !self.flush() {"));
+    assert!(body("    fn drain(&mut self, output: &mut Output) {\n")
+        .contains("if (self.n + LINE_MAX > BATCH || self.lost.is_full()) && !self.flush(output) {"));
     assert_eq!(logd.matches(".claim(").count(), 1, "one claim outside a batch");
     let start = logd.split("            p.claim(before, start - before);\n").nth(1).unwrap();
     assert!(start.starts_with("            p.next.store(start, "));
+}
+
+#[test]
+fn logd_claims_sink_before_open() {
+    let logd = include_str!("../../../../userspace/services/logd/src/main.rs");
+    assert!(logd.contains("static SINK: sys::Claim<Sink> = sys::Claim::new(Sink {"));
+    let run = logd.split_once("fn run() -> i32 {").unwrap().1;
+    let (before_open, _) = run.split_once("let (mut output, resumed) = open(sink, region, root);").unwrap();
+    assert!(before_open.contains("let Some(sink) = SINK.take() else {\n        return 1;\n    };"));
+    assert!(!logd.contains("UnsafeCell"));
 }

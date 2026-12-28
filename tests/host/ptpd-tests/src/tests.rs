@@ -77,7 +77,7 @@ struct Net {
 }
 
 /// Announce intervals a better master waits once it has qualified.
-const HOLD: u64 = bmc::HOLD_WINDOWS * bmc::FOREIGN_MASTER_WINDOW;
+const HOLD: u64 = bmc::HOLD_WINDOWS * bmc::ANNOUNCE_WINDOW;
 
 fn flags_utc() -> u16 {
     flag::PTP_TIMESCALE | flag::UTC_OFFSET_VALID

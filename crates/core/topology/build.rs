@@ -183,6 +183,14 @@ fn image_tables(root: &std::path::Path) {
     } else {
         "riscv64".to_owned()
     };
+    if env::var_os("CARGO_FEATURE_VERDICT_ONLY").is_some()
+        && !["RISCV64", "AARCH64", "X86_64"].iter().any(|isa| env::var_os(format!("CARGO_FEATURE_EMIT_TARGET_{isa}")).is_some())
+    {
+        println!("cargo:rustc-cfg=topo_bare");
+        if arch != "x86_64" {
+            println!("cargo:rustc-cfg=topo_arch_{arch}");
+        }
+    }
     println!(r#"cargo:rustc-cfg=image_isa="{arch}""#);
     let suffix = match (arch.as_str(), cfg.get("PAGE_SHIFT").map(String::as_str)) {
         ("aarch64", Some("14")) => "_aarch64_16k",

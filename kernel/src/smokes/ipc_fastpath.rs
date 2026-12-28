@@ -178,10 +178,11 @@ impl Hit {
     }
 }
 
-/// Hart 0's hand-offs since boot.
-fn hart0_hand_offs() -> HandOffs {
+/// The pinned client's hart.
+fn local_hand_offs() -> HandOffs {
     use azos_sched::scheduler::ipc_direct::Refusal;
-    let (switched, refused) = azos_sched::scheduler::ktest_direct_census(0);
+    use azos_arch::Cpu as _;
+    let (switched, refused) = azos_sched::scheduler::ktest_direct_census(azos_arch::ARCH.hart_id());
     HandOffs { switched, reserved: refused[Refusal::Deadline as usize], queued: refused[Refusal::Queued as usize] }
 }
 
@@ -218,7 +219,7 @@ fn hit_client(n: usize) {
     };
     let before = fastpath::hits_of(my_slot()).0;
     until_parked(s.srv_tid.load(Ordering::Acquire));
-    let c0 = hart0_hand_offs();
+    let c0 = local_hand_offs();
     for turn in 1..=EXCHANGES {
         for k in 0..ROUNDS {
             let w = 0x500 + k;
@@ -226,7 +227,7 @@ fn hit_client(n: usize) {
                 s.right.fetch_add(1, Ordering::AcqRel);
             }
         }
-        let c1 = hart0_hand_offs();
+        let c1 = local_hand_offs();
         s.sent.store((turn * ROUNDS) as u32, Ordering::Release);
         s.switched.store(c1.switched.wrapping_sub(c0.switched), Ordering::Release);
         s.reserved.store(c1.reserved.wrapping_sub(c0.reserved), Ordering::Release);
@@ -242,13 +243,13 @@ fn hit_client(n: usize) {
     s.done.store(true, Ordering::Release);
 }
 
-/// Exchanges of `ROUNDS` round trips between a server and a client of `HIT[n]` on hart 0.
-fn hit_rounds(n: usize) -> Result<&'static Hit, &'static str> {
+/// Exchanges of `ROUNDS` round trips between a server and a client of `HIT[n]` on the same hart.
+fn hit_rounds(n: usize, cpu: i8) -> Result<&'static Hit, &'static str> {
     let s = &HIT[n];
     // One hart: each side is parked when the other reaches it.
-    azos_sched::task_create_affinity("fp-hit-srv", hit_server, n, PRIO, 0);
+    azos_sched::task_create_affinity("fp-hit-srv", hit_server, n, PRIO, cpu);
     crate::ktest::wait("the server never claimed its endpoint", || s.ready.load(Ordering::Acquire))?;
-    azos_sched::task_create_affinity("fp-hit-cli", hit_client, n, PRIO, 0);
+    azos_sched::task_create_affinity("fp-hit-cli", hit_client, n, PRIO, cpu);
     crate::ktest::wait("the client did not finish its calls",
         || s.done.load(Ordering::Acquire) && s.served.load(Ordering::Acquire))?;
     let sent = s.sent.load(Ordering::Acquire);
@@ -269,7 +270,7 @@ azos_ktest::ktest_late! {
         if !fastpath::ENABLED {
             return Ok(());
         }
-        hit_rounds(PARKED).map(|_| ())
+        hit_rounds(PARKED, 0).map(|_| ())
     }
 }
 
@@ -350,10 +351,10 @@ fn resv_holder(_: usize) {
     RESV_GONE.store(true, Ordering::Release);
 }
 
-/// Admits the holder on hart 0, which pins it there; `Busy` while it still runs elsewhere.
-fn reserve_on_hart0(h: usize) -> bool {
+/// Admits the holder on the exchange hart, which pins it there; `Busy` while it still runs elsewhere.
+fn reserve_on(h: usize, cpu: usize) -> bool {
     let r = azos_sched::rt::Reservation {
-        runtime_us: 100, period_us: 10_000, deadline_us: 0, cpu_mask: 1, band: false, level: PRIO,
+        runtime_us: 100, period_us: 10_000, deadline_us: 0, cpu_mask: 1u64 << cpu, band: false, level: PRIO,
     };
     let mut admitted = false;
     crate::ktest::until(|| match azos_sched::rt::reserve(h, r) {
@@ -366,11 +367,11 @@ fn reserve_on_hart0(h: usize) -> bool {
     admitted && azos_sched::rt::task_reservation(h).is_some()
 }
 
-fn beside_a_reservation() -> Result<(), &'static str> {
+fn beside_a_reservation(cpu: i8) -> Result<(), &'static str> {
     if !RESV_ADMITTED.load(Ordering::Acquire) {
-        return Err("the holder's reservation was not admitted on hart 0");
+        return Err("the holder's reservation was not admitted on the exchange hart");
     }
-    let s = hit_rounds(BESIDE)?;
+    let s = hit_rounds(BESIDE, cpu)?;
     let (sent, seen) = (s.sent.load(Ordering::Acquire), s.hand_offs());
     let verdict = seen.verdict(sent).unwrap_or(Err("another task waited for the hart at every hand-off"));
     if verdict.is_err() {
@@ -384,10 +385,17 @@ azos_ktest::ktest_late! {
         if !fastpath::ENABLED {
             return Ok(());
         }
-        let h = azos_sched::task_create_affinity("fp-resv", resv_holder, 0, PRIO, -1);
+        let mut current = [(0, 0, [0; 8]); azos_sched::MAX_CPUS];
+        azos_sched::current_snapshot(&mut current);
+        let online = (0..azos_percpu::nr_cpu_ids().min(current.len()).min(64)).filter(|&cpu| azos_percpu::cpu_online(cpu));
+        let cpu = super::hand_offs::exchange_cpu(online.map(|cpu| {
+            let tid = current[cpu].0;
+            (cpu, tid == 0 || azos_sched::task_priority(tid) == Some(azos_sched::IDLE_PRIORITY))
+        }));
+        let h = azos_sched::task_create_affinity("fp-resv", resv_holder, 0, PRIO, cpu as i8);
         crate::ktest::wait("the reservation holder never started", || RESV_READY.load(Ordering::Acquire))?;
-        RESV_ADMITTED.store(reserve_on_hart0(h), Ordering::Release);
-        let verdict = beside_a_reservation();
+        RESV_ADMITTED.store(reserve_on(h, cpu), Ordering::Release);
+        let verdict = beside_a_reservation(cpu as i8);
         RESV_DONE.store(true, Ordering::Release);
         let tid = RESV_TID.load(Ordering::Acquire);
         azos_sched::wq_wake_by_tid(tid);

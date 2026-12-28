@@ -40,9 +40,7 @@ fn here(r: u32) -> Pin {
 #[test]
 fn rename_waits_for_calls() {
     let _g = alone();
-    if MINT_SLOTS == 0 {
-        return;
-    }
+    host_needs!(MINT_SLOTS != 0, "CONFIG_FS_SUBDIR_CAPS=y");
     let (a, inner) = (handle("/v/a"), handle("/v/a/in"));
     let call = here(inner);
     let asked = AtomicBool::new(false);
@@ -74,9 +72,7 @@ fn rename_waits_for_calls() {
 #[test]
 fn changes_that_meet_take_turns() {
     let _g = alone();
-    if MINT_SLOTS == 0 {
-        return;
-    }
+    host_needs!(MINT_SLOTS != 0, "CONFIG_FS_SUBDIR_CAPS=y");
     let inner = handle("/v/a/in");
     let first = hold_names(b"/v/a", b"/v/b", None).unwrap();
     for (from, to) in [("/v/a/in/x", "/v/a/in/y"), ("/v", ""), ("/v/c", "/v/b/z"), ("/v/a", "")] {
@@ -94,9 +90,7 @@ fn changes_that_meet_take_turns() {
 #[test]
 fn storm_of_renames_ends() {
     let _g = alone();
-    if MINT_SLOTS == 0 {
-        return;
-    }
+    host_needs!(MINT_SLOTS != 0, "CONFIG_FS_SUBDIR_CAPS=y");
     let (outer, inner) = (handle("/v/p0"), handle("/v/p0/c0"));
     let turns = AtomicU32::new(0);
     let shift = |r: u32, stem: &str, under: Option<u32>| {
@@ -159,9 +153,7 @@ fn pool_grows_moves_and_empties() {
     let all: Vec<u32> = (0..MINT_SLOTS).map(|i| handle(&format!("/v/d/{i}"))).collect();
     assert_eq!(count_for_tests(), (MINT_SLOTS, 0));
     assert_eq!(mint_tree(b"/v/one/more", 0).err(), Some(Refused::Full));
-    if MINT_SLOTS == 0 {
-        return;
-    }
+    host_needs!(MINT_SLOTS != 0, "CONFIG_FS_SUBDIR_CAPS=y");
     hold_names(b"/v/d", b"/v/elsewhere", None).unwrap().renamed(false);
     assert!(all.iter().enumerate().all(|(i, &r)| path(r) == Some(format!("/v/elsewhere/{i}"))));
     let long = format!("/v/{}", "n".repeat(azos_common::path::MAX_PATH - 4));
@@ -176,9 +168,7 @@ fn pool_grows_moves_and_empties() {
 #[test]
 fn call_keeps_the_entry() {
     let _g = alone();
-    if MINT_SLOTS == 0 {
-        return;
-    }
+    host_needs!(MINT_SLOTS != 0, "CONFIG_FS_SUBDIR_CAPS=y");
     let r = handle("/v/a");
     let call = here(r);
     tree_delta(r, -1);
@@ -192,9 +182,7 @@ fn call_keeps_the_entry() {
 #[test]
 fn volume_goes_in_time() {
     let _g = alone();
-    if MINT_SLOTS == 0 {
-        return;
-    }
+    host_needs!(MINT_SLOTS != 0, "CONFIG_FS_SUBDIR_CAPS=y");
     static TICKS: AtomicU32 = AtomicU32::new(0);
     fn clock() -> u64 { u64::from(TICKS.fetch_add(1, SeqCst)) * 1_000_000 }
     crate::cap::set_clock(clock);
@@ -223,9 +211,7 @@ fn volume_goes_in_time() {
 #[test]
 fn unplug_waits_for_its_calls() {
     let _g = alone();
-    if MINT_SLOTS == 0 {
-        return;
-    }
+    host_needs!(MINT_SLOTS != 0, "CONFIG_FS_SUBDIR_CAPS=y");
     static NOW: AtomicU32 = AtomicU32::new(0);
     fn clock() -> u64 { u64::from(NOW.fetch_add(1, SeqCst)) * 1_000_000_000 }
     crate::cap::set_clock(clock);

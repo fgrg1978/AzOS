@@ -141,8 +141,8 @@ $(COMPANION_DISKS): DISK_EXTRA := $(COMPMGR_ELF)=COMPMGR.ELF
 $(COMPANION_DISKS): $(COMPMGR_ELF)
 $(OUT_BUILD)/disk-captest.img: AUTORUN_ELF := /fat/CAPTEST.ELF
 # The records rows boot this volume and wait for logd's two periods on it.
-$(OUT_BUILD)/disk-captest.img: DISK_EXTRA := $(LOGD_ELF)=LOGD.ELF
-$(OUT_BUILD)/disk-captest.img: $(LOGD_ELF)
+$(OUT_BUILD)/disk-captest.img: DISK_EXTRA := $(LOGD_ELF)=LOGD.ELF $(COMPMGR_ELF)=COMPMGR.ELF
+$(OUT_BUILD)/disk-captest.img: $(LOGD_ELF) $(COMPMGR_ELF)
 $(OUT_BUILD)/disk-latbench.img: AUTORUN_ELF := /fat/LATBENCH.ELF
 $(OUT_BUILD)/disk-abitest.img: AUTORUN_ELF := /fat/ABITEST.ELF
 $(OUT_BUILD)/disk-ntest.img: AUTORUN_ELF := /fat/NTEST.ELF
@@ -544,8 +544,8 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ntcut.img: AUTORUN_ELF_AARCH64 := 
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktestbase.img: AUTORUN_ELF_AARCH64 := /fat/SDKTEST.ELF
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ipctest.img: AUTORUN_ELF_AARCH64 := /fat/IPCTEST.ELF
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-captest.img: AUTORUN_ELF_AARCH64 := /fat/CAPTEST.ELF
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-captest.img: DISK_EXTRA := $(LOGD_ELF_AARCH64)=LOGD.ELF
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-captest.img: $(LOGD_ELF_AARCH64)
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-captest.img: DISK_EXTRA := $(LOGD_ELF_AARCH64)=LOGD.ELF $(COMPMGR_ELF_AARCH64)=COMPMGR.ELF
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-captest.img: $(LOGD_ELF_AARCH64) $(COMPMGR_ELF_AARCH64)
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-vsbench.img: AUTORUN_ELF_AARCH64 := /fat/VSBENCH.ELF
 # See `build/disk-vsbench.img`'s DISK_EXTRA.
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-vsbench.img: DISK_EXTRA := $(TOOLBOX_ELF_AARCH64)=TOOLBOX.ELF
@@ -1155,6 +1155,7 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 #   TOPO_KCONFIG_X86_64    (default $(X86_64_KCONFIG))
 #   TOPO_ISA               topo-volume's ISA (riscv64 | aarch64 | x86_64)
 #   TOPO_COUNTER           the signed counter (default 1: the gate rows pin it)
+#   TOPO_FLOOR_NOW=1       mark the bound fixture for an early floor
 #   TOPO_DEVICE            32 hex digits, instead of the image's own id
 #   TOPO_PRIV              topo-volume's signing key (default the TEST key:
 #                          refused for a .config that is not a QEMU board's;
@@ -1188,7 +1189,7 @@ topo_set = $(1)/CAPS.TOM $(1)/CAPS.SIG $(1)/SCHED.TOM
 # pkgd takes the features of the signed-file parser alone. Its trust key is selected separately.
 pkgd_parser_features := cap-refusal-canary|ipc-endpoint-canary|profile-actuation|effect-leases|effect-freshness|energy
 topo_features = $$(args=$$(python3 tools/build/kconfig_to_cargo.py $(if $(3),--select '$(2)' --out '$(3)') '$(1)') && \
-	resolved=$$($(CARGO) tree -q -p azos_kernel -e features -i azos_topology --prefix none $$args) && \
+	resolved=$$($(CARGO) tree -q -p azos_kernel -e normal,features -i azos_topology --prefix none $$args) && \
 	printf '%s\n' "$$resolved" | sed -n 's/^azos_topology feature "\(.*\)"$$/\1/p' | \
 	$(if $(filter pkgd,$(4)),sed -nE '/^($(pkgd_parser_features))$$/p',sed '/^default$$/d;s|^|azos_topology/|') | sort -u | tr '\n' ' ')
 
@@ -1209,7 +1210,7 @@ define topo_bind
 	@mkdir -p $(dir $(4)); dev="$(or $(TOPO_DEVICE),$$(python3 tools/sign/device_provision.py --show --id-only $(5)))"; \
 	case "$$dev" in [0-9a-f][0-9a-f]*) ;; *) echo "[TOPO] $(5): no device record (tools/sign/device_provision.py) to bind the topology to"; exit 1;; esac; \
 	echo "$$dev" > $(4).device
-	$(call topo_emit,$(1),$(2),$(3),$(4),--device $$(cat "$(4).device") --counter $(TOPO_COUNTER))
+	$(call topo_emit,$(1),$(2),$(3),$(4),--device $$(cat "$(4).device") --counter $(TOPO_COUNTER) $(if $(filter 1,$(TOPO_FLOOR_NOW)),--floor-now true))
 	python3 tools/sign/gen_config_sig.py $(4)/CAPS.TOM --kconfig $(4).kconfig $(if $(BOARD_DEV),--allow-test )--priv "$(6)" --out $(4)/CAPS.SIG
 	for f in CAPS.TOM CAPS.SIG SCHED.TOM; do mcopy -o -i $(5) $(4)/$$f ::$$f || exit 1; done
 	@mdel -i $(5) ::SCHED.SIG >/dev/null 2>&1 || true
@@ -1388,17 +1389,20 @@ azos-guest: $(AZOS_GUEST_DIR)/host.kernel $(AZOS_GUEST_DIR)/host-volume.img
 # the std program copied onto it: the base recipes name no std program (the
 # SDK is not built for them), as `disk-drv.img` adds the ring-3 drivers to
 # `disk-drvbase.img`. Gate rows `<isa>: sdktest boots`.
-$(OUT_BUILD)/disk-sdktest.img: $(OUT_BUILD)/disk-sdktestbase.img $(SDKTEST_ELF)
+$(OUT_BUILD)/disk-sdktest.img: $(OUT_BUILD)/disk-sdktestbase.img $(SDKTEST_ELF) $(SDKDIR_ELF)
 	cp $(OUT_BUILD)/disk-sdktestbase.img $@
 	mcopy -i $@ $(SDKTEST_ELF) ::SDKTEST.ELF
+	mcopy -i $@ $(SDKDIR_ELF) ::SDKDIR.ELF
 	@echo "[DISK] FAT32 image: $@ (autorun=/fat/SDKTEST.ELF)"
 
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktest.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktestbase.img $(SDKTEST_ELF_AARCH64)
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktest.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktestbase.img $(SDKTEST_ELF_AARCH64) $(SDKDIR_ELF_AARCH64)
 	cp $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktestbase.img $@
 	mcopy -i $@ $(SDKTEST_ELF_AARCH64) ::SDKTEST.ELF
+	mcopy -i $@ $(SDKDIR_ELF_AARCH64) ::SDKDIR.ELF
 	@echo "[DISK] aarch64 FAT32 image: $@ (autorun=/fat/SDKTEST.ELF)"
 
-$(OUT_BUILD)/disk-x86_64-sdktest.img: $(OUT_BUILD)/disk-x86_64-sdktestbase.img $(SDKTEST_ELF_X86_64)
+$(OUT_BUILD)/disk-x86_64-sdktest.img: $(OUT_BUILD)/disk-x86_64-sdktestbase.img $(SDKTEST_ELF_X86_64) $(SDKDIR_ELF_X86_64)
 	cp $(OUT_BUILD)/disk-x86_64-sdktestbase.img $@
 	mcopy -i $@ $(SDKTEST_ELF_X86_64) ::SDKTEST.ELF
+	mcopy -i $@ $(SDKDIR_ELF_X86_64) ::SDKDIR.ELF
 	@echo "[DISK] x86_64 FAT32 image: $@ (autorun=/fat/SDKTEST.ELF)"

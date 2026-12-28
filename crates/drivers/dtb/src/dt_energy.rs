@@ -193,11 +193,8 @@ impl EnergyNode {
 }
 
 /// Phandles stay unresolved. Nodes are recognised by `device_type` and `compatible`, not their names. Not read: `opp-supported-hw`, `dynamic-power-coefficient`, supplies after the first `opp-microvolt`, `domain-idle-states`. `None` only for a blob this cannot read.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_energy(ptr: *const u8) -> Option<DtEnergy> {
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_energy(tree: Dtb<'_>) -> Option<DtEnergy> {
+    let mut c = tree.cursor();
     let mut out = DtEnergy::EMPTY;
     let mut st = [EnergyNode::EMPTY; ENERGY_SCAN_DEPTH];
     // OPPs read for the table node at `pending_depth`, committed at its end.

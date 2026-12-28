@@ -8,7 +8,7 @@ description = "Same ring-3 workload measured on Azos and on Linux/riscv64. One s
 
 [package.metadata.azos]
 check_variants = ["azos", "linux"]
-check_addons = ["fork-bomb", "pmm-counters"]
+check_addons = ["charge-fence-cost", "fork-bomb", "pmm-counters"]
 
 [features]
 # Exactly one. `main.rs` refuses to build otherwise: a benchmark that silently
@@ -32,6 +32,8 @@ linux = ["azos_libsys"]
 fork-bomb = []
 # Pair with kernel PMM_COUNTERS. The AzOS memory lane asks for two serial snapshots.
 pmm-counters = []
+# Time the map and unmap on either side of the first-touch fault lane.
+charge-fence-cost = []
 # Canaries for `switch-loaded`'s instrument, never in a real run.
 # `switch-peer-canary`: the competitors exit without yielding, so the lane
 # must REFUSE (the known broken mode, now with the pipes in the path: the

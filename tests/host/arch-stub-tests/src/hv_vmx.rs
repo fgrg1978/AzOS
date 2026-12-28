@@ -883,10 +883,26 @@ mod state {
         assert_eq!(io.get(field::GUEST_CR0), 1 | 1 << 31 | 1 << 16 | 1 << 4 | 1 << 5, "NE forced");
         assert_eq!(io.get(field::GUEST_CR4), 1 << 5 | 1 << 9 | 1 << 13, "VMXE forced");
         assert_eq!(io.get(field::CR0_GUEST_HOST_MASK), k.cr0_forced);
-        assert_eq!(io.get(field::CR4_GUEST_HOST_MASK), k.cr4_forced | 1 << 22, "VMXE and PKE are the host's");
+        assert_eq!(io.get(field::CR4_GUEST_HOST_MASK), k.cr4_forced | 1 << 22 | 1 << 24, "VMXE, PKE and PKS are the host's");
         // The guest reads NE as set (a write that clears it exits), VMXE as clear.
         assert_eq!(io.get(field::CR0_READ_SHADOW), 1 << 5);
         assert_eq!(io.get(field::CR4_READ_SHADOW), 0);
+    }
+
+    #[test]
+    fn guest_cannot_inherit_pks() {
+        let pks = 1 << 24;
+        let mut v = pvh();
+        v.wr64(off::CR4, pks);
+        let k = Controls { cr4_fixed1: ctls().cr4_fixed1 | pks, ..ctls() };
+        let mut host = host();
+        host.cr4 |= pks;
+        let mut io = Vmcs::default();
+        vmx::load(&mut io, &k, &site(), &host, &v, &extra());
+        assert_eq!(io.get(field::HOST_CR4) & pks, pks);
+        assert_eq!(io.get(field::CR4_GUEST_HOST_MASK) & pks, pks);
+        assert_eq!(io.get(field::GUEST_CR4) & pks, 0);
+        assert_eq!(io.get(field::CR4_READ_SHADOW) & pks, 0);
     }
 
     #[test]

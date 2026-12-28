@@ -1735,8 +1735,7 @@ def check_filters(rs=None, sources=suite_sources, quiet=False):
 
 
 EARLY_RETURN_RE = re.compile(r"^[ \t]*if !?azos_limits[^{\n]*\{\s*return;?\s*\}", re.M)
-# Files whose bare early returns another block converts; an entry whose file has none left fails.
-BARE_OWED = {"tests/host/syscall-tests/src/motor_guards.rs": "the motor block"}
+BARE_OWED = host_skips.BARE_OWED
 
 
 def host_skip_sites(root=ROOT):
@@ -1760,7 +1759,7 @@ def check_skips(rs=None, found=None, quiet=False, owed=BARE_OWED, base=None):
     sites, bare = found if found is not None else host_skip_sites()
     said = ["%s returns early on an option without host_needs! (tests/host/host_skip.rs)" % p
             for p in bare if p.rsplit(":", 1)[0] not in owed]
-    said += ["%s has no bare early return left: drop it from BARE_OWED (%s)" % (f, who)
+    said += ["%s has no bare early return left: drop it from tools/test/host_skips.py BARE_OWED (%s)" % (f, who)
              for f, who in sorted(owed.items()) if not any(p.rsplit(":", 1)[0] == f for p in bare)]
     runs = [x for x in (host_skips.row_runs(r["fn"], r["args"]) for r in rs) if x]
     said += ["%s %s::%s needs %s: no row of the suite sets it and names the test (tools/test/host_skips.py ROWS)"

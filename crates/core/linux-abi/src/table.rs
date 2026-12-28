@@ -105,7 +105,7 @@ syscalls! {
     RT_SIGRETURN = 139, "rt_sigreturn", Needed, [], [], "";
     UNAME = 160, "uname", Needed, [], [], "";
     UMASK = 166, "umask", Needed, [], [], "";
-    PRCTL = 167, "prctl", Deferred, [SYS_INVOKE], ["arm:PRCTL"], "`PR_SET_NAME`/`PR_GET_NAME` and the child-subreaper pair (`DOMAIN_SUBREAPER`); every other option `-EINVAL`.";
+    PRCTL = 167, "prctl", Deferred, [SYS_INVOKE], ["arm:PRCTL"], "`PR_SET_NAME`/`PR_GET_NAME` and the child-subreaper pair (`DOMAIN_ADOPT_ORPHANS`); every other option `-EINVAL`.";
     GETPID = 172, "getpid", Needed, [], [], "";
     GETPPID = 173, "getppid", Needed, [], [], "";
     GETUID = 174, "getuid", Needed, [], [], "";

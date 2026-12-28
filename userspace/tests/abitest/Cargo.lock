@@ -9,8 +9,13 @@ dependencies = [
  "azos_abi",
  "azos_inspect_lib",
  "azos_libsys",
+ "azos_limits_core",
  "azos_lx_sys",
 ]
+
+[[package]]
+name = "azos-config"
+version = "0.1.0"
 
 [[package]]
 name = "azos_abi"
@@ -90,6 +95,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
 ]
 
 [[package]]

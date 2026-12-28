@@ -297,6 +297,8 @@ pub enum Rule {
     KeyChange,
     /// A map found no room but the addresses its program gave back, which still wait: handed out early, or refused (Kconfig `MM_VA_EARLY_REUSE`).
     AddressReuse,
+    /// A copied child would exceed the signed row's reservation for live children.
+    CopiedChildren,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -360,7 +362,7 @@ impl Rule {
         }
         matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::WaitDepth | Rule::ExecGrant
             | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
-            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture | Rule::SealedRange | Rule::TrimRequest | Rule::HwIntegrity | Rule::AddressReuse)
+            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture | Rule::SealedRange | Rule::TrimRequest | Rule::HwIntegrity | Rule::AddressReuse | Rule::CopiedChildren)
     }
 }
 
@@ -1457,6 +1459,13 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["pages", "waiting", "ranges"],
         rejected_if_yes: "refuse the map: the program gave these addresses back",
         rejected_if_no: "hand them out before their turn: a stale pointer into them would reach the new mapping",
+    },
+    RuleInfo {
+        name: "copied-children",
+        subject: "tid",
+        fields: ["row", "limit", "requested"],
+        rejected_if_yes: "refuse a copied child within its row's reservation",
+        rejected_if_no: "create a child beyond the memory reserved for the row",
     },
 ];
 

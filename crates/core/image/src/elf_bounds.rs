@@ -95,6 +95,12 @@ pub enum SegPerms {
     ReadWrite,
 }
 
+impl SegPerms {
+    pub fn uses_template(self, cached_text: bool) -> bool {
+        cached_text && self == Self::ReadExec
+    }
+}
+
 /// [`SegPerms`] for a header's `p_flags`.
 pub fn seg_perms(p_flags: u32) -> SegPerms {
     if p_flags & PF_W != 0 {
@@ -444,26 +450,30 @@ pub struct SysImageFile {
 /// Why boot refused a system image's file. The kernel then does not map that
 /// image, and every client of it is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SysImageFileRefusal {
     /// The build compiled in no digest, so it has no system image.
-    NotBuilt,
+    NotBuilt = 1,
     /// The volume has no such file, or it does not read whole.
-    Missing,
+    Missing = 2,
     /// SHA-256 is not the digest the build compiled in.
-    Digest,
+    Digest = 3,
     /// Not exactly one read-only segment and one read-execute segment,
     /// page for page from offset `page`, and one relocation table, inside the user range; or its GNU properties do not read.
-    Layout,
+    Layout = 4,
     /// A relocation names a word outside the read-only part, or an address outside the image.
-    Reloc,
+    Reloc = 5,
     /// No random place was drawn for it and Kconfig `SYSIMAGE_PLACE_REQUIRE` wants one.
-    Place,
+    Place = 6,
+    /// No room to stage or seal the image.
+    NoMemory = 7,
 }
 
 impl core::fmt::Display for SysImageFileRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             SysImageFileRefusal::NotBuilt => "the build has no system image",
+            SysImageFileRefusal::NoMemory => "not enough memory to load the image",
             SysImageFileRefusal::Missing => "the file is missing or unreadable",
             SysImageFileRefusal::Digest => "the file is not the image this build sealed",
             SysImageFileRefusal::Layout => "the file is not laid out as a system image",
@@ -694,7 +704,7 @@ pub struct ImageParams {
     pub sysimages: SysImages,
     /// Placement of a foreign `ET_DYN` image. `None`: the Linux personality is
     /// off, and such an image stays refused at the null guard.
-    pub foreign_dyn: Option<DynPlacement>,
+    pub guest_dyn: Option<DynPlacement>,
     /// How far a native `ET_DYN` image is moved from its link address: a multiple of the page size and of
     /// every segment alignment, from [`aslr_steps`]. 0 keeps it where it was linked. The part of a program that
     /// belongs to a system image moves with that image instead ([`Slide`]).
@@ -1134,7 +1144,7 @@ pub fn page_copy(va: usize, vaddr: usize, offset: usize, filesz: usize, page_siz
     }
 }
 
-/// Page-bounded runs for file bytes `chunk_off..chunk_off + chunk_len`.
+/// Page-bounded runs for file bytes `chunk`.
 /// Each call is `run(page, in_page, src, len)`: `page` is the page base,
 /// `in_page` the offset in that page, `src` an index into the chunk. Only
 /// segments [`SegWalk`] accepted get a run. A `PT_LOAD` it skipped
@@ -1149,20 +1159,21 @@ pub fn fill_runs(
     file_len: usize,
     header: ElfHeader,
     params: ImageParams,
-    chunk_off: usize,
-    chunk_len: usize,
+    chunk: core::ops::Range<usize>,
+    cached_text: bool,
     mut run: impl FnMut(usize, usize, usize, usize) -> bool,
 ) -> bool {
     let page = params.limits.page_size;
-    let mut seg_runs = |vaddr: usize, offset: usize, filesz: usize| -> bool {
-        let lo = chunk_off.max(offset);
-        let hi = chunk_off.saturating_add(chunk_len).min(offset.saturating_add(filesz));
+    let mut seg_runs = |vaddr: usize, offset: usize, filesz: usize, flags: u32| -> bool {
+        if seg_perms(flags).uses_template(cached_text) { return true; }
+        let lo = chunk.start.max(offset);
+        let hi = chunk.end.min(offset.saturating_add(filesz));
         let mut x = lo;
         while x < hi {
             let va = vaddr.wrapping_add(x - offset);
             let base = va & !(page - 1);
             let len = (page - (va - base)).min(hi - x);
-            if !run(base, va - base, x - chunk_off, len) {
+            if !run(base, va - base, x - chunk.start, len) {
                 return false;
             }
             x += len;
@@ -1176,7 +1187,7 @@ pub fn fill_runs(
             if ph.checked_add(56).map_or(true, |end| end > hdr.len()) || rd32(hdr, ph) != PT_LOAD {
                 continue;
             }
-            if !seg_runs(rd64(hdr, ph + 16) as usize, rd64(hdr, ph + 8) as usize, rd64(hdr, ph + 32) as usize) {
+            if !seg_runs(rd64(hdr, ph + 16) as usize, rd64(hdr, ph + 8) as usize, rd64(hdr, ph + 32) as usize, rd32(hdr, ph + 4)) {
                 return false;
             }
         }
@@ -1185,7 +1196,7 @@ pub fn fill_runs(
     let mut walk = SegWalk::new(hdr, file_len, header, params);
     for seg in &mut walk {
         let Ok(seg) = seg else { return false };
-        if !seg_runs(seg.vaddr, seg.offset, seg.filesz) {
+        if !seg_runs(seg.vaddr, seg.offset, seg.filesz, seg.flags) {
             return false;
         }
     }

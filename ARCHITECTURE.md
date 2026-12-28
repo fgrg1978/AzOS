@@ -255,9 +255,9 @@ A whole-system update is one signed manifest, one slot, one switch (`ota`):
 A/B slot management, a rollback floor (optionally held in a TPM NV index) and
 Ed25519 verification. Signed application packages are verified, admitted
 against the device's hardware class and ABI, and installed as a recorded
-effect; installing one on a device is not available in this release, because the
-images carry no package volume. A signed kernel livepatch redirects non-sleeping functions, bounded by
-QSBR.
+effect. Installing one requires a mounted package volume (`PKG_VOLUME`) and
+a signer admitted by the signed topology. A signed kernel livepatch redirects
+non-sleeping functions, bounded by QSBR.
 
 - Source: `crates/core/ota`, `crates/core/pkg`, `userspace/services/{pkgd,azpkg}`,
   `kernel/src/boot/{ota,livepatch}.rs`, `crates/core/mm/src/{text_poke,livepatch_fmt}.rs`.

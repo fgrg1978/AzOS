@@ -1263,22 +1263,27 @@ pub fn port_bind_object_as(
     let mut port = lock_live(r)?;
     let epoch = port.epoch;
     let link = |s: usize| PortLink { port: r, epoch, slot: s as u16 };
-    if let Some(s) = port.sources.position(|src| src.kind == kind && src.gone == 0) {
-        let old = port.sources.get(s).binder;
-        if old != 0 && binder == 0 {
-            CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
-        } else if old == 0 && binder != 0 {
-            CAP_BOUND.fetch_add(1, Ordering::Relaxed);
-        }
-        port.sources.edit(s, |x| {
-            x.user_key = user_key;
-            x.handle = handle;
-            x.binder = binder;
-        });
+    if let Some(s) = rebind_source(&mut port, kind, user_key, handle, binder) {
         return Ok((link(s), false));
     }
     let s = insert_source_locked(&mut port, kind, user_key, handle, binder, bill).ok_or(PortCapError::Full)?;
     Ok((link(s), true))
+}
+
+fn rebind_source(port: &mut Port, kind: PortSourceKind, user_key: u64, handle: u64, binder: u16) -> Option<usize> {
+    let s = port.sources.position(|src| src.kind == kind && src.gone == 0)?;
+    let old = port.sources.get(s).binder;
+    if old != 0 && binder == 0 {
+        CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
+    } else if old == 0 && binder != 0 {
+        CAP_BOUND.fetch_add(1, Ordering::Relaxed);
+    }
+    port.sources.edit(s, |x| {
+        x.user_key = user_key;
+        x.handle = handle;
+        x.binder = binder;
+    });
+    Some(s)
 }
 
 /// The [`crate::cap_store::CapEventHook`] the kernel registers (owner
@@ -1775,18 +1780,7 @@ pub fn port_bind_doorbell(
     let binder = binder.map_or(0u16, |b| (b as u16).wrapping_add(1));
     let bill = caller_bill();
     let mut t = lock_live(r)?;
-    if let Some(s) = t.sources.position(|src| src.kind == kind && src.gone == 0) {
-        let old = t.sources.get(s).binder;
-        if old != 0 && binder == 0 {
-            CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
-        } else if old == 0 && binder != 0 {
-            CAP_BOUND.fetch_add(1, Ordering::Relaxed);
-        }
-        t.sources.edit(s, |x| {
-            x.user_key = user_key;
-            x.handle = handle;
-            x.binder = binder;
-        });
+    if rebind_source(&mut t, kind, user_key, handle, binder).is_some() {
         return Ok(());
     }
     if cfg!(feature = "port-bells-shared-canary")
@@ -1810,18 +1804,7 @@ pub fn port_bind_domain(
     let binder = binder.map_or(0u16, |b| (b as u16).wrapping_add(1));
     let bill = caller_bill();
     let mut t = lock_live(r)?;
-    if let Some(s) = t.sources.position(|src| src.kind == kind && src.gone == 0) {
-        let old = t.sources.get(s).binder;
-        if old != 0 && binder == 0 {
-            CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
-        } else if old == 0 && binder != 0 {
-            CAP_BOUND.fetch_add(1, Ordering::Relaxed);
-        }
-        t.sources.edit(s, |x| {
-            x.user_key = user_key;
-            x.handle = handle;
-            x.binder = binder;
-        });
+    if rebind_source(&mut t, kind, user_key, handle, binder).is_some() {
         return Ok(());
     }
     insert_source_locked(&mut t, kind, user_key, handle, binder, bill).ok_or(PortCapError::Full)?;
@@ -2441,9 +2424,16 @@ pub fn port_poll_deliver(r: u32, now: u64, copy: impl FnOnce(&PortEvent) -> bool
 
 /// [`port_poll_deliver`] for thread `tid`, which an interrupt event it takes is booked to.
 pub fn port_poll_deliver_to(r: u32, tid: u32, now: u64, copy: impl FnOnce(&PortEvent) -> bool) -> Result<bool, PortCapError> {
+    poll_deliver(r, tid, now, None, copy)
+}
+
+fn poll_deliver(r: u32, tid: u32, now: u64, expected: Option<u32>, copy: impl FnOnce(&PortEvent) -> bool) -> Result<bool, PortCapError> {
     let mut epoch = 0;
     let (event, urge) = {
         let mut port = lock_live(r)?;
+        if expected.is_some_and(|epoch| epoch != port.epoch) {
+            return Err(PortCapError::Cap(crate::cap::CapError::Stale));
+        }
         let event = reserve_event(&mut port, now, &mut epoch).ok_or(PortCapError::Empty)?;
         (event, take_lend(&mut port))
     };
@@ -2653,9 +2643,38 @@ pub fn port_wait_deliver(
     r: u32, tid: u32, deadline_ns: u64, now: impl Fn() -> u64,
     block: impl FnMut(Option<u64>) -> bool, copy: impl FnOnce(&PortEvent) -> bool,
 ) -> Result<Option<bool>, PortCapError> {
+    Ok(wait_reserved(r, tid, deadline_ns, now, block)?
+        .map(|(e, epoch)| deliver_event(r, epoch, e, tid, copy)))
+}
+
+fn wait_reserved(
+    r: u32, tid: u32, deadline_ns: u64, now: impl Fn() -> u64, block: impl FnMut(Option<u64>) -> bool,
+) -> Result<Option<(PortEvent, u32)>, PortCapError> {
     let mut epoch = 0;
     let event = wait_until(r, tid, deadline_ns, now, block, |port, now| reserve_event(port, now, &mut epoch))?;
-    Ok(event.map(|e| deliver_event(r, epoch, e, tid, copy)))
+    Ok(event.map(|e| (e, epoch)))
+}
+
+/// Sleep for the first event and drain ready events of the same port incarnation.
+/// None means timeout. A copy fault leaves the event pending and returns the copied prefix.
+pub fn port_wait_batch(
+    r: u32, tid: u32, deadline_ns: u64, limit: usize, now: impl Fn() -> u64,
+    block: impl FnMut(Option<u64>) -> bool, mut copy: impl FnMut(usize, &PortEvent) -> bool,
+) -> Result<Option<usize>, PortCapError> {
+    let Some((event, epoch)) = wait_reserved(r, tid, deadline_ns, &now, block)? else {
+        return Ok(None);
+    };
+    if !deliver_event(r, epoch, event, tid, |e| copy(0, e)) {
+        return Ok(Some(0));
+    }
+    let mut count = 1;
+    while count < limit.min(PORT_MAX_SOURCES) {
+        if poll_deliver(r, tid, now(), Some(epoch), |e| copy(count, e)) != Ok(true) {
+            break;
+        }
+        count += 1;
+    }
+    Ok(Some(count))
 }
 
 fn wait_until(

@@ -4,7 +4,7 @@
 # gate-slot: lazy_host_row 142
 gate_rows_tcp_loopback_loss() {
 # A segment lost inside the node or refused by the NIC is sent again (net-tests tcp_loopback_loss.rs): the next ACK resends
-# what the sender knows did not leave, a refused ACK of data waits for the next pass, one hart leaves a slot of the hold,
+# what the sender knows did not leave, a refused ACK of data or a refused held ACK waits for the next pass, one hart leaves a slot of the hold,
 # and the timer carries the rest.
 host_job host_canary_row "tcp: refused resend kept canary" net-tests tcp-resend-refused-canary \
     refused_resend_goes_next_ack
@@ -17,6 +17,9 @@ host_job mutant_row "tcp: two senders no timer canary" tcp-rto-off-two-senders
 host_job mutant_row "net: full hold is dead canary" loopback-full-is-dead
 host_job mutant_row "tcp: refused resend kept mutant" tcp-resend-refused-kept
 host_job mutant_row "tcp: refused ack forgotten mutant" tcp-ack-refused-forgotten
+host_job mutant_row "tcp: refused held ack lost mutant" tcp-held-ack-refused-lost
+host_job opt_host_row "tcp: refused held ack held again (host)" net-tests CONFIG_TCP_DELACK_MS=40 held_ack_refused_is_kept
+host_job host_canary_row "tcp: refused held ack canary" net-tests tcp-ack-refused-canary held_ack_refused_is_kept
 host_job mutant_row "net: loopback hold unfair mutant" loopback-hold-unfair
 } # gate rows
 

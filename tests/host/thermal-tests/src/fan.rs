@@ -334,7 +334,7 @@ fn fixture() -> azos_dtb::DtThermal {
     let p = format!("{}/fixtures/fan.dtb", env!("CARGO_MANIFEST_DIR"));
     let mut v = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
     v.extend_from_slice(&[0; 8]);
-    unsafe { azos_dtb::dtb_thermal(v.as_ptr()) }.expect("readable blob")
+    azos_dtb::dtb_thermal(azos_dtb::check(&v).expect("a whole tree")).expect("readable blob")
 }
 
 #[test]

@@ -10,7 +10,7 @@ flag leaves the sequence in the image, and nothing says so. The sequence, as
 the linker looks for it:
 
   1  adrp Xn, at page offset 0xff8 or 0xffc
-  2  a load or store that does not write Xn
+  2  a single-register load or store, or a store pair, that does not write Xn
   3  optionally one instruction that is no branch
   4  a load or store of the unsigned-offset form with base Xn
 
@@ -29,7 +29,8 @@ def is_adrp(w):
 
 
 def is_load_store(w):
-    return w & 0x0A000000 == 0x08000000
+    load_pair = w & 0x3A400000 == 0x28400000
+    return w & 0x0A000000 == 0x08000000 and not load_pair
 
 
 def is_branch(w):
@@ -108,6 +109,8 @@ def self_test():
 
     bad = 0
     for what, offset, words, want in [
+        ("captest load pair", 0xFF8, [0xF00029AE, 0xA9402F08, 0x910343E0, 0xB941C1CC], 0),
+        ("store pair second", 0xFF8, [adrp, 0xA9002F08, nop, use], 1),
         ("the access follows", 0xFF8, [adrp, ldr_other, use], 1),
         ("one instruction between", 0xFFC, [adrp, ldr_other, nop, use], 1),
         ("one word earlier in the page", 0xFF4, [adrp, ldr_other, use], 0),

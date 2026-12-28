@@ -260,6 +260,86 @@ fn raise_to_verified(slot: u8, min_fw_version: u32) {
     anchor_floor(b"min_fw_version", verified(&VERIFIED_FW, slot).min(min_fw_version));
 }
 
+/// What the TPM still owes a confirmed boot: the slot and its `min_fw_version`, and the module floors kept.
+#[derive(Clone, Copy)]
+struct TpmDue {
+    version: Option<(u8, u32)>,
+    mods: [pure::ModFloor; pure::MOD_FLOORS_MAX],
+}
+
+impl TpmDue {
+    const NONE: TpmDue = TpmDue { version: None, mods: [pure::ModFloor::FREE; pure::MOD_FLOORS_MAX] };
+
+    fn is_empty(&self) -> bool {
+        self.version.is_none() && self.mods.iter().all(|f| f.name().is_empty())
+    }
+
+    /// `false` when a floor found no room: BOOTMETA's floor holds alone.
+    fn owe_mod(&mut self, f: &pure::ModFloor) -> bool {
+        let at = self.mods.iter().position(|m| m.name() == f.name())
+            .or_else(|| self.mods.iter().position(|m| m.name().is_empty()));
+        match at {
+            Some(i) => {
+                let mut kept = *f;
+                if !self.mods[i].name().is_empty() {
+                    kept.epoch = kept.epoch.max(self.mods[i].epoch);
+                }
+                self.mods[i] = kept;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+static TPM_DUE: azos_sync::SpinLock<TpmDue> = azos_sync::SpinLock::new(TpmDue::NONE);
+/// A task of its own writes the TPM's half of the boot-good mark ([`ota_floor_pass`]); clear, the mark writes it itself.
+static FLOOR_TASK: AtomicBool = AtomicBool::new(false);
+
+/// Boot, before the boot-good hook: whether a task runs [`ota_floor_pass`]. With one, the caller of the mark (`log-flush`)
+/// never waits for the TPM.
+pub fn ota_floor_task(on: bool) {
+    FLOOR_TASK.store(on, Ordering::Release);
+}
+
+/// Does the TPM owe a confirmed boot a floor? The caller of the mark then wakes the floor task.
+#[must_use]
+pub fn ota_floor_owed() -> bool {
+    !TPM_DUE.lock().is_empty()
+}
+
+/// `false` without a floor task: the caller writes to the TPM itself.
+fn owe_tpm(put: impl FnOnce(&mut TpmDue)) -> bool {
+    if !FLOOR_TASK.load(Ordering::Acquire) {
+        return false;
+    }
+    put(&mut TPM_DUE.lock());
+    true
+}
+
+/// The floor task's pass: what the TPM owes, under BOOTMETA's ownership. `true` when something was owed.
+pub fn ota_floor_pass() -> bool {
+    let due = core::mem::replace(&mut *TPM_DUE.lock(), TpmDue::NONE);
+    if due.is_empty() {
+        return false;
+    }
+    let _own = ota_own_boot_meta();
+    if let Some((slot, min_fw_version)) = due.version {
+        raise_to_verified(slot, min_fw_version);
+    }
+    anchor_mods(&due.mods);
+    true
+}
+
+/// [`anchor_floors`] of the named entries of `mods`.
+fn anchor_mods(mods: &[pure::ModFloor]) {
+    anchor_floors(|raise| {
+        for f in mods.iter().filter(|f| !f.name().is_empty()) {
+            module_key(f.name(), |key| raise(key, f.epoch));
+        }
+    });
+}
+
 /// Read the floors the TPM's anchor vouches for. Once the volume is mounted and before the first read of BOOTMETA.
 pub fn ota_load_held_floors() {
     let _own = ota_own_boot_meta();
@@ -602,11 +682,17 @@ pub fn ota_commit_mod_floors(granted: bool) -> ModFloorsCommit {
     let (raised, full) = crate::pure::raise_held_mod_floors(&mut meta, &held);
     let wrote = (raised == 0 && !META_WRITE_PENDING.load(Ordering::Acquire)) || ota_write_boot_meta(&meta).is_ok();
     if wrote {
-        anchor_floors(|raise| {
-            for f in held.iter().filter(|f| !f.name().is_empty() && meta.mod_floor(f.name()).is_some_and(|kept| kept >= f.epoch)) {
-                module_key(f.name(), |key| raise(key, f.epoch));
-            }
-        });
+        let mut kept = held;
+        for f in kept.iter_mut().filter(|f| !meta.mod_floor(f.name()).is_some_and(|k| k >= f.epoch)) {
+            *f = pure::ModFloor::FREE;
+        }
+        let mut lost = false;
+        if !owe_tpm(|due| lost = !kept.iter().filter(|f| !f.name().is_empty()).fold(true, |all, f| due.owe_mod(f) && all)) {
+            anchor_mods(&kept);
+        }
+        if lost {
+            azos_records::kerr!("[OTA] the TPM owes more module floors than it can hold: BOOTMETA's hold alone");
+        }
     }
     ModFloorsCommit { raised: if wrote { raised } else { 0 }, failed: full || !wrote }
 }
@@ -829,7 +915,10 @@ pub fn ota_mark_boot_good(hold: Option<pure::BootHold<'_>>) -> BootMark {
         return BootMark::Refused;
     }
     boot_settled();
-    raise_to_verified(meta.active_slot, meta.min_fw_version);
+    let version = (meta.active_slot, meta.min_fw_version);
+    if !owe_tpm(|due| due.version = Some(version)) {
+        raise_to_verified(version.0, version.1);
+    }
     CONFIRMED.store(true, Ordering::Release);
     azos_records::kprintln!("[OTA] Boot marked good (slot={})",
         ota_slot_char(meta.active_slot));

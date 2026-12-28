@@ -26,7 +26,7 @@ pub(crate) const NAMES: &[&str] = &[
     "stack-guard-skip",
     "x86-fork-fp-skip",
     // The fork test's parent waits on the low 32 bits of its own handle, as a `movl` load does (gate row `ktest fork wait handle canary (x86)`).
-    "x86-fork-wait-handle-cut",
+    "x86-clone-wait-handle-cut",
     // EXT4D.ELF starts with no ext4 partition to serve, and its grants are refused (gate row `ext4: no partition, the server is not needed`).
     "ext4-absent-starts",
     // ACPID.ELF starts on a machine with no DSDT, and its grant of the tables is refused (gate row `x86_64: no DSDT, the ACPI service is not needed`).
@@ -459,6 +459,7 @@ pub(crate) const NAMES: &[&str] = &[
     "last-resort-skip",
     // `start_net_poll`: no net-poll task without a NIC, so a connection to the node's own address has no timers (gate rows `net: poller without a NIC canary`).
     "netpoll-needs-nic",
+    "safe-plan-canary",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 

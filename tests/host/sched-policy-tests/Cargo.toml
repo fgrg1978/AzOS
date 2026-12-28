@@ -19,6 +19,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(feature, values("ktest"))',
     # What a task booked follows it to another Domain (rt/row.rs, rt/share.rs).
     'cfg(feature, values("driver-swap"))',
+    'cfg(feature, values("group-entry-unchecked-canary", "group-pin-leader-only-canary", "group-member-scan-canary", "mm-lock-yield-canary"))',
 ] }
 
 [features]

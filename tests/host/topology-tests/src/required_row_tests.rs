@@ -78,9 +78,9 @@ fn claimed_row_has_not_run() {
     assert!(gap(&t, RUNNING, claimed).is_some(), "confirmed before the row ran");
 }
 
-/// The kernel asks for every fact of every row by its own number, then the console program and the packages, and no topology holds too.
+/// The kernel asks for each row by its own number, then the console, packages and registered health checks.
 ///
-/// Mutants `boot-hold-row-shifted`, `boot-hold-console-lost`, `boot-hold-package-lost`.
+/// Mutants `boot-hold-row-shifted`, `boot-hold-console-lost`, `boot-hold-package-lost`, `boot-hold-extension-lost`.
 #[test]
 fn the_kernel_asks_every_hold() {
     let src = include_str!("../../../../kernel/src/boot/ota.rs");
@@ -93,6 +93,7 @@ fn the_kernel_asks_every_hold() {
         "startable:super::row_startable(i),started:row_started(row),up_s:azos_topology::builder::up_seconds(row_since(row),azos_time::now(),azos_time::TIMER_FREQ),done:row_done(row),",
         ".or_else(crate::console_mode::boot_hold)",
         "missing.or_else(super::pkg_boot::boot_hold)",
+        "missing.or_else(||azos_actuation::providers::unhealthy().map(|(component,why)|azos_ota::BootHold{component,why}))",
     ] {
         assert!(code.contains(want), "boot_hold lost `{want}`");
     }

@@ -652,6 +652,10 @@ fn cmd_wcet(args: &[&[u8]; MAX_ARGS], argc: usize) {
         }
         return;
     }
+    if argc >= 2 && args[1] == b"stop" {
+        azos_sched::rt::report_stop_times();
+        return;
+    }
     azos_wcet::wcet_report();
 }
 

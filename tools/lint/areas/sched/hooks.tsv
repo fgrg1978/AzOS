@@ -10,7 +10,7 @@ crates/core/sched/src/domain.rs	set_retained_hook	kernel/src/boot/sched/task.rs	
 crates/core/sched/src/domain.rs	set_receipt_page_hook	kernel/src/boot/sched/task.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/domain.rs	set_sweep_hook	kernel/src/boot/sched/task.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/futex.rs	SHM_WORD_OF	-	trait-pending	SchedHooks struct of azos_sched
-crates/core/sched/src/process.rs	FOREIGN_INTERP_RECORDER	-	trait-pending	SchedHooks struct of azos_sched
+crates/core/sched/src/process.rs	INTERP_REFUSAL_RECORDER	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_BUDGET_HOOK	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_KEY_HOOK	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_SERVER_HOOK	-	trait-pending	SchedHooks struct of azos_sched

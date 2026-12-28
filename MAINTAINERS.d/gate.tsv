@@ -3,6 +3,7 @@
 # gate: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 tools/gate/qemu_tap.py	gate
 tools/lint/test_image*	gate
+tools/lint/host_silent_return_lint.py	gate
 kernel/src/smokes/**	gate
 tests/qemu_boot.sh	gate
 tests/run_all.sh	gate

@@ -4,6 +4,10 @@
 //! waitgraph.rs over the one-hart scheduler of shims/sched. A kernel TID and a native owner name are both small numbers,
 //! so the waiter's TID here is always the owner name of a live thread of its process that is not in the wait.
 
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard};
 
@@ -37,11 +41,8 @@ struct Setup {
     _serial: MutexGuard<'static, ()>,
 }
 
-fn setup() -> Option<Setup> {
+fn setup() -> Setup {
     static SERIAL: Mutex<()> = Mutex::new(());
-    if !pf::ENABLED {
-        return None;
-    }
     let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     azos_arch::set_hart(0);
     boot();
@@ -58,12 +59,12 @@ fn setup() -> Option<Setup> {
     for (t, tid) in [(OWNER, PROCESS), (NAMED, 1001), (WAITER, name), (FIRST, 1002), (SECOND, 1003)] {
         sync_test_sched::set_task(t, tid, PROCESS);
     }
-    Some(Setup {
+    Setup {
         w: Words { cond: user_word(), lock: user_word() },
         states: pf::states_in_use(),
         _armed: azos_sync_tests::watchdog::arm(),
         _serial: serial,
-    })
+    }
 }
 
 impl Setup {
@@ -131,7 +132,8 @@ fn signal_while_held(w: Words) -> (bool, bool, Call) {
 /// The waiter, and no thread its TID happens to name, waits for the lock and gets it.
 #[test]
 fn signalled_waiter_gets_the_lock() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let (waiter, named, a) = signal_while_held(s.w);
     assert!(waiter && !named, "queued on the lock: the waiter {waiter}, the thread its TID names {named}");
     assert_eq!(a.answer(), Some(0), "the unlock left the waiter asleep");
@@ -143,7 +145,8 @@ fn signalled_waiter_gets_the_lock() {
 /// A signal with the lock free gives it to the waiter, who can give it back.
 #[test]
 fn signal_onto_a_free_lock() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let a = wait(s.w);
     assert_eq!(signal(s.w), Some(1));
     run_woken(TURNS);
@@ -159,7 +162,8 @@ fn signal_onto_a_free_lock() {
 /// waiter's place, that thread would be linked twice into a heap of two others and the repair would not end.
 #[test]
 fn named_thread_locks_after_requeue() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let (from, steps) = (turns(), waitgraph::stats().steps);
     assert_eq!(lock(OWNER, s.w).answer(), Some(0));
     let (first, second) = (lock(FIRST, s.w), lock(SECOND, s.w));
@@ -188,7 +192,8 @@ fn named_thread_locks_after_requeue() {
 /// Runtime canary `futex-requeue-pi-tid-name`, the three sequences above: the TID is read as a name.
 #[test]
 fn canary_tid_read_as_name() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let w = s.w;
     let not_owner = Some(Status::NotOwner.to_syscall_ret());
     futex::canary_requeue_pi_tid_name(true);
@@ -236,7 +241,8 @@ fn canary_tid_read_as_name() {
 fn fault_in_waits_off_graph() {
     static MUTEX: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
     static WAITED: AtomicBool = AtomicBool::new(false);
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     MUTEX.set_owner(Some(FIRST as u32));
     assert_eq!(lock(OWNER, s.w).answer(), Some(0));
     let a = lock(WAITER, s.w);
@@ -264,7 +270,8 @@ fn fault_in_waits_off_graph() {
 #[test]
 fn no_frame_is_no_fault() {
     let no_memory = Some(Status::NoMemory.to_syscall_ret());
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     assert_eq!(lock(OWNER, s.w).answer(), Some(0));
     let a = lock(WAITER, s.w);
     assert_eq!(a.answer(), None);
@@ -288,7 +295,8 @@ fn no_frame_is_no_fault() {
 /// Canary `robust-pi-one-try-canary`: the walk tries once and leaves the word, and the waiter sleeps on.
 #[test]
 fn owner_death_survives_page_out() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let w = s.w.lock;
     let linux = |t: usize, cmd: PiCmd| call(t, move || pf::sys_futex_pi(addr(w), cmd, Names::LinuxTid));
     assert_eq!(linux(OWNER, PiCmd::Lock { deadline: None }).answer(), Some(0));
@@ -329,7 +337,8 @@ fn robust_walk(w: &'static AtomicU32) -> Option<i64> {
 /// it can, with the mark the walk owed it. Mutants `robust-pi-word-only`, `robust-pi-mark-lost`.
 #[test]
 fn owner_death_needs_no_page() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let w = s.w.lock;
     let a = held_and_out_of_reach(w, false);
     let woke = robust_walk(w);
@@ -349,7 +358,8 @@ fn owner_death_needs_no_page() {
 #[test]
 fn pageless_heir_hands_on() {
     let no_memory = Some(Status::NoMemory.to_syscall_ret());
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let w = s.w.lock;
     let a = held_and_out_of_reach(w, true);
     let woke = robust_walk(w);
@@ -373,7 +383,8 @@ fn switched_out() {
 /// Mutants `futex-unlock-late-wake`, `futex-walk-late-wake`, `futex-exec-late-wake`.
 #[test]
 fn heir_woken_before_switch() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let w = s.w.lock;
     let linux = |t: usize, cmd: PiCmd| call(t, move || pf::sys_futex_pi(addr(w), cmd, Names::LinuxTid));
     azos_sync_tests::preempt::set_resched_callback(switched_out);
@@ -408,7 +419,8 @@ fn heir_woken_before_switch() {
 #[test]
 fn broken_lock_tells_every_waiter() {
     let broken = Some(Status::NotRecoverable.to_syscall_ret());
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let w = s.w.lock;
     let ends = || call(OWNER, || { waitgraph::release_owned(OWNER as u32, EdgeKind::FutexPi, true); 0 }).answer();
     let on_condition = wait(s.w);
@@ -443,7 +455,8 @@ fn broken_lock_tells_every_waiter() {
 /// lock no list named, the answer is Linux's, `NoTask`. Mutants `pi-gone-unset`, `pi-gone-name-not-ended`.
 #[test]
 fn late_locker_of_ended_leader() {
-    let Some(s) = setup() else { return };
+    host_needs!(pf::ENABLED, "CONFIG_FUTEX_PI=y");
+    let s = setup();
     let w = s.w.lock;
     let linux = |t: usize, cmd: PiCmd| call(t, move || pf::sys_futex_pi(addr(w), cmd, Names::LinuxTid));
     let ends = || call(OWNER, || { waitgraph::release_owned(OWNER as u32, EdgeKind::FutexPi, true); 0 }).answer();

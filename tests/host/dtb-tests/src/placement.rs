@@ -19,8 +19,7 @@ fn dtb_above_ceiling_stays_readable() {
     });
     assert_eq!(retained, Some(pa));
     assert_eq!(managed, DTB);
-    // SAFETY: managed holds the complete, copied fixture.
-    assert!(unsafe { azos_dtb::dtb_parse(managed.as_ptr()) }.is_some());
+    assert!(azos_dtb::dtb_parse(azos_dtb::check(&managed).expect("a whole tree")).is_some());
 }
 
 #[test]

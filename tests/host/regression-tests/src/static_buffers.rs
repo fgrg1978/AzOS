@@ -37,8 +37,14 @@ fn arch_and_kernel_keep_no_static_mut() {
         ("efi riscv64", include_str!("../../../../arch/uefi/boot/riscv64.rs")),
         ("efi aarch64", include_str!("../../../../arch/uefi/boot/aarch64.rs")),
         ("efi x86_64", include_str!("../../../../arch/x86_64/boot/efi_main.rs")),
+        ("boot tables riscv64", include_str!("../../../../arch/riscv/src/mmu/kaslr_boot.rs")),
+        ("boot tables aarch64", include_str!("../../../../kernel/src/entry/aarch64/mod.rs")),
+        ("ap tables x86_64", include_str!("../../../../arch/x86_64/src/smp.rs")),
+        ("limine tables x86_64", include_str!("../../../../kernel/src/entry/x86_64/ext/limine.rs")),
+        ("boot map x86_64", include_str!("../../../../kernel/src/entry/x86_64/boot_hooks.rs")),
+        ("virtio-blk staging", include_str!("../../../../crates/drivers/virtio/src/virtio/blk.rs")),
     ] {
-        assert!(!src.contains("static mut "), "{name} shares state that nothing guards");
+        assert!(!src.replace("'static mut ", "").contains("static mut "), "{name} shares state that nothing guards");
     }
 }
 

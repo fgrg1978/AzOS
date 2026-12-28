@@ -191,6 +191,7 @@ host_job host_canary_row "decisions: keyed login row canary" decisions-tests can
 
 # gate-slot: domain_host_row 680
 gate_rows_decisions_word_form_canary() {
+    host_job mutant_row "why: TPM count attempts hidden canary" ssh-count-fields-hidden
 # The word form, the tick scale and the record the view is handed (decisions-tests view.rs).
 host_job host_canary_row "decisions: word form canary" decisions-tests prov-words-swap-canary \
     words_are_the_byte_form
@@ -1171,6 +1172,8 @@ gate_rows_ktest_rcu_canaries_rv() {
 
 # gate-slot: ktest_hung_canary_rv 10
 gate_rows_ktest_hung_canary_rv() {
+    host_job host_feature_row "hung: overwritten report still counts" sched-wake-tests "" overwritten_report_still_counts
+    host_job mutant_row "hung: drops the previous finding canary" hung-forgets-first-report
     par "ktest hung canary (rv)" ktest_row "ktest hung canary (rv)" rv "" "$KTEST_HUNG_CANARIED" "$KTEST_HUNG_CANARIES"
     par "ktest hung canary (arm)" ktest_row "ktest hung canary (arm)" arm "" "$KTEST_HUNG_CANARIED" "$KTEST_HUNG_CANARIES"
 } # gate rows
@@ -1186,6 +1189,8 @@ gate_rows_ktest_ipc_direct_canary_rv() {
     # `canary=ipc-direct-resv`: any reservation on a hart refuses its IPC direct switches
     # (ipc_fastpath_switches_directly_beside_a_reservation).
     par "ktest ipc direct canary (rv)" ktest_row "ktest ipc direct canary (rv)" rv "" "ipc_fastpath_switches_directly_beside_a_reservation" "canary=ipc-direct-resv"
+    host_job host_feature_row "ipc: exchange prefers idle hart" sched-wake-tests "" exchange_prefers_idle_hart
+    host_job mutant_row "ipc: exchange forced to boot hart canary" ipc-exchange-boot-hart
     par "ktest ipc direct canary (arm)" ktest_row "ktest ipc direct canary (arm)" arm "" "ipc_fastpath_switches_directly_beside_a_reservation" "canary=ipc-direct-resv"
 } # gate rows
 
@@ -1481,7 +1486,7 @@ gate_rows_ktest_tlb_local_only_canary_x86() {
         "x86_ring3_syscall_fork_fp ioring_fsync_completes_after_flush" "canary=x86-fork-fp-skip,ioring-fsync-inline"
     # The parent waits on its handle cut to 32 bits: the wait answers CapStale, which must be the verdict BAD, not a retry.
     par "ktest fork wait handle canary (x86)" x86_ktest_row "ktest fork wait handle canary (x86)" "" \
-        "x86_ring3_syscall_fork_fp" "canary=x86-fork-wait-handle-cut"
+        "x86_ring3_syscall_fork_fp" "canary=x86-clone-wait-handle-cut"
     par "ktest chaos-inert canary (x86)" x86_ktest_row "ktest chaos-inert canary (x86)" "" \
         "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     par "ktest low-half alias runtime canary (x86)" x86_ktest_row "ktest low-half alias runtime canary (x86)" "" \

@@ -139,6 +139,14 @@ fn allocate_itt(slots: &mut alloc::vec::Vec<Option<Device>>, memory: ItsMemory,
     Ok((slot, pa))
 }
 
+#[cfg(any(target_arch = "aarch64", test))]
+fn mapped_event(devices: &[Option<Device>], dev: u32, lpi: u32) -> Option<(usize, usize)> {
+    devices.iter().enumerate().find_map(|(slot, d)| {
+        let device = d.as_ref().filter(|d| d.id == dev)?;
+        Some((slot, device.events.iter().position(|e| *e == Some(lpi))?))
+    })
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn mmio_read32(addr: usize) -> u32 {
@@ -557,12 +565,9 @@ impl ItsDriver {
         Ok(event)
     }
 
-    /// Take `lpi` from the function that raises it, and the function out of the ITS with its last one. `Ok(false)`: no function here
-    /// raises it. An error leaves the event in place, and the LPI must not be reissued.
-    pub fn unroute(&mut self, lpi: u32) -> Result<bool, ItsError> {
-        let found = self.devices.iter().enumerate()
-            .find_map(|(slot, d)| Some((slot, d.as_ref()?.events.iter().position(|e| *e == Some(lpi))?)));
-        let Some((slot, event)) = found else { return Ok(false) };
+    /// Retire the event of this device that raises `lpi`. A failure keeps its identity reserved.
+    pub fn unroute(&mut self, dev: u32, lpi: u32) -> Result<bool, ItsError> {
+        let Some((slot, event)) = mapped_event(&self.devices, dev, lpi) else { return Ok(false) };
         let device = self.devices[slot].as_ref().ok_or(ItsError::Refused)?;
         if device.unmapped || device.events.iter().flatten().count() == 1 {
             return self.unmap_device(slot).map(|()| true);
@@ -718,6 +723,19 @@ mod tests {
             assert_eq!((d.itt_bytes, d.event_limit), (96, 8));
             assert!(!d.unmapped);
         }
+    }
+
+    #[test]
+    fn translation_names_its_device() {
+        let table = |id, event: usize| {
+            let mut events = [None; MAX_EVENTS_PER_DEVICE];
+            events[event] = Some(8193);
+            Some(Device { id, itt_pa: 0, itt_bytes: 0, event_limit: 4, events, collections: [0; MAX_EVENTS_PER_DEVICE], unmapped: false })
+        };
+        let devices = [table(3, 1), table(4, 2)];
+        assert_eq!(mapped_event(&devices, 4, 8193), Some((1, 2)));
+        assert_eq!(mapped_event(&devices, 3, 8193), Some((0, 1)));
+        assert_eq!(mapped_event(&devices, 5, 8193), None);
     }
 
     #[cfg(target_arch = "aarch64")]

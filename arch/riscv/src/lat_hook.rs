@@ -5,14 +5,10 @@
 use core::panic::Location;
 
 pub use azos_arch_api::lat;
+pub use lat::site;
 use azos_arch_api::lat::Kind;
 
 use crate::cpu::{read_sstatus, sie_off, sie_restore, SSTATUS_SIE, SSTATUS_SPIE};
-
-#[inline(always)]
-pub fn site(loc: &'static Location<'static>) -> usize {
-    loc as *const Location<'static> as usize
-}
 
 #[inline(always)]
 fn now() -> u64 {
@@ -24,15 +20,7 @@ fn hart() -> usize {
     crate::cpu::hart_id()
 }
 
-#[inline(never)]
-pub fn irq_off(loc: &'static Location<'static>) {
-    lat::open(Kind::Irq, hart(), now(), site(loc));
-}
-
-#[inline(never)]
-pub fn irq_on(loc: &'static Location<'static>) {
-    lat::close(Kind::Irq, hart(), now(), site(loc));
-}
+azos_arch_api::lat_irq_hooks!(hart, now);
 
 #[inline]
 pub fn irq_restore_at(prev: u64, loc: &'static Location<'static>) {

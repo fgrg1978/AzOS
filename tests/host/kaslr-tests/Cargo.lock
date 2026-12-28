@@ -25,10 +25,19 @@ name = "azos_common"
 version = "0.1.0"
 
 [[package]]
+name = "azos_dtb"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
+]
+
+[[package]]
 name = "azos_kaslr_tests"
 version = "0.1.0"
 dependencies = [
  "azos_arch_api",
+ "azos_common",
+ "azos_dtb",
  "azos_limits",
  "bitflags",
 ]

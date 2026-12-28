@@ -67,23 +67,6 @@ mod app {
         ".option pop",
     );
 
-    #[panic_handler]
-    fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-        halt()
-    }
-
-    // SAFETY: the image handle and system table are supplied by UEFI StartImage.
-    #[unsafe(no_mangle)]
-    unsafe extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status {
-        // SAFETY: the firmware's entry contract; boot services are live until `boot` leaves them.
-        let Ok((system, stay)) = (unsafe { SystemTable::get(system).map(|s| (s, boot(image, s))) }) else { return LOAD_ERROR };
-        match stay {
-            Err(Stay::Refused(why)) => say(system, &["\r\n[EFI] refusing to boot: ", why, "\r\n"]),
-            Err(Stay::Lost) => halt(),
-        }
-        LOAD_ERROR
-    }
-
     /// # Safety
     /// The arguments of [`efi_main`].
     unsafe fn boot(image: Handle, system: &SystemTable) -> Result<core::convert::Infallible, Stay> {

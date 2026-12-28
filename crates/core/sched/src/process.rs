@@ -30,9 +30,21 @@ const VDSO_FITS_BELOW_USER_CEILING: bool =
     vdso::VDSO_USER_BASE + PAGE_SIZE <= USER_STACK_TOP;
 
 use crate::aslr_draw::Areas;
+use crate::{asid, scheduler, sysimage};
+
+#[path = "image_start.rs"]
+mod image_start;
+pub use image_start::ExecContext;
+pub(crate) use image_start::{load_elf_cached, seal_relro};
+use image_start::{finish_user_space, map_zeroed};
 
 /// Image and break ceiling below the first identity-mapped device on RV64.
 pub const USER_LOW_MAX: usize = 0x0200_0000; // 32 MiB — CLINT base
+
+/// A displaced native program can also occupy the band below the module window.
+pub(crate) const IMAGE_TOP: usize = if azos_limits::AZ_MODULE_WINDOW_BASE < 2 * USER_LOW_MAX {
+    azos_limits::AZ_MODULE_WINDOW_BASE
+} else { 2 * USER_LOW_MAX };
 
 /// Upper limit for module windows within a direct aarch64 branch of the server image.
 pub const MODULE_WINDOW_CEILING: usize = {
@@ -65,26 +77,26 @@ fn image_params_at(delta: usize) -> elf_bounds::ImageParams {
     elf_bounds::ImageParams {
         machine: EXPECTED_MACHINE,
         isa_flags: ArchPlatform::user_elf_flags(&ARCH),
-        limits: seg_limits(),
+        limits: elf_bounds::SegLimits { low_max: if delta == 0 { USER_LOW_MAX } else { IMAGE_TOP.max(USER_LOW_MAX) }, ..seg_limits() },
         refuse_exec_headers: azos_limits::ELF_REFUSE_EXEC_HEADERS,
         abi_note_type: azos_abi::ABI_NOTE_TYPE,
         abi_note_type_pre_v1: azos_abi::ABI_NOTE_TYPE_PRE_V1,
         abi: azos_abi::ABI,
         sysimage_note_type: azos_abi::SYSIMAGE_NOTE_TYPE,
         sysimages: crate::sysimage::loaded(),
-        foreign_dyn: azos_limits::PERSONALITY_LINUX.then_some(FOREIGN_DYN),
+        guest_dyn: azos_limits::PERSONALITY_LINUX.then_some(GUEST_DYN),
         aslr_delta: delta,
     }
 }
 
 /// Load address and ceiling for a foreign position-independent image.
-const FOREIGN_DYN: elf_bounds::DynPlacement = elf_bounds::DynPlacement {
+const GUEST_DYN: elf_bounds::DynPlacement = elf_bounds::DynPlacement {
     base: azos_limits::LX_ET_DYN_BASE,
     ceiling: elf_bounds::span_ceiling(USER_MMAP_FLOOR, USER_STACK_FLOOR, vdso::VDSO_USER_BASE),
 };
 const _: () = assert!(
     !azos_limits::PERSONALITY_LINUX
-        || (FOREIGN_DYN.base % 0x1_0000 == 0 && FOREIGN_DYN.base >= vmm::USER_GUARD_LIMIT && FOREIGN_DYN.base < FOREIGN_DYN.ceiling),
+        || (GUEST_DYN.base % 0x1_0000 == 0 && GUEST_DYN.base >= vmm::USER_GUARD_LIMIT && GUEST_DYN.base < GUEST_DYN.ceiling),
     "LX_ET_DYN_BASE must be a multiple of 64 KiB, above the null guard and below the mmap area"
 );
 
@@ -130,43 +142,16 @@ impl LoadError {
 }
 
 azos_common::ro_hook! {
-    static FOREIGN_INTERP_RECORDER: fn(&[u8; 32]);
+    static INTERP_REFUSAL_RECORDER: fn(&[u8; 32]);
 }
 
 /// Install the recorder shared by all foreign interpreter refusals before ring 3 starts.
-pub fn set_foreign_interp_recorder(record: fn(&[u8; 32])) {
-    FOREIGN_INTERP_RECORDER.set(record);
+pub fn set_interp_refusal_recorder(record: fn(&[u8; 32])) {
+    INTERP_REFUSAL_RECORDER.set(record);
 }
 
 #[path = "start_seed.rs"]
 pub(crate) mod start_seed;
-
-/// New address space and register values prepared by the loader.
-pub struct ExecContext {
-    pub satp:    u64, // new user SATP
-    pub entry:   u64, // ELF entry point virtual address
-    pub user_sp: u64, // user stack pointer (aligned)
-    /// Mapped stack size, retained with cached images.
-    pub stack:   usize,
-    /// Where the stack and the mmap area were placed (Kconfig `USER_ASLR`); the fixed places for a foreign image.
-    pub(crate) areas: Areas,
-    pub sstatus: u64, // SSTATUS to restore: SPP=0, SPIE=1
-    pub user_pt: u64, // physical address of user page table
-    pub brk:     u64, // initial brk (= end of last loaded segment, page-aligned)
-    /// Frames charged on hand-off, including the root and page tables.
-    pub frames:  u32,
-    /// Whole pages to seal read-only after loading. An empty range has nothing to seal.
-    pub relro:   azos_mm::image_frames::SealedPages,
-    /// The image's whole pages with no file byte, which the loader leaves unmapped: [`back_zero_run`].
-    pub zero:    (usize, usize),
-    /// How far the image sits from its linked address (Kconfig `USER_ASLR`); 0 when it was not moved.
-    pub aslr_delta: usize,
-    /// The image carries `azos_abi::WIDE_VA_NOTE_TYPE`.
-    pub wide_va: bool,
-    /// It calls through a word the kernel writes ([`seal_relro`]). Not so for an image without the ABI note, nor for one from kept
-    /// frames: they hold the word as its first launch had it, and frames are kept only where every vDSO is at the fixed base.
-    pub vdso_word: bool,
-}
 
 /// Open `space`'s high area as the build, the machine, the image and the row allow (`aspace::high_end`).
 pub(crate) fn open_high_area(space: aspace::SpaceRef, ctx: &ExecContext, row_wide: bool) {
@@ -175,30 +160,6 @@ pub(crate) fn open_high_area(space: aspace::SpaceRef, ctx: &ExecContext, row_wid
     }
 }
 const _: () = assert!(USER_STACK_TOP <= aspace::HIGH_FLOOR || !azos_limits::X86_USER_HIGH_AREA);
-
-/// Tell the program where its vDSO goes, then seal the image's RELRO pages, and those its system image calls it through, for the
-/// lifetime of the mapping. A native program without a word for the base in those pages is refused as [`LoadError::OldBuild`], and
-/// the launch names it: it would call through an address it can change, or through the wrong one.
-/// Canary `relro-writable-canary`: the image's own range is left as it was loaded.
-pub(crate) fn seal_relro(space: azos_mm::aspace::SpaceRef, ctx: &ExecContext, vdso: usize) -> Result<(), LoadError> {
-    if ctx.vdso_word {
-        match uaccess::hand_vdso_base(space.root(), &ctx.relro, vdso) {
-            Some(0) => return Err(LoadError::OldBuild),
-            None => return Err(LoadError::Image),
-            Some(_) => {}
-        }
-    }
-    let mut sealed = ctx.relro;
-    if cfg!(feature = "relro-writable-canary") {
-        sealed[0] = (0, 0);
-    }
-    if crate::sysimage::CANARY_CALLS_WRITABLE.load(core::sync::atomic::Ordering::Relaxed) {
-        sealed[1] = (0, 0);
-    }
-    let done = azos_mm::pager::seal_ranges(space, &sealed);
-    crate::sysimage::log_calls(ctx.user_pt as usize, ctx.relro[1]);
-    if done { Ok(()) } else { Err(LoadError::Image) }
-}
 
 /// Back [`ExecContext::zero`] in `space` and charge all of it with the image, so no first touch is refused for the row's
 /// budget. Its frames are taken at the first touch; here for memory that is taken whole, or with no mapping record left.
@@ -284,18 +245,6 @@ pub(crate) fn back_stack(space: aspace::SpaceRef, ctx: &mut ExecContext, lazy: b
 /// Runtime canary `stack-whole`: every stack is taken whole at launch.
 pub static CANARY_STACK_WHOLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Zeroed writable frames on `[lo, hi)`. What was mapped before a failure stays for the owner of the root.
-fn map_zeroed(user_pt: usize, lo: usize, hi: usize) -> Option<()> {
-    for va in (lo..hi).step_by(PAGE_SIZE) {
-        let page = pmm::alloc_page().ok()?;
-        if vmm::map(user_pt, va, page.as_usize(), PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW }).is_err() {
-            pmm::free_page(page);
-            return None;
-        }
-    }
-    Some(())
-}
-
 /// The budget an exec installs. `None` keeps the task's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemSpec {
@@ -357,8 +306,13 @@ fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_ima
             let delta = ctx.as_ref().map_or(0, |c| c.aslr_delta);
             (ctx, aux_of(b, delta))
         }
-        crate::spawn::ElfImage::Streamed { hdr, len, digest, fill } => {
-            let ctx = match load_elf_hdr(hdr, len, digest) {
+        crate::spawn::ElfImage::WithText(b, pages) => {
+            let ctx = load_bytes(b, Some(pages)).ok();
+            let delta = ctx.as_ref().map_or(0, |c| c.aslr_delta);
+            (ctx, aux_of(b, delta))
+        }
+        crate::spawn::ElfImage::Streamed { hdr, len, digest, fill, text } => {
+            let ctx = match load_elf_hdr(hdr, len, digest, text) {
                 Ok(c) if fill(c.user_pt as usize, c.aslr_delta) => {
                     sync_loaded_text(&c, hdr);
                     Some(c)
@@ -373,7 +327,7 @@ fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_ima
             (ctx, aux_of(hdr, delta))
         }
         crate::spawn::ElfImage::Cached { pages, kept } => (
-            load_elf_cached(pages, kept.entry, kept.brk, kept.stack, kept.relro, kept.zero, kept.wide_va),
+            load_elf_cached(pages, &kept),
             crate::spawn::kept_aux(&kept),
         ),
     }
@@ -594,6 +548,10 @@ pub fn exec_commit(p: PreparedExec) -> i64 {
         zero_locked_region(spec.row);
     }
     if row_change {
+        #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+        if let Some(idx) = crate::scheduler::current_slot() {
+            crate::row_gate::copies::release(idx);
+        }
         crate::scheduler::row_release(cur_row);
         crate::scheduler::set_current_mem_row(spec.row);
         crate::scheduler::row_note_start(spec.row, azos_time::now());
@@ -659,13 +617,13 @@ pub fn image_head_len(head: &[u8], file_len: usize, most: usize) -> usize {
 /// Fill the mapped segments and hash the same stream, including bytes outside the segments.
 /// A short read fails the load. Apply native relocations after the last write.
 pub fn fill_elf_segments(
-    user_pt: usize,
-    delta: usize,
+    (user_pt, delta): (usize, usize),
     hdr: &[u8],
     file_len: usize,
     buf: &mut [u8],
     read: &mut dyn FnMut(usize, &mut [u8]) -> usize,
     hasher: &mut azos_crypto::sha256::Sha256,
+    cached_text: bool,
 ) -> bool {
     let Some(header) = elf_bounds::parse_header(hdr, EXPECTED_MACHINE) else { return false };
     if buf.is_empty() {
@@ -681,7 +639,7 @@ pub fn fill_elf_segments(
         let chunk = &buf[..n];
         hasher.update(chunk);
         // The segments the loader mapped, by the walk that mapped them.
-        let filled = elf_bounds::fill_runs(hdr, file_len, header, image_params_at(delta), off, n, |page, in_page, src, len| {
+        let filled = elf_bounds::fill_runs(hdr, file_len, header, image_params_at(delta), off..off + n, cached_text, |page, in_page, src, len| {
             src.checked_add(len).and_then(|end| chunk.get(src..end)).is_some_and(|bytes| uaccess::fill_segment(user_pt, page + in_page, bytes).is_some())
         });
         if !filled {
@@ -713,7 +671,11 @@ pub fn fill_elf_segments(
 }
 
 pub(crate) fn load_elf(elf: &[u8]) -> Result<ExecContext, LoadError> {
-    let ctx = load_elf_impl(elf, elf.len(), None)?;
+    load_bytes(elf, None)
+}
+
+pub(crate) fn load_bytes(elf: &[u8], text: Option<&azos_mm::image_frames::ImagePages>) -> Result<ExecContext, LoadError> {
+    let ctx = load_elf_impl(elf, elf.len(), None, text)?;
     sync_loaded_text(&ctx, elf);
     Ok(ctx)
 }
@@ -733,39 +695,8 @@ pub(crate) fn sync_loaded_text(ctx: &ExecContext, hdr: &[u8]) {
 }
 
 /// Map zeroed segments from the headers. The caller fills them from the verified stream.
-pub(crate) fn load_elf_hdr(hdr: &[u8], file_len: usize, digest: &[u8; 32]) -> Result<ExecContext, LoadError> {
-    load_elf_impl(hdr, file_len, Some(digest))
-}
-
-/// Reuse cached executable frames and charge the full image, including shared pages.
-pub(crate) fn load_elf_cached(
-    pages: &azos_mm::image_frames::ImagePages,
-    entry: u64,
-    brk: u64,
-    stack: usize,
-    relro: azos_mm::image_frames::SealedPages,
-    zero: (usize, usize),
-    wide_va: bool,
-) -> Option<ExecContext> {
-    let _ = crate::scheduler::take_current_pt_build();
-    let user_pt = vmm::create_pagetable().ok()?;
-    let built = azos_mm::image_frames::map_into(pages, user_pt)
-        .filter(|_| pages.sealed_at().is_none_or(|pa| crate::sysimage::map_again(pa, user_pt).is_some()))
-        .and_then(|n| finish_user_space(user_pt, entry, brk as usize, n, stack, relro, Areas::FIXED, wide_va));
-    match built {
-        Some(mut ctx) => {
-            ctx.zero = zero;
-            ctx.frames = ctx.frames
-                .saturating_add(1)
-                .saturating_add(crate::scheduler::take_current_pt_build());
-            Some(ctx)
-        }
-        None => {
-            let _ = crate::scheduler::take_current_pt_build();
-            vmm::destroy_user_pagetable(user_pt);
-            None
-        }
-    }
+pub(crate) fn load_elf_hdr(hdr: &[u8], file_len: usize, digest: &[u8; 32], text: Option<&azos_mm::image_frames::ImagePages>) -> Result<ExecContext, LoadError> {
+    load_elf_impl(hdr, file_len, Some(digest), text)
 }
 
 /// Half-open page range of the loadable segments of an image at its linked address, its data for a system image included.
@@ -777,6 +708,13 @@ pub(crate) fn image_page_range(hdr: &[u8]) -> Option<(usize, usize)> {
         (lo, hi) = (lo.min(range.va_start), hi.max(range.va_end));
     }
     (lo < hi).then_some((lo, hi))
+}
+
+pub(crate) fn text_pages(elf: &[u8], hdr: elf_bounds::ElfHeader, delta: usize) -> impl Iterator<Item = usize> + '_ {
+    elf_bounds::SegWalk::new(elf, usize::MAX, hdr, image_params_at(delta))
+        .map_while(Result::ok)
+        .filter(|s| elf_bounds::seg_perms(s.flags) == elf_bounds::SegPerms::ReadExec)
+        .flat_map(|s| (s.range.va_start..s.range.va_end).step_by(PAGE_SIZE))
 }
 
 /// Synchronise instruction fetch on every hart after writing executable frames.
@@ -799,7 +737,7 @@ fn clean_image_text(user_pt: usize, lo: usize, hi: usize) {
     }
 }
 
-fn load_elf_impl(elf: &[u8], file_len: usize, stream_digest: Option<&[u8; 32]>) -> Result<ExecContext, LoadError> {
+fn load_elf_impl(elf: &[u8], file_len: usize, stream_digest: Option<&[u8; 32]>, text: Option<&azos_mm::image_frames::ImagePages>) -> Result<ExecContext, LoadError> {
     let Some(hdr) = elf_bounds::parse_header(elf, EXPECTED_MACHINE) else {
         azos_records::kwarn!("[EXEC] image REFUSED: no ELF header of a program for this machine");
         return Err(LoadError::Image);
@@ -811,7 +749,7 @@ fn load_elf_impl(elf: &[u8], file_len: usize, stream_digest: Option<&[u8; 32]>) 
     // On refusal the caller still owns every mapping installed in the new root.
     let mut why = None;
     let delta = crate::aslr_draw::delta_for(elf, hdr, &image_params());
-    match load_elf_into(elf, file_len, stream_digest.is_none(), user_pt, hdr, delta, &mut why) {
+    match load_elf_into(elf, file_len, stream_digest.is_none(), (user_pt, delta), hdr, text, &mut why) {
         Some(mut ctx) => {
             ctx.aslr_delta = delta;
             ctx.frames = ctx.frames
@@ -823,7 +761,7 @@ fn load_elf_impl(elf: &[u8], file_len: usize, stream_digest: Option<&[u8; 32]>) 
             let _ = crate::scheduler::take_current_pt_build();
             vmm::destroy_user_pagetable(user_pt);
             if why == Some(LoadError::ForeignInterp) {
-                if let Some(record) = FOREIGN_INTERP_RECORDER.get() {
+                if let Some(record) = INTERP_REFUSAL_RECORDER.get() {
                     match stream_digest {
                         Some(digest) => record(digest),
                         None => record(&azos_crypto::sha256::sha256(elf)),
@@ -840,12 +778,15 @@ fn load_elf_into(
     elf: &[u8],
     file_len: usize,
     copy: bool,
-    user_pt: usize,
+    (user_pt, delta): (usize, usize),
     hdr: elf_bounds::ElfHeader,
-    delta: usize,
+    text: Option<&azos_mm::image_frames::ImagePages>,
     why: &mut Option<LoadError>,
 ) -> Option<ExecContext> {
-    let mut frames: u32 = 0;
+    let mut frames = match text {
+        Some(pages) => azos_mm::image_frames::map_text_into(pages, user_pt, text_pages(elf, hdr, delta))?,
+        None => 0,
+    };
 
     let pads = elf_bounds::pads_verdict(elf, hdr, azos_limits::ELF_REFUSE_BAD_PROPERTIES);
     match pads {
@@ -861,6 +802,7 @@ fn load_elf_into(
     // x86_64: the second mark of the text (`PagePerms::guarded`). A kept image's pages carry both.
     let shadow = guarded && azos_limits::X86_CET_USER_SHSTK && elf_bounds::shadow_stack(elf, hdr);
     let zero = elf_bounds::zero_run(elf, file_len, hdr, image_params_at(delta));
+    let mut upper_start = usize::MAX;
     let mut walk = elf_bounds::SegWalk::new(elf, file_len, hdr, image_params_at(delta));
     for seg in &mut walk {
         let elf_bounds::Segment { flags: p_flags, offset: p_offset, vaddr: p_vaddr, filesz: p_filesz, range } = match seg {
@@ -884,6 +826,10 @@ fn load_elf_into(
                 return None;
             }
         };
+        if range.va_start >= USER_LOW_MAX { upper_start = upper_start.min(range.va_start); }
+        if elf_bounds::seg_perms(p_flags).uses_template(text.is_some()) {
+            continue;
+        }
         let (va_start, va_end) = (range.va_start, range.va_end);
 
         let flags = match elf_bounds::seg_perms(p_flags) {
@@ -951,6 +897,7 @@ fn load_elf_into(
     }
 
     let end = walk.finish();
+    if upper_start < end.own_end && !vmm::claim_image(user_pt, upper_start, end.own_end) { return None; }
     if !end.entry_ok {
         azos_records::kwarn!("[EXEC] image REFUSED: its entry is not in the code it loads");
         return None;
@@ -960,10 +907,8 @@ fn load_elf_into(
         crate::sysimage::map_into(&img, user_pt, end.slide.own)?;
     }
     let (stack_req, native, wide_va) = (end.stack_req, end.native, end.wide_va);
-    let relro = match elf_bounds::relro_range(elf, hdr, PAGE_SIZE, native)
-        .and_then(|r| r.map_or(Ok((0, 0)), |r| r.placed(end.slide)))
-    {
-        Ok(range) => [range, end.calls],
+    let relro = match image_start::image_seals(elf, hdr, native, end.slide, end.calls) {
+        Ok(relro) => relro,
         Err(r) => {
             azos_records::kwarn!("[EXEC] image REFUSED: {}", r);
             return None;
@@ -1021,63 +966,6 @@ fn load_elf_into(
 /// Whether a fault falls where a user stack may be, moved or not.
 pub fn in_stack_area(va: usize) -> bool {
     (USER_STACK_FLOOR..USER_STACK_TOP).contains(&va)
-}
-
-/// Finish the stack and merge kernel mappings last. On failure the caller owns the root.
-fn finish_user_space(
-    user_pt: usize,
-    e_entry: u64,
-    brk_va: usize,
-    mut frames: u32,
-    stack: usize,
-    relro: azos_mm::image_frames::SealedPages,
-    areas: Areas,
-    wide_va: bool,
-) -> Option<ExecContext> {
-    // Leave the unused part of the maximum stack range unmapped as a guard.
-    let top = areas.stack_top;
-    // Noted first: a window recorded since the draw is found here, and a later one is refused. The fixed top is no draw.
-    vmm::note_stack(user_pt, top - stack, top);
-    if top != USER_STACK_TOP && vmm::device_window_in(top - stack, top) {
-        azos_records::kwarn!("[EXEC] refused: a device window was mapped where the stack was drawn");
-        return None;
-    }
-    frames = frames.saturating_add((stack / PAGE_SIZE) as u32);
-    // The rest is the admission's (`back_stack`), which knows whether the program is locked or real-time.
-    let from = if STACK_LATE { top - PAGE_SIZE } else { top - stack };
-    map_zeroed(user_pt, from, top)?;
-
-    // Refuse collisions before grafting shared kernel tables into the root.
-    if let Some((vpn2, vpn1)) = vmm::kernel_entry_collision(user_pt) {
-        azos_records::kwarn!(
-            "[EXEC] refused: image occupies kernel slot VPN2={} VPN1={}",
-            vpn2, vpn1,
-        );
-        return None;
-    }
-
-    vmm::copy_kernel_entries_to_user(user_pt);
-
-    let user_satp = crate::asid::new_root_word(user_pt) as u64;
-    let user_sp   = start_seed::seed_va(top) as u64;
-    let sstatus   = 1u64 << 5; // SPIE
-
-    Some(ExecContext {
-        satp:    user_satp,
-        entry:   e_entry,
-        user_sp,
-        stack,
-        areas,
-        sstatus,
-        user_pt: user_pt as u64,
-        brk:     vmm::heap_floor(brk_va) as u64,
-        frames,
-        relro,
-        zero: (0, 0),
-        aslr_delta: 0,
-        wide_va,
-        vdso_word: false,
-    })
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -1439,6 +1327,21 @@ fn fork_hooked_inner(
         return note_fork_refusal(ForkRefusalSite::MemLocked);
     }
 
+    let parent_row = crate::scheduler::current_proc_mem_row();
+    let limit = parent_row.checked_sub(1).and_then(|i| {
+        azos_topology::get().and_then(|t| t.tasks().get(usize::from(i))).map_or(Some(0), |r| r.fork_children)
+    });
+    let Some(claim) = crate::row_gate::copies::Claim::take(parent_row, limit) else {
+        crate::scheduler::note_mm_instance_refusal();
+        let limit = u64::from(limit.unwrap_or(0));
+        azos_decision::record_keyed(
+            azos_decision::Rule::CopiedChildren, azos_decision::Verdict::Refuse,
+            crate::current_task_tid(), crate::scheduler::current_domain().unwrap_or(0),
+            [u64::from(parent_row), limit, limit + 1],
+        );
+        return note_fork_refusal(ForkRefusalSite::Instances);
+    };
+
     let _ = crate::scheduler::take_current_pt_build();
     let t_ph = crate::prof::t();
     let concurrent = crate::scheduler::current_slot().is_some_and(|i| crate::group::lead_of_idx(i) != 0);
@@ -1489,7 +1392,6 @@ fn fork_hooked_inner(
     let t_ph = crate::prof::t();
     let (child_prio, child_class) = crate::scheduler::current_sched_params();
     // Claim the row before allocating a task. Once published, the child's exit releases the claim.
-    let parent_row = crate::scheduler::current_proc_mem_row();
     if !crate::scheduler::row_claim_for_fork(parent_row) {
         let live = crate::scheduler::row_live(parent_row);
         let n = crate::scheduler::note_mm_instance_refusal();
@@ -1519,6 +1421,7 @@ fn fork_hooked_inner(
         }
     };
     let (child_idx, child_tid) = (held.slot(), held.tid());
+    claim.install(child_idx);
     crate::scheduler::set_task_mem_row(child_idx, parent_row);
     if let Some(parent) = crate::scheduler::current_domain() {
         crate::domain::count_objects_with(crate::scheduler::task_domain(child_idx), parent);
@@ -1599,34 +1502,29 @@ pub fn thread_create_impl(
     let me = crate::current_task_tid();
     let leader = crate::group::proc_of(me_idx, me);
     let Some(leader_idx) = crate::idx_for_tid(leader) else { return -1 };
-    if crate::group::exiting(leader).is_some() || !crate::group::admit(leader, leader_idx) {
-        return AGAIN;
-    }
-    let (prio, class) = crate::scheduler::current_sched_params();
     // Held: it runs, and can end, only once it has its context or is given up. From `join` on, its exit gives its place in the group back.
-    let mut held = match crate::scheduler::held::HeldChild::create(
-        "thread", prio, -1,
-        crate::filter::TaskInit {
-            class_raw: Some(class),
-            // A thread is nobody's child: its exit posts no notice.
-            parent: 0,
-            abi: crate::scheduler::current_abi(),
-            #[cfg(feature = "personality-state")]
-            personality_state: crate::scheduler::current_personality_state(),
-            syscall_filter: Some(crate::scheduler::current_syscall_filter()),
-            domain: if cfg!(feature = "threads-private-table-canary") {
-                None
-            } else {
-                Some(crate::scheduler::task_domain(me_idx))
+    let Some(mut held) = crate::group::admit_child(leader, leader_idx, || {
+        let (prio, class) = crate::scheduler::current_sched_params();
+        crate::scheduler::held::HeldChild::create(
+            "thread", prio, -1,
+            crate::filter::TaskInit {
+                class_raw: Some(class),
+                // A thread is nobody's child: its exit posts no notice.
+                parent: 0,
+                abi: crate::scheduler::current_abi(),
+                #[cfg(feature = "personality-state")]
+                personality_state: crate::scheduler::current_personality_state(),
+                syscall_filter: Some(crate::scheduler::current_syscall_filter()),
+                domain: if cfg!(feature = "threads-private-table-canary") {
+                    None
+                } else {
+                    Some(crate::scheduler::task_domain(me_idx))
+                },
+                ..crate::filter::TaskInit::default()
             },
-            ..crate::filter::TaskInit::default()
-        },
-    ) {
-        Some(held) => held,
-        None => {
-            crate::group::unadmit(leader, leader_idx);
-            return AGAIN;
-        }
+        )
+    }) else {
+        return AGAIN;
     };
     let (child_idx, child) = (held.slot(), held.tid());
     let unlisted = !crate::group::join(child_idx, leader);

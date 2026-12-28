@@ -358,7 +358,9 @@ def read_baseline(path=BASELINE):
     sym, src, isz = {}, {}, {}
     if not os.path.exists(path):
         return sym, src, isz
-    for line in open(path, encoding="utf-8"):
+    with open(path, encoding="utf-8") as baseline:
+        lines = baseline.readlines()
+    for line in lines:
         f = line.rstrip("\n").split("\t")
         if line.startswith("#") or len(f) < 3:
             continue

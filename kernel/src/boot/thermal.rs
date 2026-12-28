@@ -393,12 +393,11 @@ impl azos_energy::opp::OppActuator for RpiClock {
     }
 }
 
-/// Build the runtime after `install_energy` and the hwbus probes. With `THERMAL`, over the zones at `dtb_ptr` (x86_64: the package zone from Kconfig). Otherwise a runtime with no zone, for the clock alone. Does nothing, and says why, when the board has neither.
-pub(crate) fn install(dtb_ptr: usize) {
+/// Build the runtime after `install_energy` and the hwbus probes. With `THERMAL`, over the device tree's zones (x86_64: the package zone from Kconfig). Otherwise a runtime with no zone, for the clock alone. Does nothing, and says why, when the board has neither.
+pub(crate) fn install() {
     let model = model();
     #[cfg(feature = "thermal-watch-smoke")]
     {
-        let _ = dtb_ptr;
         // The boot OPP is left unknown, so the governor's first request always reaches the fake clock, whichever OPP it names.
         let rt = Runtime::new(azos_thermal::fake::fixture(model));
         let sensor = ClassSensors { base: register_temperatures(&[&FAKE_SENSOR]).unwrap_or(NO_INSTANCE) };
@@ -414,17 +413,14 @@ pub(crate) fn install(dtb_ptr: usize) {
     }
     // arch-only: x86_64 has no device tree; its zone comes from Kconfig.
     #[cfg(all(not(feature = "thermal-watch-smoke"), target_arch = "x86_64"))]
-    {
-        let _ = dtb_ptr;
-        install_x86(model);
-    }
+    install_x86(model);
     #[cfg(all(not(feature = "thermal-watch-smoke"), not(target_arch = "x86_64")))]
     {
         // arch-only: a Pi without ENERGY still needs the validated mailbox for temperature.
         #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "energy")))]
-        let _ = crate::entry::aarch64::ext::rpi_mbox::enable_from_tree(dtb_ptr);
-        let dt = zones_of(dtb_ptr);
-        let Some((rt, r, board)) = board_runtime(dt.as_ref(), model, dtb_ptr) else {
+        let _ = crate::entry::aarch64::ext::rpi_mbox::enable_from_tree();
+        let dt = zones_of();
+        let Some((rt, r, board)) = board_runtime(dt.as_ref(), model) else {
             match &dt {
                 Some(dt) => kprintln!("[THERMAL] no sensor and clock pair for this board: {} zone(s) in the tree unused", dt.zones().len()),
                 None => kprintln!("[THERMAL] no zone and no clock this board can move: no task"),
@@ -445,16 +441,14 @@ pub(crate) fn install(dtb_ptr: usize) {
     }
 }
 
-/// Thermal zones at `dtb_ptr`, CPUs renumbered to the logical ones. `None` (and why, on the console) when there is no tree, it cannot be read, or it declares no zone.
+/// The device tree's thermal zones, CPUs renumbered to the logical ones. `None` (and why, on the console) when there is no tree, it cannot be read, or it declares no zone.
 #[cfg(all(feature = "thermal", not(feature = "thermal-watch-smoke"), not(target_arch = "x86_64")))]
-fn zones_of(dtb_ptr: usize) -> Option<azos_dtb::DtThermal> {
-    if dtb_ptr == 0 {
+fn zones_of() -> Option<azos_dtb::DtThermal> {
+    let Some(tree) = super::dt_tree::tree() else {
         kprintln!("[THERMAL] no device tree: no thermal zone");
         return None;
-    }
-    // SAFETY: the firmware's blob, parsed before by `early_main`.
-    let dt = unsafe { azos_dtb::dtb_thermal(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) };
-    let Some(mut dt) = dt else {
+    };
+    let Some(mut dt) = azos_dtb::dtb_thermal(tree) else {
         kprintln!("[THERMAL] the device tree is not readable: no thermal zone");
         return None;
     };
@@ -468,7 +462,7 @@ fn zones_of(dtb_ptr: usize) -> Option<azos_dtb::DtThermal> {
 }
 
 #[cfg(all(not(feature = "thermal"), not(target_arch = "x86_64")))]
-fn zones_of(_dtb_ptr: usize) -> Option<azos_dtb::DtThermal> {
+fn zones_of() -> Option<azos_dtb::DtThermal> {
     None
 }
 
@@ -631,12 +625,6 @@ fn publish(mut rt: Runtime, board: Board, fans: Fans, source: &str) {
 fn board_runtime(
     dt: Option<&azos_dtb::DtThermal>,
     model: &azos_energy::EnergyModel,
-    // Read by the K1 board only (its clusters come from the tree again).
-    #[cfg_attr(
-        not(all(feature = "soc-k1", feature = "spacemit")),
-        expect(unused_variables, reason = "only the K1 reads its cluster layout from the device tree here")
-    )]
-    dtb_ptr: usize,
 ) -> Option<(Runtime, Option<azos_thermal::runtime::Report>, Board)> {
     #[cfg(all(feature = "starfive", feature = "soc"))]
     {
@@ -667,7 +655,7 @@ fn board_runtime(
         #[cfg(not(feature = "thermal"))]
         let sensed = false;
         let dt = dt.filter(|_| sensed);
-        let planned = k1_plan(dtb_ptr, model).filter(|(p, _)| p.wires.iter().any(Option::is_some));
+        let planned = k1_plan(model).filter(|(p, _)| p.wires.iter().any(Option::is_some));
         if dt.is_some() || (cfg!(feature = "energy") && planned.is_some()) {
             // No frameworks, or a tree the plan cannot be read from. The sensor still guards the critical trip, with no clock to move. Every cap is refused and the level rises.
             let (plan, boot) = planned.unwrap_or_default();
@@ -717,9 +705,8 @@ fn board_runtime(
 /// The K1's clusters, and the clock each runs at now (kHz per domain, `None` if left alone or unreadable). The console says when a cluster is unwired or an OPP has no tree row.
 /// Only brief register reads run under the frameworks' lock. The P1 buck is not touched (`soc::pin_pmic_always_on` already took its pin).
 #[cfg(all(not(feature = "thermal-watch-smoke"), feature = "soc-k1", feature = "spacemit"))]
-fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_thermal::k1_soc::K1Plan, [Option<u32>; azos_thermal::k1::MAX_K1_DOMAINS])> {
-    // SAFETY: the firmware's blob, parsed before by `early_main`.
-    let energy = unsafe { azos_dtb::dtb_energy(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }?;
+fn k1_plan(model: &azos_energy::EnergyModel) -> Option<(azos_thermal::k1_soc::K1Plan, [Option<u32>; azos_thermal::k1::MAX_K1_DOMAINS])> {
+    let energy = super::dt_tree::tree().and_then(azos_dtb::dtb_energy)?;
     if model.domains().is_empty() {
         azos_records::kwarn!(
             "[THERMAL] k1: no energy model (the tree gives no usable one and the topology no rows): no cluster to move, the sensor still guards the critical trip"

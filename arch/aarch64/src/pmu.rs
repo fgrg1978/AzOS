@@ -331,9 +331,7 @@ mod tests {
 
     #[test]
     fn select_follows_the_probe_under_probe_policy() {
-        if !matches!(policy::PMU, ExtPolicy::Probe) {
-            return;
-        }
+        host_needs!(matches!(policy::PMU, ExtPolicy::Probe), "CONFIG_A64_PMU_NEVER=n+CONFIG_A64_PMU_REQUIRE=n");
         assert!(select(true, 6) && pmu_on());
         assert!(!select(false, 0) && !pmu_on());
         assert_eq!(caps(), PmuCaps { instr_bits: 32, event_bits: 32, ..PmuCaps::NONE });

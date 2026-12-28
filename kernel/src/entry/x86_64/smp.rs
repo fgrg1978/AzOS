@@ -19,7 +19,7 @@ core::arch::global_asm!(
 /// What the firmware says about CPUs `0..n` on x86_64: the ACPI PPTT when it
 /// lists every one of them (by the ACPI processor id the MADT gives its APIC
 /// id), else CPUID, decoded once here and applied to each CPU's APIC id.
-pub(crate) fn firmware_labels(n: usize, _dtb_ptr: usize, raw: &mut [CpuRaw]) -> Source {
+pub(crate) fn firmware_labels(n: usize, raw: &mut [CpuRaw]) -> Source {
     use azos_arch::firmware::platform::{cpuid, platform};
     let p = platform();
     let n = n.min(p.n_cpus);

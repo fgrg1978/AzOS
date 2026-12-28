@@ -698,3 +698,4 @@ fn mapped_files_leave_no_marks() {
 
 include!("full_list.rs");
 include!("revoke_model.rs");
+include!("hostile_wait.rs");

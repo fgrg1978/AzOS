@@ -1079,7 +1079,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         // Shared memory map, the multi-source port wait.
         SYS_MO_MAP => crate::memory::sys_mo_map(a0, a1, a2, a3, a4),
         // The multi-source wait, with a deadline.
-        SYS_PORT_WAIT          => sys_port_wait(a0, a1, a2),
+        SYS_PORT_WAIT          => sys_port_wait(a0, a1, a2, a3),
 
         // AZOS Phase 1 W5 batch 2 — Cap<Shm> typed shared-memory API.
         SYS_MO_CREATE   => sys_shm_create_typed(a0, a1, a2),

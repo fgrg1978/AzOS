@@ -507,7 +507,7 @@ static RT_OWNER: AtomicBool = AtomicBool::new(false);
 /// `block_gate` asks, one `(write, sector)` per entry.
 static GATE_ASKED: Mutex<Vec<(bool, u64)>> = Mutex::new(Vec::new());
 const RT_REFUSED: i32 = azos_abi::error::Status::RtProxy.to_syscall_ret() as i32;
-fn hook_block_gate(_owner: u32, write: bool, sector: u64) -> Result<(), i32> {
+fn hook_block_gate(_owner: u32, write: bool, sector: u64, _previous: &dyn Fn() -> Option<(u32, u32)>) -> Result<(), i32> {
     GATE_ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((write, sector));
     if RT_OWNER.load(AOrd::SeqCst) { Err(RT_REFUSED) } else { Ok(()) }
 }

@@ -125,7 +125,8 @@ fn safe_row_volume_root_refused() {
 #[test]
 fn builder_log_row_fits() {
     let t = default_minimal();
-    let Some(row) = crate::optional_row(&t, TASK_LOGD_IMAGE, azos_limits::USERSPACE_LOGD) else { return };
+    host_needs!(crate::optional_row(&t, TASK_LOGD_IMAGE, azos_limits::USERSPACE_LOGD).is_some(), "CONFIG_USERSPACE_LOGD=y");
+    let row = crate::shipped_row(&t, TASK_LOGD_IMAGE);
     let own = t.caps_of(row);
     assert!(own.iter().any(|c| c.kind == CapKind::Node && c.target.as_bytes() == b"/fat/LOG"));
     assert!(!refused_by_safe_rule(&built(b"LOGD.ELF", own, true)), "the builder's own grants fit the rule");

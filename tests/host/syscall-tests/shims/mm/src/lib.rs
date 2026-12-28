@@ -230,8 +230,10 @@ pub mod cache {
         }
         pub fn alloc_zeroed(&self) -> *mut T {
             let p = self.alloc();
-            // SAFETY: `p` is a whole object of this cache.
-            unsafe { core::ptr::write_bytes(p, 0, 1) };
+            if !p.is_null() {
+                // SAFETY: `p` is a whole object of this cache.
+                unsafe { core::ptr::write_bytes(p, 0, 1) };
+            }
             p
         }
         /// # Safety
@@ -243,54 +245,25 @@ pub mod cache {
         pub fn is_sealed(&self) -> bool { self.0.load(Ordering::Relaxed) }
     }
 
-    /// # Safety
-    /// As the real one.
-    pub unsafe trait Keeps<T> {}
-
-    #[must_use = "an object dropped here is never freed"]
-    pub struct Boxed<T: 'static> {
-        p: core::ptr::NonNull<T>,
-        from: &'static Cache<T>,
+    pub(crate) fn alloc_anon(root: usize, first: usize) -> Option<core::num::NonZeroUsize> {
+        let mut p = core::ptr::NonNull::new(crate::anon_obj::OBJS.alloc_zeroed())?;
+        // SAFETY: this entry is private until initialized; every field admits zero.
+        unsafe { p.as_mut() }.initialize(root, first);
+        core::num::NonZeroUsize::new(p.as_ptr() as usize)
     }
 
-    impl<T: 'static> Cache<T> {
-        pub fn boxed_zeroed(&'static self) -> Option<Boxed<T>> {
-            core::ptr::NonNull::new(self.alloc_zeroed()).map(|p| Boxed { p, from: self })
-        }
-        /// # Safety
-        /// `h` is the name in a record that `held` keeps.
-        pub unsafe fn named<'a>(&self, _held: &'a impl Keeps<T>, h: usize) -> &'a T {
-            // SAFETY: per the contract a live object of this cache, kept while `held` is borrowed.
-            unsafe { &*(h as *const T) }
-        }
-        /// # Safety
-        /// A name of this cache that no record holds, asked once.
-        pub unsafe fn adopt(&'static self, h: usize) -> Option<Boxed<T>> {
-            core::ptr::NonNull::new(h as *mut T).map(|p| Boxed { p, from: self })
+    impl<'s> crate::aspace::Live<'s> {
+        pub(crate) fn get(self) -> &'s crate::anon_obj::AnonObj {
+            let h = self.address().get();
+            // SAFETY: the record or counted owner keeps the initialized entry for the borrow.
+            unsafe { &*(h as *const crate::anon_obj::AnonObj) }
         }
     }
 
-    impl<T: 'static> Boxed<T> {
-        pub fn id(&self) -> usize { self.p.as_ptr() as usize }
-        pub fn hand_over(self) -> usize { self.id() }
-        pub fn free(self) {
-            // SAFETY: an object of `from` nobody else has.
-            unsafe { self.from.free(self.p.as_ptr()) }
-        }
-    }
-
-    impl<T: 'static> core::ops::Deref for Boxed<T> {
-        type Target = T;
-        fn deref(&self) -> &T {
-            // SAFETY: live until `free`.
-            unsafe { self.p.as_ref() }
-        }
-    }
-
-    impl<T: 'static> core::ops::DerefMut for Boxed<T> {
-        fn deref_mut(&mut self) -> &mut T {
-            // SAFETY: live until `free`, the holder's alone.
-            unsafe { self.p.as_mut() }
+    impl crate::anon_obj::LastRef {
+        pub(crate) fn free(self) {
+            // SAFETY: the final reference released the entry and its slot pages.
+            unsafe { crate::anon_obj::OBJS.free(self.address().get() as *mut crate::anon_obj::AnonObj) }
         }
     }
 }

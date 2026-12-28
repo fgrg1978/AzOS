@@ -87,12 +87,20 @@ mod pool {
     fn the_pool_is_sized_from_the_ram_the_stack_window_and_the_margin() {
         let (gib, entries) = (1usize << 30, PAGE_SIZE / 8);
         // The root, a level-1 table per GiB (and one for the misalignment), then the window and the margin.
-        assert_eq!(ptpool::pages_for(gib, 3, entries, 10, 64), Some(1 + 2 + 10 + 64));
-        assert_eq!(ptpool::pages_for(64 * gib, 3, entries, 10, 64), Some(1 + 65 + 10 + 64));
+        assert_eq!(ptpool::pages_for(gib, 3, entries, false, 10, 64), Some(1 + 2 + 10 + 64));
+        assert_eq!(ptpool::pages_for(64 * gib, 3, entries, false, 10, 64), Some(1 + 65 + 10 + 64));
         // A fourth level adds a table per span of the level above.
-        assert_eq!(ptpool::pages_for(gib, 4, entries, 10, 64), Some(1 + 2 + 2 + 10 + 64));
+        assert_eq!(ptpool::pages_for(gib, 4, entries, false, 10, 64), Some(1 + 2 + 2 + 10 + 64));
         // More than the bound is a refusal, not a smaller pool.
-        assert_eq!(ptpool::pages_for(1024 * 1024 * gib, 3, entries, 10, 64), None);
+        assert_eq!(ptpool::pages_for(1024 * 1024 * gib, 3, entries, false, 10, 64), None);
+    }
+
+    #[test]
+    fn gigapages_bound_pool_cost() {
+        let ram = 4usize << 40;
+        assert_eq!(ptpool::pages_for(ram, 4, 512, true, 0, 0), Some(12));
+        let small = ram.div_ceil(1 << 30) + 1 + 9 + 1;
+        assert_eq!(ptpool::pages_for(ram, 4, 512, false, 0, 0), (small <= ptpool::MAX_PAGES).then_some(small));
     }
 
     /// One scenario, in order: the pool is global state.

@@ -145,8 +145,7 @@ const TREE: &[u8] = include_bytes!("../../dtb-tests/fixtures/qemu-raspi3b.dtb");
 
 fn reserved(tree: &[u8]) -> azos_dtb::BootMemMap {
     let mut m = azos_dtb::BootMemMap::EMPTY;
-    // SAFETY: `tree` holds its declared size.
-    unsafe { azos_dtb::dtb_mem_map(tree.as_ptr(), 4096, &mut m) }.unwrap();
+    azos_dtb::dtb_mem_map(azos_dtb::check(&tree).expect("a whole tree"), 4096, &mut m).unwrap();
     m
 }
 
@@ -164,7 +163,7 @@ fn kernel_reads_ranges_back() {
     let new: Vec<_> = after.reserved().iter().filter(|r| !before.reserved().contains(r)).copied().collect();
     assert_eq!(new, [(0x100_0000, 0x100_1000), (0x200_0000, 0x200_3000)], "the first call's entry is kept by the second");
     assert!(before.reserved().iter().all(|r| after.reserved().contains(r)));
-    let info = |t: &[u8]| unsafe { azos_dtb::dtb_parse(t.as_ptr()) }.map(|i| (i.mem_base, i.mem_size, i.num_cpus));
+    let info = |t: &[u8]| azos_dtb::dtb_parse(azos_dtb::check(&t).expect("a whole tree")).map(|i| (i.mem_base, i.mem_size, i.num_cpus));
     assert_eq!(info(TREE), info(&out[..n]));
 }
 
@@ -204,8 +203,7 @@ fn seeded(tree: &[u8], seed: u64) -> Vec<u8> {
 
 /// What the kernel's own boot code takes, and erases.
 fn taken(tree: &mut [u8]) -> Option<u64> {
-    // SAFETY: the tree is ours, `tree.len()` bytes, and nothing else refers to it.
-    unsafe { azos_arch_api::kaslr::take_dt_seed(tree.as_mut_ptr(), tree.len()) }
+    azos_dtb::DtbMut::check(tree).ok()?.take_kaslr_seed()
 }
 
 /// A tree of `nodes` (structure words between the root's name and its end) with no reservation and the names `names`.
@@ -243,8 +241,7 @@ fn kernel_takes_boot_seed() {
         assert_eq!(taken(&mut out), None, "tree {i}: erased");
     }
     let out = seeded(TREE, NEW);
-    // SAFETY: a whole tree in memory.
-    let info = |t: &[u8]| unsafe { azos_dtb::dtb_parse(t.as_ptr()) }.map(|i| (i.mem_base, i.mem_size, i.num_cpus));
+    let info = |t: &[u8]| azos_dtb::dtb_parse(azos_dtb::check(&t).expect("a whole tree")).map(|i| (i.mem_base, i.mem_size, i.num_cpus));
     assert_eq!(info(TREE), info(&out));
     assert_eq!(reserved(TREE).ram(), reserved(&out).ram());
 }
@@ -264,6 +261,20 @@ fn damaged_tree_takes_no_seed() {
         let mut t = small_tree(nodes, b"");
         assert_eq!(handed(&t, &mut vec![0; t.len() + fdt::HANDOFF_ROOM]), None, "{what}");
         assert_eq!(fdt::fill_seeds(&mut t, &seed_of(2)), None, "{what}");
+    }
+}
+
+#[test]
+fn firmware_entry_is_shared() {
+    let entry = include_str!("../../../../arch/uefi/boot/halt.rs");
+    assert!(entry.contains("Err(Stay::Lost) => halt(),"));
+    assert!(entry.contains("SystemTable::get(system).map(|s| (s, boot(image, s)))"));
+    for src in [
+        include_str!("../../../../arch/uefi/boot/aarch64.rs"),
+        include_str!("../../../../arch/uefi/boot/riscv64.rs"),
+    ] {
+        assert!(src.contains("include!(\"halt.rs\");"));
+        assert!(!src.contains("fn efi_main("));
     }
 }
 

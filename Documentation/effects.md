@@ -1328,6 +1328,12 @@ Source: `crates/core/syscall/src/power.rs` (`may_power`, `take_press`),
 `crates/core/common/src/envelope.rs` (`PowerOp`),
 `crates/core/actuation/src/effect_gate.rs` (`bare_kind`).
 
+The agent power gate boots a trial volume on each ISA. The ring-3 power and
+OTA tools hold their usual write rights. A cautious agent leaves the machine
+running and the trial slot selected. A user can select the previous slot and
+shut down. The aarch64 canary gives only the power tool the user role, so its
+shutdown succeeds while rollback is still refused.
+
 ## A task that has ended
 
 The kernel may still be at work for a program when the program ends: an entry of

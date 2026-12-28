@@ -127,7 +127,7 @@ pub fn install(seams: &Seams) {
         );
     }
     (seams.exec_refused)(record_exec_refused);
-    azos_sched::process::set_foreign_interp_recorder(crate::logger::record_foreign_interp);
+    azos_sched::process::set_interp_refusal_recorder(crate::logger::record_interp_refusal);
     fn record_topo_class_refused(site: u8, tid: u32) {
         crate::logger::log_safety_violation(
             crate::logger::SAFETY_TOPO_CLASS_REFUSED,

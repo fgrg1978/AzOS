@@ -4,7 +4,6 @@
 use crate::support::*;
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_RESET};
-use azos_soc::fdt::Fdt;
 use azos_soc::jh7110::rst::POLL_BUDGET;
 use azos_soc::jh7110::Jh7110Reset;
 use azos_soc::reset::{Resets, Rst};
@@ -29,7 +28,7 @@ fn mirror() -> Hook {
 macro_rules! rig {
     ($blob:ident, $fdt:ident, $log:ident, $bus:ident, $fx:ident, $rs:ident, $u:ident) => {
         let $blob = board();
-        let $fdt = Fdt::parse(&$blob).unwrap();
+        let $fdt = azos_dtb::check(&$blob).unwrap().fdt();
         let $log = Log::new();
         let $bus = TraceBus::new(&$log).hook(mirror());
         let mut $fx = Sink::new(&$log);
@@ -53,7 +52,7 @@ fn consumer_lookup_by_name_and_index() {
     b.begin("ctl").cells("#reset-cells", &[1]).ph(4).end();
     b.begin("dev").cells("resets", &[4, 200]).end();
     let blob2 = b.finish();
-    let fdt2 = Fdt::parse(&blob2).unwrap();
+    let fdt2 = azos_dtb::check(&blob2).unwrap().fdt();
     let mut ctl2 = Jh7110Reset::sys(win_at(&bus, 0));
     let mut rs2 = Resets::new();
     rs2.add(by_path(&fdt2, "/ctl").unwrap(), &mut ctl2).unwrap();
@@ -114,7 +113,7 @@ fn a_pulse_asserts_then_releases() {
 #[test]
 fn a_release_the_hardware_never_confirms_times_out() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let bus = TraceBus::new(&log); // no hardware model: the status stays 0
     let mut fx = Sink::new(&log);
@@ -148,7 +147,7 @@ fn other_banks_and_other_blocks() {
     b.begin("ctl").cells("#reset-cells", &[1]).ph(4).end();
     b.begin("dev").cells("resets", &[4, 3]).end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut rs = Resets::new();
     rs.add(by_path(&fdt, "/ctl").unwrap(), &mut aon).unwrap();
     let r = rs.get(&fdt, by_path(&fdt, "/dev").unwrap(), Sel::Index(0)).unwrap();

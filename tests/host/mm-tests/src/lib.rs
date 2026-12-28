@@ -65,6 +65,9 @@ mod stall;
 mod budget;
 
 #[cfg(test)]
+#[path = "../../../../userspace/bench/vsbench/src/fault_cost.rs"]
+mod fault_cost;
+#[cfg(test)]
 mod kmem_charge;
 
 #[cfg(test)]

@@ -78,9 +78,7 @@ fn the_longest_run_is_checked_before_the_budget() {
 /// the installer's row. This is what replaced the 2 MiB `.bss` buffer.
 #[test]
 fn a_std_image_is_staged_within_its_row_and_twice_that_is_not() {
-    if !azos_topology::builder::PKGD_ROW {
-        return;
-    }
+    host_needs!(azos_topology::builder::PKGD_ROW, "CONFIG_HWCLASS_EMBEDDED=n+CONFIG_BOOT_SLOTS=y");
     let image = 1024 * 1024 + 64 * 1024; // measured peak 0.99 MiB, with slack
     let row = azos_topology::builder::PKGD_MEM_PAGES;
     let frames = admit(image, FRAME, row, RUN).expect("the installer's image fits its own row");

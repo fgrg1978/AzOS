@@ -16,15 +16,10 @@ use core::panic::Location;
 
 /// The ISA-neutral bookkeeping, reachable through the `azos_arch` facade.
 pub use azos_arch_api::lat;
+pub use lat::site;
 use azos_arch_api::lat::Kind;
 
 use crate::cpu::{cli, rflags, sti, RFLAGS_IF};
-
-/// The site value the bookkeeping stores for a `Location`.
-#[inline(always)]
-pub fn site(loc: &'static Location<'static>) -> usize {
-    loc as *const Location<'static> as usize
-}
 
 #[inline(always)]
 fn now() -> u64 {
@@ -45,18 +40,7 @@ fn put_if(flags: u64) {
     }
 }
 
-/// Interrupts just went from enabled to masked at `loc`.
-#[inline(never)]
-pub fn irq_off(loc: &'static Location<'static>) {
-    lat::open(Kind::Irq, hart(), now(), site(loc));
-}
-
-/// Interrupts are about to go from masked to enabled at `loc`. Called while
-/// still masked.
-#[inline(never)]
-pub fn irq_on(loc: &'static Location<'static>) {
-    lat::close(Kind::Irq, hart(), now(), site(loc));
-}
+azos_arch_api::lat_irq_hooks!(hart, now);
 
 /// `Interrupts::restore(prev)` is about to run from a guard taken at `loc`:
 /// close the window now, with `loc` as its end, if the restore re-enables.

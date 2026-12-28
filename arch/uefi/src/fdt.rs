@@ -35,8 +35,14 @@ pub fn total_size(header: &[u8]) -> Option<usize> {
     be32(header, 4).filter(|n| (HEADER..=MAX_BYTES).contains(n))
 }
 
-/// `dt` with `extra` `(address, size)` pairs reserved, written to `out`. The length, or `None` for a tree that is not whole, older than version 17, or too large for `out`.
-pub fn with_reservations(dt: &[u8], extra: &[(u64, u64)], out: &mut [u8]) -> Option<usize> {
+struct Parts<'a> {
+    structs: &'a [u8],
+    strings: &'a [u8],
+    reservations: &'a [u8],
+    boot_cpu: usize,
+}
+
+fn parts(dt: &[u8]) -> Option<Parts<'_>> {
     let dt = dt.get(..total_size(dt)?)?;
     let block = |off: usize, len: usize| dt.get(be32(dt, off)?..)?.get(..be32(dt, len)?);
     if be32(dt, 20)? < 17 {
@@ -44,13 +50,21 @@ pub fn with_reservations(dt: &[u8], extra: &[(u64, u64)], out: &mut [u8]) -> Opt
     }
     let (structs, strings) = (block(8, 36)?, block(12, 32)?);
     let kept = dt.get(be32(dt, 16)?..)?;
-    let kept = &kept[..ENTRY * kept.chunks_exact(ENTRY).position(|e| e.iter().all(|&b| b == 0))?];
+    let entries = kept.chunks_exact(ENTRY).position(|e| e.iter().all(|&b| b == 0))?;
+    let reservations = &kept[..ENTRY * (entries + 1)];
+    Some(Parts { structs, strings, reservations, boot_cpu: be32(dt, 28)? })
+}
+
+/// `dt` with `extra` `(address, size)` pairs reserved, written to `out`. The length, or `None` for a tree that is not whole, older than version 17, or too large for `out`.
+pub fn with_reservations(dt: &[u8], extra: &[(u64, u64)], out: &mut [u8]) -> Option<usize> {
+    let Parts { structs, strings, reservations, boot_cpu } = parts(dt)?;
+    let kept = &reservations[..reservations.len() - ENTRY];
 
     let struct_at = HEADER + kept.len() + (extra.len() + 1) * ENTRY;
     let strings_at = struct_at.checked_add(structs.len())?;
     let end = strings_at.checked_add(strings.len())?;
     let out = out.get_mut(..end)?;
-    for (word, v) in [MAGIC as usize, end, struct_at, strings_at, HEADER, 17, 16, be32(dt, 28)?, strings.len(), structs.len()]
+    for (word, v) in [MAGIC as usize, end, struct_at, strings_at, HEADER, 17, 16, boot_cpu, strings.len(), structs.len()]
         .into_iter()
         .enumerate()
     {
@@ -196,19 +210,12 @@ impl Out<'_> {
 /// `dt` with the image's digest and its disk, empty if it came from none, in `/chosen`, zeros for the seeds a firmware tree lacks when `seeds` (filled by
 /// [`fill_seeds`], so that no copy of the tree but the kernel's holds them), and the framebuffer as a node.
 pub fn with_handoff(dt: &[u8], digest: &[u8; 32], disk: Option<&BootPath>, seeds: bool, screen: Option<&GopInfo>, out: &mut [u8]) -> Option<usize> {
-    let dt = dt.get(..total_size(dt)?)?;
-    let block = |off: usize, len: usize| dt.get(be32(dt, off)?..)?.get(..be32(dt, len)?);
-    if be32(dt, 20)? < 17 {
-        return None;
-    }
-    let (structs, strings) = (block(8, 36)?, block(12, 32)?);
-    let kept = dt.get(be32(dt, 16)?..)?;
-    let kept = &kept[..ENTRY * (kept.chunks_exact(ENTRY).position(|e| e.iter().all(|&b| b == 0))? + 1)];
+    let Parts { structs, strings, reservations, boot_cpu } = parts(dt)?;
     let at = places(structs, strings)?;
 
-    let struct_at = HEADER + kept.len();
+    let struct_at = HEADER + reservations.len();
     let mut o = Out { b: out, at: HEADER };
-    o.put(kept)?;
+    o.put(reservations)?;
     let chosen = |o: &mut Out<'_>| {
         o.prop(strings.len(), b"azos,image-sha256", digest)?;
         // Empty: it came from no disk. Always there, so one that the firmware's tree has is never the first.
@@ -259,7 +266,7 @@ pub fn with_handoff(dt: &[u8], digest: &[u8; 32], disk: Option<&BootPath>, seeds
     o.put(NAMES)?;
     let end = o.at;
     Out { b: out, at: 0 }.words(&[
-        MAGIC as usize, end, struct_at, strings_at, HEADER, 17, 16, be32(dt, 28)?, strings.len() + NAMES.len(), strings_at - struct_at,
+        MAGIC as usize, end, struct_at, strings_at, HEADER, 17, 16, boot_cpu, strings.len() + NAMES.len(), strings_at - struct_at,
     ])?;
     Some(end)
 }

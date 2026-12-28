@@ -506,15 +506,11 @@ mod tests {
         &Fake
     }
 
-    /// Two functions on `LINE` with slots 0 and 1; `None` when the build has no shared lines.
-    fn setup() -> Option<std::sync::MutexGuard<'static, ()>> {
+    /// Two functions on `LINE` with slots 0 and 1, for a test that said `host_needs!(ENABLED, ..)`.
+    fn setup() -> std::sync::MutexGuard<'static, ()> {
         let g = crate::harness::serial();
         port::__port_reset_for_tests();
         crate::irq_bind::__irq_bind_reset_for_tests();
-        if !ENABLED {
-            assert!(!is_slot(MSI_LINE | SLOT_BASE) && !mediated(LINE), "off: nothing is a sharer slot");
-            return None;
-        }
         bus(|b| {
             b.clear();
             b.insert(F_A, Func { sticks: true, ..Func::default() });
@@ -524,7 +520,15 @@ mod tests {
         let mut s = STATE.lock_irqsave();
         s.slots[0] = Some(Slot::new(LINE, F_A));
         s.slots[1] = Some(Slot::new(LINE, F_B));
-        Some(g)
+        g
+    }
+
+    /// Off, no word is a sharer slot and no line is mediated.
+    #[test]
+    fn off_has_no_sharer_slot() {
+        host_needs!(!ENABLED, "CONFIG_IRQ_INTX_SHARE=n");
+        let _g = crate::harness::serial();
+        assert!(!is_slot(MSI_LINE | SLOT_BASE) && !mediated(LINE), "off: nothing is a sharer slot");
     }
 
     /// A function's vector, and the handle that acknowledges it, never reach the mediator.
@@ -562,7 +566,8 @@ mod tests {
     /// Mutation: deliver to every sharer (`intx-mediator-deliver-all-canary`): the other port holds an event.
     #[test]
     fn only_the_raiser_is_queued() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         bind(1, B, rb).unwrap();
@@ -580,7 +585,8 @@ mod tests {
     #[test]
     fn delivery_reaches_the_freezer() {
         use azos_sched::scheduler::freezer;
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         bind(1, B, rb).unwrap();
@@ -597,7 +603,8 @@ mod tests {
     /// Mutation: keep the place after a false claim (`intx-false-claim-keeps-line-canary`): the binding stays after the tick.
     #[test]
     fn false_claim_costs_the_binding() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         bind(1, B, rb).unwrap();
@@ -618,7 +625,8 @@ mod tests {
     /// Mutation: hand the line back at the first leave: the line is no longer mediated with one sharer left.
     #[test]
     fn last_sharer_releases_the_line() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         bind(1, B, rb).unwrap();
@@ -635,7 +643,8 @@ mod tests {
     /// Mutation: skip the probe in `join`: the bind is admitted.
     #[test]
     fn unmaskable_function_is_refused() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         bus(|b| b.get_mut(&F_A).unwrap().sticks = false);
         let ra = port::port_create_ref(A as usize).unwrap();
         assert_eq!(bind(0, A, ra), Err(BindError::NoMsi));
@@ -648,7 +657,8 @@ mod tests {
     /// Mutation: join twice: the second bind answers `Busy`.
     #[test]
     fn rebinding_keeps_one_place() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         bind(0, A, ra).unwrap();
         bind(0, A, ra).unwrap();
@@ -660,7 +670,8 @@ mod tests {
     /// Another task cannot take a slot that has an owner.
     #[test]
     fn slot_has_one_owner() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         assert_eq!(bind(0, B, rb), Err(BindError::Busy));
@@ -671,7 +682,8 @@ mod tests {
     /// Mutation: let `irq_msi_dispatch` match a sharer by its line (`msi-dispatch-takes-sharer-canary`): the sharer's port holds an event.
     #[test]
     fn vector_is_not_a_line() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         bind(0, A, ra).unwrap();
         assert!(!crate::irq_bind::irq_msi_dispatch(LINE), "no vector binding holds this number");
@@ -693,7 +705,8 @@ mod tests {
     /// Mutation: skip the shared lines in `irq_move_cpu` (`intx-move-skips-line-canary`): the line and the sharers stay on CPU 0.
     #[test]
     fn offline_moves_the_shared_line() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         routed(0, A, ra, 0);
         routed(1, B, rb, 1);
@@ -714,7 +727,8 @@ mod tests {
     /// Mutation: count the line as moved whatever the controller said: `failed` is 0.
     #[test]
     fn refused_move_keeps_the_line() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         routed(0, A, ra, 0);
         fake::refuse(LINE);
@@ -728,7 +742,8 @@ mod tests {
     /// Mutation: skip `shared::release` in `leave`: the record outlives the line.
     #[test]
     fn last_leave_forgets_the_route() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         routed(0, A, ra, 0);
         assert!(irq_unbind(&CHIP, slot_word(0), A));
@@ -744,7 +759,8 @@ mod tests {
     /// Mutation: drop `shared::reopen` from `tick`: the line stays masked.
     #[test]
     fn unclaimed_line_reopens() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         routed(0, A, ra, 0);
         for _ in 0..azos_irq::intx::UNCLAIMED_MAX {
@@ -760,7 +776,8 @@ mod tests {
     /// Mutation: remove by owner (`intx-eject-by-owner-canary`): the new binding goes.
     #[test]
     fn rebind_survives_the_eject() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         let first = bind(0, A, ra).unwrap();
         assert_eq!(crate::irq_bind::irq_ack_msi(slot_word(0), A), Ack::NotBound, "nothing was delivered");
@@ -778,7 +795,8 @@ mod tests {
     /// Mutation: serve one ejection per tick (`intx-eject-one-per-tick-canary`): the others keep their bindings.
     #[test]
     fn false_claim_burst_all_go() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let n = SLOTS.min(9);
         let per = azos_limits::IRQ_INTX_SHARERS;
         for k in 0..n {
@@ -805,7 +823,8 @@ mod tests {
     /// Mutation: take any owner's answer (`intx-ack-ignores-owner-canary`): the new owner's delivery is closed and its function opened.
     #[test]
     fn late_answer_spares_new_owner() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         assert!(irq_unbind(&CHIP, slot_word(0), A));
@@ -823,7 +842,8 @@ mod tests {
     /// Mutation: leave the function silent: the second assert fails.
     #[test]
     fn dead_port_returns_delivery() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         bind(0, A, ra).unwrap();
         port::port_destroy_ref(ra).unwrap();
@@ -838,7 +858,8 @@ mod tests {
     /// Mutation: take any place at leave (`intx-ack-ignores-owner-canary`): the new place is gone and the delivery finds no binding.
     #[test]
     fn tick_between_join_and_store() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         bind(0, A, ra).unwrap();
         assert_eq!(crate::irq_bind::irq_ack_msi(slot_word(0), A), Ack::NotBound, "nothing was delivered");
@@ -861,7 +882,8 @@ mod tests {
     /// Mutation: find the binding by slot, not by place (`intx-serve-by-function-canary`): the new owner's port holds an event.
     #[test]
     fn new_owner_spared_old_event() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         let place_a = __irq_binding_for_tests(slot_word(0)).unwrap().place;
@@ -884,7 +906,8 @@ mod tests {
     /// Mutation: route without looking for the binding and its place: the second assert fails.
     #[test]
     fn route_needs_a_live_place() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         let gone = bind(0, A, ra).unwrap();
         assert!(irq_unbind(&CHIP, slot_word(0), A));
@@ -902,7 +925,8 @@ mod tests {
     /// Mutation: keep one mark for the slot: A keeps a dead binding.
     #[test]
     fn two_claims_one_slot_gone() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         bind(0, A, ra).unwrap();
         assert_eq!(crate::irq_bind::irq_ack_msi(slot_word(0), A), Ack::NotBound);
@@ -919,7 +943,8 @@ mod tests {
     /// Mutation: always give the place back (`intx-failed-bind-frees-place-canary`): the other binding is left without its place.
     #[test]
     fn failed_bind_keeps_other_place() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         let (_, place, made) = join(slot_word(0), A).unwrap();
         assert!(made);
@@ -952,7 +977,8 @@ mod tests {
     /// Mutation: end no binding (`intx-gone-untold-canary`): the driver waits for ever.
     #[test]
     fn gone_device_tells_its_sharer() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
         let (sa, sb) = (seed(0, A), seed(1, B));
         routed(0, A, ra, 0);
@@ -988,7 +1014,8 @@ mod tests {
     /// (`intx-gone-slot-early-canary`).
     #[test]
     fn bind_meets_a_leaving_device() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         let s = seed(0, A);
         let stored = bind(0, A, ra).unwrap();
@@ -998,7 +1025,8 @@ mod tests {
         assert_eq!((irq_bindings_of(slot_word(0)), shared::cpu_of(LINE)), (0, None));
 
         drop(_g);
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let (_, place, _) = join(slot_word(0), A).unwrap();
         function_gone(&CHIP, F_A);
         assert!(!mediated(LINE), "its place went");
@@ -1015,7 +1043,8 @@ mod tests {
     /// route before the look (`intx-route-before-seed-canary`): the line opens for it until the undo.
     #[test]
     fn open_needs_the_seed() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         let s = seed(0, A);
         let bound = bind(0, A, ra).unwrap();
@@ -1053,7 +1082,8 @@ mod tests {
     /// Mutation: leave the line open after the move (drop the re-mask in `move_lines`): the first assert fails.
     #[test]
     fn moved_masked_line_stays_masked() {
-        let Some(_g) = setup() else { return };
+        host_needs!(ENABLED, "CONFIG_IRQ_INTX_SHARE=y");
+        let _g = setup();
         let ra = port::port_create_ref(A as usize).unwrap();
         routed(0, A, ra, 0);
         for _ in 0..azos_irq::intx::UNCLAIMED_MAX {

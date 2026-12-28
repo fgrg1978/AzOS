@@ -77,7 +77,8 @@ fn power_badges_carry_the_classes() {
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let topo = azos_topology::default_minimal();
-    let Some(row) = crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER) else { return };
+    host_needs!(crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER).is_some(), "CONFIG_USERSPACE_POWER=y");
+    let row = crate::shipped_row(&topo, b"POWER.ELF");
     let tid = fresh_tid();
     for c in topo.caps_of(row) {
         let _ = seed_one_cap(tid, c.kind, c.perms, c.target.as_str());

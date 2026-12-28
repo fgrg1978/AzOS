@@ -5,6 +5,4 @@
 # python3 tools/lint/unsafe_address.py --update
 # path	fns	structs
 kernel/src/az_ring0.rs	1	0
-kernel/src/boot/dma.rs	1	0
-kernel/src/boot/hwbus.rs	2	0
 userspace/drivers/ina_drv/src/az.rs	1	0

@@ -71,9 +71,11 @@ pub struct ImagePages {
     n: u16,
     shared: u16,
     sealed_at: Option<usize>,
+    text_only: bool,
 }
 
 impl ImagePages {
+    pub fn text_only(&self) -> bool { self.text_only }
     pub fn pages(&self) -> u32 { self.n as u32 }
     pub fn shared(&self) -> u32 { self.shared as u32 }
     /// Record frame, templates, and shared frames.
@@ -108,20 +110,32 @@ fn user_leaf(user_pt: usize, va: usize) -> Option<u64> {
 /// The pages of `zero` are left out. `None` keeps nothing: a page was not an ordinary user frame, or the image, the frame cap, or memory ran out.
 pub fn capture(user_pt: usize, lo: usize, hi: usize, zero: (usize, usize), max_frames: u32) -> Option<ImagePages> {
     if lo & (PAGE_SIZE - 1) != 0 || hi <= lo { return None; }
+    let (from, to) = if zero.0 % PAGE_SIZE == 0 && (lo..hi).contains(&zero.0) && zero.0 < zero.1 { zero } else { (hi, hi) };
+    let addresses = (lo..from).step_by(PAGE_SIZE).chain((to..hi).step_by(PAGE_SIZE));
+    capture_pages(user_pt, addresses, false, max_frames)
+}
+
+/// Executable pages in verified program-header order. Their destinations are drawn again on replay.
+pub fn capture_text(user_pt: usize, addresses: impl Iterator<Item = usize>, max_frames: u32) -> Option<ImagePages> {
+    capture_pages(user_pt, addresses, true, max_frames)
+}
+
+fn capture_pages(user_pt: usize, addresses: impl Iterator<Item = usize>, text_only: bool, max_frames: u32) -> Option<ImagePages> {
     let meta = pmm::alloc_page().ok()?.as_usize();
-    let mut kept = ImagePages { meta, n: 0, shared: 0, sealed_at: None };
-    let mut va = lo;
-    while va < hi {
-        if va == zero.0 && zero.0 < zero.1 {
-            va = zero.1;
+    let mut kept = ImagePages { meta, n: 0, shared: 0, sealed_at: None, text_only };
+    for va in addresses {
+        let Some(pte) = user_leaf(user_pt, va) else {
+            if text_only { release(kept); return None; }
             continue;
-        }
-        let Some(pte) = user_leaf(user_pt, va) else { va += PAGE_SIZE; continue };
+        };
         let perms = ARCH.pte_perms(pte);
         let phys = ARCH.pte_phys(pte);
+        if text_only && (!perms.exec || perms.write || crate::sealed::contains(phys)) {
+            release(kept);
+            return None;
+        }
         if crate::sealed::contains(phys) {
             kept.sealed_at.get_or_insert(phys);
-            va += PAGE_SIZE;
             continue;
         }
         if !perms.user || ARCH.pte_is_cow(pte) || pmm::frame_index(phys).is_none() {
@@ -144,7 +158,6 @@ pub fn capture(user_pt: usize, lo: usize, hi: usize, zero: (usize, usize), max_f
             [va as u64 | encode(perms), t.hand_over().as_usize() as u64]
         };
         kept.push(rec);
-        va += PAGE_SIZE;
     }
     if kept.n == 0 { release(kept); return None; }
     let _ = kept.records().all(|[_, phys]| crate::scrub::watch(kept.meta, phys as usize));
@@ -153,8 +166,20 @@ pub fn capture(user_pt: usize, lo: usize, hi: usize, zero: (usize, usize), max_f
 
 /// On `None`, pages already mapped stay in `user_pt` for the caller to tear down.
 pub fn map_into(p: &ImagePages, user_pt: usize) -> Option<u32> {
+    if p.text_only { return None; }
+    map_pages(p, user_pt, |word| Some((word & !(PAGE_SIZE as u64 - 1)) as usize))
+}
+
+/// Map the same text frames at this spawn's executable segment addresses.
+pub fn map_text_into(p: &ImagePages, user_pt: usize, mut addresses: impl Iterator<Item = usize>) -> Option<u32> {
+    if !p.text_only { return None; }
+    let count = map_pages(p, user_pt, |_| addresses.next())?;
+    addresses.next().is_none().then_some(count)
+}
+
+fn map_pages(p: &ImagePages, user_pt: usize, mut address: impl FnMut(u64) -> Option<usize>) -> Option<u32> {
     for [w, phys] in p.records() {
-        let va = (w & !(PAGE_SIZE as u64 - 1)) as usize;
+        let va = address(w)?;
         let perms = decode(w);
         let phys = phys as usize;
         if w & SHARED != 0 {

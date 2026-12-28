@@ -129,7 +129,7 @@ fn run_placement_probe(fill: usize) {
             let t = task_mut(i);
             t.clear_tid(); // never a live TID; `idx_for_tid` never matches 0.
             t.set_affinity(-1);
-            t.context.tp = cpu as CtxReg;
+            t.set_last_cpu(cpu);
             t.priority.store(prio, Ordering::Relaxed);
             t.state_word.store(
                 crate::task::sched_word::pack(TaskState::Ready),
@@ -219,8 +219,7 @@ pub fn task_create_if_room(
 ) -> Option<usize> {
     // A pin to a CPU this boot lacks (at or past `nr_cpu_ids`) has no ready queue: re-pin it, loudly. The pin is rewritten, not clamped per use: a pin naming another CPU than the task runs on refuses the IPC direct switch (`ipc_direct::refusal`).
     let affinity = if affinity >= 0 && affinity as usize >= ncpu() {
-        // SAFETY: a racy load scan, as at every other call site.
-        let to = unsafe { find_best_cpu(priority, MAX_TASKS) }.min(ncpu() - 1);
+        let to = find_best_cpu(priority, MAX_TASKS).min(ncpu() - 1);
         azos_records::kwarn!(
             "[SMP] task '{}' pinned to CPU {}, which this boot does not have (nr_cpu_ids {}) — pinned to CPU {} instead",
             name, affinity, ncpu(), to
@@ -441,9 +440,9 @@ pub(super) fn try_task_create_in_state(
                         sp: stack_top as CtxReg,
                         pc: entry_addr,
                         ra: entry_addr,
-                        tp: target_cpu as CtxReg,
                         ..Default::default()
                     };
+                    task.set_last_cpu(target_cpu);
                     // The slot's home is now known: until here its placement-histogram key was `NONE`, which `pick_target_cpu(.., idx)` excluded.
                     hist_reaccount(idx);
                     band_reaccount(idx);
@@ -820,6 +819,7 @@ pub(crate) fn release_image_locks() {
 /// The exit of a thread-group member that is not the leader (see
 /// [`group_exit`]). Never returns.
 pub(super) unsafe fn member_exit(idx: usize, tid: u32, lead: u32, code: i32) -> ! {
+    rt::leaving_realtime(idx, task_ref(idx));
     TASK_EXITING[idx].store(true, Ordering::Release);
     let last = depart_domain(idx);
     robust_list_exit(idx, tid, lead);
@@ -892,6 +892,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
         } else { code };
         // Publish "exiting" before anything else below (`note_exit`, the driver-crash notice, the exit hook `task_release_all`): see `TASK_EXITING`.
         if idx != usize::MAX {
+            rt::leaving_realtime(idx, task_ref(idx));
             // Whether `note_exit` re-parents this task's children, published with (before) the exiting mark that readers pair it with.
             EXIT_REPARENTS[idx].store(
                 task_ref(idx).aspace.is_some() && !cfg!(feature = "orphan-reparent-canary"),
@@ -902,6 +903,8 @@ pub fn task_exit_with_code(code: i32) -> ! {
         let last = idx != usize::MAX && depart_domain(idx);
         // Give back the row instance this task held before the exit notice: a parent woken by `note_exit` may spawn again at once. Taken to 0 first, so it is returned once.
         if idx != usize::MAX {
+            #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+            crate::row_gate::copies::release(idx);
             row_end(TASKS[idx].mem.row.swap(0, Ordering::Relaxed), code == 0);
         }
         if idx != usize::MAX {
@@ -1098,7 +1101,7 @@ pub fn start() -> ! {
 ///
 /// Destination side: a started hart runs `secondary_main()` on its own and may call `schedule()` on its first tick before the boot hart reaches `start()`, so every queue touch goes through `cpu_dequeue_locked` / `cpu_enqueue_locked`. The cost is boot-time only, at most `MAX_TASKS` operations.
 ///
-/// Each dead hart's queue is drained by priority and each task is handed to [`find_best_cpu`]. The saved `tp` (`context.tp`, the task's home for wakes and balance) and a pin's `cpu_affinity` are rewritten to the new CPU: left alone, a woken task would be placed by the dead hart's id and stranded again. Breaking an explicit pin is logged per task. No work stealing is added at runtime.
+/// Each dead hart's queue is drained by priority and each task is handed to [`find_best_cpu`]. The task's last CPU and a pin's `cpu_affinity` are rewritten to the new CPU: left alone, a woken task would be placed by the dead hart's id and stranded again. Breaking an explicit pin is logged per task. No work stealing is added at runtime.
 pub fn rebalance_from_offline_cpus(online: usize, _total: usize) -> usize {
     // Sweep up to `nr_cpu_ids`, not up to the DTB count: tasks are created with an explicit affinity that is not bounded by the DTB count, so with `-smp 1` a `1..total` loop never runs while the queues of CPUs 1 to 3 hold tasks, and the user program never starts. Every queue above `online` is drained, whether the task got there by balancing or by a pin. `total` is kept in the signature and unused.
     let total = ncpu();
@@ -1133,8 +1136,7 @@ pub fn rebalance_from_offline_cpus(online: usize, _total: usize) -> usize {
                     band_reaccount(idx);
                 }
 
-                // Keep the saved tp consistent with the queue the task now lives on: wake and balance read it as the task's home.
-                task.context.tp = target_cpu as CtxReg;
+                task.set_last_cpu(target_cpu);
                 hist_reaccount(idx);
 
                 // K-C26 discriminator 2: the task is already `Ready`; a refusal here strands it in no queue. Counted, not ignored.
@@ -1249,7 +1251,7 @@ pub fn canary_stopped_list_stays() {
 unsafe fn move_ready_task(idx: usize) {
     let task = task_mut(idx);
     let target = find_best_cpu(task.priority.load(Ordering::Relaxed), idx);
-    task.context.tp = target as CtxReg;
+    task.set_last_cpu(target);
     hist_reaccount(idx);
     task.ready_site.store(
         crate::task::ready_site::at(crate::task::ready_site::REBALANCE, target),
@@ -1403,7 +1405,7 @@ pub static EXIT_NOTICE_REFUSALS: AtomicU32 = AtomicU32::new(0);
 pub mod exit_note;
 
 /// The slot's task is a child subreaper (Linux `PR_SET_CHILD_SUBREAPER`): orphaned descendants are re-parented to it rather than to [`INIT_TID`]. Written only by the task itself ([`task_subreaper`]); cleared when its slot is claimed.
-pub(super) static SUBREAPER: [core::sync::atomic::AtomicBool; MAX_TASKS] =
+pub(super) static ORPHAN_ADOPTER: [core::sync::atomic::AtomicBool; MAX_TASKS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; MAX_TASKS];
 
 /// The reaper of last resort, Linux's init: the task the autorun image runs as (`set_init_tid`). 0 is none, and an orphan with no subreaper ancestor is left with no parent.
@@ -1419,7 +1421,7 @@ pub fn init_tid() -> u32 {
     INIT_TID.load(Ordering::Acquire)
 }
 
-/// `DOMAIN_SUBREAPER` / Linux `prctl(PR_{SET,GET}_CHILD_SUBREAPER)` for the current task: `Some(on)` sets or clears the mark, `None` reads it. Returns the mark afterwards.
+/// `DOMAIN_ADOPT_ORPHANS` / Linux `prctl(PR_{SET,GET}_CHILD_SUBREAPER)` for the current task: `Some(on)` sets or clears the mark, `None` reads it. Returns the mark afterwards.
 pub fn task_subreaper(set: Option<bool>) -> bool {
     let idx = my_idx();
     if idx >= MAX_TASKS {
@@ -1430,9 +1432,9 @@ pub fn task_subreaper(set: Option<bool>) -> bool {
     if let Some(on) = set {
         // `subreaper-mark-canary`: the mark is never set (`lxhello`'s orphan line must go missing).
         let on = on && !cfg!(feature = "subreaper-mark-canary");
-        SUBREAPER[idx].store(on, Ordering::Release);
+        ORPHAN_ADOPTER[idx].store(on, Ordering::Release);
     }
-    SUBREAPER[idx].load(Ordering::Acquire)
+    ORPHAN_ADOPTER[idx].load(Ordering::Acquire)
 }
 
 /// Who adopts the children of the exiting task in `idx` (TID `dying`): `exit_note::reaper_for` over the live slots, under `EXIT_NOTE`, which serialises every exit's re-parenting.
@@ -1441,7 +1443,7 @@ fn reaper_of(idx: usize, dying: u32) -> u32 {
         let i = idx_for_tid(tid)?;
         Some(exit_note::Ancestor {
             parent: PARENT_TID[i].load(Ordering::Relaxed),
-            subreaper: SUBREAPER[i].load(Ordering::Acquire),
+            subreaper: ORPHAN_ADOPTER[i].load(Ordering::Acquire),
             can_adopt: !TASK_EXITING[i].load(Ordering::Acquire),
         })
     };

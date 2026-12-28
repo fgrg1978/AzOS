@@ -270,3 +270,7 @@ pub const HOTPLUG_REFUSED_TIMEOUT: u32 = 12;
 pub const HOTPLUG_REFUSED_FIRMWARE_REFUSED: u32 = 13;
 /// It never ran here, so there is nothing to resume.
 pub const HOTPLUG_REFUSED_NEVER_STOPPED: u32 = 14;
+/// An interrupt that lands on it would not move; it stays online with all of them.
+pub const HOTPLUG_REFUSED_INTERRUPT_STAYS: u32 = 15;
+/// One past the last reason: a number at or above it is not one the kernel sends.
+pub const HOTPLUG_REFUSED_COUNT: u32 = 16;

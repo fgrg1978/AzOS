@@ -326,8 +326,6 @@ use azos_arch::ArchEntry as _;
 /// `boot::early_main`'s return.
 pub struct EarlyBoot {
     pub num_cpus: usize,
-    /// Physical firmware-table address after installing the final RAM map.
-    pub dtb_ptr: usize,
     /// The DTB's `pci-host-ecam-generic` node (`azos_dtb::dtb_pci_host`),
     /// read during early boot. `None`: no DTB, or no such node.
     pub pci_host: Option<azos_dtb::PciHost>,
@@ -351,12 +349,15 @@ pub struct EarlyBoot {
 /// `ordering-decisions.md` for the per-block reasoning, and
 /// `entry::riscv64::boot_hooks` / `entry::aarch64::boot_hooks` for what each
 /// per-arch hook does.
+///
+/// # Safety
+/// The boot CPU enters once with the firmware table guaranteed by the loader ABI.
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
+pub unsafe extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // `/fat`'s device before anything can read the volume: only a pointer.
     boot::install_boot_disk();
-    let early = boot::early_main(boot_hw_id, dtb_ptr);
-    let dtb_ptr = early.dtb_ptr;
+    // SAFETY: this is the boot ABI entry.
+    let early = unsafe { boot::early_main(boot_hw_id, dtb_ptr) };
     // The boot CPU is logical CPU 0 whatever its hardware id (`boot_hw_id`:
     // riscv64's `mhartid` from OpenSBI, 0 on the other ISAs); every hook and
     // table below takes the logical id.
@@ -375,12 +376,12 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // ══════════════════════════════════════════════════════════════════════
 
     // Phase 6: the hardware bus, entropy, PCI, the block device and the mounts.
-    boot::bring_up_devices(&early, dtb_ptr, num_cpus);
+    boot::bring_up_devices(&early, num_cpus);
 
     // Phase G2: CONFIG.INI, the OTA slots, the link and operator keys, the config applied.
     boot::recover_persistent_state();
     #[cfg(feature = "tpm")]
-    boot::floor_loss::stop_without_floor(dtb_ptr);
+    boot::floor_loss::stop_without_floor();
     // With no seed, where this build does not start alone: safe mode, and nothing runs in it before a person opens it.
     boot::seed_hold::begin();
 
@@ -425,10 +426,10 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     boot::report_security();
 
     // Phases 17 and G1: the robot hardware, payload and sensors, the behavior banner.
-    boot::bring_up_robot(dtb_ptr);
+    boot::bring_up_robot();
 
     // Phase 5: the topology and what it declares, the console and log regions, then the scheduler.
-    boot::init_scheduler(num_cpus, dtb_ptr);
+    boot::init_scheduler(num_cpus);
 
     // The sensors the topology's rows declare.
     boot::sensors::bring_up();

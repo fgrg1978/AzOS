@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One entry per pool slot. `arm` on an armed slot moves it. A wake from elsewhere leaves the entry for the caller to check at the top.
+//! Due Stop, DL and RT timers pop before ordinary timers. The two heaps grow from opposite ends of one slot array.
 //! Deadlines are absolute timebase ticks, compared with `>=`, so `u64::MAX` never expires. Equal deadlines order by rank, then slot.
 //! A sleeper with slack arms on a live entry inside `[deadline, deadline + slack]`, and both wake on one interrupt.
 
 /// `pos[slot]` for a slot with no entry.
 pub const NOT_ARMED: u16 = u16::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side { Ordinary, Urgent }
+
+impl Side {
+    fn of(rank: u8) -> Self {
+        if rank < crate::sc::Class::Fair as u8 { Self::Urgent } else { Self::Ordinary }
+    }
+
+    fn index<const N: usize>(self, i: usize) -> usize {
+        match self { Self::Ordinary => i, Self::Urgent => N - 1 - i }
+    }
+}
 
 pub struct TimerHeap<const N: usize> {
     deadline: [u64; N],
@@ -13,7 +27,7 @@ pub struct TimerHeap<const N: usize> {
     pos: [u16; N],
     /// Per slot, not per heap position: it does not move with the entry.
     rank: [u8; N],
-    len: usize,
+    len: [usize; 2],
 }
 
 impl<const N: usize> TimerHeap<N> {
@@ -24,7 +38,7 @@ impl<const N: usize> TimerHeap<N> {
     pub const fn new() -> Self {
         #[allow(clippy::let_unit_value, reason = "evaluates the `FITS` assertion")]
         let () = Self::FITS;
-        Self { deadline: [0; N], slot: [0; N], pos: [NOT_ARMED; N], rank: [0; N], len: 0 }
+        Self { deadline: [0; N], slot: [0; N], pos: [NOT_ARMED; N], rank: [0; N], len: [0; 2] }
     }
 
     /// [`TimerHeap::new`] written in place on ZEROED memory (a per-CPU area):
@@ -46,19 +60,19 @@ impl<const N: usize> TimerHeap<N> {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.len[0] + self.len[1]
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// The deadline `slot` is armed with, if any.
     #[inline]
     pub fn armed_deadline(&self, slot: usize) -> Option<u64> {
         match self.pos.get(slot) {
-            Some(&p) if p != NOT_ARMED => Some(self.deadline[p as usize]),
+            Some(&p) if p != NOT_ARMED => Some(self.deadline[slot]),
             _ => None,
         }
     }
@@ -66,11 +80,18 @@ impl<const N: usize> TimerHeap<N> {
     /// The earliest entry, without removing it.
     #[inline]
     pub fn peek(&self) -> Option<(u64, usize)> {
-        if self.len == 0 {
-            None
-        } else {
-            Some((self.deadline[0], self.slot[0] as usize))
-        }
+        let top = [Side::Urgent, Side::Ordinary].into_iter()
+            .filter_map(|side| self.root(side))
+            .min_by_key(|&slot| self.key(slot))?;
+        Some((self.deadline[top], top))
+    }
+
+    fn root(&self, side: Side) -> Option<usize> {
+        (self.len[side as usize] != 0).then(|| self.slot[side.index::<N>(0)] as usize)
+    }
+
+    fn key(&self, slot: usize) -> (u64, u8, usize) {
+        (self.deadline[slot], self.rank[slot], slot)
     }
 
     /// The earliest live entry inside `[deadline, deadline + slack]`, else `deadline`. Never earlier, never later than the saturating end.
@@ -82,23 +103,25 @@ impl<const N: usize> TimerHeap<N> {
         skip: usize,
         mut live: impl FnMut(usize) -> bool,
     ) -> u64 {
-        if slack == 0 || self.len == 0 {
+        if slack == 0 || self.is_empty() {
             return deadline;
         }
         let hi = deadline.saturating_add(slack);
         // The top is the earliest of all: nothing armed at or before `hi`.
-        if self.deadline[0] > hi {
+        if self.peek().is_some_and(|(at, _)| at > hi) {
             return deadline;
         }
         let mut best = deadline;
         let mut found = false;
-        for i in 0..self.len {
-            let e = self.deadline[i];
+        let ordinary = &self.slot[..self.len[Side::Ordinary as usize]];
+        let urgent = &self.slot[N - self.len[Side::Urgent as usize]..];
+        for &slot in ordinary.iter().chain(urgent) {
+            let s = slot as usize;
+            let e = self.deadline[s];
             // `u64::MAX` is "forever": a sleeper with no timer, nothing fires.
             if e < deadline || e > hi || e == u64::MAX || (found && e >= best) {
                 continue;
             }
-            let s = self.slot[i] as usize;
             if s != skip && live(s) {
                 best = e;
                 found = true;
@@ -124,21 +147,25 @@ impl<const N: usize> TimerHeap<N> {
         // `timer-rank-canary` (cargo feature, never in a build): every slot
         // has the one rank, so a storm pops by slot index. Ktest
         // `irqoff_timer_storm` and the host test must go red.
-        self.rank[slot] = if cfg!(feature = "timer-rank-canary") { 0 } else { rank };
-        let p = self.pos[slot];
-        if p != NOT_ARMED {
-            let i = p as usize;
-            self.deadline[i] = deadline;
-            self.sift_up(i);
-            self.sift_down(i);
+        let rank = if cfg!(feature = "timer-rank-canary") { 0 } else { rank };
+        let side = Side::of(rank);
+        if self.pos[slot] != NOT_ARMED && Side::of(self.rank[slot]) != side {
+            self.cancel(slot);
+        }
+        self.rank[slot] = rank;
+        self.deadline[slot] = deadline;
+        let pos = self.pos[slot];
+        if pos != NOT_ARMED {
+            let i = pos as usize;
+            self.sift_up(side, i);
+            self.sift_down(side, i);
             return;
         }
-        let i = self.len;
-        self.len += 1;
-        self.deadline[i] = deadline;
-        self.slot[i] = slot as u16;
+        let i = self.len[side as usize];
+        self.len[side as usize] += 1;
+        self.slot[side.index::<N>(i)] = slot as u16;
         self.pos[slot] = i as u16;
-        self.sift_up(i);
+        self.sift_up(side, i);
     }
 
     /// Remove `slot`'s entry. Returns whether it had one. O(log N).
@@ -147,7 +174,7 @@ impl<const N: usize> TimerHeap<N> {
             return false;
         }
         let i = self.pos[slot] as usize;
-        self.remove_at(i);
+        self.remove_at(Side::of(self.rank[slot]), i);
         true
     }
 
@@ -160,15 +187,21 @@ impl<const N: usize> TimerHeap<N> {
     /// Remove and return the earliest entry. O(log N).
     pub fn pop(&mut self) -> Option<(u64, usize)> {
         let top = self.peek()?;
-        self.remove_at(0);
+        self.cancel(top.1);
         Some(top)
     }
 
     pub fn pop_due(&mut self, now: u64) -> Option<(u64, usize)> {
-        match self.peek() {
-            Some((d, _)) if now >= d => self.pop(),
-            _ => None,
+        for side in [Side::Urgent, Side::Ordinary] {
+            if let Some(slot) = self.root(side) {
+                let deadline = self.deadline[slot];
+                if deadline <= now {
+                    self.remove_at(side, 0);
+                    return Some((deadline, slot));
+                }
+            }
         }
+        None
     }
 
     /// A stale top is popped. A misarmed sleeper is moved to the deadline it sleeps on. Popping that one would lose it.
@@ -190,57 +223,57 @@ impl<const N: usize> TimerHeap<N> {
     }
 
     #[inline]
-    fn less(&self, a: usize, b: usize) -> bool {
-        let key = |i: usize| (self.deadline[i], self.rank[self.slot[i] as usize], self.slot[i]);
+    fn less(&self, side: Side, a: usize, b: usize) -> bool {
+        let key = |i| self.key(self.slot[side.index::<N>(i)] as usize);
         key(a) < key(b)
     }
 
     #[inline]
-    fn swap(&mut self, a: usize, b: usize) {
-        self.deadline.swap(a, b);
-        self.slot.swap(a, b);
-        self.pos[self.slot[a] as usize] = a as u16;
-        self.pos[self.slot[b] as usize] = b as u16;
+    fn swap(&mut self, side: Side, a: usize, b: usize) {
+        let (ia, ib) = (side.index::<N>(a), side.index::<N>(b));
+        self.slot.swap(ia, ib);
+        self.pos[self.slot[ia] as usize] = a as u16;
+        self.pos[self.slot[ib] as usize] = b as u16;
     }
 
-    fn remove_at(&mut self, i: usize) {
-        let last = self.len - 1;
-        let gone = self.slot[i] as usize;
+    fn remove_at(&mut self, side: Side, i: usize) {
+        let last = self.len[side as usize] - 1;
+        let gone = self.slot[side.index::<N>(i)] as usize;
         if i != last {
-            self.swap(i, last);
+            self.swap(side, i, last);
         }
-        self.len = last;
+        self.len[side as usize] = last;
         self.pos[gone] = NOT_ARMED;
-        if i < self.len {
+        if i < last {
             // The entry moved into `i` may belong above or below it.
-            self.sift_up(i);
-            self.sift_down(i);
+            self.sift_up(side, i);
+            self.sift_down(side, i);
         }
     }
 
-    fn sift_up(&mut self, mut i: usize) {
+    fn sift_up(&mut self, side: Side, mut i: usize) {
         while i > 0 {
             let parent = (i - 1) / 2;
-            if !self.less(i, parent) {
+            if !self.less(side, i, parent) {
                 break;
             }
-            self.swap(i, parent);
+            self.swap(side, i, parent);
             i = parent;
         }
     }
 
-    fn sift_down(&mut self, mut i: usize) {
+    fn sift_down(&mut self, side: Side, mut i: usize) {
         loop {
             let l = 2 * i + 1;
-            if l >= self.len {
+            if l >= self.len[side as usize] {
                 break;
             }
             let r = l + 1;
-            let child = if r < self.len && self.less(r, l) { r } else { l };
-            if !self.less(child, i) {
+            let child = if r < self.len[side as usize] && self.less(side, r, l) { r } else { l };
+            if !self.less(side, child, i) {
                 break;
             }
-            self.swap(i, child);
+            self.swap(side, i, child);
             i = child;
         }
     }
@@ -355,15 +388,17 @@ mod tests {
     /// Every invariant the heap relies on: heap order, `pos`/`slot` are
     /// inverse permutations over the live prefix, and nothing else is armed.
     fn check_invariants<const N: usize>(h: &TimerHeap<N>) {
-        for i in 1..h.len {
-            assert!(!h.less(i, (i - 1) / 2), "heap order broken at {i}");
-        }
         let mut seen = [false; N];
-        for i in 0..h.len {
-            let s = h.slot[i] as usize;
-            assert!(!seen[s], "slot {s} twice");
-            seen[s] = true;
-            assert_eq!(h.pos[s] as usize, i, "pos[{s}]");
+        assert!(h.len() <= N);
+        for side in [Side::Ordinary, Side::Urgent] {
+            for i in 0..h.len[side as usize] {
+                assert!(i == 0 || !h.less(side, i, (i - 1) / 2), "heap order broken at {i}");
+                let s = h.slot[side.index::<N>(i)] as usize;
+                assert!(Side::of(h.rank[s]) == side);
+                assert!(!seen[s], "slot {s} twice");
+                seen[s] = true;
+                assert_eq!(h.pos[s] as usize, i, "pos[{s}]");
+            }
         }
         for s in 0..N {
             if !seen[s] {
@@ -858,17 +893,39 @@ mod tests {
             }
         }
         const AT: u64 = 100;
-        let m = Model { heap: core::cell::RefCell::new(TimerHeap::new()), woken: core::cell::RefCell::new(Vec::new()) };
-        for s in 0..40 {
-            m.heap.borrow_mut().arm_ranked(s, AT, 3);
+        for spread in [0, 1] {
+            let m = Model { heap: core::cell::RefCell::new(TimerHeap::new()), woken: core::cell::RefCell::new(Vec::new()) };
+            for s in 0..40 {
+                m.heap.borrow_mut().arm_ranked(s, AT - spread * (40 - s as u64), 3);
+            }
+            m.heap.borrow_mut().arm_ranked(41, AT, 2);
+            m.heap.borrow_mut().arm_ranked(42, AT, 1);
+            // An armed slot changes rank: the heap re-sorts it.
+            m.heap.borrow_mut().arm_ranked(39, AT, 0);
+            assert_eq!(wake_due::<64, 8, _>(&m, AT, 4), 4);
+            assert_eq!(m.woken.borrow()[..4], [39, 42, 41, 0], "by rank, then slot");
+            assert_eq!(m.heap.borrow().rank_of(41), 2);
         }
-        m.heap.borrow_mut().arm_ranked(41, AT, 2);
-        m.heap.borrow_mut().arm_ranked(42, AT, 1);
-        // An armed slot changes rank: the heap re-sorts it.
-        m.heap.borrow_mut().arm_ranked(39, AT, 0);
-        assert_eq!(wake_due::<64, 8, _>(&m, AT, 4), 4);
-        assert_eq!(m.woken.borrow()[..4], [39, 42, 41, 0], "by rank, then slot");
-        assert_eq!(m.heap.borrow().rank_of(41), 2);
+    }
+
+    #[test]
+    fn due_realtime_beats_older_fair() {
+        use crate::sc::Class;
+        let mut h = TimerHeap::<8>::new();
+        for slot in 0..8 {
+            h.arm_ranked(slot, slot as u64, Class::Fair as u8);
+        }
+        h.arm_ranked(7, 10, Class::Rt as u8);
+        h.arm_ranked(6, 12, Class::Dl as u8);
+        check_invariants(&h);
+        assert_eq!(h.peek(), Some((0, 0)));
+        assert_eq!(h.pop_due(9), Some((0, 0)));
+        assert_eq!(h.pop_due(10), Some((10, 7)));
+        h.arm(7, 14);
+        h.arm_ranked(6, 1, Class::Fair as u8);
+        assert_eq!(h.pop_due(14), Some((14, 7)));
+        check_invariants(&h);
+        assert_eq!(h.pop_due(14), Some((1, 1)));
     }
 
     /// The tick's retry re-arm must not overwrite the deadline a sleeper

@@ -726,7 +726,7 @@ pub unsafe extern "C" fn x86_64_enter_user(entry: u64, user_sp: u64, cr3: u64, s
     // A fresh image starts with zero FS and GS bases, not the last ring-3
     // task's on this CPU (the user GS base waits in KERNEL_GS_BASE).
     azos_sched::fp::set_thread_pointer(0);
-    azos_arch::cpu::wrmsr(cpu::IA32_KERNEL_GS_BASE, 0);
+    azos_arch::cpu::set_user_gs_base(0);
     // SAFETY: per the caller; the frame lives on this (abandoned) stack
     // until `trap_return` has loaded it.
     unsafe { x86_64_ret_to_user(&frame, cr3) }
@@ -756,7 +756,7 @@ pub unsafe extern "C" fn x86_64_enter_user_forked(entry: u64, cr3: u64, regs: *c
     }
     azos_sched::fp::set_thread_pointer(regs.fs_base);
     // The user GS base waits in KERNEL_GS_BASE for trap_return's swapgs.
-    azos_arch::cpu::wrmsr(cpu::IA32_KERNEL_GS_BASE, regs.gs_base);
+    azos_arch::cpu::set_user_gs_base(regs.gs_base);
     // SAFETY: per the caller.
     unsafe { x86_64_ret_to_user(&frame, cr3) }
 }

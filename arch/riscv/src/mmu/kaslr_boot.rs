@@ -4,17 +4,15 @@
 
 use azos_arch_api::kaslr::{self as shared, Cause, Failure, SEED_DT, SEED_HW};
 use azos_arch_api::isa::ExtPolicy;
+use azos_arch_api::{BootTable, BootToken};
 
 use super::kaslr::{boot_satp, fill_boot_root, fill_linear, set_image_bias, LAYOUT, LINEAR_OFFSET, BOOT_SEED};
 
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
 
-static mut BOOT_ROOT: Table = Table([0; 512]);
-static mut BOOT_L1: Table = Table([0; 512]);
-
-/// Linux caps a flattened tree at 2 MiB. The cap also bounds the in-place erase.
-const DT_CAP: usize = 2 << 20;
+static BOOT_ROOT: BootTable<Table> = BootTable::new(Table([0; 512]));
+static BOOT_L1: BootTable<Table> = BootTable::new(Table([0; 512]));
 
 fn zkr_word() -> Option<u64> {
     if !azos_arch_api::isa::riscv64::ZKR.allowed() {
@@ -42,34 +40,18 @@ fn zkr_word() -> Option<u64> {
     Some(acc)
 }
 
-/// A device tree whose own size overlaps `[img, img_end)` is not read: the seed is erased in place.
-///
-/// # Safety
-/// `dtb` must be readable and writable for [`DT_CAP`] bytes when it is not 0
-/// (RAM, with satp = 0).
-unsafe fn seed(dtb: u64, img: u64, img_end: u64) -> (Option<u64>, u64) {
+fn seed(dt: Option<u64>) -> (Option<u64>, u64) {
     let hw = zkr_word();
-    // The tree's own size, not the cap: firmware may place it just behind the image.
-    // SAFETY: the caller's contract.
-    let dt_len = if dtb != 0 { unsafe { shared::fdt_size(dtb as *const u8, DT_CAP) } } else { None };
-    let dt = match dt_len {
-        Some(n) if !shared::overlaps(dtb, n as u64, img, img_end.wrapping_sub(img)) => {
-            // SAFETY: the caller's contract; the tree is `n` bytes.
-            unsafe { shared::take_dt_seed(dtb as *mut u8, n) }
-        }
-        _ => None,
-    };
     let sources = (hw.is_some() as u64) * SEED_HW | (dt.is_some() as u64) * SEED_DT;
     (shared::mix(hw, dt), sources)
 }
 
-/// `img`/`img_end` are the physical `_start` and `_kernel_end`, `rela`/`rela_end` the relocation table, `dtb` 0 for none.
+/// `img`/`img_end` are the physical `_start` and `_kernel_end`, `rela`/`rela_end` the relocation table.
 ///
 /// # Safety
 /// Boot hart, `satp` = 0, before any relocation has been applied.
-pub unsafe fn boot(dtb: u64, img: u64, img_end: u64, rela: u64, rela_end: u64) -> Result<(), Failure> {
-    // SAFETY: the caller's contract.
-    let (entropy, sources) = unsafe { seed(dtb, img, img_end) };
+unsafe fn boot(held: &mut BootToken, dt: Option<u64>, img: u64, img_end: u64, rela: u64, rela_end: u64) -> Result<(), Failure> {
+    let (entropy, sources) = seed(dt);
     let bytes = img_end.wrapping_sub(img);
     // With RAM mapped elsewhere the image cannot stay at its load address: without a seed `probe` takes the first slot.
     let forced = LINEAR_OFFSET != 0 && entropy.is_none() && !matches!(shared::POLICY, ExtPolicy::Require);
@@ -95,15 +77,15 @@ pub unsafe fn boot(dtb: u64, img: u64, img_end: u64, rela: u64, rela_end: u64) -
         return Ok(());
     }
 
-    let root = &raw mut BOOT_ROOT;
-    let l1 = &raw mut BOOT_L1;
+    // Statics of the image, so with satp = 0 their PC-relative addresses are physical.
+    let root_pa = BOOT_ROOT.as_ptr() as u64;
+    let l1_pa = BOOT_L1.as_ptr() as u64;
     let (va_block, pa_block, blocks) = shared::image_blocks(&LAYOUT, plan.image_va, img, bytes);
-    // SAFETY: boot hart, nothing maps these yet; they are statics of the image, so their addresses (PC-relative) are physical. `no_cross` keeps the image inside one root entry, so one level-1 table maps all of it.
-    unsafe {
-        fill_boot_root(&mut (*root).0, &mut (*l1).0, l1 as u64, va_block, pa_block, blocks);
-        fill_linear(&mut (*root).0, LINEAR_OFFSET);
-    }
-    let satp = boot_satp(root as u64);
+    // `no_cross` keeps the image inside one root entry, so one level-1 table maps all of it.
+    let Some((root, l1)) = held.pair(&BOOT_ROOT, &BOOT_L1) else { park(b"\r\n[KASLR] FATAL: one boot table named twice; halting\r\n") };
+    fill_boot_root(&mut root.0, &mut l1.0, l1_pa, va_block, pa_block, blocks);
+    fill_linear(&mut root.0, LINEAR_OFFSET);
+    let satp = boot_satp(root_pa);
     set_image_bias(plan.image_va.wrapping_sub(img), satp, if forced { 0 } else { plan.bits }, sources);
     Ok(())
 }
@@ -111,16 +93,20 @@ pub unsafe fn boot(dtb: u64, img: u64, img_end: u64, rela: u64, rela_end: u64) -
 /// A failure prints on SBI's legacy console and parks the hart: no kernel console exists yet.
 ///
 /// # Safety
-/// As [`boot`]; the C ABI is `boot.S`'s.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn riscv64_early_kaslr(dtb: u64, img: u64, img_end: u64, rela: u64, rela_end: u64) {
+/// As [`boot`].
+pub unsafe fn boot_or_park(dt: Option<u64>, img: u64, img_end: u64, rela: u64, rela_end: u64) {
+    let Some(mut held) = BootToken::take() else { park(b"\r\n[KASLR] FATAL: the boot tables are already held; halting\r\n") };
     // SAFETY: this function's contract.
-    if let Err(f) = unsafe { boot(dtb, img, img_end, rela, rela_end) } {
-        early_say(f.text());
-        loop {
-            // SAFETY: `wfi` has no side effect on memory.
-            unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
-        }
+    if let Err(f) = unsafe { boot(&mut held, dt, img, img_end, rela, rela_end) } {
+        park(f.text());
+    }
+}
+
+fn park(msg: &[u8]) -> ! {
+    early_say(msg);
+    loop {
+        // SAFETY: `wfi` has no side effect on memory.
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     }
 }
 

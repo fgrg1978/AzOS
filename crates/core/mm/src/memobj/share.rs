@@ -33,7 +33,7 @@ pub(super) fn step(at: &Step) {
 }
 
 /// The table goes to whoever waits for it: a walk over an object's pages does [`RUN`] of them in one hold.
-pub(super) fn let_go(regions: SpinLockGuard<'_, MemObjTable>) {
+pub(super) fn let_go(regions: impl core::ops::DerefMut<Target = MemObjTable>) {
     drop(regions);
     #[cfg(test)]
     step(&LET_GO);

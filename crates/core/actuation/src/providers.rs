@@ -180,6 +180,16 @@ pub fn security_report() {
     });
 }
 
+/// First installed component holding boot confirmation, with its current reason.
+pub fn unhealthy() -> Option<(&'static str, &'static str)> {
+    MANIFESTS.iter().map_while(|slot| slot.get()).find_map(|m| {
+        m.hooks.iter().find_map(|hook| match hook {
+            BootHook::Unhealthy(ask) => ask().map(|why| (m.name, why)),
+            _ => None,
+        })
+    })
+}
+
 pub fn recovery_command(name: &[u8]) -> Option<&'static RecoveryCommand> {
     let mut found = None;
     each_hook(|h| {

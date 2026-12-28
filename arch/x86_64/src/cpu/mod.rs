@@ -315,9 +315,39 @@ pub fn rdmsr(msr: u32) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub fn wrmsr(msr: u32, v: u64) {
+pub(crate) fn wrmsr(msr: u32, v: u64) {
     // SAFETY: writing an architectural MSR at CPL0. Not `nomem`: an MSR such as IA32_PKRS, PAT or GS_BASE changes what the accesses around it mean.
     unsafe { core::arch::asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack, preserves_flags)) };
+}
+
+/// The MSRs code outside this crate may write: performance requests (IA32_PM_ENABLE, IA32_HWP_REQUEST, AMD CPPC enable and
+/// request) and the status, address and misc words of the machine-check banks with IA32_MCG_STATUS. Translation, the
+/// system-call entry, segment bases, PAT, protection keys, the APIC and a bank's control are not among them.
+pub const fn msr_writable_outside(msr: u32) -> bool {
+    const MC0_CTL: u32 = 0x400;
+    matches!(msr, 0x770 | 0x774 | 0xC001_02B1 | 0xC001_02B3 | 0x17A)
+        || (msr > MC0_CTL && msr < MC0_CTL + 4 * crate::ext::mce::MAX_BANKS && msr % 4 != 0)
+}
+
+/// `false`, and nothing written, for an MSR [`msr_writable_outside`] does not list.
+#[cfg(target_arch = "x86_64")]
+pub fn wrmsr_listed(msr: u32, v: u64) -> bool {
+    if !msr_writable_outside(msr) {
+        return false;
+    }
+    wrmsr(msr, v);
+    true
+}
+
+/// A user GS base that is not a canonical user address becomes 0: `swapgs` would hand ring 3 a base that faults or names the kernel half.
+pub const fn user_gs_base_word(v: u64) -> u64 {
+    if is_canonical_user(v) { v } else { 0 }
+}
+
+/// The GS base ring 3 gets at its next `swapgs`. Kernel code runs with its own base loaded, so this is the user's word.
+#[cfg(target_arch = "x86_64")]
+pub fn set_user_gs_base(v: u64) {
+    wrmsr(IA32_KERNEL_GS_BASE, user_gs_base_word(v));
 }
 
 #[cfg(target_arch = "x86_64")]

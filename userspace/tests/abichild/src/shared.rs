@@ -237,17 +237,9 @@ pub const RECEIPT_NO_PLEDGE: i32 = 0x62;
 pub const RECEIPT_NONE: i32 = 0x63;
 pub const RECEIPT_WRONG: i32 = 0x64;
 
-/// `foreign-fork` mode: how it went, one bit for each promise that did not hold, by [`FORK_PROMISES`].
-pub const FORK_STEPS: i32 = 0x80;
-/// The kernel is built without the foreign calls.
-pub const FORK_NO_PERSONALITY: i32 = 10;
-pub const FORK_PROMISES: [&[u8]; 5] = [
-    b"fork: the parent's kept register survives the call",
-    b"fork: the copy has the parent's kept register",
-    b"fork: a port of the parent is stale in its copy",
-    b"fork: an unmapped region of the parent is stale in its copy",
-    b"fork: the parent's port still answers",
-];
+#[path = "linux_fork_notes.rs"]
+mod linux_fork_notes;
+pub use linux_fork_notes::*;
 
 /// One throwaway sample. Each descendant compares it with its own first draw.
 pub fn stream_print() -> Option<u64> {

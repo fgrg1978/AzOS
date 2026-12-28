@@ -253,7 +253,6 @@ fn bind(
                 azos_sched::rt::irq_detach(owner_task);
             }
             if replaced.msi && !replaced.shared {
-                msi_keep(replaced.irq, replaced.hw);
                 msi_kept_note(owner_task, replaced.irq, replaced.hw);
                 lines::msi_dropped(owner_task, replaced.irq, replaced.msi_dropped);
             }
@@ -448,7 +447,6 @@ pub fn irq_unbind_all<C: IrqChip>(chip: &C, owner_task: u32) {
                         } else {
                             kept[n] = Some(m.hw);
                             dropped[n] = m.msi_dropped;
-                            msi_keep(m.irq, m.hw);
                         }
                         m.domain
                     }
@@ -513,7 +511,7 @@ fn take_binding<C: IrqChip>(chip: &C, irq: u32, owner_task: u32, serial: Option<
         match bindings.slot_mut(i) {
             Slot::Wired(e) => lines::release_binding(chip, e),
             Slot::Msi(m) if m.shared => irq_shared::leave(chip, m.irq, m.place),
-            Slot::Msi(m) => msi_keep(m.irq, m.hw),
+            Slot::Msi(_) => {},
         }
         bindings.clear(i)
     };
@@ -540,7 +538,11 @@ pub fn irq_remove<C: IrqChip>(chip: &C, irq: u32, owner_task: u32) -> bool {
 /// [`irq_remove`] of the binding with `serial` only: a newer bind of the same task is left alone. Safe from the timer interrupt: the
 /// callees take irq-saving locks and atomics, as a delivery does.
 pub fn irq_remove_generation<C: IrqChip>(chip: &C, irq: u32, owner_task: u32, serial: u64) -> bool {
-    tell_gone(take_binding(chip, irq, owner_task, Some(serial)), irq, owner_task, Status::Revoked)
+    end_generation(chip, irq, owner_task, serial, Status::Revoked)
+}
+
+pub(crate) fn end_generation<C: IrqChip>(chip: &C, irq: u32, owner_task: u32, serial: u64, why: Status) -> bool {
+    tell_gone(take_binding(chip, irq, owner_task, Some(serial)), irq, owner_task, why)
 }
 
 /// The task that binds the wired `line`.
@@ -619,6 +621,7 @@ fn msi_reuse(slot: u32) -> Option<u32> {
 /// A vector nobody was told about goes back to the pool; a kept one goes back
 /// to the keep.
 fn msi_unissue(slot: u32, vector: u32, reused: bool) {
+    if !crate::msi_bind::retire(slot, vector) { return }
     if reused {
         msi_keep(slot, vector);
     } else if let Some(ops) = lines::msi_ops() {
@@ -629,8 +632,11 @@ fn msi_unissue(slot: u32, vector: u32, reused: bool) {
 
 /// Say a vector was kept (outside every lock: the decision log may write), and mask the table entry that raises it.
 fn msi_kept_note(owner: u32, slot: u32, vector: u32) {
-    numbers::record_msi_vector(Verdict::Place, owner, vector, slot, numbers::MsiWhy::Kept);
     crate::msi_bind::silence(slot);
+    if crate::msi_bind::retire(slot, vector) {
+        msi_keep(slot, vector);
+        numbers::record_msi_vector(Verdict::Place, owner, vector, slot, numbers::MsiWhy::Kept);
+    }
 }
 
 /// A line grant refused: recorded (`Rule::LineGrant`).
@@ -878,14 +884,17 @@ fn queue_moved(port: u32, epoch: u32, key: u64, irq: u32, cpu: u32) -> PortPost 
 /// hotplug requester calls it once the CPU change returned (the move runs on
 /// the stopping CPU, below the ports).
 pub fn post_moved() {
-    let mut moved = [(0u32, 0u32, 0u64, 0u32, 0u32); 16];
+    let mut moved = [(0u32, 0u32, 0u64, 0u32, 0u32, 0u64); 16];
     let mut at = 0;
     loop {
         let n = lines::take_moved(&mut moved, &mut at);
-        for &(port, epoch, key, irq, cpu) in &moved[..n] {
-            match crate::msi_bind::moved(irq, cpu) {
-                Some(owner) => { queue(port, epoch, irq, cpu, owner); }
-                None => { let _ = queue_moved(port, epoch, key, irq, cpu); }
+        for &(port, epoch, key, irq, cpu, serial) in &moved[..n] {
+            if lines::slot_function(irq).is_some() {
+                if let Some(owner) = crate::msi_bind::moved(irq, cpu, serial) {
+                    queue(port, epoch, irq, cpu, owner);
+                }
+            } else {
+                let _ = queue_moved(port, epoch, key, irq, cpu);
             }
         }
         if at >= MAX_IRQ_BINDINGS {
@@ -1872,6 +1881,7 @@ mod tests {
             supported: || true,
             alloc: msi_alloc,
             free: msi_free,
+            unroute: |_, _| true,
             enable: msi_enable,
             message: msi_message,
         });
@@ -2046,6 +2056,8 @@ mod tests {
         assert_eq!((irq_bindings_of(slot), asked.load(Ordering::Relaxed)), (1, 2));
     }
 
+    include!("irq_bind/translation_tests.rs");
+
     /// A handle names one binding of a message: a second bind takes the next number, and after the last number every handle is swept
     /// (`message_handle_goes_with_device`) and the first is taken again.
     ///
@@ -2060,9 +2072,12 @@ mod tests {
         let first = irq_bind_port_plain(slot(0), OWNER, r, 5, Route::Cpu(1)).expect("bound");
         assert_eq!(irq_ack_message(first.gen), Ok(Ack::Unmask));
         assert_eq!(irq_ack_message(0), Err(StaleBinding), "a slot the topology names has no number");
+        let older = irq_bind_port_plain(slot(1), OWNER, r, 6, Route::Cpu(1)).unwrap();
         lines::set_messages_taken_for_tests(lines::MESSAGE_GEN_MAX);
         let second = irq_bind_port_plain(slot(0), OWNER, r, 5, Route::Cpu(1)).expect("bound again");
         assert_eq!(second.gen, 1);
+        assert!(!crate::msi_bind::binding_live(RID, 1, older.serial));
+        assert_eq!(irq_ack_message(older.gen), Err(StaleBinding));
         assert_eq!(irq_ack_message(1), Ok(Ack::Unmask));
         let other = irq_bind_port_plain(slot(1), OWNER, r, 6, Route::Cpu(1)).expect("another vector");
         assert_eq!(other.gen, 2);
@@ -2375,7 +2390,7 @@ mod tests {
         let c = irq_grant_msi_cap(tid, 4, CapPerms::READ).expect("minted");
         assert_eq!(crate::cap_store::get(tid, Cap::<Irq>::from_raw(c.raw()), CapPerms::READ), Ok(MSI_LINE | 4));
         assert!(irq_grant_msi_cap(tid, 0x1_0000, CapPerms::READ).is_none(), "a slot past 16 bits");
-        set_msi_ops(MsiOps { supported: || false, alloc: msi_alloc, free: msi_free, enable: msi_enable, message: msi_message });
+        set_msi_ops(MsiOps { supported: || false, alloc: msi_alloc, free: msi_free, unroute: |_, _| true, enable: msi_enable, message: msi_message });
         assert!(irq_grant_msi_cap(tid, 5, CapPerms::READ).is_none(), "a platform without MSI");
         // Each refusal is a record (`line-grant`, why 6), by the real minter.
         assert_eq!(records(Rule::LineGrant, Verdict::Refuse, tid, 6), 3);
@@ -2444,11 +2459,11 @@ mod tests {
         assert_eq!(irq_overruns(), 1);
     }
 
-    /// The `msi-drop` records of `tid` so far, by their numbers.
-    fn msi_drop_records(tid: u32) -> Vec<[u64; 3]> {
+    /// The `msi-drop` records of `tid` after record `mark`, by their numbers: the other tests write to the same ring, so a place in it moves.
+    fn msi_drop_records(tid: u32, mark: u64) -> Vec<[u64; 3]> {
         let mut v = Vec::new();
         azos_decision::for_each(|r| {
-            if r.rule == Rule::MsiDrop as u8 && r.verdict == Verdict::Deny as u8 && r.subject == tid {
+            if r.seq > mark && r.rule == Rule::MsiDrop as u8 && r.verdict == Verdict::Deny as u8 && r.subject == tid {
                 v.push(r.n);
             }
         });
@@ -2469,25 +2484,25 @@ mod tests {
         azos_sched::shim_rt_set(OWNER, Ok((1, false)));
         let r = port::port_create_ref(OWNER as usize).expect("create");
         let id = bind_budgeted(SLOT, OWNER, r, 5, Route::Any(0)).expect("bound").msi.expect("an MSI").id;
-        let before = msi_drop_records(OWNER).len();
+        let mark = azos_decision::total();
         irq_sc_throttle(&CHIP, OWNER, true);
         assert!(!irq_msi_dispatch(id) && !irq_msi_dispatch(id));
-        assert_eq!(msi_drop_records(OWNER).len(), before, "recorded in the top half");
+        assert_eq!(msi_drop_records(OWNER, mark).len(), 0, "recorded in the top half");
         irq_sc_throttle(&CHIP, OWNER, false);
-        assert_eq!(msi_drop_records(OWNER)[before..], [[SLOT as u64, 2, 2]]);
+        assert_eq!(msi_drop_records(OWNER, mark), [[SLOT as u64, 2, 2]]);
         irq_sc_throttle(&CHIP, OWNER, true);
         irq_sc_throttle(&CHIP, OWNER, false);
-        assert_eq!(msi_drop_records(OWNER).len(), before + 1, "an episode with no drop");
+        assert_eq!(msi_drop_records(OWNER, mark).len(), 1, "an episode with no drop");
         irq_sc_throttle(&CHIP, OWNER, true);
         assert!(!irq_msi_dispatch(id));
         assert!(irq_unbind(&CHIP, SLOT, OWNER));
-        assert_eq!(msi_drop_records(OWNER)[before + 1..], [[SLOT as u64, 1, 3]], "the unbind lost the episode");
+        assert_eq!(msi_drop_records(OWNER, mark)[1..], [[SLOT as u64, 1, 3]], "the unbind lost the episode");
         // The owner exits while throttled.
         let id = bind_budgeted(SLOT, OWNER, r, 5, Route::Any(0)).expect("bound again").msi.expect("an MSI").id;
         irq_sc_throttle(&CHIP, OWNER, true);
         assert!(!irq_msi_dispatch(id));
         irq_unbind_all(&CHIP, OWNER);
-        assert_eq!(msi_drop_records(OWNER)[before + 2..], [[SLOT as u64, 1, 4]], "the exit lost the episode");
+        assert_eq!(msi_drop_records(OWNER, mark)[2..], [[SLOT as u64, 1, 4]], "the exit lost the episode");
         assert_eq!(irq_msi_drops(), 4);
     }
 
@@ -2499,12 +2514,12 @@ mod tests {
         msi_ops_installed();
         let r = port::port_create_ref(OWNER as usize).expect("create");
         let id = bind_plain(SLOT, OWNER, r, 5).expect("bound").msi.expect("an MSI").id;
-        let before = msi_drop_records(OWNER).len();
+        let mark = azos_decision::total();
         irq_sc_throttle(&CHIP, OWNER, true);
         assert!(irq_msi_dispatch(id), "an unbudgeted MSI was dropped");
         irq_sc_throttle(&CHIP, OWNER, false);
         assert!(irq_unbind(&CHIP, SLOT, OWNER));
-        assert_eq!((irq_msi_drops(), msi_drop_records(OWNER).len()), (0, before));
+        assert_eq!((irq_msi_drops(), msi_drop_records(OWNER, mark).len()), (0, 0));
     }
 
     /// `irq_ack_unmask` unmasks at the controller on `Unmask` and not on `Held`

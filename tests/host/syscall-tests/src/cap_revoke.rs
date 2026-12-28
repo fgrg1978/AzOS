@@ -49,9 +49,9 @@ impl Drop for Scene {
     fn drop(&mut self) {
         cap_store::__clear_lease_hook_for_tests();
         azos_sched::set_current_task_tid(0);
-        azos_sched::shim_unbind_domains();
         cap_store::reset(TID_A);
         cap_store::reset(TID_B);
+        azos_sched::shim_unbind_domains();
         for &k in self.0.iter().rev() {
             domain::leave(k);
         }
@@ -115,4 +115,57 @@ fn pending_revoke_says_so() {
     assert!(first.join().unwrap().is_ok(), "the first sweeper confirms once its hook ends");
     let (again, owed) = revoke_as(TID_B, new);
     assert!(again > 0 && owed == 0, "nothing in flight now: {again:#x} {owed}");
+}
+
+#[cfg(feature = "ipc-endpoint-canary")]
+#[test]
+fn phase_w_notifies_borrower() {
+    use super::typed_ipc::{become_task, ring3};
+    use crate::ipc_handlers::{sys_shm_map_typed, sys_shm_release_typed};
+    use azos_abi::syscall_nr::{PORT_EVENT_SOURCE_GONE, PORT_SRC_OBJECT};
+    use azos_ipc::{memobj as mo, port};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    host_needs!(azos_limits::USERSPACE_IPCTEST, "CONFIG_USERSPACE_IPCTEST=y");
+    host_needs!(azos_limits::IPC_PORT_NOTICES, "CONFIG_IPC_PORT_NOTICES=y");
+    host_needs!(mo::WRITE_REVOKE_NOTICE_MS > 0, "CONFIG_MM_WRITE_REVOKE_NOTICE_MS=20");
+    let _g = serial();
+    let _scene = Scene::new(recording);
+    azos_sched::shim_caps_see_domains();
+    let pt_b = ring3(TID_B, SLOT_B);
+    let pt_a = ring3(TID_A, SLOT_A);
+    let topo = azos_topology::default_minimal();
+    let azos_topology::RowSched::Apply { class_name, priority, .. } = topo.row_sched(b"IPCTEST.ELF") else {
+        panic!("no IPCTEST row");
+    };
+    let class = crate::sched_class::SchedClass::from_name(class_name.as_bytes()).unwrap();
+    azos_sched::shim_set_realtime(TID_A, class.is_realtime() || u32::from(priority) < azos_sched::RT_PRIORITY_THRESHOLD);
+    let cap = mo::memobj_create_cap(TID_A, 1, &mo::MemSpec::anon(mo::MemPerms::ReadWrite)).unwrap();
+    let mut copy = [azos_abi::cap::CAP_NULL];
+    cap_store::move_caps(TID_A, TID_B, &[cap_store::CapXfer::new(cap.raw(), true)], false, &mut copy).unwrap();
+    become_task(TID_B, pt_b);
+    let borrowed = copy[0].user_word(TID_B);
+    assert!(sys_shm_map_typed(borrowed, 0) > 0);
+    let watch = port::port_create_cap(TID_B).unwrap();
+    let port_ref = cap_store::get(TID_B, watch, CapPerms::READ).unwrap();
+    assert_eq!(crate::ipc_handlers::sys_port_bind_typed(watch.raw().user_word(TID_B), PORT_SRC_OBJECT, borrowed, 7, 0), 0);
+    let told = Arc::new(AtomicBool::new(false));
+    let observed = told.clone();
+    super::yield_waits::arm_sleep(move |_| {
+        let ev = port::port_poll_ref(port_ref).expect("the notice precedes the sweep");
+        assert_eq!((ev.key, ev.source_type, ev.code), (7, PORT_EVENT_SOURCE_GONE, azos_abi::error::Status::Revoked as u16));
+        assert!(held(TID_B, copy[0]));
+        become_task(TID_B, pt_b);
+        assert_eq!(sys_shm_release_typed(borrowed), 0);
+        become_task(TID_A, pt_a);
+        observed.store(true, Ordering::Relaxed);
+    });
+    become_task(TID_A, pt_a);
+    let (rc, pending) = revoke_as(TID_A, cap.raw());
+    azos_sched::shim_set_block_hook(None);
+    port::port_destroy_ref(port_ref).unwrap();
+    mo::memobj_release_all(TID_B);
+    mo::memobj_release_all(TID_A);
+    assert!(rc > 0 && pending == 0 && told.load(Ordering::Relaxed));
 }

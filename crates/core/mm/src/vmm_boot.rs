@@ -59,12 +59,20 @@ pub fn split_mega_range(start: usize, end: usize) -> usize {
             continue;
         }
         let l2_pte = pt_read(l2t, vpn2);
-        if !ARCH.pte_is_valid(l2_pte) || ARCH.pte_is_leaf(l2_pte, 2) {
+        if !ARCH.pte_is_valid(l2_pte) {
             addr += MEGA_SIZE;
             continue;
         }
-
-        let l1_pt = ARCH.pte_phys(l2_pte);
+        let l1_pt = if ARCH.pte_is_leaf(l2_pte, 2) {
+            match split_direct_giga(kpt, word_at(l2t, vpn2), l2_pte) {
+                Ok(table) => table,
+                Err(_) => {
+                    unsplit += 1;
+                    addr += MEGA_SIZE;
+                    continue;
+                }
+            }
+        } else { ARCH.pte_phys(l2_pte) };
         let l1_pte_ptr = word_at(l1_pt, vpn1);
         let l1_pte = pt_peek(l1_pte_ptr);
 
@@ -122,17 +130,19 @@ pub fn ram_end() -> usize {
     RAM_END.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
-    let kpt = create_kernel_pagetable(mem_size)?;
+pub fn init(mem_start: usize, mem_size: usize, image: core::ops::Range<usize>) -> KResult<()> {
+    let mem_end = mem_start.checked_add(mem_size).ok_or(KernelError::InvalidArg)?;
+    let giga = GIGA_SIZE == 1 << 30 && kernel_va(0) % GIGA_SIZE == 0
+        && ARCH.pte_make_leaf(0, PagePerms::KERNEL_RW, 2).is_ok();
+    let kpt = create_kernel_pagetable(mem_size, giga)?;
     *KERNEL_PT.lock() = kpt;
     KERNEL_ROOT.store(kpt, Ordering::Relaxed);
     // A new table has none of these mapped, so [`map_mmio_region`] must not skip a window an earlier record covers.
     *WINDOWS.lock() = WindowRecords::new();
 
-    let mem_end = mem_start + mem_size;
     RAM_END.store(mem_end, core::sync::atomic::Ordering::Relaxed);
 
-    // 4 KiB pages for the unaligned head, megapages for the aligned bulk, 4 KiB for the tail.
+    // Only whole, aligned blocks of RAM get a large leaf.
     let mega_start = (mem_start + MEGA_SIZE - 1) & !(MEGA_SIZE - 1);
     let mut addr = mem_start;
     while addr < mega_start && addr < mem_end {
@@ -143,6 +153,13 @@ pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
     let mega_end = mem_end & !(MEGA_SIZE - 1);
     addr = mega_start;
     while addr < mega_end {
+        if giga && addr % GIGA_SIZE == 0 && mem_end - addr >= GIGA_SIZE
+            && (image.is_empty() || addr >= image.end || addr + GIGA_SIZE <= image.start)
+            && map_direct_giga(kpt, addr)?
+        {
+            addr += GIGA_SIZE;
+            continue;
+        }
         map_mega(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX)?;
         addr += MEGA_SIZE;
     }
@@ -300,12 +317,13 @@ pub fn note_stack(root: usize, lo: usize, hi: usize) {
     }
 }
 
-/// A fork's child has its parent's stack. One hold: a search finds the parent's, or both.
+/// A fork inherits both device exclusions in one hold.
 #[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 pub(crate) fn inherit_stack(parent: usize, child: usize) {
     let mut meta = PT_META.lock();
     if let (Some(p), Some(c)) = (meta_find(&meta, parent), meta_find(&meta, child)) {
         meta[c].stack = meta[p].stack;
+        meta[c].image = meta[p].image;
     }
 }
 
@@ -317,13 +335,30 @@ pub fn device_window_in(start: usize, end: usize) -> bool {
     })
 }
 
-/// Is a task's stack in a block of the window? One look at each root's slot, no table walked.
-fn live_stack_in(base: usize, size: usize) -> bool {
+/// The start of the free suffix of this placement band, in whole device blocks.
+pub fn device_free_tail(start: usize, end: usize) -> usize {
+    WINDOWS.lock().windows().iter().map(|w| window_blocks(w.base, w.size))
+        .filter(|&(lo, hi)| lo < end && start < hi)
+        .fold(start, |from, (_, hi)| from.max(hi.min(end)))
+}
+
+/// Publish the moved program's upper band before checking for an earlier window.
+pub fn claim_image(root: usize, start: usize, end: usize) -> bool {
+    {
+        let mut meta = PT_META.lock();
+        let Some(i) = meta_find(&meta, root) else { return false };
+        meta[i].image = [(start / WINDOW_BLOCK) as u32, end.div_ceil(WINDOW_BLOCK) as u32];
+    }
+    !device_window_in(start, end)
+}
+
+fn live_image_or_stack_in(base: usize, size: usize) -> bool {
     let (lo, hi) = window_blocks(base, size);
-    PT_META.lock().iter().any(|m| {
-        let [first, end] = m.stack.map(|b| b as usize * WINDOW_BLOCK);
+    let overlaps = |blocks: [u32; 2]| {
+        let [first, end] = blocks.map(|b| b as usize * WINDOW_BLOCK);
         first < end && first < hi && lo < end
-    })
+    };
+    PT_META.lock().iter().any(|m| overlaps(m.stack) || overlaps(m.image))
 }
 
 /// What a task's root gets a window in: the whole megapages of [`map_recorded_mmio_into`] where the kernel has a root of its own, else the kernel's page leaves.
@@ -372,7 +407,7 @@ fn window_page_fits(pt: usize, pa: usize) -> bool {
 
 /// `InvalidArg` for no length, one that wraps, one past `DEVICE_REACH` or larger than Kconfig MM_DEVICE_WINDOW_MAX_MIB, `CapacityFull` for a full record, `AlreadyMapped` where a page holds something else:
 /// those map and record nothing. A later `Err` takes the record back. `Ok`: every page of the window is mapped, by this call or by one that ended.
-/// `PermissionDenied`, and nothing mapped: [`check_device_window`] finds memory under it, or a moved vDSO, or a live task's stack, is in one of the window's 2 MiB blocks, and the window would lie over it in that task.
+/// `PermissionDenied`, and nothing mapped: [`check_device_window`] finds memory under it, or a moved vDSO, or a live stack or a moved image, is in one of the window's 2 MiB blocks, and the window would lie over it in that task.
 pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
     const REACH: usize = <azos_arch::ArchImpl as ArchPlatform>::DEVICE_REACH;
     base.checked_add(size).filter(|&e| size != 0 && e <= REACH).ok_or(KernelError::InvalidArg)?;
@@ -406,7 +441,7 @@ pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
             }
             Hold::Held => {}
         }
-        if live_stack_in(base, size) {
+        if live_image_or_stack_in(base, size) {
             held.settle(base, size, false);
             return Err(KernelError::PermissionDenied);
         }
@@ -453,6 +488,9 @@ pub fn map_framebuffer(kind: WindowKind, pa: usize, len: usize, mem: MemType) ->
     // A type with no encoding of its own leaves the pages as they are.
     let distinct = ARCH.pte_make_leaf(0, want, 0) != ARCH.pte_make_leaf(0, PagePerms::KERNEL_RW, 0);
     let perms = if distinct { want } else { PagePerms::KERNEL_RW };
+    if distinct && split_mega_range(kernel_va(start), kernel_va(end)) != 0 {
+        return Err(KernelError::OutOfMemory);
+    }
     window_tables(kpt, |p| Some(crate::addr::phys_to_virt(p)), start, end, perms)?;
     let mut p = start;
     while p < end {
@@ -864,7 +902,7 @@ fn for_each_leaf_outside_image(
             continue;
         }
         if ARCH.pte_is_leaf(l2, 2) {
-            // A gigapage. `init` does not make one; skipping it would hide a gigabyte.
+            // Direct-map gigapages are disjoint from the image.
             f(addr, l2_ptr, 2);
             addr = (addr & !(GIGA_SIZE - 1)) + GIGA_SIZE;
             continue;

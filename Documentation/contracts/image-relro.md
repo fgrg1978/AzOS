@@ -64,7 +64,7 @@ the image's own range unsealed.
 
 `tests/host/syscall-tests/src/relro_seal.rs` runs the real pager and handlers over a sealed
 image: the refusals above, the record, the fork and the end of the space. The canaries
-`seal-ignored-canary` (nothing overlaps a seal) and `fork-seal-dropped-canary` (a child has no
+`seal-ignored-canary` (nothing overlaps a seal) and `clone-seal-dropped-canary` (a child has no
 seal) make them fail. `tests/host/mm-tests/src/seal_set.rs` covers the set itself.
 
 The QEMU rows `loader: RELRO is read-only` run abitest's `check_relro_sealed`: its own RELRO page

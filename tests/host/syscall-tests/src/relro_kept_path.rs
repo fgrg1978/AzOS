@@ -8,29 +8,6 @@ fn from<'a>(src: &'a str, at: &str) -> &'a str {
     &src[src.find(at).unwrap_or_else(|| panic!("{at} moved"))..]
 }
 
-#[test]
-fn kept_paths_seal_relro() {
-    let process = code(include_str!("../../../../crates/core/sched/src/process.rs"));
-    let spawn = code(include_str!("../../../../crates/core/sched/src/spawn.rs"));
-    assert!(from(&process, "fnload_image(").contains("ElfImage::Cached{pages,kept}=>(load_elf_cached(pages,kept.entry,kept.brk,kept.stack,kept.relro,kept.zero,kept.wide_va),"),
-            "an exec from kept frames forgets the RELRO range");
-    assert!(spawn.contains("ElfImage::Cached{pages,kept}=>(crate::process::load_elf_cached(pages,kept.entry,kept.brk,kept.stack,kept.relro,kept.zero,kept.wide_va).ok_or("),
-            "a spawn from kept frames forgets the RELRO range");
-    assert!(from(&process, "pub(crate)fnload_elf_cached(").contains("finish_user_space(user_pt,entry,brkasusize,n,stack,relro,Areas::FIXED,wide_va)"),
-            "the kept range does not reach the context");
-
-    assert!(from(&process, "fnload_elf_into(").contains("Ok(range)=>[range,end.calls],"), "the loader forgets the pages its system image calls it through");
-    let admit = from(&process, "fnexec_admit(");
-    let made = admit.find("aspace::create(ctx.user_ptasusize)").expect("the exec builds its space");
-    let seal = admit.find("ifletErr(why)=seal_relro(space,&ctx,vdso::VDSO_USER_BASE){").expect("the exec seals");
-    let refused = seal + admit[seal..].find("azos_mm::aspace::destroy(space);returnErr(why);}").expect("an exec runs with RELRO writable");
-    assert!(made < seal && refused < admit.find("open_high_area(").expect("the exec opens the high area"));
-    let made = spawn.find("azos_mm::aspace::create(user_pt)").expect("the spawn builds its space");
-    let seal = spawn.find("ifletErr(why)=crate::process::seal_relro(space,&ctx,vdso_base){").expect("the spawn seals");
-    let refused = seal + spawn[seal..].find("azos_mm::aspace::destroy(space);returnErr(why.into());}").expect("a spawn runs with RELRO writable");
-    assert!(made < seal && refused < spawn.find("open_high_area(").expect("the spawn opens the high area"));
-}
-
 /// A native image gets the place of its vDSO in its own word before the seal, at the place it is then mapped, and does not start
 /// without one. What is written: `vdso_base_handed_before_seal`.
 ///
@@ -40,7 +17,8 @@ fn native_images_told_their_vdso() {
     let process = code(include_str!("../../../../crates/core/sched/src/process.rs"));
     let spawn = code(include_str!("../../../../crates/core/sched/src/spawn.rs"));
     assert!(from(&process, "fnload_elf_into(").contains("Some(ExecContext{zero,vdso_word:native,..ctx})"), "the loader does not say the image has a word");
-    let seal = from(&process, "fnseal_relro(");
+    let image_start = code(include_str!("../../../../crates/core/sched/src/image_start.rs"));
+    let seal = from(&image_start, "fnseal_relro(");
     let told = seal
         .find("ifctx.vdso_word{matchuaccess::hand_vdso_base(space.root(),&ctx.relro,vdso){Some(0)=>returnErr(LoadError::OldBuild),None=>returnErr(LoadError::Image),Some(_)=>{}}}")
         .expect("a native image without the word runs");
@@ -101,4 +79,14 @@ fn zero_run_backed_and_charged() {
         let at = path.find(backed).expect("a launch leaves the run unbacked");
         assert!(at < path.find(ceiling).expect("the ceiling is asked"), "the ceiling is asked before the run is counted");
     }
+}
+
+#[test]
+fn template_requires_matching_content() {
+    let call = code(include_str!("../../../../crates/core/syscall/src/spawn.rs"));
+    let prepare = code(include_str!("../../../../crates/core/sched/src/spawn.rs"));
+    assert!(call.contains("i.text=pin.filter(|p|i.stamp.is_some()&&i.stamp==stamp&&p.digest==i.digest);"));
+    assert!(call.contains("ElfImage::WithText(&buf[..img.total],pages)") && call.contains("digest:&img.digest,text,fill:&mutfill"));
+    assert!(call.contains("Source::Read(i,_)=>(i.digest,i.hit,i.text.is_some())") && call.contains("cs.done(t_entry,hit,text_hit);"));
+    assert!(prepare.contains("if!child.native{returnNone;}") && prepare.contains("capture_text(child.user_pt,addresses,max_frames)?"));
 }

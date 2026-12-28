@@ -1271,7 +1271,7 @@ fn socket_label_stays_with_reader() {
     }
     assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_REMOTE, "a call guard dropped it");
     endpoint_inherit_at_fork(SERVER, HEIR);
-    assert_eq!(label::effective(HEIR), LABEL_AGENT | LABEL_REMOTE, "a fork child holds the same bytes");
+    assert_eq!(label::effective(HEIR), LABEL_AGENT | LABEL_REMOTE, "the copied process holds the same bytes");
     label::set_apart(SERVER, true);
     label::request(SERVER, 0);
     assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_REMOTE, "a late opt-in dropped it");

@@ -4,7 +4,6 @@
 use crate::support::*;
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_PINCTRL};
-use azos_soc::fdt::Fdt;
 use azos_soc::pinctrl::{Bias, Pinctrl, PinctrlOps};
 use azos_drvkit::Mmio;
 use azos_soc::{Error, Result};
@@ -44,7 +43,7 @@ fn bias(pin: u32, b: Bias) -> Ev {
 macro_rules! rig {
     ($blob:ident, $fdt:ident, $log:ident, $bus:ident, $fx:ident, $pc:ident, $u:ident, $pads:ident) => {
         let $blob = board();
-        let $fdt = Fdt::parse(&$blob).unwrap();
+        let $fdt = azos_dtb::check(&$blob).unwrap().fdt();
         let $log = Log::new();
         let $bus = TraceBus::new(&$log);
         let mut $fx = Sink::new(&$log);

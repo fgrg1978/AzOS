@@ -1550,9 +1550,7 @@ fn a_command_a_reset_abandoned_is_started_again() {
 #[test]
 fn a_failure_the_device_says_may_pass_is_tried_again() {
     let retries = azos_limits::BLK_RETRIES as usize;
-    if retries == 0 {
-        return;
-    }
+    host_needs!(retries != 0, "CONFIG_BLK_RETRIES=1");
     let (q, hw) = (queue(), Fake::new(1024, 8, 2));
     write(q, &hw, 40, 4, 0, 7).unwrap();
     let good = read(q, &hw, 40, 4).unwrap();

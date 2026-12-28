@@ -3,6 +3,9 @@
 use super::*;
 
 fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, shared: bool) -> KResult<()> {
+    if !lease_alive(r.lease) {
+        return Err(KernelError::NotMapped);
+    }
     let idx = r.page_index(page);
     let mut _pin = InstallHold(None);
     let mut write = r.write;
@@ -12,9 +15,6 @@ fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, share
         write = grant;
         PhysAddr::new(f)
     } else {
-        if !lease_alive(r.lease) {
-            return Err(KernelError::NotMapped);
-        }
         let mut f = NewFrames::one()?;
         let n = memobj::memobj_paged_read_ref(obj, idx * PAGE_SIZE, f.bytes()).map_err(file_err)?;
         f.bytes()[n.min(PAGE_SIZE)..].fill(0);
@@ -83,7 +83,7 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
         return Ok(());
     };
     // Read after the cache: a revoke that ended the lease first is not followed by a copy.
-    if owned && !lease_alive(r.lease) {
+    if !lease_alive(r.lease) {
         drop(t);
         give_back(frame);
         return Err(KernelError::NotMapped);

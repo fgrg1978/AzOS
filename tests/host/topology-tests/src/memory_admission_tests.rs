@@ -352,3 +352,19 @@ fn builder_declares_pressure_row_memory() {
     let row = &row[..row.find("set_last_task_restart").expect("the row's end")];
     assert!(row.contains("set_last_task_kmem_kib(mempress_kmem_kib(azos_limits::RAM_SIZE as u32, azos_limits::MM_PRESSURE_TEST_PAGES as u32))"));
 }
+
+#[test]
+fn declared_children_bound_cow() {
+    use azos_topology::{emit::emit_caps, parser::Binding};
+    let text = b"format = \"1.38\"\n[task.A.ELF]\ninstances = 4\nmem_pages = 10\nfork_children = 2\n";
+    let t = topo(text);
+    assert_eq!(t.memory_admission(60, 0, 0, &FORKS).map(|r| (r.need, r.cow_pages)), Ok((60, 20)));
+    assert!(t.memory_admission(59, 0, 0, &FORKS).is_err());
+    let mut out = String::new();
+    emit_caps(&t, &Binding::default(), &mut out).unwrap();
+    assert_eq!(topo(out.as_bytes()).tasks()[0].fork_children, Some(2));
+    let zero = topo(b"format = \"1.38\"\n[task.A.ELF]\nfork_children = 0\n");
+    assert_eq!(zero.memory_admission(10, 0, 10, &FORKS).unwrap().cow_pages, 0);
+    let mut old = Topology::empty();
+    assert_eq!(parse_caps(b"format = \"1.37\"\n[task.A.ELF]\nfork_children = 0\n", &mut old), Err(ParseError::UnknownField));
+}

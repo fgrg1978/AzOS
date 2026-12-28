@@ -226,11 +226,9 @@ pub(crate) fn refuse_no_conduit(no_conduit: bool, cpus: usize) {
 /// masters that name no IOMMU, by kind. A confidential posture without
 /// Kconfig HYP_ACCEPT_DMA_HOLE halts on any; with it the line says the hole
 /// was accepted. Any other posture prints and boots.
-pub(crate) fn report_dma_hole(dtb_ptr: usize, parsed: bool) {
-    let hole = azos_arch::ext::boot_checks::dma_coverage(dtb_ptr, parsed, |ptr| {
-        // SAFETY: firmware_table parsed this tree through the bootstrap map.
-        unsafe { azos_dtb::dtb_dma_hole(ptr as *const u8) }
-    });
+pub(crate) fn report_dma_hole(parsed: bool) {
+    let hole = crate::boot::dt_tree::early(|tree| azos_arch::ext::boot_checks::dma_coverage(
+        Some(tree), parsed, azos_dtb::dtb_dma_hole)).flatten();
     let total = hole.as_ref().map(|h| h.total());
     if let Some(hole) = hole {
         if hole.total() == 0 {
@@ -350,10 +348,9 @@ pub(crate) fn pin_secondary(cpu: usize) {
 const PIN_COST_WRITES: u64 = 256;
 #[cfg(feature = "hyp-pin-probe")]
 fn ttbr0_ticks() -> u64 {
-    let root = azos_arch::sysregs::read_ttbr0_el1() as usize;
     let t0 = azos_time::now();
     for _ in 0..PIN_COST_WRITES {
-        azos_arch::sysregs::install_ttbr0_flush_local(root);
+        azos_arch::sysregs::reload_ttbr0_flush_local();
     }
     azos_time::now() - t0
 }
@@ -691,7 +688,7 @@ fn text_write_probe() {
 /// build.
 #[cfg(feature = "hyp-pin-probe")]
 fn pin_probe() {
-    use azos_arch::sysregs::{read_sctlr_el1, read_tcr_el1, read_ttbr0_el1, write_sctlr_el1, write_tcr_el1};
+    use azos_arch::sysregs::{load_sctlr_el1, load_tcr_el1, read_sctlr_el1, read_tcr_el1, read_ttbr0_el1};
     use azos_hyp_api::{Kind, INV_PINNED};
     if monitor_call(CALL_PROBE, 0)[2] & INV_PINNED == 0 {
         kprintln!("[HYP] PROBE FAILED: probe does not report pinned");
@@ -703,18 +700,22 @@ fn pin_probe() {
     }
     // TCR_EL1.SH1 (a walk field) and SCTLR_EL1.WXN (a fixed bit), both refused with the pool locked: the kernel has no writable-executable page for either to matter.
     let (tcr, sctlr) = (read_tcr_el1(), read_sctlr_el1());
-    write_tcr_el1(tcr ^ (1 << 28));
+    // SAFETY: refused under the pin; a write that took is undone below before anything walks through TTBR1 anew.
+    unsafe { load_tcr_el1(tcr ^ (1 << 28)) };
     let tcr_kept = read_tcr_el1() == tcr;
-    write_sctlr_el1(sctlr ^ (1 << 19));
+    // SAFETY: as above; no kernel page is writable and executable, so WXN changes nothing that runs.
+    unsafe { load_sctlr_el1(sctlr ^ (1 << 19)) };
     let sctlr_kept = read_sctlr_el1() == sctlr;
     if !tcr_kept {
-        write_tcr_el1(tcr);
+        // SAFETY: the value this PE held.
+        unsafe { load_tcr_el1(tcr) };
         kprintln!("[HYP] PROBE FAILED: the TCR_EL1 write took effect");
     } else {
         kprintln!("[HYP] pin: TCR_EL1 write refused");
     }
     if !sctlr_kept {
-        write_sctlr_el1(sctlr);
+        // SAFETY: the value this PE held.
+        unsafe { load_sctlr_el1(sctlr) };
         kprintln!("[HYP] PROBE FAILED: the SCTLR_EL1 write took effect");
     } else {
         kprintln!("[HYP] pin: SCTLR_EL1 write refused");
@@ -725,7 +726,8 @@ fn pin_probe() {
     } else if tcr_kept && sctlr_kept {
         kprintln!("[HYP] PROBE FAILED: the ring holds {} sysreg refusals, not 2", held);
     }
-    if azos_arch::ext::boot_checks::ttbr0_round_trip(read_ttbr0_el1, |word| azos_arch::sysregs::install_ttbr0_flush_local(word as usize)) {
+    // SAFETY: the root it holds with one ASID bit flipped, then back; the local flush drops what the other ASID cached.
+    if azos_arch::ext::boot_checks::ttbr0_round_trip(read_ttbr0_el1, |word| unsafe { azos_arch::sysregs::load_ttbr0_flush_local(word as usize) }) {
         kprintln!("[HYP] pin: TTBR0_EL1 write works");
     } else {
         kprintln!("[HYP] PROBE FAILED: the TTBR0_EL1 write was lost");

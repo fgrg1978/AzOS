@@ -75,6 +75,12 @@ fn run() -> i32 {
         return 1;
     };
     let port = port.leak();
+    if cfg!(feature = "pressure-freeze-test") {
+        say(b"[pressd] parked for last-resort test\n");
+        // This port has no sources. The service stays alive and never acts on pressure.
+        while sys::port::wait(port, u64::MAX).is_ok() {}
+        return 1;
+    }
     let mut victims = 0;
     while victims < MAX_VICTIMS && !matches!(sys::caps::victim(victims), Err(TableError::Invalid)) {
         victims += 1;

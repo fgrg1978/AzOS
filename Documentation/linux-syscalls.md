@@ -46,7 +46,7 @@ Class: `needed` is answered in full for what the measured binaries ask of it; `d
 | 139 | `rt_sigreturn` | needed | none |  |
 | 160 | `uname` | needed | none |  |
 | 166 | `umask` | needed | none |  |
-| 167 | `prctl` | deferred | `SYS_INVOKE` | `PR_SET_NAME`/`PR_GET_NAME` and the child-subreaper pair (`DOMAIN_SUBREAPER`); every other option `-EINVAL`. |
+| 167 | `prctl` | deferred | `SYS_INVOKE` | `PR_SET_NAME`/`PR_GET_NAME` and the child-subreaper pair (`DOMAIN_ADOPT_ORPHANS`); every other option `-EINVAL`. |
 | 172 | `getpid` | needed | none |  |
 | 173 | `getppid` | needed | none |  |
 | 174 | `getuid` | needed | none |  |

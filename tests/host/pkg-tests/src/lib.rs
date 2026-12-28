@@ -8,6 +8,10 @@
 
 #![cfg(test)]
 
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 use azos_pkg::container::{key_id, HEADER_LEN};
 use azos_pkg::{admit, verify, Device, HwClass, Refusal, SigAlg};
 use azos_topology::emit::{emit_caps, emit_sched};

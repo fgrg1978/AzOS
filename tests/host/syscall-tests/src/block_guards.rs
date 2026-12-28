@@ -280,10 +280,9 @@ fn a_ragged_run_or_a_bad_badge_is_refused_before_the_device() {
 /// is a number is `BAD_ARGUMENT`; a partition no disk has is `NOT_READY`;
 /// without `READ` the call is `DENIED`.
 ///
-/// **Canary.** Return the medium's capacity for a partition: the first line
-/// reads the disk's size.
+/// Canary `block-sectors-unopened-canary`: an unopened disk answers `BAD_ARGUMENT`.
 #[test]
-fn sectors_is_the_partitions_length_for_a_holder_of_read() {
+fn sectors_requires_a_ready_partition() {
     let _g = serial();
     scene();
     let who = |badge, rights| BlockServer(Caller { tid: azos_sched::current_task_tid(), badge, rights, ep: 0 });

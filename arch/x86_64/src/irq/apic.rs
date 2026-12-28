@@ -250,10 +250,17 @@ pub fn msi_alloc_one(settled: impl Fn(u8) -> bool) -> Option<u8> {
 
 /// A vector outside the block is ignored.
 pub fn msi_free(vector: u8) {
+    if msi_owns(vector) {
+        remap::unroute(vector);
+        release_identity(vector);
+    }
+}
+
+/// Return an allocated vector once its owner has removed the hardware translation.
+pub fn release_identity(vector: u8) {
     let first = MSI_FIRST.load(Ordering::Acquire);
     let i = vector.wrapping_sub(first) as usize;
     if first != 0 && vector >= first && i < MSI_MAX {
-        remap::unroute(vector);
         MSI_FREED[i / 64].fetch_or(1u64 << (i % 64), Ordering::AcqRel);
     }
 }

@@ -177,7 +177,7 @@ supall_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <exp
             -kernel "$kimg" \
             -global virtio-mmio.force-legacy=false \
             -drive file="$img",if=none,format=raw,id=hd0 \
-            -device virtio-blk-device,drive=hd0 ${canary_arg:+-append "$canary_arg"} >"$log" 2>&1 &
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     fi
     local pid=$! i=0
     while [ "$i" -lt 480 ]; do

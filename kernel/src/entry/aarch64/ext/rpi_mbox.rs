@@ -100,12 +100,11 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut RpiFirmware<Port>) -> R) -> Option<R> 
 
 /// Enable the board mailbox from the validated firmware tree.
 #[cfg(all(any(feature = "energy", feature = "thermal"), not(feature = "thermal-watch-smoke")))]
-pub(crate) fn enable_from_tree(dtb_ptr: usize) -> Option<()> {
-    if !attached() || dtb_ptr == 0 {
+pub(crate) fn enable_from_tree() -> Option<()> {
+    if !attached() {
         return None;
     }
-    // SAFETY: the firmware's blob, parsed before by `early_main`.
-    let info = unsafe { azos_dtb::dtb_parse(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }?;
+    let info = crate::boot::dt_tree::tree().and_then(azos_dtb::dtb_parse)?;
     if !enable(&info.compatible) {
         crate::kprintln!("[ENERGY] rpi: a mailbox on a SoC whose VideoCore bus map is unverified: the firmware stays off");
         return None;

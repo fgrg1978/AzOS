@@ -4,7 +4,6 @@
 use crate::support::*;
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_POWER_DOMAIN};
-use azos_soc::fdt::Fdt;
 use azos_soc::jh7110::pmu::POLL_BUDGET;
 use azos_soc::jh7110::Jh7110Pmu;
 use azos_soc::pd::{Pd, PowerDomains};
@@ -48,7 +47,7 @@ fn sequencer(fail: u32) -> Hook {
 macro_rules! rig {
     ($blob:ident, $fdt:ident, $log:ident, $bus:ident, $fx:ident, $pds:ident, $u:ident, $fail:expr) => {
         let $blob = board();
-        let $fdt = Fdt::parse(&$blob).unwrap();
+        let $fdt = azos_dtb::check(&$blob).unwrap().fdt();
         let $log = Log::new();
         let $bus = TraceBus::new(&$log).hook(sequencer($fail));
         let mut $fx = Sink::new(&$log);
@@ -145,7 +144,7 @@ fn a_sequencer_failure_is_reported_and_not_counted() {
 #[test]
 fn a_sequencer_that_never_answers_times_out() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let log = Log::new();
     let bus = TraceBus::new(&log);
     let mut fx = Sink::new(&log);

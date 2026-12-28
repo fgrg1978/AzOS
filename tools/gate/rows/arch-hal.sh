@@ -258,6 +258,8 @@ host_job host_canary_row "pledge: first refusal never paced canary" trap-tests p
 
 # gate-slot: domain_host_row 1190
 gate_rows_fault_demand_oom_canary() {
+host_job host_feature_row "fault: user faults can sleep" trap-tests "" user_faults_can_sleep
+host_job mutant_row "fault: reclaim waits with IRQs masked canary" fault-reclaim-irqs-off
 # A first touch that finds no free frame is killed as a memory death, with its record, not as a bad pointer
 # (trap/fault.rs). demand-oom-as-segv-canary: the death of a bad pointer.
 host_job host_canary_row "fault: first touch without frames canary" trap-tests demand-oom-as-segv-canary \
@@ -1106,4 +1108,15 @@ gate_rows_riscv64_uefi_boot_arch_hal() {
     host_job mutant_row "uefi: ACPI checksum canary" acpi-checksum-ignored
     host_job mutant_row "uefi: ACPI length canary" acpi-length-unbounded
     host_job mutant_row "uefi: RAM bank dropped canary" acpi-bank-dropped
+    host_job mutant_row "boot table: second token canary" boot-token-shared
+    host_job mutant_row "boot table: dropped token kept canary" boot-token-kept
+    host_job mutant_row "boot table: one table twice canary" boot-pair-same
+    host_job mutant_row "boot table: static mut back canary" boot-tables-static-mut
+    host_job mutant_row "x86 msr: outside writes unlisted canary" x86-msr-list-open
+    host_job mutant_row "x86 msr: bank control writable canary" x86-msr-bank-ctl
+    host_job mutant_row "x86 msr: user GS base unchecked canary" x86-user-gs-unchecked
+    host_job mutant_row "control writers: x86 wrmsr public canary" x86-wrmsr-public
+    host_job mutant_row "control writers: a64 TCR public canary" a64-tcr-public
+    host_job mutant_row "control writers: a64 SCTLR public canary" a64-sctlr-public
+    host_job mutant_row "control writers: a64 TTBR0 install public canary" a64-ttbr0-flush-public
 } # gate rows

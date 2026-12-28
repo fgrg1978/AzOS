@@ -83,3 +83,46 @@ fn rt_block_entries_refused() {
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
     end_scene();
 }
+
+#[test]
+fn poller_checks_realtime_siblings() {
+    polled_rt_sibling(false);
+}
+
+#[test]
+fn departed_writer_still_refused() {
+    polled_rt_sibling(true);
+}
+
+fn polled_rt_sibling(depart: bool) {
+    use super::super::block_guards::part;
+    use azos_ipc::io_ring::OP_BLOCK_READ;
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
+    let _g = serial();
+    let (_s, _p, _f, owner, ring, r) = polled_ring();
+    azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
+    grant_dev(owner, azos_devif::key::BLOCK, part(0), CapPerms::READ);
+    let sibling = NEXT_TID.fetch_add(1, Ordering::SeqCst);
+    azos_sched::group::shim_join_group(sibling, owner);
+    azos_sched::shim_set_realtime(sibling, true);
+    let entry = sqe(OP_BLOCK_READ, u64::from(part(0)), 0, 512);
+    azos_sched::set_current_task_tid(sibling);
+    let c = unsafe {
+        let tail = (*ring).sq_tail.load(Ordering::Acquire);
+        (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry;
+        (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+        if depart {
+            azos_ipc::io_ring::realtime_left(owner, sibling, 2);
+            azos_sched::shim_set_realtime(sibling, false);
+            azos_sched::group::shim_join_group(sibling, 0);
+        }
+        poll_published(POLLER_TID, ring, r)
+    };
+    azos_sched::set_current_task_tid(owner);
+    azos_sched::shim_set_realtime(sibling, false);
+    azos_sched::group::shim_join_group(sibling, 0);
+    assert_eq!(done(c), (Status::RtProxy.to_syscall_ret() as i32, CQE_F_REFUSED));
+    let mut recorded = false;
+    azos_decision::for_each(|r| recorded |= r.rule == azos_decision::Rule::RtBlockIo as u8 && r.subject == sibling);
+    assert!(recorded);
+}

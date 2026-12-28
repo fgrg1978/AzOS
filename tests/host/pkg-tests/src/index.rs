@@ -110,6 +110,18 @@ fn a_file_that_is_not_an_index_is_refused_before_anything_is_read() {
     assert_eq!(index::verify(&other_format, &topo).unwrap_err(), IndexWhy::Format);
 }
 
+#[test]
+fn signed_index_format() {
+    let d = dev();
+    let topo = d.topology();
+    let original = index_body(1, &[]);
+    for (value, valid) in [("1", true), ("\"1.0\"", true), ("1.0", false), ("\"1.1\"", false)] {
+        let body = original.replacen("format = 1", &format!("format = {value}"), 1);
+        let file = build_index(&body, &author());
+        assert_eq!(index::verify(&file, &topo).map(|_| ()), if valid { Ok(()) } else { Err(IndexWhy::BodyFormat) });
+    }
+}
+
 /// The body is checked to the byte, after a signature that verifies.
 #[test]
 fn a_malformed_body_is_refused_even_when_signed() {

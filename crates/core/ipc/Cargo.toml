@@ -9,6 +9,7 @@ publish = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [features]
+borrowed-ring-runs-canary = []
 # Host canary (tests/host/ipc-tests `lazy_wake`): a claim leaves the dormant period open.
 lazy-claim-keeps-posted-canary = []
 # Gate canary (host suite `ipc-tests`): a kernel-hosted endpoint is looked for and created under two holds of the pool. Never in a real build.
@@ -117,6 +118,7 @@ dma-map-unpin-canary = []
 # Kconfig KTEST: the hooks only the in-kernel tests use (`lines::canary_storm`,
 # the `irq-storm` canary of ktest `irq_storm_is_contained`). Off: compiled out.
 ktest = ["azos_irq/ktest"]
+exit-hold-bench = ["azos_mm/ktest"]
 # Gate canary: a static-key write goes through the EXECUTABLE text
 # mapping instead of the alias; W^X must stop it with a store fault.
 text-poke-wx-canary = []

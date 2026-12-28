@@ -3,7 +3,7 @@
 //! The tree of a signed image with the firmware's facts in it (`dt_image`): what is taken, and that nothing else is.
 
 use crate::device_nodes::{be32, be64, cstr, B};
-use azos_dtb::dt_image::{identity, merge, MergeFault, Merged, MERGE_ROOM};
+use azos_dtb::dt_image::{identity, MergeFault, Merged, MERGE_ROOM};
 use azos_dtb::{dtb_leaves_out, dtb_bootargs, dtb_cpu_regs, dtb_devices, dtb_mem_map, dtb_node_prop, dtb_root_child_prop, BootMemMap};
 
 const PAGE: u64 = 4096;
@@ -81,6 +81,12 @@ impl Tree {
     }
 }
 
+fn merge(image: &[u8], firmware: &mut [u8], page: u64, out: &mut [u8]) -> Result<Merged, MergeFault> {
+    let image = azos_dtb::check(image).map_err(|_| MergeFault::Image)?;
+    let mut firmware = azos_dtb::DtbMut::check(firmware).map_err(|_| MergeFault::Firmware)?;
+    azos_dtb::dt_image::merge(image, &mut firmware, page, out)
+}
+
 fn joined(image: &Tree, firmware: &Tree) -> Result<(Merged, Vec<u8>, Vec<u8>), MergeFault> {
     let (image, mut fw) = (image.blob(), firmware.blob());
     let mut out = vec![0xAA; image.len() + MERGE_ROOM];
@@ -91,8 +97,7 @@ fn joined(image: &Tree, firmware: &Tree) -> Result<(Merged, Vec<u8>, Vec<u8>), M
 
 fn devices(blob: &[u8]) -> Vec<(String, u64)> {
     let mut v = vec![];
-    // SAFETY: a whole tree.
-    unsafe { dtb_devices(blob.as_ptr(), &mut |d| v.push((String::from_utf8_lossy(d.name).into_owned(), d.base))) }.expect("whole");
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d| v.push((String::from_utf8_lossy(d.name).into_owned(), d.base))).expect("whole");
     v
 }
 
@@ -104,23 +109,21 @@ fn only_firmware_facts_are_taken() {
     assert_eq!(m, Merged { len: tree.len(), absent_cpus: 1, unknown_cpus: 0, macs: 1 });
     assert_eq!(devices(&tree), devices(&image().blob()), "the devices are the image's");
     let mut map = BootMemMap::EMPTY;
-    // SAFETY: whole trees, here and below.
-    unsafe { dtb_mem_map(tree.as_ptr(), PAGE, &mut map) }.unwrap();
+    dtb_mem_map(azos_dtb::check(&tree).expect("a whole tree"), PAGE, &mut map).unwrap();
     assert_eq!(map.ram(), [(0x8000_0000, 0x8000_0000 + 2 * GIB)]);
     assert_eq!((map.reserved(), map.no_map()), (&[(0x8000_0000, 0x8020_0000)][..], &[(0x8000_0000, 0x8020_0000)][..]));
     let mut line = [0; 32];
-    let n = unsafe { dtb_bootargs(tree.as_ptr(), &mut line) }.unwrap();
+    let n = dtb_bootargs(azos_dtb::check(&tree).expect("a whole tree"), &mut line).unwrap();
     assert_eq!(&line[..n], b"quiet");
-    assert_eq!(unsafe { dtb_root_child_prop(tree.as_ptr(), b"chosen", b"rng-seed") }, Some(&[7u8; 48][..]));
-    assert_eq!(unsafe { dtb_root_child_prop(fw.as_ptr(), b"chosen", b"rng-seed") }, Some(&[0u8; 48][..]), "taken once");
+    assert_eq!(dtb_root_child_prop(azos_dtb::check(&tree).expect("a whole tree"), b"chosen", b"rng-seed"), Some(&[7u8; 48][..]));
+    assert_eq!(dtb_root_child_prop(azos_dtb::check(&fw).expect("a whole tree"), b"chosen", b"rng-seed"), Some(&[0u8; 48][..]), "taken once");
 }
 
 /// A TPM the firmware's ACPI tables name keeps its name, whatever the image says there, and no other name comes with it.
 /// **Mutant** `dt-image-tpm-name-lost`: red.
 #[test]
 fn named_tpm_outlives_firmware_tree() {
-    // SAFETY: whole trees.
-    let says = |t: &[u8], what: &[u8]| unsafe { dtb_leaves_out(t.as_ptr(), what) };
+    let says = |t: &[u8], what: &[u8]| dtb_leaves_out(azos_dtb::check(&t).expect("a whole tree"), what);
     for own in [&b""[..], &b"power-button\0"[..]] {
         for (missing, named) in [(&b""[..], false), (&b"power-button\0tpm\0"[..], true), (&b"tpm-spi\0"[..], false)] {
             let (_, tree, _) = joined(&Tree { missing: own, ..image() }, &Tree { missing, ..firmware() }).unwrap();
@@ -139,8 +142,7 @@ fn named_tpm_outlives_firmware_tree() {
 fn cpus_are_in_both_trees() {
     let cpus = |t: &[u8]| {
         let mut regs = [0; 8];
-        // SAFETY: a whole tree.
-        let n = unsafe { dtb_cpu_regs(t.as_ptr(), &mut regs) }.unwrap();
+        let n = dtb_cpu_regs(azos_dtb::check(&t).expect("a whole tree"), &mut regs).unwrap();
         regs[..n].to_vec()
     };
     let (m, tree, _) = joined(&image(), &Tree { cpus: vec![2, 0, 9], ..firmware() }).unwrap();
@@ -166,9 +168,8 @@ fn mac_needs_a_signed_place() {
     let mac = |image: &Tree, fw: &Tree| {
         let (m, tree, _) = joined(image, fw).unwrap();
         let mut node = 0;
-        // SAFETY: a whole tree.
-        unsafe { dtb_devices(tree.as_ptr(), &mut |d| if d.name == b"ethernet" { node = d.dt_node }) };
-        (m.macs, unsafe { dtb_node_prop(tree.as_ptr(), node, b"local-mac-address") }.map(<[u8]>::to_vec))
+        dtb_devices(azos_dtb::check(&tree).expect("a whole tree"), &mut |d| if d.name == b"ethernet" { node = d.dt_node });
+        (m.macs, dtb_node_prop(azos_dtb::check(&tree).expect("a whole tree"), node, b"local-mac-address").map(<[u8]>::to_vec))
     };
     assert_eq!(mac(&image(), &firmware()), (1, Some(vec![0x52, 0, 0, 1, 2, 3])));
     assert_eq!(mac(&Tree { mac: None, ..image() }, &firmware()), (0, None), "the image's device asks for none");
@@ -185,7 +186,7 @@ fn cut_trees_are_refused() {
     for cut in (40..fw.len()).step_by(4) {
         let mut fw = fw[..cut].to_vec();
         fw[4..8].copy_from_slice(&(cut as u32).to_be_bytes());
-        let _ = merge(&whole, &mut fw, PAGE, &mut out);
+        assert_eq!(merge(&whole, &mut fw, PAGE, &mut out), Err(MergeFault::Firmware));
     }
     let need = merge(&whole, &mut fw.clone(), PAGE, &mut out).unwrap().len;
     for len in 0..need {
@@ -200,7 +201,7 @@ fn cut_trees_are_refused() {
 fn identity_is_the_hardware() {
     let name = |t: &Tree| {
         let mut v = vec![];
-        identity(&t.blob(), &mut |piece| v.extend_from_slice(piece)).expect("whole");
+        identity(azos_dtb::check(&t.blob()).unwrap(), &mut |piece| v.extend_from_slice(piece)).expect("whole");
         v
     };
     let a = Tree { cpus: vec![0, 1], ..firmware() };

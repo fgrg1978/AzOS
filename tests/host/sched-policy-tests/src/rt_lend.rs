@@ -922,9 +922,9 @@ fn kernel_asks_lend_rules() {
         body(&wake, "unsafe fn wake_preempt_check(").contains("|| (cur.is_some() && rt::gives_way(cpu, cur_idx))"),
         "a caller woken on its own CPU waits for the tick"
     );
-    let target = body(&wake, "unsafe fn wake_target_cpu(");
+    let target = body(&wake, "fn wake_target_cpu(");
     assert!(target.find("rt::lend_cpu(idx)").expect("a lent server wakes anywhere") < target.find("find_best_cpu(prio, idx)").unwrap());
-    assert!(body(&wake, "unsafe fn ipc_wake_target_cpu(").contains("task.affinity() < 0 && rt::lend_cpu(idx).is_none()"));
+    assert!(body(&wake, "fn ipc_wake_target_cpu(").contains("task.affinity() < 0 && rt::lend_cpu(idx).is_none()"));
 
     let classes = strip(include_str!("../../../../crates/core/sched/src/classes.rs"));
     assert!(body(&classes, "fn pi_floor(").contains(".min(rt::lent_level(idx))"), "the live priority leaves the lend out");

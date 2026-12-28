@@ -619,7 +619,7 @@ otae2e_qemu() {
         netargs=()
         if [ -n "$net" ]; then
             OTAE2E_PORT="$(free_tcp_port)"
-            netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0)
+            netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0 -device virtio-rng-device)
         fi
         volume_vm "$isa" "$kernel" "$disk"
         "${VOLUME_VM[@]}" ${OTAE2E_APPEND:+-append "$OTAE2E_APPEND"} ${netargs[@]+"${netargs[@]}"} </dev/null >"$log" 2>&1 &

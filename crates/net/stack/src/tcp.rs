@@ -949,10 +949,12 @@ fn send_ack(mac: &[u8; 6], a: &AckOut) -> i32 {
                       a.opts.get(), &[], 0)
 }
 
-/// [`send_ack`] of received data. One that did not leave is held again for the next poll pass, or the sender waits a whole RTO for it.
-fn send_data_ack(r: Ref, mac: &[u8; 6], a: &AckOut, now: u64) {
-    if send_ack(mac, a) == 0 || cfg!(feature = "tcp-ack-refused-canary") { return; }
+/// [`send_ack`] of received data. One that did not leave is held again for the next poll pass, or the sender waits a whole RTO for it. Whether it left.
+fn send_data_ack(r: Ref, mac: &[u8; 6], a: &AckOut, now: u64) -> bool {
+    let left = send_ack(mac, a) == 0;
+    if left || cfg!(feature = "tcp-ack-refused-canary") { return left; }
     if let Some(c) = TCP.lock().conn(r) { c.hold_ack(now, false, true); }
+    false
 }
 
 /// Options built under the lock and sent after it drops, plus ECE while a mark is owed (RFC 3168 §6.1.3).
@@ -975,7 +977,8 @@ fn put_ts(out: &mut [u8], tsval: u32, tsecr: u32) -> usize {
     TS_OPT_SPACE
 }
 
-/// Send held ACKs. A poll pass sends inbound-data ACKs and any whose timer ran out. `tcp_tick` sends only the latter. How many left.
+/// Send held ACKs. A poll pass sends inbound-data ACKs and any whose timer ran out. `tcp_tick` sends only the latter. One refused is held
+/// again for the next pass. How many left.
 pub fn flush_held_acks(due_only: bool) -> usize {
     use core::sync::atomic::Ordering;
     if !ACK_HELD.swap(false, Ordering::AcqRel) { return 0; }
@@ -989,7 +992,7 @@ pub fn flush_held_acks(due_only: bool) -> usize {
     let len = capacity();
     while idx < len {
         // Up to BATCH ACKs per lock hold; none is sent with the lock held.
-        let mut out: [Option<AckOut>; BATCH] = [const { None }; BATCH];
+        let mut out: [Option<(Ref, AckOut)>; BATCH] = [const { None }; BATCH];
         let mut n = 0usize;
         let mac = {
             let mut t = TCP.lock();
@@ -1009,16 +1012,14 @@ pub fn flush_held_acks(due_only: bool) -> usize {
                     continue;
                 }
                 if due_only { timer_fired(c.ack_due, now); }
-                out[n] = Some(c.take_ack(now));
+                out[n] = Some((Ref { idx: idx - 1, gen: Some(c.gen) }, c.take_ack(now)));
                 n += 1;
             }
             mac
         };
-        for a in out[..n].iter().flatten() {
-            send_ack(&mac, a);
-            ack_count(if due_only { ACKS_TIMER } else { ACKS_PASS });
+        for (r, a) in out[..n].iter().flatten() {
+            if send_data_ack(*r, &mac, a, now) { sent += 1; ack_count(if due_only { ACKS_TIMER } else { ACKS_PASS }); }
         }
-        sent += n;
     }
     if still_held { ACK_HELD.store(true, Ordering::Release); }
     sent

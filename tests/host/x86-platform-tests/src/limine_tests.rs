@@ -740,6 +740,6 @@ fn entry_requests_efi_table() {
     let read = code.iter().position(|l| l.contains("efi_system_table: REQ_EFI_SYSTEM_TABLE.response(),")).expect("response read");
     let parse = code.iter().position(|l| l.contains("lm::parse_into(&LiveMem, &responses, text_start, &mut h.snap)")).expect("parsed in place");
     let handover = code.iter().position(|l| l.contains("hand_over_efi_seed(&mut h.snap);")).expect("seed handed over");
-    let tables = code.iter().position(|l| l.contains("build_tables(image_pd)")).expect("boot tables built");
+    let tables = code.iter().position(|l| l.contains("build_tables(&mut held, image_pd)")).expect("boot tables built");
     assert!(read < parse && parse < handover && handover < tables);
 }

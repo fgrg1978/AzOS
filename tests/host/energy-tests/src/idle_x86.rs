@@ -11,7 +11,7 @@ fn fixture() -> DtEnergy {
     let p = format!("{}/fixtures/energy-2cluster.dtb", env!("CARGO_MANIFEST_DIR"));
     let mut v = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
     v.extend_from_slice(&[0; 8]);
-    unsafe { dtb_energy(v.as_ptr()) }.expect("readable blob")
+    dtb_energy(azos_dtb::check(&v).expect("a whole tree")).expect("readable blob")
 }
 
 /// Fixture: `retention` (exit 20+40, residency 100) and a nameless state (250+500, 3000). The model calls it `state2`.

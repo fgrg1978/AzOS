@@ -32,7 +32,7 @@ pub(crate) fn fork_regions_to_child(mm: &impl azos_mm::pager::MmLock, child: u32
     // The reservation and the tables and slot chunks built for it are one
     // request: the child starts from the row's base limit, and a parent that
     // grew past it must still be able to fork. Canary
-    // `fork-chunks-within-base-canary`: the tables and chunks must fit the base.
+    // `clone-chunks-within-base-canary`: the tables and chunks must fit the base.
     let within_base = crate::handlers::chunks_within_base_canary();
     if within_base && !azos_sched::mm_charge_request_tid(child, built, false) {
         crate::file_map::forget_fork(child_space);

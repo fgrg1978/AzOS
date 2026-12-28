@@ -50,6 +50,7 @@ dependencies = [
  "azos_arch_api",
  "azos_common",
  "azos_crypto",
+ "azos_dtb",
  "azos_limits",
  "azos_percpu",
  "mm_test_arch",
@@ -96,6 +97,13 @@ dependencies = [
  "hmac",
  "poly1305",
  "sha2",
+]
+
+[[package]]
+name = "azos_dtb"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
 ]
 
 [[package]]

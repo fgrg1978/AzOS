@@ -452,11 +452,13 @@ PY
     # keyboard with Ctrl and Alt held, as a person would, and captest writes a table.
     # It checks itself that nothing is written before the answer and after the end; the host then finds the table on that disk.
     blk_install_row() {
-        local label="block: an installer's blank disk" why="" want code
+        local label="$1" mode="$2" why="" want code check
+        local features="qemu,pci,nvme,virtio-input,disk-install-row,captest-row"
+        if [ "$mode" = canary ]; then features="$features,block-sectors-unopened-canary"; fi
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
-        local log="$CI_LOG_DIR/blk-install.log" boot="$CI_LOG_DIR/blk-install-boot.img" new="$CI_LOG_DIR/blk-install-new.img" kcopy="$CI_LOG_DIR/kernel-blk-install" sock="$CI_LOG_DIR/blk-install.mon"
-        kbuild "qemu,pci,nvme,virtio-input,disk-install-row,captest-row" || { bad; echo "      kernel build failed"; return; }
+        local log="$CI_LOG_DIR/blk-install-$mode.log" boot="$CI_LOG_DIR/blk-install-$mode-boot.img" new="$CI_LOG_DIR/blk-install-$mode-new.img" kcopy="$CI_LOG_DIR/kernel-blk-install-$mode" sock="$CI_LOG_DIR/blk-install-$mode.mon"
+        kbuild "$features" || { bad; echo "      kernel build failed"; return; }
         cp "$KERNEL" "$kcopy"
         row_disk $AZOS_OUT/build/disk-captest.img "$boot" || { bad; echo "      the volume did not build"; return; }
         python3 -c 'import sys; f = open(sys.argv[1], "wb"); f.truncate(8 << 20); f.seek(700); f.write(b"OLD-DATA")' "$new"
@@ -481,9 +483,19 @@ PY
         done
         kill "$qpid" 2>/dev/null; wait "$qpid" 2>/dev/null
         for want in '[DISK] data with no name on mmio ' '[TRUSTED] ERASE ALL DATA on the disk mmio ' 'erased, a person said yes' '[TRUSTED] Install the system on the disk mmio ' 'minted kind=Endpoint target=block.install_target' 'opened for the installer, a person said yes' \
-                '1 partition(s) known by GUID' '[CAPTEST] installer checks done' '[CAPTEST] ALL PASSED'; do
+                '1 partition(s) known by GUID' '[CAPTEST] installer checks done'; do
             [ -n "$why" ] || grep -aqF "$want" "$log" || why="missing '$want'"
         done
+        check='sectors refuses an unopened install disk'
+        if [ "$mode" = canary ]; then
+            for want in "[CAPTEST]  FAIL  $check" '[CAPTEST] FAILED: 1 check(s)'; do
+                [ -n "$why" ] || grep -aqF "$want" "$log" || why="missing '$want'"
+            done
+        else
+            for want in "[CAPTEST]   ok   $check" '[CAPTEST] ALL PASSED'; do
+                [ -n "$why" ] || grep -aqF "$want" "$log" || why="missing '$want'"
+            done
+        fi
         [ -n "$why" ] || why="$(python3 - "$new" "$boot" <<'PY'
 import sys
 new, boot = (open(p, "rb").read() for p in sys.argv[1:])
@@ -498,7 +510,11 @@ PY
         rm -f "${boot:?}" "${new:?}" "${kcopy:?}" "${sock:?}"
         if [ -z "$why" ]; then ok; rm -f "${log:?}"; else bad; echo "      $why; log kept: $log"; fi
     }
-    par "block: an installer's blank disk" blk_install_row
+    par "block: an installer's blank disk" blk_install_row "block: an installer's blank disk" pass
+    par "block: sectors refuses an unopened install disk canary" blk_install_row \
+        "block: sectors refuses an unopened install disk canary" canary
+    host_job host_canary_row "block: unopened install disk answers bad argument canary (host)" \
+        syscall-tests block-sectors-unopened-canary sectors_requires_a_ready_partition
     # The same with the program that does it (INSTALL.ELF, config/fragments/overlays/install.frag), and the disk it made booted alone.
     install_row() { # install_row <riscv64|aarch64|x86_64>
         local isa="$1" out="$CI_LOG_DIR/install-$1.out"

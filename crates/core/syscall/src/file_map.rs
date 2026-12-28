@@ -578,7 +578,7 @@ fn map_shared_piece(space: azos_mm::aspace::SpaceRef, tid: u32, p: Piece, in_win
     }
     // A revoke before this finds a booking of no lease and leaves it: the caller asks for the group once every piece is booked.
     memobj::memobj_lease_mapping_ref(tid, p.obj, p.start, lease);
-    if pager::reserve_file(space, p.start, p.end, write, true, p.obj, in_win, pager::NO_LEASE).is_err() {
+    if pager::reserve_file(space, p.start, p.end, write, true, p.obj, in_win, lease).is_err() {
         drop_shared(tid, p.obj, p.start);
         return Err(Status::NoMemory.to_syscall_ret());
     }

@@ -14,6 +14,11 @@
 //! different page, a wrong PMP encoding leaves memory unprotected while every
 //! test still passes.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 #[expect(dead_code, reason = "the tests exercise Sv39 encodings without installing page tables")]
 #[path = "../../../../arch/riscv/src/mmu.rs"]
 mod mmu;
@@ -587,6 +592,8 @@ mod switch_ctx {
 #[expect(dead_code, reason = "the host fixture exercises CPU policy without entering privileged code")]
 #[path = "../../../../arch/x86_64/src/cpu/mod.rs"]
 mod cpu;
+#[cfg(test)]
+mod msr_list;
 #[expect(dead_code, reason = "the CPU fixture keeps its trap dependencies without installing handlers")]
 #[path = "../../../../arch/x86_64/src/trap/mod.rs"]
 mod trap;

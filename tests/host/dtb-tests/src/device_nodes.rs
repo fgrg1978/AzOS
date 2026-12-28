@@ -45,11 +45,11 @@ impl B {
         Self::pad(&mut self.structs);
         self
     }
-    pub(crate) fn blob(&mut self) -> Vec<u8> {
-        self.structs.extend_from_slice(&9u32.to_be_bytes());
+    pub(crate) fn blob(&self) -> Vec<u8> {
+        let struct_len = self.structs.len() + 4;
         let rsvmap = reservation_block(&self.reserve);
         let off_struct = 40 + rsvmap.len() as u32;
-        let off_strings = off_struct + self.structs.len() as u32;
+        let off_strings = off_struct + struct_len as u32;
         let total = off_strings + self.strings.len() as u32;
         let mut h = vec![0u8; 40];
         h[0..4].copy_from_slice(&0xd00d_feedu32.to_be_bytes());
@@ -60,9 +60,10 @@ impl B {
         h[20..24].copy_from_slice(&17u32.to_be_bytes());
         h[24..28].copy_from_slice(&16u32.to_be_bytes());
         h[32..36].copy_from_slice(&(self.strings.len() as u32).to_be_bytes());
-        h[36..40].copy_from_slice(&(self.structs.len() as u32).to_be_bytes());
+        h[36..40].copy_from_slice(&(struct_len as u32).to_be_bytes());
         h.extend_from_slice(&rsvmap);
         h.extend_from_slice(&self.structs);
+        h.extend_from_slice(&9u32.to_be_bytes());
         h.extend_from_slice(&self.strings);
         h
     }
@@ -73,16 +74,14 @@ struct Seen { name: String, compat: Vec<String>, base: u64, size: u64, irq: u32,
 
 fn walk(blob: &[u8]) -> (Option<usize>, Vec<Seen>) {
     let mut v = Vec::new();
-    let r = unsafe {
-        dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| {
-            v.push(Seen {
-                name: String::from_utf8_lossy(d.name).into_owned(),
-                compat: d.compatible.split(|&b| b == 0).filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned()).collect(),
-                base: d.base, size: d.size, irq: d.irq, depth: d.depth,
-            });
-        })
-    };
+    let r = dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| {
+        v.push(Seen {
+            name: String::from_utf8_lossy(d.name).into_owned(),
+            compat: d.compatible.split(|&b| b == 0).filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned()).collect(),
+            base: d.base, size: d.size, irq: d.irq, depth: d.depth,
+        });
+    });
     (r, v)
 }
 
@@ -108,11 +107,9 @@ fn the_second_reg_entry_is_the_cpu_interface_and_goes_through_ranges() {
     b.end().end();
     let blob = b.blob();
     let mut seen: Vec<(String, u64, u64, Option<(u64, u64)>)> = Vec::new();
-    unsafe {
-        dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| {
-            seen.push((String::from_utf8_lossy(d.name).into_owned(), d.base, d.size, d.reg2));
-        })
-    }.expect("walks");
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| {
+        seen.push((String::from_utf8_lossy(d.name).into_owned(), d.base, d.size, d.reg2));
+    }).expect("walks");
     let gic = seen.iter().find(|s| s.0.starts_with("interrupt-controller")).expect("the GIC");
     assert_eq!((gic.1, gic.2), (0x10_7fff_9000, 0x1000), "the distributor");
     assert_eq!(gic.3, Some((0x10_7fff_a000, 0x2000)), "the CPU interface");
@@ -140,7 +137,7 @@ fn every_reg_entry_is_reported() {
     b.end().end();
     let blob = b.blob();
     let mut seen = Vec::new();
-    unsafe { dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| seen.push(d.regs)) }.expect("walks");
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| seen.push(d.regs)).expect("walks");
     let [gic, full, more] = seen[..] else { panic!("{} nodes", seen.len()) };
     let want = [(0x10_7fff_9000, 0x1000), (0x10_7fff_a000, 0x1000), (0, 0), (0x10_7fff_e000, 0x1000), (0, 0)];
     assert_eq!(gic.entries[..5], want);
@@ -150,12 +147,10 @@ fn every_reg_entry_is_reported() {
 
 fn frames(blob: &[u8]) -> (Option<bool>, Vec<(String, u64, Option<azos_dtb::CoreBlock>)>) {
     let mut seen = Vec::new();
-    let all = unsafe {
-        azos_dtb::dtb_frames(blob.as_ptr(), &mut |compatible, regs, marks| {
-            let first = compatible.split(|&b| b == 0).next().unwrap_or(&[]);
-            seen.push((String::from_utf8_lossy(first).into_owned(), regs.entries[0].0, marks.core()));
-        })
-    };
+    let all = azos_dtb::dtb_frames(azos_dtb::check(&blob).expect("a whole tree"), &mut |compatible, regs, marks| {
+        let first = compatible.split(|&b| b == 0).next().unwrap_or(&[]);
+        seen.push((String::from_utf8_lossy(first).into_owned(), regs.entries[0].0, marks.core()));
+    });
     (all, seen)
 }
 
@@ -185,7 +180,7 @@ fn disabled_core_blocks_are_reported() {
     let seen: Vec<_> = seen.iter().map(|(c, base, core)| (c.as_str(), *base, *core)).collect();
     assert_eq!(seen, [("x,irq", 0x1000, Some(Interrupts)), ("", 0x2000, Some(Interrupts)), ("x,mmu", 0x3000, Some(Iommu)), ("arm,pl061", 0x4000, None)]);
     let mut listed = 0;
-    unsafe { dtb_devices(blob.as_ptr(), &mut |_| listed += 1) }.expect("walks");
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |_| listed += 1).expect("walks");
     assert_eq!(listed, 2, "the device walk still skips the disabled ones");
 }
 
@@ -230,7 +225,7 @@ fn gpio_feeding_others_is_core() {
 fn every_memory_range_is_reported() {
     let memory = |blob: &[u8]| {
         let mut seen = Vec::new();
-        let read = unsafe { azos_dtb::dtb_memory(blob.as_ptr(), &mut |b, z| seen.push((b, z))) };
+        let read = azos_dtb::dtb_memory(azos_dtb::check(&blob).expect("a whole tree"), &mut |b, z| seen.push((b, z)));
         (read, seen)
     };
     let mut b = B::new();
@@ -248,6 +243,7 @@ fn every_memory_range_is_reported() {
     let named = [(0x8000_0000, 0x1000_0000), (0x1_0000_0000, 0x4000_0000), (0x2_0000_0000, 0x1000), (0x7ff0_0000, 0x8_0000)];
     assert_eq!(memory(&blob), (Some(()), named.to_vec()));
 
+    blob.resize(blob.len().next_multiple_of(8), 0);
     let at = blob.len() as u32;
     blob.extend([be64(0x4_0000_0000), be64(0x2000), be64(0), be64(0)].concat());
     let total = blob.len() as u32;
@@ -256,14 +252,14 @@ fn every_memory_range_is_reported() {
     let (read, seen) = memory(&blob);
     assert_eq!((read, seen.len(), seen[0]), (Some(()), 5, (0x4_0000_0000, 0x2000)));
     blob[4..8].copy_from_slice(&(total - 16).to_be_bytes());
-    assert_eq!(memory(&blob).0, None, "the reservation block does not end");
+    assert_eq!(azos_dtb::check(&blob).err(), Some(azos_dtb::Damage::Reservations), "the reservation block does not end");
 
     let mut b = B::new();
     b.begin("").prop("#address-cells", &be32(3)).begin("memory").prop("reg", &[0; 16]).end().end();
     assert_eq!(memory(&b.blob()).0, None, "cells it cannot read");
     let mut b = B::new();
     b.begin("").begin("memory").end();
-    assert_eq!(memory(&b.blob()).0, None, "cut short");
+    assert_eq!(azos_dtb::check(&b.blob()).err(), Some(azos_dtb::Damage::Nesting), "cut short");
 }
 
 /// A tree that nests past the walk says so, and one cut short is refused.
@@ -284,7 +280,7 @@ fn deep_tree_is_not_whole() {
     };
     assert_eq!(frames(&tree(15)).0, Some(true));
     assert_eq!(frames(&tree(16)).0, Some(false));
-    assert_eq!(unsafe { dtb_devices(tree(16).as_ptr(), &mut |_| {}) }, Some(0), "the device walk is as it was");
+    assert_eq!(dtb_devices(azos_dtb::check(&tree(16)).expect("a whole tree"), &mut |_| {}), Some(0), "the device walk is as it was");
 }
 
 /// Canary: read every entry at the offset of the second and the third window repeats it.
@@ -301,12 +297,10 @@ fn every_reg_entry_is_read_and_goes_through_ranges() {
     b.end().end();
     let blob = b.blob();
     let mut seen = Vec::new();
-    unsafe {
-        azos_dtb::dtb_devices_with_regs(blob.as_ptr(), &mut |d, reg| {
-            assert_eq!((reg(0), reg(1)), (Some((d.base, d.size)), d.reg2));
-            seen = (0..6).map(reg).collect();
-        })
-    }.expect("walks");
+    azos_dtb::dtb_devices_with_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut |d, reg| {
+        assert_eq!((reg(0), reg(1)), (Some((d.base, d.size)), d.reg2));
+        seen = (0..6).map(reg).collect();
+    }).expect("walks");
     assert_eq!(seen, [Some((0x10_0000_1000, 0x100)), Some((0x10_0000_2000, 0x200)), Some((0x10_0000_3000, 0x300)),
                       None, None, None], "outside every range, then past the property");
 }
@@ -338,13 +332,12 @@ fn a_dma_master_without_an_iommu_is_counted_in_its_kind() {
         .prop("reg", &[be64(0xfd00_0000), be64(0x1000)].concat()).end();
     b.end();
     let blob = b.blob();
-    let hole = unsafe { dtb_dma_hole(blob.as_ptr()) }.expect("walks");
+    let hole = dtb_dma_hole(azos_dtb::check(&blob).expect("a whole tree")).expect("walks");
     let n = |k: DmaMaster| hole.counts[DmaMaster::ALL.iter().position(|&x| x == k).unwrap()];
     assert_eq!(n(DmaMaster::VirtioMmio), 1, "the one behind iommus is not a hole");
     assert_eq!(n(DmaMaster::PciHost), 1, "the host with iommu-map is not");
     assert_eq!(n(DmaMaster::Ethernet), 1);
     assert_eq!(hole.total(), 3, "the UART and the controller the list does not know are not counted");
-    assert!(unsafe { dtb_dma_hole(core::ptr::null()) }.is_none());
 }
 
 #[test]
@@ -410,11 +403,9 @@ fn a_node_is_read_with_its_parents_cells() {
 /// The `dma-coherent` flag of every reported node, by name.
 fn coherence(blob: &[u8]) -> Vec<(String, bool)> {
     let mut v = Vec::new();
-    unsafe {
-        dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| {
-            v.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_coherent));
-        })
-    };
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| {
+        v.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_coherent));
+    });
     v
 }
 
@@ -452,13 +443,11 @@ fn dma_coherent_is_read_from_the_node_and_inherited_from_its_buses() {
 fn the_virt_pl031_inherits_coherence_from_the_root_and_has_none_of_its_own() {
     let b = include_bytes!("../fixtures/qemu-aarch64-virt.dtb").to_vec();
     let mut got = None;
-    unsafe {
-        dtb_devices(b.as_ptr(), &mut |d: &DtDevice<'_>| {
-            if d.name == b"pl031@9010000" {
-                got = Some((d.dma_coherent, d.dma_coherent_own));
-            }
-        })
-    };
+    dtb_devices(azos_dtb::check(&b).expect("a whole tree"), &mut |d: &DtDevice<'_>| {
+        if d.name == b"pl031@9010000" {
+            got = Some((d.dma_coherent, d.dma_coherent_own));
+        }
+    });
     assert_eq!(got, Some((true, false)));
 }
 
@@ -481,11 +470,9 @@ fn dma_noncoherent_is_read_from_the_node_and_inherited_from_its_buses() {
     b.end().end();
     let blob = b.blob();
     let mut got = Vec::new();
-    unsafe {
-        dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| {
-            got.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_noncoherent, d.dma_coherent));
-        })
-    };
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| {
+        got.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_noncoherent, d.dma_coherent));
+    });
     let flag = |n: &str| got.iter().find(|(name, ..)| name == n).unwrap().1;
     assert!(flag("usb@1000"));
     assert!(!flag("plain@2000"));
@@ -506,9 +493,7 @@ fn iommus_is_inherited_from_the_bus_node() {
     b.end().end();
     let blob = b.blob();
     let mut got = Vec::new();
-    unsafe {
-        dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| got.push((String::from_utf8_lossy(d.name).into_owned(), d.has_iommu)));
-    }
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| got.push((String::from_utf8_lossy(d.name).into_owned(), d.has_iommu)));
     let flag = |n: &str| got.iter().find(|(name, _)| name == n).unwrap().1;
     assert!(flag("serial@1100"), "the wrapper's iommus names the engine's IOMMU");
     assert!(!flag("serial@2100"), "a sibling bus's does not");
@@ -674,11 +659,9 @@ fn a_gic_specifier_is_numbered_from_its_type() {
 /// The `dma_mask` each reported device carries, by node name.
 fn masks(blob: &[u8]) -> Vec<(String, u64)> {
     let mut v = Vec::new();
-    let _ = unsafe {
-        dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| {
-            v.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_mask));
-        })
-    };
+    let _ = dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| {
+        v.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_mask));
+    });
     v
 }
 
@@ -784,7 +767,7 @@ fn a_translated_bus_gives_its_window_and_offset() {
     use azos_dtb::{dma_ranges_window, DMA_UNREACHABLE};
     let offsets = |blob: &[u8]| {
         let mut v = Vec::new();
-        let _ = unsafe { dtb_devices(blob.as_ptr(), &mut |d: &DtDevice<'_>| v.push((d.dma_mask, d.dma_offset))) };
+        let _ = dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &DtDevice<'_>| v.push((d.dma_mask, d.dma_offset)));
         v
     };
     let alias = [be32(0xc000_0000), be64(0), be32(0x4000_0000)].concat();
@@ -806,13 +789,11 @@ fn a_translated_bus_gives_its_window_and_offset() {
 fn qemu_raspi3b_usb_is_behind_the_videocore_offset() {
     let b = include_bytes!("../fixtures/qemu-raspi3b.dtb").to_vec();
     let mut usb = None;
-    let _ = unsafe {
-        dtb_devices(b.as_ptr(), &mut |d: &DtDevice<'_>| {
-            if d.name == b"usb@7e980000" {
-                usb = Some((d.base, d.dma_mask, d.dma_offset));
-            }
-        })
-    };
+    let _ = dtb_devices(azos_dtb::check(&b).expect("a whole tree"), &mut |d: &DtDevice<'_>| {
+        if d.name == b"usb@7e980000" {
+            usb = Some((d.base, d.dma_mask, d.dma_offset));
+        }
+    });
     assert_eq!(usb, Some((0x3f98_0000, 0x3eff_ffff, 0xc000_0000)));
 }
 
@@ -837,18 +818,19 @@ fn a_nodes_own_dma_ranges_do_not_limit_the_node() {
 }
 
 #[test]
-fn a_malformed_or_cut_blob_is_none_and_never_reads_past_its_end() {
+fn a_malformed_or_cut_blob_is_refused() {
+    use azos_dtb::{check, Damage};
     let blob = virt();
+    assert_eq!(walk(&blob).0.map(|n| n > 0), Some(true));
     for cut in 40..blob.len() {
         let mut b = blob[..cut].to_vec();
         b[4..8].copy_from_slice(&(cut as u32).to_be_bytes());
-        let _ = walk(&b);
+        assert!(check(&b).is_err(), "cut at {cut}");
     }
-    assert_eq!(walk(&[0u8; 8]).0, None);
+    assert_eq!(check(&[0u8; 8]).err(), Some(Damage::Short));
     let mut bad = blob.clone();
     bad[0] = 0;
-    assert_eq!(walk(&bad).0, None, "no magic");
-    assert_eq!(unsafe { dtb_devices(core::ptr::null(), &mut |_| {}) }, None);
+    assert_eq!(check(&bad).err(), Some(Damage::Magic), "no magic");
 }
 
 /// **The kernel's walk of the hardware bus counts the same holes as the tree walk.** A virtio window, a second
@@ -883,14 +865,14 @@ fn structure_block_ends_where_stated() {
     let mut blob = b.blob();
     let bases = |blob: &[u8]| {
         let mut v = vec![];
-        // SAFETY: the blob is as long as its header says.
-        let read = unsafe { dtb_devices(blob.as_ptr(), &mut |d| v.push(d.base)) };
+        let read = dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d| v.push(d.base));
         (read, v)
     };
     assert_eq!(bases(&blob), (Some(2), vec![0x1000, 0x2000]));
     blob[36..40].copy_from_slice(&(inside as u32).to_be_bytes());
-    assert_eq!(bases(&blob), (None, vec![0x1000]), "the tree is cut: not whole");
+    assert_eq!(azos_dtb::check(&blob).err(), Some(azos_dtb::Damage::Token), "the tree is cut: no tree");
     // Version 16 states no size.
+    blob[20..24].copy_from_slice(&16u32.to_be_bytes());
     blob[36..40].fill(0);
     assert_eq!(bases(&blob).0, Some(2));
 }

@@ -6,7 +6,7 @@ use crate::*;
 
 /// Payload, drivers, and sensors. Call only after `install_board_hw` and network bring-up.
 #[inline(always)]
-pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
+pub(crate) fn install_robot_payload_and_sensors() {
     #[cfg(feature = "use-robot")]
     {
         azos_safety_core::frames::set_buzzer(
@@ -31,9 +31,7 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     azos_drv_actuator::motor_pid::motor_pid_init();
 
     #[cfg(feature = "can-mcp2515")]
-    super::can::probe_mcp2515(dtb_ptr);
-    #[cfg(not(feature = "can-mcp2515"))]
-    let _ = dtb_ptr;
+    super::can::probe_mcp2515();
     let _ = azos_drv_bus::can::can_init();
 
     kprintln!();
@@ -109,7 +107,7 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
 
 /// Robot bring-up. `install_board_hw` and the payload install run on every image.
 #[inline(always)]
-pub(crate) fn bring_up_robot(dtb_ptr: usize) {
+pub(crate) fn bring_up_robot() {
     #[cfg(feature = "use-robot")]
     kprintln!("========================================");
     #[cfg(feature = "use-robot")]
@@ -132,7 +130,7 @@ pub(crate) fn bring_up_robot(dtb_ptr: usize) {
     // A board's PCF8563 needs the I2C controllers `install_board_hw` brought up.
     #[cfg(feature = "rtc-pcf8563")]
     boot::rtc::install_i2c();
-    install_robot_payload_and_sensors(dtb_ptr);
+    install_robot_payload_and_sensors();
     #[cfg(feature = "camera")]
     camera_pool_init();
     #[cfg(feature = "use-robot")]

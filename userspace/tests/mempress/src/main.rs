@@ -454,6 +454,19 @@ fn run_into_the_limit(p: &mut Pressure, chunk: usize) {
         fail(b"pressure FAIL never told critical", &[(b"level", p.level as u64)]);
     }
     say(b"pressure told at the limit", &[(b"told", p.told)]);
+    if cfg!(feature = "pressure-freeze-test") {
+        say(b"holding critical pressure", &[]);
+        let until = sys::uptime_ecall().saturating_add(PATIENCE_MS * 1_000_000);
+        while sys::uptime_ecall() < until {
+            sys::sleep(TICK_MS);
+            p.drain();
+            if p.level != 2 {
+                fail(b"pressure FAIL no longer critical", &[(b"level", p.level as u64)]);
+            }
+        }
+        say(b"survived critical pressure", &[]);
+        return;
+    }
     for i in 0..chunk {
         write_page(far + i * sys::page_size(), i as u64, compressible);
     }
@@ -488,6 +501,10 @@ pub extern "C" fn _start() -> ! {
     let chunk = (free / 64).max(16);
     say(b"start", &[(b"free", free as u64), (b"target", target as u64), (b"chunk", chunk as u64), (b"page", sys::page_size() as u64)]);
     let mut p = Pressure::bind();
+    if cfg!(feature = "pressure-freeze-test") {
+        run_into_the_limit(&mut p, chunk);
+        sys::exit(0);
+    }
     let Some(ep) = sys::dev::lookup(sys::dev::key::MEMCTL, 0) else {
         fail(b"FAIL no memctl endpoint", &[]);
     };

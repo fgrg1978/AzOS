@@ -71,6 +71,22 @@ par -s "release: a program held to a memory limit (server aarch64) canary" relea
     "release: a program held to a memory limit (server aarch64) canary" arm FAIL
 } # gate rows
 
+# What the next sections type on every ISA.
+ush_builtin_wrong="kill
+kill -9
+wait x
+jobs x
+history x
+help x
+pwd x
+type
+type zz
+echo type=\$?
+exit abc
+echo exit=\$?"
+ush_builtin_wrong_says=("kill: usage" "wait: usage" "jobs: usage" "history: usage" "help: usage" "pwd: usage" "type: usage" "type=1"
+    "exit=2")
+
 # gate-slot: input_focus_events_attention_key_ush_isa 40
 gate_rows_sh_builtins_asked_wrongly_ush_isa() {
         # The shell's own commands asked with a word they have no use for: each says its usage and fails, and `exit abc` leaves the
@@ -83,20 +99,6 @@ gate_rows_sh_builtins_asked_wrongly_ush_isa() {
         # covers: cmd:pwd bad
         # covers: cmd:exit bad
         # covers: cmd:type bad
-        ush_builtin_wrong="kill
-kill -9
-wait x
-jobs x
-history x
-help x
-pwd x
-type
-type zz
-echo type=\$?
-exit abc
-echo exit=\$?"
-        ush_builtin_wrong_says=("kill: usage" "wait: usage" "jobs: usage" "history: usage" "help: usage" "pwd: usage" "type: usage" "type=1"
-            "exit=2")
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: builtins asked wrongly ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "$ush_builtin_wrong" 200 "${ush_builtin_wrong_says[@]}"
         USH_NONE=1 USH_QEMU_EXTRA="-append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \

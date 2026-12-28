@@ -185,7 +185,7 @@ pub const CAPS_FORMAT_MAX: u8 = 1;
 /// refused like any other, except when its name starts with [`OPT_PREFIX`] and its value is one plain
 /// scalar: then it is skipped. Unknown sections, enum values and cap kinds stay refused. A key of a
 /// minor above the file's is refused, never dropped ([`SAFE_ROW_MINOR`], [`REQUIRED_ROW_MINOR`], [`IMAGE_ROW_MINOR`], [`INSTALL_ROW_MINOR`], [`PRESSURE_SECTION_MINOR`], [`ACTUATOR_ROW_MINOR`], [`DEVICE_ALLOW_MINOR`], [`EARLY_FLOOR_MINOR`], [`IRQ_THREAD_MINOR`], [`NET_GRANT_MINOR`], [`CPU_SHARE_ROW_MINOR`], [`FOLDER_CLASSES_MINOR`], [`SIGNER_CLASSES_MINOR`], [`LOGIN_ADMIN_MINOR`]).
-pub const CAPS_FORMAT_MINOR: u16 = 37;
+pub const CAPS_FORMAT_MINOR: u16 = 38;
 
 /// The minor from which `measurement` in `[peer.NAME]` is an unknown key.
 pub const LEGACY_PEER_MEASUREMENT_BELOW: u16 = Minor::PeerMeasurement.number();
@@ -398,11 +398,11 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared, hardene
         }
         if n > CAPS_FORMAT_MAX as u64 && !cfg!(feature = "topo-major-newer-canary") {
             let major = u16::try_from(n).unwrap_or(u16::MAX);
-            return Err(ParseError::FormatTooNew(FormatError { surface: SURFACE, reader: VERSION_OF, record: Version::new(major, minor.unwrap_or(0)) }));
+            return Err(ParseError::FormatTooNew(FormatError { surface: SURFACE, reader: VERSION_OF, record: Version::new(major, minor) }));
         }
         b.format = n.min(u8::MAX as u64) as u8;
         declared.format = true;
-        b.minor = minor.unwrap_or(0);
+        b.minor = minor;
         return Ok(());
     }
     let Ok((key, after)) = take_ident(line) else {
@@ -1195,6 +1195,7 @@ struct TaskExt<'a> {
     filled_by: Option<crate::types::FilledBy<'a>>,
     required: bool,
     wide_va: bool,
+    fork_children: Option<u16>,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
     receives_dir: bool,
@@ -1239,6 +1240,7 @@ impl Default for TaskExt<'_> {
             filled_by: None,
             required: false,
             wide_va: false,
+            fork_children: None,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
             receives_dir: false,
@@ -1287,6 +1289,9 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_auditor(self.auditor);
         topology.set_last_task_required(self.required);
         topology.set_last_task_wide_va(self.wide_va);
+        if let Some(n) = self.fork_children {
+            topology.set_last_task_fork_children(n);
+        }
         topology.set_last_task_sees_origin(self.sees_origin);
         topology.set_last_task_export_decisions(self.export_decisions == Some(true));
         topology.set_last_task_nodump(self.nodump == Some(true));
@@ -1459,12 +1464,7 @@ fn parse_caps_with<'a>(
         let (line, next) = take_line(rest);
         rest = next;
 
-        // Strip comment + trailing whitespace.
-        let mut effective = line;
-        if let Some(idx) = find_comment_start(effective) {
-            effective = &effective[..idx];
-        }
-        let effective = trim_trailing_ws(skip_inline_ws(effective));
+        let effective = effective_line(line);
         if effective.is_empty() {
             continue;
         }
@@ -1673,6 +1673,7 @@ fn parse_caps_with<'a>(
         }
         if (current_task_ext.safe && !Minor::SafeKey.read_by(binding.minor))
             || (current_task_ext.required && !Minor::RequiredKey.read_by(binding.minor))
+            || (current_task_ext.fork_children.is_some() && !Minor::ForkChildren.read_by(binding.minor))
             || (current_task_ext.wide_va && !Minor::TaskWideVa.read_by(binding.minor))
             || (current_task_ext.sees_origin && !Minor::FolderClasses.read_by(binding.minor))
             || (current_task_ext.nodump.is_some() && !Minor::TaskNodump.read_by(binding.minor))
@@ -1765,7 +1766,7 @@ fn parse_caps_with<'a>(
 
 /// Read `format = "N.M"` (a string: a number would be a float, and 1.10 would read as 1.1) or the
 /// bare major `format = N`. `format = N.M` without the quotes is [`ParseError::FormatWriteAsString`].
-fn parse_format_line(line: &[u8]) -> Result<Option<(u64, Option<u16>)>, ParseError> {
+fn parse_format_line(line: &[u8]) -> Result<Option<(u64, u16)>, ParseError> {
     let Ok((key, after)) = take_ident(line) else { return Ok(None) };
     if key != b"format" {
         return Ok(None);
@@ -1775,25 +1776,14 @@ fn parse_format_line(line: &[u8]) -> Result<Option<(u64, Option<u16>)>, ParseErr
         return Err(ParseError::MissingEquals);
     }
     let value = skip_inline_ws(&after[1..]);
-    let (n, minor, tail) = if value.starts_with(b"\"") {
-        let (text, tail) = parse_quoted_string(value, 11)?;
-        let (major, rest) = parse_unsigned_int(text)?;
-        let (minor, rest) = parse_unsigned_int(rest.strip_prefix(b".").ok_or(ParseError::BadValue)?)?;
-        if !rest.is_empty() {
-            return Err(ParseError::BadValue);
-        }
-        (major, Some(u16::try_from(minor).map_err(|_| ParseError::BadValue)?), tail)
-    } else {
-        let (n, tail) = parse_unsigned_int(value)?;
-        if tail.starts_with(b".") {
-            return Err(ParseError::FormatWriteAsString);
-        }
-        (n, None, tail)
-    };
-    if !skip_inline_ws(tail).is_empty() {
-        return Err(ParseError::BadValue);
-    }
-    Ok(Some((n, minor)))
+    use azos_abi::version::TextError;
+    azos_abi::version::read_text(value).map(Some).map_err(|e| match e {
+        TextError::WriteAsString => ParseError::FormatWriteAsString,
+        TextError::BadValue => ParseError::BadValue,
+        TextError::Unterminated => ParseError::UnterminatedString,
+        TextError::TooLong => ParseError::NameTooLong,
+        TextError::Unsupported => ParseError::Unsupported,
+    })
 }
 
 /// Is `b` a newer minor of the major this parser reads?
@@ -1843,6 +1833,11 @@ fn unknown_key(line: &[u8], b: &Binding) -> Result<(), ParseError> {
         return Err(ParseError::OptNotScalar);
     }
     Ok(())
+}
+
+fn effective_line(line: &[u8]) -> &[u8] {
+    let end = find_comment_start(line).unwrap_or(line.len());
+    trim_trailing_ws(skip_inline_ws(&line[..end]))
 }
 
 /// Find the index of the first un-quoted `#` (start of a comment).
@@ -1993,6 +1988,13 @@ fn handle_task_kv<'a>(
                 return Err(ParseError::BadValue);
             }
             *mem_huge_mib = n as u16;
+            Ok(())
+        }
+        "fork_children" => {
+            if ext.fork_children.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            ext.fork_children = Some(uint_only(after, crate::types::MAX_TASKS as u64)? as u16);
             Ok(())
         }
         // Live instances of this row. 1..=MAX_TASKS;
@@ -4342,11 +4344,7 @@ pub fn parse_sched_at<'a>(
     while !rest.is_empty() {
         let (line, next) = take_line(rest);
         rest = next;
-        let mut effective = line;
-        if let Some(idx) = find_comment_start(effective) {
-            effective = &effective[..idx];
-        }
-        let effective = trim_trailing_ws(skip_inline_ws(effective));
+        let effective = effective_line(line);
         if effective.is_empty() {
             continue;
         }

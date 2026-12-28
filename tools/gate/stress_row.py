@@ -141,7 +141,8 @@ def run(isa, scenario, seed):
             return 1
     # Past the run itself: the boot, and one hang the program waits out before it says so.
     limit = (3600 if scenario == "night" else 60) + 300
-    why = verdict(boot(repo, env, selection, cmdline, accel, log, limit, ENDED), red, SAYS.get(scenario, ""))
+    console, refusal = boot(repo, env, selection, cmdline, accel, log, limit, ENDED)
+    why = refusal or verdict(console, red, SAYS.get(scenario, ""))
     if why:
         print("%s; log kept: %s" % (why, log))
         return 1

@@ -9,12 +9,10 @@ publish = false
 # `NumaScan::complete` accepts a tree where only some memory nodes name their NUMA node (host test `memory_node_without_id`).
 dtb-numa-partial-canary = []
 dtb-numa-cpu-width-canary = []
-# `check` does not read the structure block (host tests `checked_tree::hostile_trees_are_refused_each_for_its_reason`).
+# `check` does not read the structure block (host tests `checked_tree::hostile_tokens_are_refused`).
 dtb-check-skip-canary = []
 
-# Pure no_std FDT parser — zero external dependencies, zero alloc.
-# Parses a Flattened Device Tree blob from a raw pointer and extracts
-# memory, UART, PLIC, timer-freq, CPU count, and compatible string.
+# Allocation-free FDT readers over checked, borrowed bytes.
 [dependencies]
 azos_limits = { package = "azos_limits_core", path = "../../core/limits/core" }
 [lints.rust]

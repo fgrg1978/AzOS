@@ -240,6 +240,8 @@ def self_test():
         ("one of twenty", BANNER + START + "[compmgr] settled started=1 dormant=0 blocked=0 unstartable=0 of=20\n", True),
         ("blocked row", GOOD.replace("blocked=0", "blocked=1"), True),
         ("unstartable row", GOOD.replace("unstartable=0", "unstartable=1"), True),
+        ("two unneeded rows", GOOD.replace("of=20", "of=22 unneeded=2"), False),
+        ("two unneeded, one missing", GOOD.replace("of=20", "of=23 unneeded=2"), True),
         ("a row with nothing to do", GOOD.replace("of=20", "of=21 unneeded=1"), False),
         ("a row with nothing to do, not counted", GOOD.replace("of=20", "of=20 unneeded=1"), True),
         ("a pending row beside it", GOOD.replace("of=20", "of=22 pending=1 unneeded=1"), True),
@@ -292,6 +294,11 @@ def self_test():
 
 
 def main():
+    if sys.argv[1:] == ["--check-log"]:
+        why = judge(sys.stdin.read())
+        if why:
+            print(why)
+        return int(why is not None)
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
     if len(sys.argv) not in (2, 3) or sys.argv[1] not in SELECT or (len(sys.argv) == 3 and sys.argv[2] not in (*IDLE, "settled-lie-canary", "budget-canary")):

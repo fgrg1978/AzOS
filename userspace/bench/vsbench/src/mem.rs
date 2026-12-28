@@ -50,31 +50,28 @@ pub(crate) fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
 /// A touch that took no fault is a store, so a cost under a tenth of the floor per page refuses the number.
 fn fault_anon_lane(abi: &(impl Abi + Mem), floor_ns: u64) {
     let len = N_FAULT_PAGES * PAGE;
-    let mut ticks = 0u64;
-    let mut failed = 0i64;
-    for _ in 0..N_MEM_ROUNDS {
-        let base = match abi.map(len) {
-            Ok(base) => base,
-            Err(e) => { failed = e; break; }
-        };
-        let t0 = rdtime();
+    const SPLIT: bool = cfg!(feature = "charge-fence-cost");
+    let ticks = crate::fault_cost::measure::<SPLIT>(N_MEM_ROUNDS, rdtime, || abi.map(len), |base| {
         if !cfg!(feature = "fault-anon-no-touch-canary") {
-            let mut page = 0u64;
-            while page < N_FAULT_PAGES {
+            for page in 0..N_FAULT_PAGES {
+                // SAFETY: map succeeded for this entire writable range.
                 unsafe { core::ptr::write_volatile((base + page * PAGE) as *mut u8, 1) };
-                page += 1;
             }
         }
-        ticks += rdtime().wrapping_sub(t0);
-        if let Err(e) = abi.unmap(base, len) { failed = e; break; }
-    }
+    }, |base| abi.unmap(base, len));
     let pages = N_MEM_ROUNDS * N_FAULT_PAGES;
-    if failed != 0 {
-        fail_line(abi, b"fault-anon", failed);
-    } else if ns_per_op(ticks, pages) * 10 < floor_ns {
-        abi.write(b"[VSBENCH] fault-anon: no fault was taken (cost under a tenth of the floor), no number\n");
-    } else {
-        report(abi, b"fault-anon   ", ticks, pages, floor_ns);
+    match ticks {
+        Err(e) => fail_line(abi, b"fault-anon", e),
+        Ok(t) if ns_per_op(t.fault, pages) * 10 < floor_ns => {
+            abi.write(b"[VSBENCH] fault-anon: no fault was taken (cost under a tenth of the floor), no number\n");
+        }
+        Ok(t) => {
+            report(abi, b"fault-anon   ", t.fault, pages, floor_ns);
+            if SPLIT {
+                report(abi, b"map-anon", t.map, N_MEM_ROUNDS, floor_ns);
+                report(abi, b"unmap-anon", t.unmap, N_MEM_ROUNDS, floor_ns);
+            }
+        }
     }
 }
 

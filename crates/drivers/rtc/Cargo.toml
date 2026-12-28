@@ -24,6 +24,8 @@ azos_devif = { path = "../../core/devif" }
 # Host canaries (tests/host/drivers-tests/src/rtc_alarm.rs): each turns the test named beside it red.
 # The PL031 alarm is not checked against the counter after arming.
 rtc-late-arm-canary = []
+# The PL031 leaves its alarm interrupt masked.
+rtc-alarm-not-armed-canary = []
 # The CMOS alarm accepts a time a day or more ahead, which it would fire at today.
 rtc-alarm-wraps-canary = []
 # The CMOS alarm flag left from an earlier alarm is not cleared before the new one is enabled.

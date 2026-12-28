@@ -53,6 +53,11 @@ impl CapTable {
             }
         }
         self.senders.store(0, core::sync::atomic::Ordering::Relaxed);
+        if message_refs::installed() {
+            for (_, cell) in self.live() {
+                message_refs::slot(cell.word(), -1);
+            }
+        }
         // So do the handles to minted trees, each its tree's reference.
         // Canary `minted-exit-kept-canary`: they are not counted out.
         if crate::file_cap::MINT_SLOTS != 0 && !cfg!(feature = "minted-exit-kept-canary") {

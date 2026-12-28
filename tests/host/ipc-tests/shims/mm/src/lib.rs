@@ -259,8 +259,14 @@ pub mod pmm {
         with_frame_bytes(phys, |b| f(b))
     }
 
+    /// The real one's: who holds a run of frames.
+    pub trait FrameRun {
+        fn first_frame(&self, bytes: usize) -> Option<usize>;
+    }
+
     /// The real one's contract: a run of whole pool pages, shared for as long as `held` is borrowed, else `None`.
-    pub fn shared_run<H: ?Sized>(_held: &H, first: usize, bytes: usize) -> Option<azos_bytepipe::SharedMap<'_>> {
+    pub fn shared_run<H: FrameRun + ?Sized>(held: &H, bytes: usize) -> Option<azos_bytepipe::SharedMap<'_>> {
+        let first = held.first_frame(bytes)?;
         let whole = |p: usize| p % PAGE_SIZE == 0 && index_of(p).is_some();
         if !(0..bytes.div_ceil(PAGE_SIZE).max(1)).all(|k| whole(first + k * PAGE_SIZE)) {
             return None;

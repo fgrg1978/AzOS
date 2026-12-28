@@ -16,7 +16,7 @@ use sys::{CapRef, DirRights, OpenFlags, Status};
 
 struct Place {
     dir: &'static [u8],
-    names: [&'static [u8]; 13],
+    names: [&'static [u8]; 14],
 }
 
 const MEMORY: &[u8] = if azos_limits::SHARED_TMP { sys::cstr!(b"tmp/NDIR") } else { sys::cstr!(b"tmp/captest.d/NDIR") };
@@ -38,6 +38,7 @@ const PLACES: [Place; 2] = [
             b"volume: a handle goes where its folder goes",
             b"volume: a folder that is no more has no handle",
             b"volume: a file falls with the folder it was opened through",
+            b"volume: read-only file copy",
         ],
     },
     Place {
@@ -56,6 +57,7 @@ const PLACES: [Place; 2] = [
             b"memory: a handle goes where its folder goes",
             b"memory: a folder that is no more has no handle",
             b"memory: a file falls with the folder it was opened through",
+            b"memory: read-only file copy",
         ],
     },
 ];
@@ -128,10 +130,10 @@ fn in_place(place: &Place) -> Result<u32, FsError> {
             Err(e) => e == st(Status::CapPerms),
         }
     });
-    let falls = file_falls(root, place)?;
+    let (falls, copied) = file_falls(root, place)?;
     let (follows, ends) = folder(root, place)?;
     let _ = fs::rmdir_at(root, place.dir);
-    let all = [true, made, there, added, lists, reads, changes, moves, removes, kept, follows, ends, falls];
+    let all = [true, made, there, added, lists, reads, changes, moves, removes, kept, follows, ends, falls, copied];
     Ok(all.iter().enumerate().fold(0, |acc, (i, &ok)| acc | u32::from(ok) << i))
 }
 
@@ -155,12 +157,19 @@ fn folder(root: CapRef<'_, Dir>, place: &Place) -> Result<(bool, bool), FsError>
 
 /// A file opened through a handle that is taken back reads nothing more. One detached from it, and one whose folder's handle was only
 /// closed, still do.
-fn file_falls(root: CapRef<'_, Dir>, place: &Place) -> Result<bool, FsError> {
+fn file_falls(root: CapRef<'_, Dir>, place: &Place) -> Result<(bool, bool), FsError> {
     let mut lent = fs::subdir(root, place.dir, DirRights::WORK | DirRights::LEND)?;
     let closed = fs::subdir(root, place.dir, DirRights::WORK)?;
     let fill = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
     let tied = fs::open_at(lent.as_ref(), A, fill)?;
     let wrote = fs::write_at(tied.as_ref(), 0, b"one") == Ok(3);
+    let copied = fs::open_at(lent.as_ref(), A, OpenFlags::READ_WRITE).is_ok_and(|source| {
+        let Ok(read) = sys::caps::narrow(source.as_ref(), sys::CapPerms::READ, 0, 0) else { return false };
+        let mut bytes = [0; 3];
+        sys::caps::close(source).is_ok()
+            && fs::write_at(read.as_ref(), 0, b"x").is_err_and(|e| e.word() == st(Status::CapPerms))
+            && fs::read_at(read.as_ref(), 0, &mut bytes) == Ok(3) && bytes == *b"one"
+    });
     let free = fs::open_at(lent.as_ref(), A, OpenFlags::READ | OpenFlags::DETACHED)?;
     let other = fs::open_at(closed.as_ref(), A, OpenFlags::READ)?;
     drop(closed);
@@ -171,7 +180,7 @@ fn file_falls(root: CapRef<'_, Dir>, place: &Place) -> Result<bool, FsError> {
         falls &= fs::read_at(stays.as_ref(), 0, &mut got) == Ok(3);
     }
     fs::unlink_at(lent.as_ref(), A)?;
-    Ok(wrote && ended && falls)
+    Ok((wrote && ended && falls, copied))
 }
 
 fn refused<T>(r: Result<T, FsError>) -> bool {

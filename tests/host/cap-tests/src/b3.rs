@@ -356,9 +356,7 @@ fn an_opless_use_of_an_op_mask_leaves_a_receipt() {
 #[test]
 fn a_caveated_derive_keeps_the_sources_caveats_and_adds_its_own() {
     let _g = wguard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let srv = fresh_task();
     let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0b0110)]), ..Warrant::ROOT };
     let ep = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::ENDPOINT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w))
@@ -396,9 +394,7 @@ fn a_caveated_derive_keeps_the_sources_caveats_and_adds_its_own() {
 #[test]
 fn a_caveated_copy_only_narrows() {
     let _g = wguard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let t = Box::new(crate::cap::CapTable::empty());
     crate::cap::set_clock(clock);
     let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0b0110)]), ..Warrant::ROOT };
@@ -435,9 +431,7 @@ fn a_caveated_copy_only_narrows() {
 #[test]
 fn a_caveated_derive_refuses_what_a_derive_refuses() {
     let _g = wguard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let srv = fresh_task();
     let w = Warrant { caveats: cav(&[(caveat::OP_MASK, 0b1); 5]), ..Warrant::ROOT };
     let ep = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::ENDPOINT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w))

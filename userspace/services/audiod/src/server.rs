@@ -1096,7 +1096,7 @@ impl<E: Env> Server<E> {
             end_owed: false,
             active_ns: now,
         });
-        Out::ok(Opened { period_bytes: geo.period_bytes, latency_frames: DEV_AHEAD * DEV_PERIOD_FRAMES, life: Lent::dup(end, snd::LIFE_RIGHTS) })
+        Out::ok(Opened { period_bytes: geo.period_bytes, latency_frames: DEV_AHEAD * DEV_PERIOD_FRAMES, life: Lent::dup_until(end, snd::LIFE_RIGHTS, 0) })
     }
 
     /// Capture. The kernel's gate decides, on the client's own objects.
@@ -1127,7 +1127,7 @@ impl<E: Env> Server<E> {
                 let now = self.env.now_ns();
                 let life = self.begin_life(end);
                 self.lease = Some(Lease { badge: self.caller, life, caps, xruns_seen: 0, polled_ns: now });
-                Out::ok(Opened { life: Lent::dup(end, snd::LIFE_RIGHTS), ..o })
+                Out::ok(Opened { life: Lent::dup_until(end, snd::LIFE_RIGHTS, 0), ..o })
             }
             Err(c) => out_err(c),
         }

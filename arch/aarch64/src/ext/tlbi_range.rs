@@ -201,9 +201,7 @@ mod tests {
 
     #[test]
     fn select_follows_the_probe_under_probe_policy() {
-        if !matches!(policy::TLBIRANGE, ExtPolicy::Probe) {
-            return;
-        }
+        host_needs!(matches!(policy::TLBIRANGE, ExtPolicy::Probe), "CONFIG_A64_TLBIRANGE_NEVER=n+CONFIG_A64_TLBIRANGE_REQUIRE=n");
         assert!(select(true) && range_on());
         assert!(!select(false) && !range_on());
     }

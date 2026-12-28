@@ -155,14 +155,14 @@ fn screen_sound_are_not_roles() {
     }
 }
 
-/// A wait names three registers: a count of events in the fourth is refused.
+/// The fourth wait register holds the event count.
 #[test]
-fn port_wait_count_is_refused() {
+fn port_wait_names_count() {
     use azos_abi::syscall_nr::*;
     let wait = |count: u64| unused_args_zero(SYS_PORT_WAIT, &[0x1400_0401, 4096, 5, count, 0, 0], 64);
     assert!(wait(0));
     for count in [1, 2, 64, u64::MAX] {
-        assert!(!wait(count), "count {count}");
+        assert!(wait(count), "count {count}");
     }
 }
 

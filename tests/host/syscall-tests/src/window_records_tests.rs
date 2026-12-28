@@ -14,7 +14,7 @@ static CAME: AtomicBool = AtomicBool::new(false);
 static SEEN: AtomicUsize = AtomicUsize::new(0);
 
 fn kernel_root() -> usize {
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     azos_mm::vmm::kernel_pagetable()
 }
 
@@ -62,4 +62,31 @@ fn raced_window_keeps_one_record() {
     assert_eq!(others.count(), azos_limits::MAX_MMIO_REGIONS - 1, "the raced window holds more than one");
     assert_eq!(azos_mm::vmm::map_mmio_region(RACED - BLOCK, PAGE_SIZE), Err(KernelError::CapacityFull));
     kernel_root();
+}
+
+#[test]
+fn devices_spare_moved_images() {
+    use azos_mm::vmm;
+    let _g = serial();
+    kernel_root();
+    let band = 34 << 20;
+    let end = 64 << 20;
+    let window = band + 2 * BLOCK;
+    assert_eq!(vmm::map_mmio_region(window + PAGE_SIZE, PAGE_SIZE), Ok(()));
+    assert_eq!(vmm::device_free_tail(band, end), window + BLOCK);
+    let root = vmm::create_pagetable().unwrap();
+    assert!(!vmm::claim_image(root, window, window + PAGE_SIZE));
+    vmm::destroy_user_pagetable(root);
+    let root = vmm::create_pagetable().unwrap();
+    let image = end - BLOCK;
+    assert!(vmm::claim_image(root, image, end));
+    let child = vmm::fork_cow(root).expect("fork");
+    vmm::destroy_user_pagetable(root);
+    azos_arch::LIVE_ROOT.store(child, SeqCst);
+    let held = vmm::destroy_user_pagetable(child);
+    azos_arch::LIVE_ROOT.store(0, SeqCst);
+    assert!(!held.is_empty());
+    assert_eq!(vmm::map_mmio_region(image, PAGE_SIZE), Err(KernelError::PermissionDenied));
+    vmm::destroy_user_pagetable(child);
+    assert_eq!(vmm::map_mmio_region(image, PAGE_SIZE), Ok(()));
 }

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The tree by node, for the frameworks that follow phandles: lookups over the crate's one cursor. A damaged blob is `None`,
-//! not a panic. Each scans the structure block: fine at boot, too slow for a hot path.
+//! Node and phandle lookups over the checked tree's structure block.
 
-use super::{blob_at, Tok, TokCursor};
+use super::{Tok, TokCursor};
 
 /// Deepest node nesting the parent and `reg` lookups follow.
 pub const MAX_DEPTH: usize = 16;
@@ -38,18 +37,8 @@ pub struct Fdt<'a> {
 }
 
 impl<'a> Fdt<'a> {
-    /// The tree at `ptr`, as long as its header says, once it passed [`check`](super::check): a damaged tree is no tree.
-    ///
-    /// # Safety
-    /// Same precondition as [`dtb_parse`](super::dtb_parse), and nothing writes to the blob during `'a`.
-    pub unsafe fn at(ptr: *const u8) -> Option<Fdt<'a>> {
-        // SAFETY: the caller's precondition.
-        super::check(unsafe { blob_at(ptr) }?).ok()?.fdt()
-    }
-
-    /// `None` for a bad magic, a version below 16, or blocks that do not fit in the blob.
-    pub fn parse(blob: &'a [u8]) -> Option<Fdt<'a>> {
-        TokCursor::open(blob).filter(TokCursor::struct_fits).map(|c| Fdt { c })
+    pub(super) fn new(c: TokCursor<'a>) -> Self {
+        Self { c }
     }
 
     /// The cursor after the opening token of `n`: at its first property.

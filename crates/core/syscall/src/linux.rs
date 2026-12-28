@@ -624,7 +624,7 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             // PR_SET_NAME, PR_GET_NAME.
             15 => 0,
             16 => if put_user(a1, &[0u8; 16]) { 0 } else { neg(le::EFAULT) },
-            // `PR_SET_CHILD_SUBREAPER` / `PR_GET_CHILD_SUBREAPER`: the same mark as the native `DOMAIN_SUBREAPER`.
+            // `PR_SET_CHILD_SUBREAPER` / `PR_GET_CHILD_SUBREAPER`: the same mark as the native `DOMAIN_ADOPT_ORPHANS`.
             36 => {
                 reach(k::SYS_INVOKE);
                 azos_sched::scheduler::task_subreaper(Some(a1 != 0));

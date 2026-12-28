@@ -3,10 +3,6 @@
 // A table grows by chunks of slots and gives them back. With one chunk to a table (CAP_CHUNK_SLOTS at its maximum, or no RCU_QSBR)
 // the tests of the far chunks have nothing to look at.
 
-#[macro_use]
-#[path = "../../host_skip.rs"]
-mod host_skip;
-
 use super::*;
 use crate::cap::chunk::{freed_for_tests, linked_for_tests, room_for_tests, void_is_empty_for_tests, FAR, FAR_BYTES, SLOTS};
 use crate::cap::{between_loads, caveat, Caveat, CapHandle, Caveats, Warrant, MAX_CAPS_PER_TASK};

@@ -50,7 +50,7 @@ pub(super) unsafe fn alloc_slot(pool: &mut PoolGuard) -> Option<usize> {
     // Previous occupant's "exiting" bit. Release: who reads it cleared also reads the TID cleared above (`tid_scan::live_after`).
     TASK_EXITING[i].store(false, Ordering::Release);
     DOMAIN_DEPART[i].store(DEPART_NONE, Ordering::Relaxed);
-    SUBREAPER[i].store(false, Ordering::Relaxed);
+    ORPHAN_ADOPTER[i].store(false, Ordering::Relaxed);
     EXIT_REPARENTS[i].store(false, Ordering::Relaxed);
     // A forced stop the previous occupant left counted is settled.
     stop_policy::forced_clear(&FORCED_ACCT[i], &FORCED_PENDING);

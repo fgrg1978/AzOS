@@ -65,6 +65,7 @@ fn cap_clock_ns() -> u64 {
 pub(super) fn install_cap_hooks() {
     // Before the first user task. Unset, a warrant with a deadline reads as expired, and a `RECEIPT` caveat finds none and refuses.
     azos_caps::cap_store::set_cap_event_hook(cap_event);
+    azos_caps::cap::message_refs::set_hooks(azos_irq::lines::message_handle_delta, azos_ipc::msi_bind::retire_unheld);
     azos_caps::cap_store::set_kmem_hooks(kmem_charge, kmem_discharge);
     azos_caps::cap_store::set_kmem_atomic_hook(kmem_charge_atomic);
     azos_mm::path_reserve::set_hooks(

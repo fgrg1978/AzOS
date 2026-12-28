@@ -6,5 +6,4 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-340	crates/core/ipc/src/port.rs	crates/core/ipc/src/port.rs
 290	crates/core/ipc/src/endpoint/tests.rs	crates/core/ipc/src/endpoint/tests.rs

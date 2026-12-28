@@ -21,6 +21,8 @@ with its minor raised. The tree-wide changelog is
 
 ### Changed
 
+- ABI 1.9 serves the reserved event count in `a3` of `SYS_PORT_WAIT`. Zero still requests one event. The return value counts bytes.
+
 - `SpawnReq` 3.2 (`SPAWN_REQ_MINOR_PAGE_LIMIT`): `page_limit` at offset 64, the prefix 72 bytes. The child's Domain is held to
   that many pages before its first instruction; 0 keeps the limit it inherits. A kernel of 3.1 refuses the request by its size.
 - `SYS_CAP_DERIVE` copies memory objects, sockets and open files too, never wider than the source and revoked with it. Closing a
@@ -118,6 +120,7 @@ with its minor raised. The tree-wide changelog is
 - `SUSPEND_REFUSED_*` and `HOTPLUG_REFUSED_*`: why `Power::suspend` and `Power::cpu_online` refuse.
 - `SUSPEND_REFUSED_PROVENANCE` (17): the envelope of the data the caller works on does not allow a suspend.
 - `SUSPEND_REFUSED_GUEST_RUNS` (18): a vCPU of a guest runs.
+- `HOTPLUG_REFUSED_INTERRUPT_STAYS` (15): an interrupt on the CPU would not move; `HOTPLUG_REFUSED_COUNT` bounds the reasons.
 - `guid::from_text`: the text of a GPT GUID to its bytes on the medium. A helper, no layout.
 - `PORT_SRC_OBJECT` is served, for a memory object: `PORT_EVENT_OBJECT` says that
   a hardware error took contents of it.

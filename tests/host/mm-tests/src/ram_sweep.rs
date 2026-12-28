@@ -36,8 +36,7 @@ fn dtb_sweep(fixture: &[u8], base: u64) {
         let size = mib * MIB;
         let mut fdt = fixture.to_vec();
         fdt[size_offset..size_offset + 8].copy_from_slice(&(size as u64).to_be_bytes());
-        // SAFETY: the complete fixture remains readable; only its /memory size changed.
-        let info = unsafe { azos_dtb::dtb_parse(fdt.as_ptr()) }.expect("valid QEMU DTB");
+        let info = azos_dtb::dtb_parse(azos_dtb::check(&fdt).expect("a whole tree")).expect("valid QEMU DTB");
         assert_eq!((info.mem_base, info.mem_size), (base as usize, size));
         assert_pmm_span(info.mem_base, info.mem_size, 0, size);
         assert_pmm_span(info.mem_base, info.mem_size, 256 * MIB, size.min(256 * MIB));

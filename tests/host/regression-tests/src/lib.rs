@@ -87,8 +87,9 @@ mod dtb {
             self.put_be32(FDT_END);
 
             const HDR_SIZE: usize = 40;
-            let off_dt_struct  = HDR_SIZE;
-            let off_dt_strings = HDR_SIZE + align4(self.structs.len());
+            const RSV_SIZE: usize = 16;
+            let off_dt_struct  = HDR_SIZE + RSV_SIZE;
+            let off_dt_strings = off_dt_struct + align4(self.structs.len());
             let totalsize      = off_dt_strings + self.strings.len();
 
             let mut out = Vec::with_capacity(totalsize);
@@ -96,12 +97,13 @@ mod dtb {
             out.extend_from_slice(&(totalsize as u32).to_be_bytes());
             out.extend_from_slice(&(off_dt_struct as u32).to_be_bytes());
             out.extend_from_slice(&(off_dt_strings as u32).to_be_bytes());
-            out.extend_from_slice(&0u32.to_be_bytes());               // 16 mem_rsvmap
+            out.extend_from_slice(&(HDR_SIZE as u32).to_be_bytes());  // 16 mem_rsvmap
             out.extend_from_slice(&17u32.to_be_bytes());              // 20 version
             out.extend_from_slice(&16u32.to_be_bytes());              // 24 last_comp
             out.extend_from_slice(&0u32.to_be_bytes());               // 28 boot_cpuid
             out.extend_from_slice(&(self.strings.len() as u32).to_be_bytes());
             out.extend_from_slice(&(self.structs.len() as u32).to_be_bytes());
+            out.extend_from_slice(&[0; RSV_SIZE]);
 
             out.extend_from_slice(&self.structs);
             while out.len() % 4 != 0 { out.push(0); }
@@ -147,7 +149,7 @@ mod dtb {
     #[test]
     fn dtb_4_depth_bug_recognises_root_children() {
         let blob = build_qemu_virt_like_fdt(2, 0x8000_0000, 0x800_0000, 10_000_000);
-        let info = unsafe { dtb_src::dtb_parse(blob.as_ptr()) }.expect("FDT must parse");
+        let info = dtb_src::dtb_parse(dtb_src::check(&blob).expect("a whole tree")).expect("FDT must parse");
         assert_eq!(info.num_cpus,   2,           "num_cpus must be detected");
         assert_eq!(info.mem_base,   0x8000_0000, "mem_base must come from DTB");
         assert_eq!(info.mem_size,   0x800_0000,  "mem_size must come from DTB");
@@ -157,7 +159,7 @@ mod dtb {
     #[test]
     fn dtb_4_cells_stack_does_not_leak_cpus_override_into_memory() {
         let blob = build_qemu_virt_like_fdt(1, 0x4000_0000, 0x4000_0000, 1_000_000);
-        let info = unsafe { dtb_src::dtb_parse(blob.as_ptr()) }.expect("FDT must parse");
+        let info = dtb_src::dtb_parse(dtb_src::check(&blob).expect("a whole tree")).expect("FDT must parse");
         assert_eq!(info.mem_base, 0x4000_0000);
         assert_eq!(info.mem_size, 0x4000_0000);
     }
@@ -176,7 +178,7 @@ mod dtb {
         b.end_node();
         b.end_node();
         let blob = b.build();
-        let info = unsafe { dtb_src::dtb_parse(blob.as_ptr()) }.expect("FDT must parse");
+        let info = dtb_src::dtb_parse(dtb_src::check(&blob).expect("a whole tree")).expect("FDT must parse");
         assert_eq!(info.num_cpus, 0);
         assert_eq!(info.mem_base, 0x8000_0000);
     }
@@ -185,7 +187,6 @@ mod dtb {
     fn dtb_4_invalid_magic_returns_none() {
         let mut blob = build_qemu_virt_like_fdt(1, 0, 0, 0);
         blob[0] = 0xff;
-        let info = unsafe { dtb_src::dtb_parse(blob.as_ptr()) };
-        assert!(info.is_none(), "Bad magic must be rejected");
+        assert_eq!(dtb_src::check(&blob).err(), Some(dtb_src::Damage::Magic), "Bad magic must be rejected");
     }
 }

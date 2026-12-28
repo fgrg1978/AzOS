@@ -446,6 +446,36 @@ fn tree_targets_are_validated_and_interned_once() {
     assert_ne!(tree_resource(b"/fat"), tree_resource(b"/tmp"));
 }
 
+#[test]
+fn full_tree_stops_start() {
+    use azos_caps::file_cap::{reset_for_tests, tree_resource, MAX_TREES};
+    use azos_topology::{CapSpec, MaybeStr, Topology};
+    use crate::row_seed::{seed, Seeded};
+    let _g = serial();
+    let tid = 0x7A00_0020;
+    ipc_task_pool::shim_bind(tid, SLOT);
+    azos_caps::cap_store::reset(tid);
+    reset_for_tests();
+    for i in 1..MAX_TREES {
+        assert!(tree_resource(format!("/dir{i}").as_bytes()).is_some());
+    }
+    let mut topo = Box::new(Topology::empty());
+    let row = MaybeStr::from_bytes(b"test");
+    topo.push_task(row, row, 1, &[CapSpec::folder(b"//dir1/", DirRights::READ), CapSpec::folder(b"/extra", DirRights::READ)]).unwrap();
+    let seeded = seed(&topo, tid, 0, false, None, |_, _| {});
+    let mut records = 0;
+    azos_decision::for_each(|r| {
+        if r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid
+            && r.verdict == azos_decision::Verdict::Refuse as u8 && r.n == [u64::from(FILE_CODE), 37, 0] {
+            records += 1;
+        }
+    });
+    azos_caps::cap_store::reset(tid);
+    reset_for_tests();
+    assert_eq!(seeded.whole(), Err(Seeded::NoRoom { minted: 1 }));
+    assert_eq!(records, 1);
+}
+
 // ── `open` is made beneath a directory capability (Storage L12) ─────────────
 // Every open names a directory the caller holds (a tree `Cap<File>`, the
 // `Cap<Dir>`) and a name relative to it. The directory's root is what the

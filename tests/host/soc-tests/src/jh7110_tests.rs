@@ -5,7 +5,6 @@ use crate::support::*;
 use azos_soc::clk::{Clk, ClockTree};
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_CLOCK};
-use azos_soc::fdt::Fdt;
 use azos_soc::fixed::FixedClock;
 use azos_soc::jh7110::Jh7110Clk;
 use azos_soc::Error;
@@ -23,7 +22,7 @@ fn eff(op: Op, class: Class, id: u32, value: u64) -> Ev {
 macro_rules! rig {
     ($blob:ident, $fdt:ident, $log:ident, $bus:ident, $fx:ident, $tree:ident) => {
         let $blob = board();
-        let $fdt = Fdt::parse(&$blob).unwrap();
+        let $fdt = azos_dtb::check(&$blob).unwrap().fdt();
         let $log = Log::new();
         let $bus = TraceBus::new(&$log);
         let mut $fx = Sink::new(&$log);

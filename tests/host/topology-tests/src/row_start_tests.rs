@@ -144,9 +144,7 @@ fn refused_reservation_takes_floor() {
 /// Mutant `spawn-starter-untold`.
 #[test]
 fn starter_labels_reach_child() {
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = crate::harness::serial();
     tasks();
     label::keep(STARTER, LABEL_REMOTE);

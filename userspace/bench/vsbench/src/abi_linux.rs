@@ -2128,11 +2128,7 @@ pub fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     let fail = |what: &[u8], bad: u32, last: i64| {
         abi.write(b"[VSBENCH] ioring-batch ");
         abi.write(what);
-        abi.write(b": FAIL rc=");
-        put_i(abi, last);
-        abi.write(b" in ");
-        put_u(abi, bad as u64);
-        abi.write(b" batches\n");
+        super::ioring::batch_failure(abi, b": FAIL rc=", bad, last);
     };
 
     // Syscall twins, per operation.
@@ -2237,7 +2233,7 @@ pub fn ring_setup_lanes(abi: &impl Abi, floor_ns: u64) {
 pub fn ioring_deep_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::bench_core::batch;
     use super::ioring::{label_n, DEEP_BATCHES, N_DEEP_OPS};
-    use super::{put_i, put_u, report};
+    use super::{put_i, report};
 
     let ring = match Uring::setup_sized(1024) {
         Ok(r) => r,
@@ -2265,11 +2261,7 @@ pub fn ioring_deep_lanes(abi: &impl Abi, floor_ns: u64) {
             if got != n { bad += 1; }
         });
         if bad != 0 {
-            abi.write(b"[VSBENCH] ioring-deep: FAIL rc=");
-            put_i(abi, last);
-            abi.write(b" in ");
-            put_u(abi, bad as u64);
-            abi.write(b" batches\n");
+            super::ioring::batch_failure(abi, b"[VSBENCH] ioring-deep: FAIL rc=", bad, last);
             continue;
         }
         let (label, len) = label_n(b"ioring-deep x", n);

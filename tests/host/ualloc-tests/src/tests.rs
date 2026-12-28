@@ -703,3 +703,10 @@ fn trim_of_nothing_is_nothing() {
     assert_eq!(h.trim(), 0);
     assert_eq!(h.stats().trims, 0);
 }
+
+#[test]
+fn fault_line_keeps_address() {
+    let mut line = [0; 96];
+    let n = Fault::HeaderCorrupt.write_line(0x1af, &mut line);
+    assert_eq!(&line[..n], b"[ualloc] FAULT: chunk header corrupted at 0x00000000000001af");
+}

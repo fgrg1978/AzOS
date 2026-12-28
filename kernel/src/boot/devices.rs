@@ -4,7 +4,7 @@ use crate::*;
 
 #[inline(always)]
 #[cfg_attr(not(feature = "pci"), expect(unused_variables, reason = "the CPU count is forwarded to PCI device discovery"))]
-pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usize) {
+pub(crate) fn bring_up_devices(early: &EarlyBoot, num_cpus: usize) {
     kprintln!("========================================");
     kprintln!(" Phase 6: Storage + Network");
     kprintln!("========================================");
@@ -14,12 +14,12 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     install_sched_hooks();
 
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-    boot::hwbus::note_firmware_virtio(dtb_ptr);
+    boot::hwbus::note_firmware_virtio();
     ARCH_ENTRY.map_late_mmio();
-    boot::hwbus::enumerate_firmware(dtb_ptr);
+    boot::hwbus::enumerate_firmware();
     // Clock, reset, regulator, and power domains (Kconfig SOC_FRAMEWORKS).
     #[cfg(feature = "soc")]
-    boot::soc::install(dtb_ptr);
+    boot::soc::install();
     // Seeds the wall clock before the network, so a boot record can carry a date (Kconfig DRV_RTC).
     #[cfg(feature = "rtc")]
     boot::rtc::install();
@@ -36,7 +36,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // PL022 before a TPM that may sit on it. DesignWare SSIs bind after PCI (`install_board_hw`): the RP1 answers only once its BAR is assigned.
     #[cfg(feature = "spi-pl022")]
     boot::hwbus::bind(&["spi-pl022"]);
-    install_entropy(dtb_ptr);
+    install_entropy();
 
     // Before the block device. With Kconfig DRV_NVME an NVMe controller attached here is the disk `blkdev::init` finds.
     #[cfg(feature = "pci")]

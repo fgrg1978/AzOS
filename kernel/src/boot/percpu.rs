@@ -18,17 +18,9 @@ pub(crate) const BOOT_CPU: usize = 0;
 /// alone. The riscv64 and aarch64 `firmware_table` hooks' reader.
 // arch-only: riscv64 and aarch64 read the CPU map from the DTB; x86 from ACPI.
 #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
-pub(crate) fn dtb_cpu_map(dtb_ptr: usize, boot_hw: usize, dropped: &[u64], hw: fn(u64) -> usize) -> azos_percpu::CpuMap {
+pub(crate) fn dtb_cpu_map(boot_hw: usize, dropped: &[u64], hw: fn(u64) -> usize) -> azos_percpu::CpuMap {
     let mut regs = [0u64; azos_percpu::NR_CPUS];
-    let found = if dtb_ptr == 0 {
-        None
-    } else {
-        // SAFETY: the firmware's device-tree pointer, as `dtb_parse` reads it
-        // in `early_main` (the identity-mapped or low-half address it was
-        // handed).
-        unsafe { azos_dtb::dtb_cpu_regs(dtb_ptr as *const u8, &mut regs) }
-    };
-    let found = found.unwrap_or(0);
+    let found = super::dt_tree::early(|tree| azos_dtb::dtb_cpu_regs(tree, &mut regs)).flatten().unwrap_or(0);
     let mut ids = [0usize; azos_percpu::NR_CPUS];
     let mut listed = 0;
     for &r in regs[..found.min(regs.len())].iter().filter(|r| !dropped.contains(r)) {

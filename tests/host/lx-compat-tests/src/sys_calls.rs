@@ -3,7 +3,7 @@
 //! The foreign-ABI calls of `azos_lx_sys`: which number, which words, which answer.
 
 use azos_abi::error::Status;
-use azos_abi::invoke::{DOMAIN_CHILD_CAP, DOMAIN_SELF, DOMAIN_SET_CLEAR_TID, INVOKE_REGS};
+use azos_abi::invoke::{DOMAIN_CHILD_CAP, DOMAIN_SELF, DOMAIN_CLEAR_THREAD_ON_EXIT, INVOKE_REGS};
 use azos_abi::syscall_nr::{
     futex_a1, FUTEX_OP_PI_LOCK, FUTEX_OP_PI_NAME, FUTEX_OP_PI_TRYLOCK, FUTEX_OP_PI_UNLOCK, FUTEX_PI_FOREIGN, SYS_FOREIGN_ENTRY,
     SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_GETPID, SYS_INVOKE,
@@ -33,7 +33,7 @@ fn clear_word_to_own_domain() {
     let clear = |word| unsafe { lx_sys::foreign_set_clear_tid(word) };
     assert_eq!(clear(0x2000), 0);
     assert_eq!(clear(0), -(Status::Unsupported as isize));
-    let op = u64::from(DOMAIN_SET_CLEAR_TID) | INVOKE_REGS;
+    let op = u64::from(DOMAIN_CLEAR_THREAD_ON_EXIT) | INVOKE_REGS;
     assert_eq!(calls(), vec![(SYS_INVOKE, [own_domain(), op, 0x2000, 0, 0, 0]), (SYS_INVOKE, [own_domain(), op, 0, 0, 0, 0])]);
 }
 

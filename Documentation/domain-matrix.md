@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1232. Domains: 13.
+Options and choices: 1234. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1193 | 313 | 39 | 0 |
-| robot | 1226 | 366 | 6 | 32 |
-| industrial | 1194 | 339 | 38 | 0 |
-| automotive | 1193 | 339 | 39 | 0 |
-| firmware | 1143 | 256 | 89 | 0 |
-| iot-hmi | 1193 | 356 | 39 | 0 |
-| wearable | 1143 | 273 | 89 | 0 |
-| gateway | 1193 | 337 | 39 | 0 |
-| desktop | 1194 | 379 | 38 | 0 |
-| laptop | 1194 | 379 | 38 | 0 |
-| server | 1193 | 381 | 39 | 0 |
-| ia | 1194 | 381 | 38 | 0 |
-| microvm | 1193 | 294 | 39 | 0 |
+| generic | 1195 | 313 | 39 | 0 |
+| robot | 1228 | 367 | 6 | 32 |
+| industrial | 1196 | 339 | 38 | 0 |
+| automotive | 1195 | 339 | 39 | 0 |
+| firmware | 1145 | 257 | 89 | 0 |
+| iot-hmi | 1195 | 357 | 39 | 0 |
+| wearable | 1145 | 274 | 89 | 0 |
+| gateway | 1195 | 338 | 39 | 0 |
+| desktop | 1196 | 379 | 38 | 0 |
+| laptop | 1196 | 379 | 38 | 0 |
+| server | 1195 | 381 | 39 | 0 |
+| ia | 1196 | 381 | 38 | 0 |
+| microvm | 1195 | 295 | 39 | 0 |
 
 ### Domain-specific features
 
@@ -500,6 +500,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USERSPACE_MEMPRESS` | MEMPRESS.ELF (userspace/tests/mempress) | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_NTEST` | NTEST.ELF (userspace/tests/ntest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_NTFILES` | NTFILES.ELF (userspace/tests/ntest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_SDKDIR` | SDKDIR.ELF (userspace/tests/sdktest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_SDKTEST` | SDKTEST.ELF (userspace/tests/sdktest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_STRESS` | STRESS.ELF (userspace/tests/stress) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_SYSTEST` | SYSTEST.ELF (userspace/tests/syscall_test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1051,6 +1052,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `PRESSURE_FREEZE_TEST` | Gate test: freeze the pressure service while MEMPRESS holds its limit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `PROFILER_PMU` | Profiler: sample on a PMU cycle-counter overflow | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `QEMU_DEMO_GRANTS` | QEMU: demo grants the gate's scenarios refuse or call (pwm.0, gpio.0, the demo endpoints) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `QEMU_DEV_KEYS` | QEMU: verify CONFIG.SIG and native modules under the TEST keys | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1499,7 +1501,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `SCHED_BALANCE` | Fair class: balance load between CPUs | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `SCHED_CLASS_DL` | Dispatch class: deadline (EDF + CBS reservations) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `SCHED_CLASS_RT` | Dispatch class: real-time band (fixed priority) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `SCHED_CORE` | Core scheduling: SMT siblings run one Domain at a time | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
+| `SCHED_CORE` | Core scheduling: SMT siblings run one Domain at a time | ○ | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `SCHED_DEFAULT_FAIR` | Fair, unless the priority is the band or idle | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SCHED_DEFAULT_LEGACY` | By priority (band -&gt; RT, idle -&gt; idle, else fair) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `SCHED_DEFAULT_RT` | RT for every non-idle task (static RT appliances only) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |

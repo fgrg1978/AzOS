@@ -149,6 +149,7 @@ pub fn flight_control_task(_: usize) {
     let mut cancel = azos_actuation::liveness::Cancel::default();
 
     loop {
+        azos_sched::rt::stop_turn();
         FLIGHT_TICKS.fetch_add(1, Ordering::Relaxed);
         watchdog::ran_here(azos_actuation::liveness::Loop::Flight);
         watchdog::FLIGHT_HEARTBEAT.fetch_add(1, Ordering::Relaxed);

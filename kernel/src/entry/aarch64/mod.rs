@@ -27,23 +27,23 @@ granule the kernel was built for (ID_AA64MMFR0_EL1.TGran); halting\r\n");
     }
     if secondary != 0 {
         // SAFETY: EL1, MMU off, and the boot CPU filled the tables before it started any secondary.
-        unsafe { enable_boot_map(boot_root(&raw const BOOT_ID_L1, &raw const BOOT_ID_TOP)) };
+        unsafe { enable_boot_map(boot_root(BOOT_ID_L1.as_ptr(), BOOT_ID_TOP.as_ptr())) };
         return;
     }
     unsafe {
         build_identity_map(IdentityMapConfig {
-            top: boot_root(core::ptr::null_mut(), &raw mut BOOT_ID_TOP),
-            l1: &raw mut BOOT_ID_L1,
-            l2: &raw mut BOOT_ID_L2,
-            l3: &raw mut BOOT_ID_L3,
+            top: boot_root(core::ptr::null_mut(), BOOT_ID_TOP.as_ptr()),
+            l1: BOOT_ID_L1.as_ptr(),
+            l2: BOOT_ID_L2.as_ptr(),
+            l3: BOOT_ID_L3.as_ptr(),
             base_pa: dram_base,
             user_code_pa: None,
             user_stack_pa: None,
         });
-        enable_boot_map(boot_root(&raw const BOOT_ID_L1, &raw const BOOT_ID_TOP));
+        enable_boot_map(boot_root(BOOT_ID_L1.as_ptr(), BOOT_ID_TOP.as_ptr()));
     }
     BOOT_DRAM_BASE.store(dram_base, Ordering::Relaxed);
-    BOOT_SPARE_L2_PA.store(&raw mut BOOT_ID_SPARE_L2 as u64, Ordering::Relaxed);
+    BOOT_SPARE_L2_PA.store(BOOT_ID_SPARE_L2.as_ptr() as u64, Ordering::Relaxed);
     // `enable_boot_map` sets `FPEN = 0b11`. EL0 would use FP with nothing saved.
     let cpacr = fp::set_resting_state();
     let hart = azos_sched::smp::current_cpu_id();
@@ -55,11 +55,11 @@ granule the kernel was built for (ID_AA64MMFR0_EL1.TGran); halting\r\n");
 /// A fold of every boot identity table word, to show that no secondary wrote one.
 pub(crate) fn boot_tables_digest() -> u64 {
     use azos_arch::mmu::setup::FOUR_LEVELS;
-    let tables = [&raw const BOOT_ID_L1, &raw const BOOT_ID_L2, &raw const BOOT_ID_L3, &raw const BOOT_ID_SPARE_L2];
+    let tables = [BOOT_ID_L1.as_ptr(), BOOT_ID_L2.as_ptr(), BOOT_ID_L3.as_ptr(), BOOT_ID_SPARE_L2.as_ptr()];
     let mut h = 0u64;
     // SAFETY: static tables read whole; a racing write is what the digest is meant to catch.
     unsafe {
-        for t in tables.into_iter().chain(FOUR_LEVELS.then_some(&raw const BOOT_ID_TOP)) {
+        for t in tables.into_iter().chain(FOUR_LEVELS.then_some(BOOT_ID_TOP.as_ptr())) {
             for w in &(*t).0 {
                 h = azos_arch_api::splitmix64(h ^ *w);
             }
@@ -69,17 +69,17 @@ pub(crate) fn boot_tables_digest() -> u64 {
 }
 
 /// The root of a four-level build. Unreferenced in the others, so the linker drops it.
-static mut BOOT_ID_TOP: azos_arch::mmu::setup::PageTable = azos_arch::mmu::setup::PageTable::zero();
-static mut BOOT_ID_L1: azos_arch::mmu::setup::PageTable = azos_arch::mmu::setup::PageTable::zero();
-static mut BOOT_ID_L2: azos_arch::mmu::setup::PageTable = azos_arch::mmu::setup::PageTable::zero();
-static mut BOOT_ID_L3: azos_arch::mmu::setup::PageTable = azos_arch::mmu::setup::PageTable::zero();
+static BOOT_ID_TOP: azos_arch_api::BootTable<azos_arch::mmu::setup::PageTable> = azos_arch_api::BootTable::new(azos_arch::mmu::setup::PageTable::zero());
+static BOOT_ID_L1: azos_arch_api::BootTable<azos_arch::mmu::setup::PageTable> = azos_arch_api::BootTable::new(azos_arch::mmu::setup::PageTable::zero());
+static BOOT_ID_L2: azos_arch_api::BootTable<azos_arch::mmu::setup::PageTable> = azos_arch_api::BootTable::new(azos_arch::mmu::setup::PageTable::zero());
+static BOOT_ID_L3: azos_arch_api::BootTable<azos_arch::mmu::setup::PageTable> = azos_arch_api::BootTable::new(azos_arch::mmu::setup::PageTable::zero());
 
 /// Pi 3 under QEMU: RAM ends at 0x3C00_0000 and peripherals start at 0x3F00_0000, inside the 1 GiB window.
 /// `is_ram` holds for the image and the tree too.
 pub(crate) fn early_restrict_window(is_ram: impl Fn(u64, u64) -> bool) -> usize {
     use azos_arch::mmu::setup::{restrict_dram_window, WindowTables};
-    let id = WindowTables { l2: &raw mut BOOT_ID_L2, l3: &raw mut BOOT_ID_L3 };
-    let alias = WindowTables { l2: &raw mut boot_alias::L2, l3: &raw mut boot_alias::L3 };
+    let id = WindowTables { l2: BOOT_ID_L2.as_ptr(), l3: BOOT_ID_L3.as_ptr() };
+    let alias = WindowTables { l2: boot_alias::L2.as_ptr(), l3: boot_alias::L3.as_ptr() };
     // SAFETY: the bootstrap maps' own tables for `dram_base`; the boot CPU alone runs, on the image `is_ram` keeps.
     unsafe { restrict_dram_window(id, alias, BOOT_DRAM_BASE.load(Ordering::Relaxed), is_ram) }
 }
@@ -99,11 +99,11 @@ pub(crate) fn extend_boot_alias(ram_start: u64, ram_end: u64, fresh_pa: u64) {
     // SAFETY: boot CPU, before the PMM hands out a frame and before a secondary starts. The pages are the PMM's reserved prefix.
     unsafe {
         azos_arch::mmu::setup::extend_ttbr1_alias(
-            &raw mut boot_alias::L1, &raw mut boot_alias::L2, fresh(fresh_pa), fresh_pa,
+            boot_alias::L1.as_ptr(), boot_alias::L2.as_ptr(), fresh(fresh_pa), fresh_pa,
             dram_base, ram_start, ram_end, true, is_ram);
         let id_pa = fresh_pa + pages as u64 * page;
         azos_arch::mmu::setup::extend_ttbr1_alias(
-            &raw mut BOOT_ID_L1, &raw mut BOOT_ID_L2, fresh(id_pa), id_pa,
+            BOOT_ID_L1.as_ptr(), BOOT_ID_L2.as_ptr(), fresh(id_pa), id_pa,
             dram_base, ram_start, ram_end, false, is_ram);
     }
 }
@@ -112,7 +112,7 @@ pub(crate) fn extend_boot_alias(ram_start: u64, ram_end: u64, fresh_pa: u64) {
 pub(crate) static BOOT_DRAM_BASE: AtomicU64 = AtomicU64::new(0);
 
 /// Physical address taken while the PC still runs at the image's physical address.
-static mut BOOT_ID_SPARE_L2: azos_arch::mmu::setup::PageTable = azos_arch::mmu::setup::PageTable::zero();
+static BOOT_ID_SPARE_L2: azos_arch_api::BootTable<azos_arch::mmu::setup::PageTable> = azos_arch_api::BootTable::new(azos_arch::mmu::setup::PageTable::zero());
 static BOOT_SPARE_L2_PA: AtomicU64 = AtomicU64::new(0);
 
 /// Pi 5 PL011 at 0x10_7d00_1000 sits in neither gigabyte of the bootstrap map.
@@ -122,7 +122,7 @@ pub(crate) fn early_map_device(pa: u64) -> bool {
     // SAFETY: the bootstrap map's own tables for `dram_base`, the spare table at its recorded physical address, and `pa` is still untouched.
     unsafe {
         azos_arch::mmu::setup::identity_map_device_block(
-            &raw mut BOOT_ID_L1, &raw mut BOOT_ID_L2, &raw mut BOOT_ID_SPARE_L2, spare_pa, dram_base, pa)
+            BOOT_ID_L1.as_ptr(), BOOT_ID_L2.as_ptr(), BOOT_ID_SPARE_L2.as_ptr(), spare_pa, dram_base, pa)
     }
 }
 
@@ -144,13 +144,21 @@ fn early_halt(msg: &[u8]) -> ! {
 pub static CORE_CPACR: [AtomicU64; crate::MAX_HARTS] =
     [const { AtomicU64::new(0) }; crate::MAX_HARTS];
 
-/// Runs before the relocations are applied, so it reads no pointer-bearing word.
-#[unsafe(no_mangle)]
-pub extern "C" fn aarch64_early_kaslr(dtb: u64, img: u64, img_end: u64, rela: u64, rela_end: u64, link_pa: u64, dram_base: u64) {
+pub(crate) fn tree_window(dtb: u64, dram_base: u64) -> usize {
     const WINDOW: u64 = 1 << 30;
-    let dtb_bytes = if dtb >= dram_base && dtb < dram_base + WINDOW { (dram_base + WINDOW - dtb) as usize } else { 0 };
+    dtb.checked_sub(dram_base).and_then(|offset| WINDOW.checked_sub(offset)).unwrap_or(0) as usize
+}
+
+/// # Safety
+/// Boot CPU, identity window live, with exclusive access to the loader's tree and image.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aarch64_early_kaslr(dtb: u64, img: u64, img_end: u64, rela: u64, rela_end: u64, link_pa: u64, dram_base: u64) {
+    let dtb_bytes = tree_window(dtb, dram_base);
     // SAFETY: boot CPU, EL1, identity map live, before any relocation and the jump to the upper half.
-    if let Err(f) = unsafe { azos_arch::mmu::kaslr_boot::boot(dtb, dtb_bytes, img, img_end, rela, rela_end, link_pa) } {
+    if let Err(f) = unsafe {
+        let seed = crate::boot::dt_handoff::kaslr_seed(dtb as usize, dtb_bytes, img, img_end);
+        azos_arch::mmu::kaslr_boot::boot(seed, img, img_end, rela, rela_end, link_pa)
+    } {
         early_halt(f.text());
     }
 }
@@ -164,9 +172,10 @@ pub extern "C" fn aarch64_early_misplaced() -> ! {
 /// Kept so `pmm_floor` can add RAM past the first gigabyte.
 pub(crate) mod boot_alias {
     use azos_arch::mmu::setup::PageTable;
-    pub(crate) static mut L1: PageTable = PageTable::zero();
-    pub(crate) static mut L2: PageTable = PageTable::zero();
-    pub(crate) static mut L3: PageTable = PageTable::zero();
+    use azos_arch_api::BootTable;
+    pub(crate) static L1: BootTable<PageTable> = BootTable::new(PageTable::zero());
+    pub(crate) static L2: BootTable<PageTable> = BootTable::new(PageTable::zero());
+    pub(crate) static L3: BootTable<PageTable> = BootTable::new(PageTable::zero());
 }
 
 /// No lock, no atomic: runs after `aarch64_early_mmu_init`, before `kernel_main`'s first lock.
@@ -174,27 +183,28 @@ pub(crate) mod boot_alias {
 pub extern "C" fn aarch64_early_ttbr1_alias(img: u64, img_end: u64, dram_base: u64) {
     use azos_arch::mmu::kaslr;
     use azos_arch::mmu::setup::{boot_root, enable_ttbr1_alias, ImageAlias, PageTable, Ttbr1AliasConfig};
+    use azos_arch_api::BootTable;
 
     // Unreferenced where the image does not slide, so the linker drops it.
-    static mut L2_IMG: PageTable = PageTable::zero();
-    static mut L1_IMG: PageTable = PageTable::zero();
-    static mut TOP: PageTable = PageTable::zero();
+    static L2_IMG: BootTable<PageTable> = BootTable::new(PageTable::zero());
+    static L1_IMG: BootTable<PageTable> = BootTable::new(PageTable::zero());
+    static TOP: BootTable<PageTable> = BootTable::new(PageTable::zero());
     use boot_alias::{L1, L2, L3};
 
     let image = if kaslr::image_slid() {
         let image_va = img.wrapping_add(kaslr::image_bias());
         let (va_block, pa_block, blocks) = azos_arch_api::kaslr::image_blocks(&kaslr::LAYOUT, image_va, img, img_end - img);
-        Some(ImageAlias { l1: boot_root(core::ptr::null_mut(), &raw mut L1_IMG), l2: &raw mut L2_IMG, va_block, pa_block, blocks })
+        Some(ImageAlias { l1: boot_root(core::ptr::null_mut(), L1_IMG.as_ptr()), l2: L2_IMG.as_ptr(), va_block, pa_block, blocks })
     } else {
         None
     };
 
     unsafe {
         enable_ttbr1_alias(Ttbr1AliasConfig {
-            top: boot_root(core::ptr::null_mut(), &raw mut TOP),
-            l1: &raw mut L1,
-            l2: &raw mut L2,
-            l3: &raw mut L3,
+            top: boot_root(core::ptr::null_mut(), TOP.as_ptr()),
+            l1: L1.as_ptr(),
+            l2: L2.as_ptr(),
+            l3: L3.as_ptr(),
             base_pa: dram_base,
             image,
         });
@@ -231,7 +241,7 @@ pub extern "C" fn aarch64_secondary_ttbr1_attach() -> u64 {
         tcr &= !(azos_arch::mmu::TCR_E0PD1 | azos_arch::mmu::TCR_HA);
     }
     unsafe {
-        azos_arch::sysregs::write_tcr_el1(tcr);
+        azos_arch::sysregs::load_tcr_el1(tcr);
         core::arch::asm!("msr TTBR1_EL1, {0}", "isb", in(reg) ttbr1, options(nostack));
         azos_arch::sysregs::tlbi_vmalle1is();
         core::arch::asm!("isb", options(nostack));

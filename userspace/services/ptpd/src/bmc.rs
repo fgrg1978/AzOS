@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Best master clock for a slave-only ordinary clock (IEEE 1588-2019 §9.3). Class is 255 and this node sends no Announce, so it never offers itself. Follow the best foreign master that qualifies, or follow none.
-//! A foreign master qualifies (§9.3.2.5) after [`FOREIGN_MASTER_THRESHOLD`] of its Announces arrive inside [`FOREIGN_MASTER_WINDOW`] announce intervals. One stray Announce selects nothing.
+//! A foreign master qualifies (§9.3.2.5) after [`FOREIGN_MASTER_THRESHOLD`] of its Announces arrive inside [`ANNOUNCE_WINDOW`] announce intervals. One stray Announce selects nothing.
 //! Silence of [`RECEIPT_TIMEOUT`] announce intervals drops a master (§9.2.6.12). The next best takes its place.
 //! The master followed is kept while it is heard: another must be better than it for [`HOLD_WINDOWS`] qualification windows without a break, so a stray or forged better Announce does not move the clock at once. A master that is lost is replaced at once.
 //! Different grandmasters compare (§9.3.4) on priority1, class, accuracy, offset scaled log variance, priority2, then identity. Smaller wins. The same grandmaster on two paths compares on steps removed, then the sender's port identity. The standard also breaks a one-step-longer tie by comparing this node's own ports, to cut a loop. That case cannot happen here: one port, and nothing is forwarded.
@@ -14,7 +14,7 @@ pub const MAX_FOREIGN: usize = 4;
 /// Announces inside the window that qualify a foreign master.
 pub const FOREIGN_MASTER_THRESHOLD: u8 = 2;
 /// Qualification window, in announce intervals.
-pub const FOREIGN_MASTER_WINDOW: u64 = 4;
+pub const ANNOUNCE_WINDOW: u64 = 4;
 /// Qualification windows a better master waits before it replaces the one followed.
 pub const HOLD_WINDOWS: u64 = azos_limits::PTPD_MASTER_HOLD_WINDOWS as u64;
 /// Announce intervals of silence before a master is dropped.
@@ -140,7 +140,7 @@ impl Table {
         f.utc_offset = a.utc_offset;
         f.interval_ns = interval_ns;
         f.last = now;
-        if now.saturating_sub(f.window_start) > FOREIGN_MASTER_WINDOW * interval_ns {
+        if now.saturating_sub(f.window_start) > ANNOUNCE_WINDOW * interval_ns {
             f.window_start = now;
             f.count = 0;
         }
@@ -167,7 +167,7 @@ impl Table {
             let waited = match &current {
                 Some(c) if compare(&f.data, f.sender, &c.data, c.sender) == Ordering::Less => {
                     // The longer interval of the two: a challenger does not shorten its own wait.
-                    let hold = HOLD_WINDOWS * FOREIGN_MASTER_WINDOW * f.interval_ns.max(c.interval_ns);
+                    let hold = HOLD_WINDOWS * ANNOUNCE_WINDOW * f.interval_ns.max(c.interval_ns);
                     now.saturating_sub(*f.better_since.get_or_insert(now)) >= hold
                 }
                 Some(_) => {

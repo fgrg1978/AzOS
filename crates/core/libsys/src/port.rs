@@ -14,7 +14,7 @@ use azos_abi::syscall_nr::{
 };
 use azos_abi::time::ClockId;
 
-use super::{invoke_args, invoke_values, syscall3};
+use super::{invoke_args, invoke_values, syscall4};
 
 pub type Event = PortEventInfo;
 
@@ -130,12 +130,21 @@ pub fn poll(port: CapRef<'_, Port>) -> Result<Option<Event>, PortError> {
 /// Next event, or `None` if absolute `deadline_ns` passes first (`u64::MAX` waits, a past instant polls). `Cap(Stale)` if destroyed while waiting, `Cap(NoSpace)` at the waiter cap, `Busy` if the scheduler will not block.
 #[inline(always)]
 pub fn wait(port: CapRef<'_, Port>, deadline_ns: u64) -> Result<Option<Event>, PortError> {
-    let mut b = [0u8; PORT_WAIT_EVENT_BYTES];
-    match unsafe { syscall3(SYS_PORT_WAIT, port.raw() as u64, b.as_mut_ptr() as u64, deadline_ns) } {
-        0 => Ok(None),
-        r if r > 0 => Ok(Some(port_event_decode(&b))),
-        r => Err(port_error(r)),
+    let mut buf = [[0; PORT_WAIT_EVENT_BYTES]; 1];
+    let n = wait_batch(port, deadline_ns, &mut buf)?;
+    Ok((n != 0).then(|| port_event_decode(&buf[0])))
+}
+
+/// Wait once and fill a prefix of `out` with wire events in delivery order.
+/// The return value counts records suitable for `port_event_decode`.
+pub fn wait_batch(port: CapRef<'_, Port>, deadline_ns: u64, out: &mut [[u8; PORT_WAIT_EVENT_BYTES]]) -> Result<usize, PortError> {
+    if out.is_empty() {
+        return Ok(0);
     }
+    // Zero in a3 is the original single-event form.
+    let count = if out.len() == 1 { 0 } else { out.len() as u64 };
+    let r = unsafe { syscall4(SYS_PORT_WAIT, port.raw() as u64, out.as_mut_ptr() as u64, deadline_ns, count) };
+    if r < 0 { Err(port_error(r)) } else { Ok(r as usize / PORT_WAIT_EVENT_BYTES) }
 }
 
 /// Destroy the port. The `Cap` word stays and a later use is `Cap(Stale)`. Drop destroys it too.

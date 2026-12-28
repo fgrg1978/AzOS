@@ -7,4 +7,3 @@
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
 348	crates/lib/bench/src/lib.rs	crates/lib/bench/src/lib.rs
-232	crates/domains/robot/safety-core/src/actuation.rs	crates/domains/robot/safety-core/src/actuation.rs

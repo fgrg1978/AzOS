@@ -77,7 +77,8 @@ fn reference_auditor_row_and_grant() {
     let t = default_minimal();
     let r = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_AUDREF_IMAGE);
     assert_eq!(r.is_some(), azos_limits::USERSPACE_AUDREF, "the row exists exactly with its image");
-    let Some(r) = r else { return };
+    host_needs!(azos_limits::USERSPACE_AUDREF, "CONFIG_USERSPACE_AUDREF=y");
+    let r = r.expect("the row of an image this configuration ships");
     assert!(r.auditor && r.start, "the role, started at boot");
     let caps = t.caps_of(r);
     let named = |c: &[CapSpec]| c.iter().map(|c| (c.kind, c.perms, c.target.as_bytes().to_vec(), c.transfer)).collect::<Vec<_>>();

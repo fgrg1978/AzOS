@@ -67,7 +67,10 @@ fn short_image_keeps_nothing() {
     let _g = serial();
     let digest = [7; 32];
     let before = azos_mm::shim_pages_in_use();
-    assert_eq!(admit(0, &file(TOO_MANY), &digest, Some(digest)), Err(SysImageFileRefusal::Missing));
+    let oom = SysImageFileRefusal::NoMemory;
+    assert!(matches!(crate::sysimage::file_buffer(TOO_MANY * PAGE), Err(e) if e == oom));
+    assert_eq!((oom as u64, oom.to_string()), (7, "not enough memory to load the image".to_owned()));
+    assert_eq!(admit(0, &file(TOO_MANY), &digest, Some(digest)), Err(oom));
     assert_eq!(azos_mm::shim_pages_in_use(), before, "the read-only part stayed");
     assert!(loaded().iter().all(Option::is_none), "half an image is served");
     assert_eq!(admit(0, &file(2), &digest, Some(digest)), Ok((3 * PAGE, BASE)));

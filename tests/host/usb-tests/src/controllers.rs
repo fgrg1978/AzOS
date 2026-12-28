@@ -134,9 +134,7 @@ fn listing_keeps_controllers_apart() {
     use azos_usb::listing::Lister;
     let whole = Claim::new(1, azos_usb::class::WHOLE_DEVICE, 1);
     let mut l = Lister::new();
-    if azos_usb::HC_MAX < 2 {
-        return;
-    }
+    host_needs!(azos_usb::HC_MAX >= 2, "CONFIG_USB_HC_MAX=4");
     l.attach(whole.0, 0x1111_0001, 0, 0);
     l.attach(whole.on(1, 1).0, 0x2222_0002, 0, 0);
     assert_eq!(l.present(), 2);
@@ -170,9 +168,7 @@ fn each_controller_has_its_slice() {
     use azos_usb::ring3::wire::{decode_open, encode_sub, Event};
     use azos_usb::ring3::{Bridge, Layout, Op, Reply, Request, View, Window};
     use azos_usb::usbcore::pipe::{Dir, PipeRings, Transfer};
-    if azos_usb::HC_MAX < 2 {
-        return;
-    }
+    host_needs!(azos_usb::HC_MAX >= 2, "CONFIG_USB_HC_MAX=4");
     let rings: &'static [PipeRings] = Box::leak((0..2 * MAX_PIPES).map(|_| PipeRings::new()).collect());
     let mut rigs = [Rig::over((&rings[..MAX_PIPES]).try_into().unwrap()), Rig::over((&rings[MAX_PIPES..]).try_into().unwrap())];
     rigs[1].usb.place(1, 1);

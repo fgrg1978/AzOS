@@ -340,7 +340,7 @@ files-right-widened-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 install-at-swept-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
-fork-reserve-live-canary = []
+reservation-is-live-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
 endpoint-device-gen-after-grant-canary = []

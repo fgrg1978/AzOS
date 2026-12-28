@@ -1,6 +1,6 @@
 # AzOS roadmap
 
-> **AzOS is the kernel where every call can carry its deadline and every physical
+> **AzOS is the kernel where descriptor calls can carry deadlines and every physical
 > effect carries its authority: admitted against a declared budget, or refused
 > with a receipt. It never degrades silently.**
 
@@ -26,7 +26,7 @@ Each item names the code that implements it; the reference documentation is in
 - **Deadlines in the call.** The call descriptor carries an absolute deadline
   and the clock it is measured on, or 0 for none; a call whose deadline has
   passed is refused before it is queued. The register form, which the IPC fast
-  path takes, has no deadline.
+  path takes, carries no deadline of its own.
 - **Capabilities with a warrant tree.** Typed handles that can be narrowed,
   given an expiry and revoked with everything derived from them. 30 system
   calls; everything else is an operation on an object a task holds.

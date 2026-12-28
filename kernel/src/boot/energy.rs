@@ -40,13 +40,9 @@ fn topology_spec() -> azos_energy::EnergySpec {
 
 /// After `install_topology`, before the scheduler starts.
 /// On x86_64 a hybrid part with no topology model waits for its APs ([`install_energy_after_smp`]): CPUID answers for the CPU that runs it.
-pub(crate) fn install_energy(num_cpus: usize, dtb_ptr: usize) {
+pub(crate) fn install_energy(num_cpus: usize) {
     let spec = topology_spec();
-    let dt = if dtb_ptr != 0 {
-        unsafe { azos_dtb::dtb_energy(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }
-    } else {
-        None
-    };
+    let dt = super::dt_tree::tree().and_then(azos_dtb::dtb_energy);
     match &dt {
         Some(d) => kprintln!(
             "[ENERGY] dtb: {} cpu node(s), {} OPP table(s), {} idle state(s){}",
@@ -73,7 +69,7 @@ pub(crate) fn install_energy(num_cpus: usize, dtb_ptr: usize) {
         install_suspend();
         return;
     }
-    let (model, r) = azos_energy::resolve(&spec.model, from_dtb, None, firmware_model(dtb_ptr, num_cpus), num_cpus);
+    let (model, r) = azos_energy::resolve(&spec.model, from_dtb, None, firmware_model(num_cpus), num_cpus);
     install_model(model, r, spec, dt.as_ref(), num_cpus);
     #[cfg(feature = "system-suspend")]
     install_suspend();
@@ -83,18 +79,15 @@ pub(crate) fn install_energy(num_cpus: usize, dtb_ptr: usize) {
 /// Called on every Pi even when the topology or the DTB already has a model. The probe is needed either way, and `resolve` takes this model only when nothing earlier declared one.
 // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
 #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "thermal-watch-smoke")))]
-fn firmware_model(
-    dtb_ptr: usize,
-    num_cpus: usize,
-) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
-    crate::entry::aarch64::ext::rpi_mbox::enable_from_tree(dtb_ptr)?;
+fn firmware_model(num_cpus: usize) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
+    crate::entry::aarch64::ext::rpi_mbox::enable_from_tree()?;
     crate::entry::aarch64::ext::rpi_mbox::energy_model(num_cpus)
 }
 
 /// No other board reports a clock range to build a model from.
 // arch-only: as the aarch64 one.
 #[cfg(not(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "thermal-watch-smoke"))))]
-fn firmware_model(_dtb_ptr: usize, _num_cpus: usize) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
+fn firmware_model(_num_cpus: usize) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
     None
 }
 

@@ -68,3 +68,22 @@ fn one_writer_takes_the_enum() {
     assert!(by_number.is_empty(), "a bare number: {by_number:?}");
     assert!(writes_by_number("azos_decision::record(\n    Rule::HardeningFallback, Verdict::Refuse, 13, [0; 3]);"), "the scan sees one");
 }
+
+#[test]
+fn why_names_count_attempts() {
+    use azos_decision::{Guard, ProvenanceRecord, Rule, Verdict};
+    for (guard, code) in [(Guard::SshKeyUncounted, 0), (Guard::SshKeyUncounted, 19), (Guard::PageTablePool, 6)] {
+        let rec = ProvenanceRecord::new(Rule::HardeningFallback as u8, Verdict::Refuse as u8, guard as u32, [2, 3, code]);
+        let (mut line, mut chain) = (String::new(), String::new());
+        rec.write_line(&mut line).unwrap();
+        rec.write_chain(&mut chain).unwrap();
+        for output in [line, chain] {
+            assert!(output.contains("isa=2"));
+            if guard == Guard::SshKeyUncounted {
+                assert!(output.contains(&format!("tries=3 code={code}")), "{output}");
+            } else {
+                assert!(!output.contains("tries=") && !output.contains("code="), "{output}");
+            }
+        }
+    }
+}

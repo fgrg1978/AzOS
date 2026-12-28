@@ -15,9 +15,6 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 use azos_libsys as sys;
 use sys::targets::Dir;
 use sys::CapRef;
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
-use core::ptr::{addr_of, addr_of_mut};
 
 mod keep;
 mod vol;
@@ -188,15 +185,28 @@ fn ring_index(region: &Region, source: u8) -> Option<usize> {
     (0..region.rings()).find(|&i| region.ring(i).is_some_and(|r| r.source() == source))
 }
 
-/// In `.bss`: two readers of every ring and the batch are over half the stack the image asks for.
-struct SinkCell(UnsafeCell<MaybeUninit<Sink>>);
-// SAFETY: logd runs one thread, and only `run`, entered once, reaches it.
-unsafe impl Sync for SinkCell {}
-static SINK: SinkCell = SinkCell(UnsafeCell::new(MaybeUninit::uninit()));
+// Keep both readers and the batch in static storage to fit the image's stack.
+static SINK: sys::Claim<Sink> = sys::Claim::new(Sink {
+    hz: 0,
+    rd: Merge::EMPTY,
+    committed: Merge::EMPTY,
+    stall: Stall::new(),
+    keep: Keep::EMPTY,
+    written: 0,
+    batch: [0; BATCH],
+    n: 0,
+    lead: Lead { len: 0, seam: false },
+    sec: None,
+    ack: None,
+    lost: Lost::EMPTY,
+});
 
-struct Sink {
+struct Output {
     vol: SysVol,
     store: Store,
+}
+
+struct Sink {
     hz: u64,
     rd: Merge<PAYLOAD>,
     /// The reader as of the last write the files hold. A failed write puts `rd` back to it.
@@ -228,15 +238,16 @@ impl Sink {
     }
 
     /// Write the batch. False, and the reader back at the last write, when the volume refused.
-    fn flush(&mut self) -> bool {
+    fn flush(&mut self, output: &mut Output) -> bool {
         if self.n == 0 {
             self.committed = self.rd;
             return true;
         }
         let ts = self.ticks();
         let seq = ring_index(self.rd.region(), SOURCE_KLOG).map_or(0, |k| self.committed.cursor(k)).saturating_sub(1);
+        let hz = self.hz;
         if batch::flush(&mut self.batch, &mut self.n, &mut self.lead,
-            |bytes| self.store.write(&mut self.vol, bytes, ts, self.hz), |out| azos_logstore::seam_line(seq, ts, self.hz, out)) {
+            |bytes| output.store.write(&mut output.vol, bytes, ts, hz), |out| azos_logstore::seam_line(seq, ts, hz, out)) {
             self.committed = self.rd;
             match (self.ack, self.sec) {
                 (Some(p), Some(i)) => p.commit(&mut self.lost, self.rd.cursor(i)),
@@ -274,11 +285,11 @@ impl Sink {
         })
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, output: &mut Output) {
         let mut env = Envelope::default();
         let mut payload = [0u8; PAYLOAD];
         loop {
-            if (self.n + LINE_MAX > BATCH || self.lost.is_full()) && !self.flush() {
+            if (self.n + LINE_MAX > BATCH || self.lost.is_full()) && !self.flush(output) {
                 return;
             }
             match self.rd.next(&mut env, &mut payload) {
@@ -325,7 +336,7 @@ impl Sink {
         // What the budgets held back: each bucket's newest sample, then the count.
         while let Some((sample, held)) = self.keep.telemetry_held() {
             let (env, payload) = env_of(&sample);
-            if self.n + LINE_MAX > BATCH && !self.flush() {
+            if self.n + LINE_MAX > BATCH && !self.flush(output) {
                 return;
             }
             if let Some(k) = render(&env, &payload, self.hz, &mut self.batch[self.n..]) {
@@ -341,7 +352,7 @@ impl Sink {
                 self.note(i, b"records held back for want of LOGD_TELEMETRY_KEYS: ", unplaced);
             }
         }
-        if self.flush() && self.written < 2 {
+        if self.flush(output) && self.written < 2 {
             self.written += 1;
             if self.written == 2 {
                 say(b"[logd] two periods on the volume\n");
@@ -352,40 +363,23 @@ impl Sink {
 
 /// `region`'s reader from every ring's oldest record, into `m`, built on this frame and not the caller's.
 #[inline(never)]
-fn reader_into(m: &mut MaybeUninit<Merge<PAYLOAD>>, region: Region) {
-    m.write(Merge::oldest(region));
+fn reader_into(m: &mut Merge<PAYLOAD>, region: Region) {
+    *m = Merge::oldest(region);
 }
 
-/// Set the sink up in its cell. True when resumed after the files' last records.
-/// Own frame, not `run`'s: the scan and the resume line are several KiB, and the drain never needs them.
+/// Open the output and position the sink's readers. Keep recovery buffers on this frame.
 #[inline(never)]
-fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool) {
+fn open(sink: &mut Sink, region: Region, root: CapRef<'static, Dir>) -> (Output, bool) {
     let mut vol = SysVol { root };
     let limit = azos_limits::LOGD_FILE_KB as u64 * 1024;
     let (store, tail) = Store::recover(&mut vol, &Files::KLOG, azos_limits::LOGD_FILES_KEEP as u8, limit);
     let hz = region.ts_hz();
-    let keep = Keep::<KEYS>::new(azos_limits::LOGD_DECISIONS_ALL, azos_limits::LOGD_DECISIONS_PER_SEC as u64,
+    sink.keep = Keep::new(azos_limits::LOGD_DECISIONS_ALL, azos_limits::LOGD_DECISIONS_PER_SEC as u64,
         azos_limits::LOGD_TELEMETRY_PER_SEC as u64, azos_limits::LOGD_POLL_MS as u64);
-    let p: *mut Sink = SINK.0.get().cast();
-    // SAFETY: one thread, and `open` is called once, so nothing else reaches the cell.
-    // Field by field, in place (a `Sink` value would be built on this frame first), and the reference is taken after the last field.
-    let sink = unsafe {
-        reader_into(&mut *addr_of_mut!((*p).rd).cast(), region);
-        addr_of_mut!((*p).committed).copy_from_nonoverlapping(addr_of!((*p).rd), 1);
-        addr_of_mut!((*p).batch).write_bytes(0, 1);
-        addr_of_mut!((*p).vol).write(vol);
-        addr_of_mut!((*p).store).write(store);
-        addr_of_mut!((*p).hz).write(hz);
-        addr_of_mut!((*p).stall).write(Stall::new());
-        addr_of_mut!((*p).keep).write(keep);
-        addr_of_mut!((*p).written).write(0);
-        addr_of_mut!((*p).n).write(0);
-        addr_of_mut!((*p).lead).write(Lead { len: 0, seam: false });
-        addr_of_mut!((*p).sec).write(ring_index(&region, SOURCE_SECURITY));
-        addr_of_mut!((*p).ack).write(map_ack());
-        addr_of_mut!((*p).lost).write(Lost::EMPTY);
-        &mut *p
-    };
+    sink.hz = hz;
+    sink.sec = ring_index(&region, SOURCE_SECURITY);
+    sink.ack = map_ack();
+    reader_into(&mut sink.rd, region);
     let rd = &mut sink.rd;
 
     // Resume after each ring's last line only when the kernel-log ring still holds the files' last record (the same boot). Anything else starts every ring at its oldest.
@@ -413,7 +407,7 @@ fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool)
         }
     }
     sink.committed = sink.rd;
-    (sink, resumed)
+    (Output { vol, store }, resumed)
 }
 
 #[sys::main(panic_exit = 70)]
@@ -432,7 +426,10 @@ fn run() -> i32 {
         say(b"logd: no directory granted\n");
         return 0;
     };
-    let (sink, resumed) = open(region, root);
+    let Some(sink) = SINK.take() else {
+        return 1;
+    };
+    let (mut output, resumed) = open(sink, region, root);
     let hz = sink.hz;
     say(b"[logd] AzOS record sink (klog.ring to KLOGn.TXT)\n");
     // What the ring dropped before this run read it, and no earlier run wrote (the page's `next` is where the last one stopped): lost.
@@ -461,7 +458,7 @@ fn run() -> i32 {
     let period_ns = azos_limits::LOGD_POLL_MS as u64 * 1_000_000;
     let mut next = sys::vdso_now_ns() + period_ns;
     loop {
-        sink.drain();
+        sink.drain(&mut output);
         if let Some(p) = sink.ack {
             p.beat.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }

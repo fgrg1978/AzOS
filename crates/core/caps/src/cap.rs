@@ -1035,8 +1035,9 @@ fn now_ms() -> u64 {
     now_ns() / 1_000_000
 }
 
+/// Current monotonic time for enforcing warrant deadlines.
 #[inline]
-pub(crate) fn clock_ns() -> u64 {
+pub fn clock_ns() -> u64 {
     now_ns()
 }
 
@@ -1595,6 +1596,8 @@ const _: () = {
     }
 };
 
+#[path = "message_refs.rs"]
+pub mod message_refs;
 #[path = "senders.rs"]
 pub mod senders;
 #[path = "serving.rs"]
@@ -1863,6 +1866,7 @@ impl CapTable {
         serving::gone(w);
         self.tell_below(i, w, mode);
         Self::note_minted(w, -1);
+        message_refs::slot(w, -1);
         self.release_warrant(i, w, mode, handed);
         if CapSlotCell::w_generation(w) == CapHandle::MAX_GENERATION {
             self.parked.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2074,6 +2078,7 @@ impl CapTable {
         cell.0.store(CapSlotCell::encode(s) | flag, core::sync::atomic::Ordering::Release);
         self.note_sender(cell.word(), 1);
         Self::note_minted(cell.word(), 1);
+        message_refs::slot(cell.word(), 1);
         self.note_used(slot_idx);
         self.free_from.store(slot + 1, core::sync::atomic::Ordering::Relaxed);
         self.uncache(s.ty, s.resource);
@@ -3389,6 +3394,7 @@ impl CapTable {
         cell.0.store(CapSlotCell::encode(s) | flag, core::sync::atomic::Ordering::Release);
         self.note_sender(cell.word(), 1);
         Self::note_minted(cell.word(), 1);
+        message_refs::slot(cell.word(), 1);
         self.note_used(handle.slot() as usize);
         self.uncache(kind, resource);
         true
@@ -3420,10 +3426,10 @@ impl CapTable {
     /// the slot is free, never granted, resolves nothing and counts as no
     /// sender, and keeps `handle`'s generation for [`Self::fill_reserved`] or
     /// [`Self::release_reserved_all`]. Refused as [`Self::install_at`] refuses,
-    /// a sweep aside. Canary `fork-reserve-live-canary`: a live root copy
+    /// a sweep aside. Canary `reservation-is-live-canary`: a live root copy
     /// stands in the slot.
     pub fn reserve_at(&self, handle: CapHandle, perms: CapPerms, resource: u32) -> bool {
-        if cfg!(feature = "fork-reserve-live-canary") {
+        if cfg!(feature = "reservation-is-live-canary") {
             return self.install_at(handle, perms, resource, &Warrant::ROOT);
         }
         let Some((_, gen, cell)) = self.place_for(handle) else { return false };

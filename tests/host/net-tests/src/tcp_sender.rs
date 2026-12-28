@@ -34,18 +34,6 @@ pub(crate) const WIN: u16 = 65535;
 /// `TCP_SND_BUF_SIZE` = `TCP_BUF_SIZE` in `tcp.rs`. It bounds the flight twice: `send_data` never lets it pass, and `grow_cwnd` never lets `cwnd` pass it.
 const SEND_RING: usize = TCP_BUF_SIZE;
 
-/// False when the ring, not `cwnd`, would bound the flight. The test then prints why and returns.
-fn send_ring_holds(test: &str, needed: usize, flight: &str) -> bool {
-    if SEND_RING >= needed {
-        return true;
-    }
-    println!(
-        "[skip] tcp_sender::{test}: needs a send ring of at least {needed} B ({flight}), \
-         so that cwnd and not the ring bounds the flight; this build's is {SEND_RING} B",
-    );
-    false
-}
-
 fn seg(
     src_port: u16, dst_port: u16, seq: u32, ack: u32,
     flags: u8, window: u16, opts: &[u8], payload: &[u8],
@@ -1231,13 +1219,8 @@ fn lost_ranges_are_resent_before_new_data_and_sacked_bytes_never_are() {
 /// One ACK releases at most `RECOVERY_RETX_BURST` (four). `send_data` resends what is still lost before it takes new data.
 #[test]
 fn a_send_during_sack_recovery_resends_lost_ranges_before_taking_new_data() {
-    if !send_ring_holds(
-        "a_send_during_sack_recovery_resends_lost_ranges_before_taking_new_data",
-        21 * SEG,
-        "twenty segments in flight and one new one offered",
-    ) {
-        return;
-    }
+    // Twenty segments in flight and one new one offered: cwnd, not the ring, bounds the flight.
+    host_needs!(SEND_RING >= 21 * SEG, "CONFIG_TCP_BUF_SIZE=131072");
     let _g = begin();
     let (s, una, theirs) = in_flight(7965, 46505, 0x6B00_0000, SEG as u16, true, 20);
     let idx = s.idx;
@@ -1322,13 +1305,8 @@ fn a_peer_without_sack_still_recovers_by_newreno() {
 /// The ACK's burst spends `RECOVERY_RETX_BURST` on older holes, so `send_data` is what resends the timed segment. A single thread cannot make the send go first.
 #[test]
 fn a_sack_recovery_resend_from_a_send_ends_the_measurement_of_new_data() {
-    if !send_ring_holds(
-        "a_sack_recovery_resend_from_a_send_ends_the_measurement_of_new_data",
-        23 * SEG,
-        "eighteen segments in flight, N0..N3 sent during recovery and N4 offered",
-    ) {
-        return;
-    }
+    // Eighteen segments in flight, N0..N3 sent during recovery and N4 offered: cwnd, not the ring, bounds the flight.
+    host_needs!(SEND_RING >= 23 * SEG, "CONFIG_TCP_BUF_SIZE=131072");
     let _g = begin();
     let (s, una, theirs) = in_flight(7974, 46514, 0x7400_0000, SEG as u16, true, 18);
     let idx = s.idx;

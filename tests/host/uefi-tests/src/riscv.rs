@@ -78,17 +78,17 @@ fn kernel_reads_plic_machine() {
     assert_eq!(gaps, [b"dma-coherence"]);
     let mut harts = [9; 4];
     // SAFETY (this and the readers below): the tree is whole.
-    assert_eq!(unsafe { dtb_cpu_regs(t.as_ptr(), &mut harts) }, Some(2));
+    assert_eq!(dtb_cpu_regs(azos_dtb::check(&t).expect("a whole tree"), &mut harts), Some(2));
     assert_eq!(harts[..2], [0, 1]);
-    let i = unsafe { dtb_parse(t.as_ptr()) }.unwrap();
+    let i = dtb_parse(azos_dtb::check(&t).expect("a whole tree")).unwrap();
     assert_eq!((i.timer_freq, i.plic_base, i.uart_base, i.aplic_base, i.imsic_base), (10_000_000, 0xc00_0000, 0x1000_0000, 0, 0));
     assert_eq!((i.isa_zicboz, i.isa_sstc, i.isa_zba, i.isa_v), (true, true, true, false));
     assert_eq!((i.cbom_block_size, i.cboz_block_size), (64, 128));
-    let c = unsafe { dtb_plic_contexts(t.as_ptr()) }.unwrap();
+    let c = dtb_plic_contexts(azos_dtb::check(&t).expect("a whole tree")).unwrap();
     assert_eq!((c.ndev, c.of(0), c.of(1), c.of(2)), (95, Some(1), Some(3), None));
-    assert!(unsafe { dtb_stdout_node(t.as_ptr()) }.is_some());
+    assert!(dtb_stdout_node(azos_dtb::check(&t).expect("a whole tree")).is_some());
     assert_eq!(words(&prop(&t, b"ns16550a", b"interrupts").unwrap()), [10]);
-    assert_eq!(unsafe { dtb_pci_host(t.as_ptr()) }.unwrap().mem32.unwrap().cpu_base, 0x4000_0000);
+    assert_eq!(dtb_pci_host(azos_dtb::check(&t).expect("a whole tree")).unwrap().mem32.unwrap().cpu_base, 0x4000_0000);
     assert_eq!(prop(&t, b"pci-host-ecam-generic", b"msi-parent"), None);
 }
 
@@ -105,8 +105,7 @@ fn kernel_reads_aia_machine() {
     // Listed from the last hart to the first; two pages a hart.
     v[0] = madt(&[rintc(1, 1, 1, FILES + 0x2000), rintc(1, 0, 0, FILES), imsic(1), aplic()]);
     let (t, _) = tree(v).unwrap();
-    // SAFETY: the tree is whole.
-    let i = unsafe { dtb_parse(t.as_ptr()) }.unwrap();
+    let i = dtb_parse(azos_dtb::check(&t).expect("a whole tree")).unwrap();
     assert_eq!((i.plic_base, i.aplic_base, i.aplic_num_sources), (0, 0xd00_0000, 96));
     assert_eq!((i.imsic_base, i.imsic_num_ids, i.imsic_guest_index_bits), (FILES as usize, 255, 1));
     assert_eq!(words(&prop(&t, b"ns16550a", b"interrupts").unwrap()), [10, 4]);
@@ -114,8 +113,7 @@ fn kernel_reads_aia_machine() {
     assert_eq!(words(&prop(&t, b"pci-host-ecam-generic", b"msi-parent").unwrap()), handle);
     // File 0 is hart 0's, which the table lists second.
     assert_eq!(words(&prop(&t, b"riscv,imsics", b"interrupts-extended").unwrap()), [0x101, 9, 0x100, 9]);
-    // SAFETY: the tree is whole.
-    let f = unsafe { dtb_imsic_files(t.as_ptr()) }.unwrap();
+    let f = dtb_imsic_files(azos_dtb::check(&t).expect("a whole tree")).unwrap();
     assert_eq!((f.n, f.harts[0], f.harts[1]), (2, 0, 1), "entry order, not table order");
     assert_eq!((f.n_regions, f.regions[0]), (1, (FILES, 0x4000)));
     assert_eq!((f.num_ids, f.guest_index_bits, f.hart_index_bits, f.group_index_bits, f.group_index_shift), (255, 1, None, 0, None));

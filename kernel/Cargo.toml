@@ -1,4 +1,5 @@
 [package]
+build = "build/main.rs"
 name = "azos_kernel"
 version = "0.1.0"
 edition = "2021"
@@ -6,6 +7,7 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+block-sectors-unopened-canary = ["azos_devhost/block-sectors-unopened-canary"]
 # No `default` list: Kconfig is the only source of the feature set.
 # Every build gets its features from the expanded .config through
 # tools/build/kconfig_to_cargo.py (`# cargo-feature:` tags in config/Kconfig.*;
@@ -105,7 +107,7 @@ syscall-unknown-number-canary = ["azos_syscall/syscall-unknown-number-canary"]
 pkg-sec-floor = ["azos_syscall/pkg-sec-floor"]
 threads-private-table-canary = ["azos_sched/threads-private-table-canary"]
 foreign-fork-template-tamper-canary = ["azos_syscall/foreign-fork-template-tamper-canary"]
-foreign-fork-template-noseal-canary = ["azos_syscall/foreign-fork-template-noseal-canary"]
+row-template-noseal-canary = ["azos_syscall/row-template-noseal-canary"]
 # Kconfig PERSONALITY_LINUX: the Linux personality (`azos_syscall::linux`) and everything that
 # calls into it is compiled; without it none of that is in the image.
 personality-linux = ["azos_syscall/personality-linux", "azos_syscall_api/personality-linux", "azos_sched/personality-linux", "azos_caps/personality-linux", "dep:azos_linux_abi"]
@@ -157,6 +159,7 @@ usb-admit-all-canary = ["azos_usb/canary-admit-all"]
 usb-stream-type-canary = ["azos_usb/canary-xhci-stream-type"]
 usb-unplug-canary = ["azos_usb/canary-unplug"]
 usb-give-up-canary = ["azos_usb/canary-give-up-uncharged"]
+early-floor-ignored-canary = ["azos_topology/early-floor-ignored-canary"]
 topo-replay-canary = ["azos_topology/topo-replay-canary"]
 topo-floor-early-canary = ["azos_topology/topo-floor-early-canary"]
 # Native PCI/ECAM enumeration + virtio-pci modern
@@ -404,7 +407,7 @@ trace-wx-canary = ["azos_ipc/text-poke-wx-canary"]
 # (kernel/src/ktest.rs) and every `ktest!` test. Off: none of it is compiled.
 ktest = ["dep:azos_ktest", "azos_sync/ktest", "azos_sched/ktest", "azos_ipc/ktest", "azos_ipc/kpipe", "azos_irq/ktest", "azos_fs/ktest", "azos_syscall/ktest", "azos_mm/ktest", "azos_safety_core?/ktest"]
 # In-kernel microbenchmarks run as late ktests (kernel/src/smokes/kbench.rs).
-ktest-bench = ["ktest"]
+ktest-bench = ["ktest", "azos_ipc/exit-hold-bench"]
 # Kconfig LOCKDEP_Y: lockdep-lite in every kernel of the
 # configuration (crates/core/sync/src/lockdep.rs). `ktest` pulls it in too,
 # and Kconfig LOCKDEP_N / LOCKDEP_KTEST then decide whether it checks.
@@ -432,6 +435,7 @@ tpm-crb-canary = ["tpm", "azos_tpm/canary-crb-start"]
 # `base` tag: emitted unless the symbol is n. The set is an effect of the
 # write-ahead gate when `effect-gate` is on.
 rtc = ["dep:azos_rtc", "dep:azos_drvkit"]
+rtc-alarm-wake-test = ["rtc", "ktest", "system-suspend"]
 # Kconfig DRV_RTC_PCF8563: the PCF8563 on I2C, for a board without a
 # memory-mapped RTC.
 rtc-pcf8563 = ["rtc"]
@@ -686,7 +690,7 @@ rvv  = ["azos_arch/rvv", "azos_camera?/rvv"]
 dma-contig-canary = []
 # Per-function `#[wcet(...)]` runtime telemetry. Default OFF (CI gate
 # rejected, KILL2). Opt-in on real hardware (VF2/K1) where rdcycle is reliable.
-wcet = ["azos_wcet/wcet"]
+wcet = ["azos_wcet/wcet", "azos_sched/wcet"]
 # Native PCI/ECAM enumeration + virtio-pci modern
 # transport. QEMU `virt` (both ISAs; the built-in ECAM constants of
 # `main.rs` apply to the `qemu` board only), any tree with a
@@ -1412,6 +1416,7 @@ rt-io-canary = ["azos_actuation/rt-flush-canary"]
 # A writer never looks at the latch again after its write (ktest
 # `effect_a_late_write_never_outlasts_the_stop`).
 stop-look-skipped-canary = ["azos_common/stop-look-skipped-canary"]
+borrowed-ring-runs-canary = ["azos_ipc/borrowed-ring-runs-canary"]
 # A ring's poller judges a call without the label it was ordered under (ktest
 # `ioring_drive_keeps_agent_label`).
 ring-call-unlabelled-canary = ["azos_syscall/ring-call-unlabelled-canary"]
@@ -1953,3 +1958,6 @@ azos_actuation = { workspace = true }
 azos_ext_api = { workspace = true }
 # The entropy pool's boot-side helpers (kernel/src/boot/entropy_pool.rs).
 azos_crypto    = { workspace = true }
+
+[build-dependencies]
+azos_topology = { workspace = true, features = ["builtin-images", "verdict-only"] }

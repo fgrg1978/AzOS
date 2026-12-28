@@ -166,8 +166,7 @@ impl<I: DeviceIds + Sync + 'static> UnitHandle for Fleet<I> {
         self.of(rid).ok_or(PAST)?.unit.msi_route(rid, id, file)
     }
 
-    /// In every unit: an identity does not say whose it was.
-    fn msi_unroute(&self, id: u32) -> Result<(), IommuError> {
-        self.units.iter().try_for_each(|u| u.unit.msi_unroute(id))
+    fn msi_unroute(&self, rid: u32, id: u32) -> Result<(), IommuError> {
+        self.of(rid).ok_or(PAST)?.unit.msi_unroute(rid, id)
     }
 }

@@ -234,9 +234,9 @@ fn the_contracts_numbers_are_frozen() {
 
 /// Non-zero bytes of a 4-slot segment with one camera event: `(offset, bytes)`.
 const FROZEN: &[(usize, &[u8])] = &[
-    // Region header: "REC1", layout 2, one ring, 1000 ticks a second.
+    // Region header: "REC1", layout 2.1, one ring, 1000 ticks a second.
     (0, b"REC1"),
-    (4, &[2]),
+    (4, &[2, 0, 1]),
     (8, &[1]),
     (16, &[0xe8, 0x03]),
     // The ring's descriptor: offset 192, slot 240 bytes, 4 entries, source 4, format 1.

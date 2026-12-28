@@ -253,6 +253,19 @@ count of 0 fails too. `vsbench_compare.sh` runs it for both AzOS columns, `vsben
 and `vsbench_x86_64.sh` for x86_64, whenever `idle` is named; each adds the window to its boot wait. Run it
 alone (`VSBENCH_LANES=idle`) so no other section leaves anything behind.
 
+## Charge fences at block 26
+
+Use the same `VSBENCH.ELF` built with `charge-fence-cost` on both kernels of each ISA.
+Run the `mem` section with `driver-swap` enabled, one CPU and `-icount shift=0,sleep=off`.
+Keep the preset, disk and clock settings identical across the pair. Block 25 is
+`35077f8944` and the tested block 26 kernel is `67027ea11d`.
+
+The extra clock reads bracket the map and unmap of the first-touch workload.
+`map-anon` and `unmap-anon` count one mapping per operation. `fault-anon` counts one page.
+For each of `riscv64`, `aarch64` and `x86_64`, run
+`python3 tools/bench/bench_alarm.py charge-fence <isa> <before.log> <after.log>`.
+A loss over 2% on any lane calls for another design.
+
 ## The speed alarm
 
 `tools/bench/vsbench_alarm.sh check riscv64 aarch64 x86_64` boots the gate kernel of each ISA on its pinned robot

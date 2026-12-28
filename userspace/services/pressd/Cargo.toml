@@ -6,6 +6,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "The AzOS pressure service (Kconfig USERSPACE_PRESSD): the program a topology's [pressure_service] row names. It asks the Domains the row lists to give memory back when the system is pressed, ends them when they did not, and holds nothing but those Domains."
 
+[features]
+pressure-freeze-test = []
+
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_libsys = { path = "../../../crates/core/libsys" }
@@ -25,3 +28,4 @@ panic = "abort"
 # names the program, its [pressure_service] row and the victims' grants.
 [package.metadata.azos]
 images = ["PRESSD.ELF"]
+check_addons = ["pressure-freeze-test"]

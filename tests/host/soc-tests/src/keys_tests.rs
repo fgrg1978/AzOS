@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::support::*;
-use azos_soc::fdt::Fdt;
 use azos_soc::keys::{gpio_keys, power_key};
 
 /// Controllers 1 and 2; keys on both, one in a disabled node.
@@ -17,7 +16,7 @@ fn tree(key: impl Fn(&mut Builder)) -> Vec<u8> {
 }
 
 fn power(blob: &[u8], ctrl: u32) -> Option<(u32, bool)> {
-    let fdt = Fdt::parse(blob).unwrap();
+    let fdt = azos_dtb::check(blob).unwrap().fdt();
     power_key(&fdt, fdt.by_phandle(ctrl).unwrap())
 }
 
@@ -25,7 +24,7 @@ fn power(blob: &[u8], ctrl: u32) -> Option<(u32, bool)> {
 #[test]
 fn virt_power_key_found() {
     let blob = include_bytes!("../../dtb-tests/fixtures/qemu-aarch64-virt.dtb");
-    let fdt = Fdt::parse(blob).unwrap();
+    let fdt = azos_dtb::check(blob).unwrap().fdt();
     assert_eq!(power_key(&fdt, fdt.find_compatible("arm,pl061").unwrap()), Some((3, false)));
     assert_eq!(power_key(&fdt, fdt.find_compatible("arm,pl011").unwrap()), None);
 }
@@ -39,7 +38,7 @@ fn only_the_power_code_counts() {
         b.begin("other").cells("gpios", &[2, 6, 0]).cells("linux,code", &[116]).end();
     });
     assert_eq!((power(&blob, 1), power(&blob, 2)), (Some((5, true)), Some((6, false))));
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut seen = vec![];
     gpio_keys(&fdt, fdt.by_phandle(1).unwrap(), &mut |key, cells| seen.push((fdt.name(key).unwrap().to_string(), cells.to_vec())));
     assert_eq!(seen, [("volume".to_string(), vec![4, 0]), ("off".to_string(), vec![5, 1])]);

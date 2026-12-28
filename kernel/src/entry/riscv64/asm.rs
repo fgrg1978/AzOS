@@ -22,7 +22,7 @@ global_asm!(
     max_harts = const MAX_HARTS,
     // Kconfig `KASLR` not `n`: the image is linked position-independent, and
     // boot.S picks its base, applies its relocations and jumps to it
-    // (`riscv64_early_kaslr`, arch/riscv/src/mmu/kaslr_boot.rs).
+    // through `riscv64_early_kaslr`.
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
     sstatus_entry_clear = const azos_arch::cpu::SSTATUS_ENTRY_CLEAR,
     sbi_legacy_putchar = const azos_arch::firmware::EXT_LEGACY_PUTCHAR,

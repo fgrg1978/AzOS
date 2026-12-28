@@ -29,7 +29,7 @@ fn native_has_no_process_id() {
     let unsupported = azos_abi::error::Status::Unsupported.to_syscall_ret();
     let clear = |addr: u64| {
         let mut out = crate::dispatch::SyscallOut::new();
-        let op = azos_abi::invoke::INVOKE_REGS | u64::from(azos_abi::invoke::DOMAIN_SET_CLEAR_TID);
+        let op = azos_abi::invoke::INVOKE_REGS | u64::from(azos_abi::invoke::DOMAIN_CLEAR_THREAD_ON_EXIT);
         crate::invoke::sys_invoke(azos_abi::invoke::DOMAIN_SELF.to_wire(), op, addr, 0, 0, 0, &mut out)
     };
     azos_sched::set_current_task_tid(4242);

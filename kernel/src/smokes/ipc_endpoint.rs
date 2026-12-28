@@ -275,6 +275,30 @@ pub(crate) fn wait_event(port: u64, ms: u64) -> Option<Ev> {
     (rc == PORT_WAIT_EVENT_BYTES as i64).then(|| decode(&buf))
 }
 
+azos_ktest::ktest_late! {
+    fn one_wait_drains_burst() {
+        use azos_ipc::port::{port_create_cap, port_queue_event_ref, PortEvent, PORT_MAX_SOURCES};
+        let me = azos_sched::current_task_tid();
+        let cap = port_create_cap(me).ok_or("no port slot free")?;
+        let word = azos_syscall::caps::seal_handle(me, cap.raw());
+        let verdict = (|| {
+            let r = azos_caps::cap_store::get(me, cap, CapPerms::READ).map_err(|_| "port lookup failed")?;
+            let mut events = [[0u8; PORT_WAIT_EVENT_BYTES]; 8];
+            let n = events.len().min(PORT_MAX_SOURCES);
+            for key in 0..n {
+                port_queue_event_ref(r, PortEvent { key: key as u64, ..PortEvent::default() }).map_err(|_| "burst refused")?;
+            }
+            let rc = dispatch(SYS_PORT_WAIT, [word, events.as_mut_ptr() as u64, 0, n as u64, 0, 0], &mut SyscallOut::new());
+            if rc != (n * PORT_WAIT_EVENT_BYTES) as i64 || events[..n].iter().enumerate().any(|(i, e)| decode(e).0 != i as u64) {
+                return Err("one wait did not return the burst in order");
+            }
+            Ok(())
+        })();
+        dispatch(SYS_INVOKE, [word, INVOKE_REGS | azos_abi::invoke::PORT_DESTROY as u64, 0, 0, 0, 0], &mut SyscallOut::new());
+        verdict
+    }
+}
+
 pub(crate) fn bind(port: u64, ty: u64, src: u64, key: u64) -> i64 {
     bind_at(port, ty, src, key, 0)
 }

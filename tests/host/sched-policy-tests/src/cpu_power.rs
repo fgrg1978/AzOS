@@ -182,13 +182,34 @@ fn the_record_carries_the_op_as_a_number() {
 
 #[test]
 fn reason_codes_are_stable_and_distinct() {
-    use HotplugReason::*;
-    let all = [NotPossible, NoChange, BootCpu, LastCpu, CallerCpu, RealTime, Isolated, Pinned,
-        NotAtPrefixEdge, NoFirmware, Busy, Timeout, FirmwareRefused, NeverStopped, InterruptStays];
-    for (i, r) in all.iter().enumerate() {
+    for (i, r) in HotplugReason::ALL.iter().enumerate() {
         assert_eq!(r.code(), i as u32 + 1, "{:?}", r);
         assert!(!r.name().is_empty());
+        assert_eq!(HotplugReason::of(r.code()), Some(*r));
     }
+    assert_eq!(HotplugReason::of(0), None);
+}
+
+/// Every reason the kernel sends has its number in `azos_abi::power`, and no number there is unsent.
+#[test]
+fn hotplug_numbers_match_abi() {
+    use azos_abi::power::*;
+    use HotplugReason::*;
+    let table = [
+        (NotPossible, HOTPLUG_REFUSED_NOT_POSSIBLE), (NoChange, HOTPLUG_REFUSED_NO_CHANGE),
+        (BootCpu, HOTPLUG_REFUSED_BOOT_CPU), (LastCpu, HOTPLUG_REFUSED_LAST_CPU),
+        (CallerCpu, HOTPLUG_REFUSED_CALLER_CPU), (RealTime, HOTPLUG_REFUSED_REAL_TIME),
+        (Isolated, HOTPLUG_REFUSED_ISOLATED), (Pinned, HOTPLUG_REFUSED_PINNED),
+        (NotAtPrefixEdge, HOTPLUG_REFUSED_NOT_AT_PREFIX_EDGE), (NoFirmware, HOTPLUG_REFUSED_NO_FIRMWARE),
+        (Busy, HOTPLUG_REFUSED_BUSY), (Timeout, HOTPLUG_REFUSED_TIMEOUT),
+        (FirmwareRefused, HOTPLUG_REFUSED_FIRMWARE_REFUSED), (NeverStopped, HOTPLUG_REFUSED_NEVER_STOPPED),
+        (InterruptStays, HOTPLUG_REFUSED_INTERRUPT_STAYS),
+    ];
+    for (r, abi) in table {
+        assert_eq!(r.code(), abi, "{r:?}");
+    }
+    assert_eq!(table.len(), HotplugReason::ALL.len());
+    assert_eq!(HotplugReason::ALL.len() as u32 + 1, HOTPLUG_REFUSED_COUNT);
 }
 
 /// The offline sequence as `smp.rs` runs it, on queues of task ids: the

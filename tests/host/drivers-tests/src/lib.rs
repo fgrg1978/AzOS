@@ -3,6 +3,7 @@
 //! Driver sources included with `#[path]` resolve `crate::` here. Root modules and
 //! crate aliases supply the same stand-ins for local and cross-crate driver references.
 
+#[cfg(test)] #[macro_use] #[path = "../../host_skip.rs"] mod host_skip;
 
 extern crate alloc;
 extern crate self as azos_drv_base;

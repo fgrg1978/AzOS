@@ -178,9 +178,11 @@ config PT_POOL_PAGES
     help
       The upper bound of the run the kernel half's tables come from. The boot
       sizes the run itself from the RAM it detects (the direct map's tables),
-      the kernel stack window (KERNEL_STACK_SIZE_KB, MAX_TASKS, NR_CPUS) and
-      PT_POOL_MARGIN, and refuses to boot when that is more than this, with
-      or without a supervisor key. The server class starts at the bound a
+      using aligned 1 GiB leaves on a 4 KiB granule when the CPU permits
+      them, and smaller leaves at the edges and over the kernel image.
+      The run also covers the kernel stack window (KERNEL_STACK_SIZE_KB,
+      MAX_TASKS, NR_CPUS) and PT_POOL_MARGIN. Boot refuses a run above
+      this bound, with or without a supervisor key. The server class starts at the bound a
       4 TiB machine with the server ceilings needs and the desktop class at
       the same bound, because a workstation reaches terabytes of RAM; the monitor's pool stops
       at 1024. The bound only sizes the pool's bookkeeping (3 bytes a page). The monitor (HYP_MONITOR) or

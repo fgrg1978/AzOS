@@ -128,14 +128,10 @@ pub(crate) fn console_path() -> Option<ConsolePath> {
 
 /// Read `/chosen/bootargs` once, before any ring-3 program starts.
 /// Honour `init=/fat/NAME.ELF` only with secure boot off and `KERNEL_CMDLINE_INIT`.
-pub(crate) fn read_cmdline(dtb_ptr: usize) {
-    if !cfg!(feature = "fw-device-tree") || dtb_ptr == 0 {
-        return;
-    }
+pub(crate) fn read_cmdline() {
+    let Some(tree) = crate::boot::dt_tree::tree() else { return };
     let mut line = [0u8; azos_limits::KERNEL_CMDLINE_MAX as usize];
-    let n = match unsafe {
-        azos_dtb::dtb_bootargs(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8, &mut line)
-    } {
+    let n = match azos_dtb::dtb_bootargs(tree, &mut line) {
         Some(n) => n,
         None => return,
     };

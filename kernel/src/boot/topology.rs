@@ -41,8 +41,7 @@ use crate::*;
 /// known, before anything is spawned. Halts the board on either failure —
 /// callers do not return past this on an error path.
 ///
-/// `dtb_ptr` may name the screen a halt speaks on.
-pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) -> (azos_topology::Installed, azos_topology::signed::SourceAction) {
+pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, azos_topology::signed::SourceAction) {
     use azos_topology::signed::{SourceAction, SourcePolicy};
     let t0 = azos_time::now();
     let policy = SourcePolicy::KCONFIG;
@@ -62,7 +61,7 @@ pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) -> (azos_topolog
             // already measured; the PCR says which topology source ran.
             super::measure::topology(None);
         }
-        SourceAction::HaltMissing | SourceAction::HaltInvalid(_) => halt_without_topology(dtb_ptr),
+        SourceAction::HaltMissing | SourceAction::HaltInvalid(_) => halt_without_topology(),
     }
     // The cost of the whole choice, file reads and verification included:
     // under `-icount shift=0` a nanosecond is one instruction.
@@ -101,7 +100,7 @@ pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) -> (azos_topolog
         azos_records::kerr!("[TOPO] {}:{} read the topology before it was installed: that step found none and did not apply \
                    what the topology says", e.file(), e.line);
     }
-    (azos_topology::installed().unwrap_or_else(|| halt_without_topology(dtb_ptr)), action)
+    (azos_topology::installed().unwrap_or_else(|| halt_without_topology()), action)
 }
 
 /// Whose packages this device admits, said once at boot: a development image says that it trusts the TEST key.
@@ -212,12 +211,10 @@ fn record_undeclared_row(e: &azos_topology::AdmissionError, num_cpus: usize) {
 /// Halt the boot hart with no topology installed: nothing the topology admits
 /// (no ring-3 row, no kernel task it places) has been created, and nothing is
 /// ever created. The `SAFETY_TOPO_SOURCE` record was written before this.
-fn halt_without_topology(dtb_ptr: usize) -> ! {
+fn halt_without_topology() -> ! {
     // The boot brings the screen up after this point, and whoever stands at the board may have nothing else to read.
     #[cfg(feature = "fb-generic")]
-    super::fb::init(dtb_ptr);
-    #[cfg(not(feature = "fb-generic"))]
-    let _ = dtb_ptr;
+    super::fb::init();
     super::show_no_volume(true);
     azos_records::kerr!("[TOPO] HALTED: no capability topology installed — the boot stops here");
     loop { azos_arch::ARCH.wait_for_interrupt(); }

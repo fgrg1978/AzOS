@@ -114,8 +114,11 @@ and only a TPM floor stands against that. A development build also takes a volum
   one-shot program does. A running one counts once it has run `OTA_BOOT_GOOD_STEADY_S`
   seconds since its last start, so a crash loop never confirms. A required row that cannot
   be started, that died or that was just restarted leaves the trial
-  outstanding: the console names it once per change (`[OTA] Boot not confirmed yet:
-  required <row> <reason>`), `boot_count` keeps climbing, and the rollback below does
+  outstanding. An installed component can also register `BootHook::Unhealthy` in
+  its manifest. Once the other holds clear, the watchdog polls these checks in
+  registration order. The first reason holds the trial under the component's name.
+  The console reports each change (`[OTA] Boot not confirmed yet:
+  required <component> <reason>`), `boot_count` keeps climbing, and the rollback below does
   its work. Nothing requests a reset. Confirmation resets `boot_count`, moves
   `last_good` to the active slot and raises the anti-rollback floors to the confirmed
   slot's values. The counter floors of the signed topology and of `CONFIG.SIG` rise at the
@@ -1116,6 +1119,12 @@ file's.
   at its confirmation; the issue date of a set, at its switch; the epochs of the modules it started, at the boot-good mark, or at once
   for a module started after it. One BOOTMETA already held is anchored too.
   A floor BOOTMETA alone claims is not anchored, so a forged volume pins nothing in the TPM.
+- **Who waits for the TPM.** The boot-good mark runs in `log-flush` and only notes what the TPM
+  owes: the epoch floor, `min_fw_version` and the module floors. The `ota-floor` task writes them
+  once the mark has let BOOTMETA go (`ota_floor_pass`), so records are never held up by a slow TPM.
+  A kernel with no room for that task writes them inside the mark.
+  Operator-key confirmation writes the paired disk record and queues any stop-state anchor update
+  for `stop-vouch`, which owns the TPM calls for that anchor.
 - **Lost floors.** An anchor that was extended with neither file being the one it vouches for (an
   older volume written back, the files deleted, a reflashed card) makes the boot record lost, as above. Only
   `ota bootmeta repair` on the signed recovery slot starts the files again, at the floors the

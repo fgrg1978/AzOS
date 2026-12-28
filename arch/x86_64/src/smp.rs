@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use azos_arch_api::HartStartError;
+use azos_arch_api::{BootTable, BootToken, HartStartError};
 
 use crate::irq::encode;
 use crate::mmu::{fill_image_map, image_phys, ImageMapError, KERNEL_VA_OFFSET};
@@ -79,7 +79,7 @@ pub static X86_AP_BOOT: ApBoot = ApBoot {
 #[repr(C, align(16))]
 pub struct ApStack(pub [u64; 8]);
 #[unsafe(no_mangle)]
-pub static mut X86_AP_STACK: ApStack = ApStack([0; 8]);
+pub static X86_AP_STACK: BootTable<ApStack> = BootTable::new(ApStack([0; 8]));
 core::arch::global_asm!(
     ".pushsection .data.x86_ap_stack_top, \"aw\"",
     ".balign 8",
@@ -93,26 +93,28 @@ pub struct PageTable(pub [u64; 512]);
 
 /// The 32-bit stage reads these. The CPU sets A bits.
 #[unsafe(no_mangle)]
-pub static mut X86_AP_PML4: PageTable = PageTable([0; 512]);
+pub static X86_AP_PML4: BootTable<PageTable> = BootTable::new(PageTable([0; 512]));
 #[unsafe(no_mangle)]
-pub static mut X86_AP_PDPT: PageTable = PageTable([0; 512]);
+pub static X86_AP_PDPT: BootTable<PageTable> = BootTable::new(PageTable([0; 512]));
 #[unsafe(no_mangle)]
-pub static mut X86_AP_PD: PageTable = PageTable([0; 512]);
+pub static X86_AP_PD: BootTable<PageTable> = BootTable::new(PageTable([0; 512]));
 /// [`KERNEL_VA_OFFSET`] slot. Its image GiB names [`X86_IMAGE_PD`].
 #[unsafe(no_mangle)]
-pub static mut X86_AP_PDPT_HI: PageTable = PageTable([0; 512]);
+pub static X86_AP_PDPT_HI: BootTable<PageTable> = BootTable::new(PageTable([0; 512]));
 /// Used when the boot CPU has LA57 set. Sits above [`X86_AP_PML4`].
 #[unsafe(no_mangle)]
-pub static mut X86_AP_PML5: PageTable = PageTable([0; 512]);
+pub static X86_AP_PML5: BootTable<PageTable> = BootTable::new(PageTable([0; 512]));
 
 /// One table per 2 MiB of image, plus one when the start is not 2 MiB-aligned.
 pub const IMAGE_PT_PAGES: usize = (azos_limits::X86_IMAGE_MAX_MIB as usize).div_ceil(2) + 1;
 
 /// Image's first GiB. Limine boots on it, and every AP reuses it.
 #[unsafe(no_mangle)]
-pub static mut X86_IMAGE_PD: PageTable = PageTable([0; 512]);
+pub static X86_IMAGE_PD: BootTable<PageTable> = BootTable::new(PageTable([0; 512]));
+#[repr(C, align(4096))]
+pub struct ImageTables(pub [[u64; 512]; IMAGE_PT_PAGES]);
 #[unsafe(no_mangle)]
-pub static mut X86_IMAGE_PTS: [PageTable; IMAGE_PT_PAGES] = [const { PageTable([0; 512]) }; IMAGE_PT_PAGES];
+pub static X86_IMAGE_PTS: BootTable<ImageTables> = BootTable::new(ImageTables([[0; 512]; IMAGE_PT_PAGES]));
 
 /// Limine already built it. `install` must not rebuild it under that CPU.
 static IMAGE_MAP_BUILT: AtomicBool = AtomicBool::new(false);
@@ -130,6 +132,8 @@ pub enum InstallError {
     TablesAbove4GiB,
     /// Larger than `X86_IMAGE_MAX_MIB`, or outside the first GiB of its window.
     Image(ImageMapError),
+    /// Another holder has the boot tables' token.
+    TablesHeld,
 }
 
 /// Image address through the slide [`crate::mmu::image_phys`] recorded.
@@ -139,25 +143,18 @@ fn pa_of<T>(p: *const T) -> u64 {
 }
 
 /// Physical address of the directory. Later calls return the one already built.
-///
-/// # Safety
-/// Boot CPU, before the map is loaded by another CPU or CR3 names it
-/// again; the slide ([`crate::mmu::set_image_slide`]) is recorded.
-pub unsafe fn build_image_map(start: usize, end: usize) -> Result<u64, InstallError> {
-    let pd = &raw mut X86_IMAGE_PD;
+/// Called once the slide ([`crate::mmu::set_image_slide`]) is recorded. `held` keeps every other writer out, and no CPU loads the
+/// map before this answered.
+pub fn build_image_map(held: &mut BootToken, start: usize, end: usize) -> Result<u64, InstallError> {
+    let pa = pa_of(X86_IMAGE_PD.as_ptr());
     if IMAGE_MAP_BUILT.load(Ordering::Acquire) {
-        return Ok(pa_of(pd));
+        return Ok(pa);
     }
-    let pts = &raw mut X86_IMAGE_PTS;
-    // SAFETY: the caller's contract; `PageTable` is a 4096-byte, 4096-aligned
-    // array of 512 words, so the slice reads as `[u64; 512]` rows.
-    let rows = unsafe { core::slice::from_raw_parts_mut(pts as *mut [u64; 512], IMAGE_PT_PAGES) };
-    let tables_pa = |k: usize| pa_of(unsafe { (pts as *const PageTable).add(k) });
-    // SAFETY: as above.
-    fill_image_map(unsafe { &mut (*pd).0 }, rows, tables_pa, start as u64, end as u64,
-                   crate::mmu::image_slide())
+    let pts_pa = pa_of(X86_IMAGE_PTS.as_ptr());
+    let tables_pa = |k: usize| pts_pa + (k * core::mem::size_of::<PageTable>()) as u64;
+    let (pd, pts) = held.pair(&X86_IMAGE_PD, &X86_IMAGE_PTS).ok_or(InstallError::TablesHeld)?;
+    fill_image_map(&mut pd.0, &mut pts.0, tables_pa, start as u64, end as u64, crate::mmu::image_slide())
         .map_err(InstallError::Image)?;
-    let pa = pa_of(pd);
     if pa >= FOUR_GIB || tables_pa(IMAGE_PT_PAGES - 1) >= FOUR_GIB {
         return Err(InstallError::TablesAbove4GiB);
     }
@@ -172,32 +169,34 @@ pub unsafe fn build_image_map(start: usize, end: usize) -> Result<u64, InstallEr
 /// tables map PA 0..4 GiB there).
 pub unsafe fn install(image_start: usize, image_end: usize) -> Result<u64, InstallError> {
     let tramp = platform().trampoline_pa.ok_or(InstallError::NoTrampolinePage)?;
-    let pml4 = &raw mut X86_AP_PML4;
-    let pdpt = &raw mut X86_AP_PDPT;
-    let pdpt_hi = &raw mut X86_AP_PDPT_HI;
-    let pd = &raw mut X86_AP_PD;
-    let pml5 = &raw mut X86_AP_PML5;
-    // SAFETY: the caller's contract: no AP runs, nothing else touches these.
-    let image_pd = unsafe { build_image_map(image_start, image_end)? };
-    if [pml4, pdpt, pdpt_hi, pd, pml5].iter().any(|&t| pa_of(t) >= FOUR_GIB) {
+    let mut held = BootToken::take().ok_or(InstallError::TablesHeld)?;
+    let held = &mut held;
+    let pml4 = pa_of(X86_AP_PML4.as_ptr());
+    let pdpt = pa_of(X86_AP_PDPT.as_ptr());
+    let pdpt_hi = pa_of(X86_AP_PDPT_HI.as_ptr());
+    let pd = pa_of(X86_AP_PD.as_ptr());
+    let pml5 = pa_of(X86_AP_PML5.as_ptr());
+    let image_pd = build_image_map(held, image_start, image_end)?;
+    if [pml4, pdpt, pdpt_hi, pd, pml5].iter().any(|&pa| pa >= FOUR_GIB) {
         return Err(InstallError::TablesAbove4GiB);
     }
     let kva = KERNEL_VA_OFFSET as usize;
     let table = |pa: u64| pa | PTE_P | PTE_RW;
-    // SAFETY: the caller's contract: no AP runs, nothing else touches these.
+    // 1:1 first GiB for the trampoline page. The high slot names the image directory.
+    // Under LA57 both PML5 slots name this PML4.
+    let root = X86_AP_PML4.get_mut(held);
+    root.0[0] = table(pdpt);
+    root.0[crate::mmu::vpn(kva, 3)] = table(pdpt_hi);
+    let top = X86_AP_PML5.get_mut(held);
+    top.0[0] = table(pml4);
+    top.0[crate::mmu::vpn(kva, 4)] = table(pml4);
+    X86_AP_PDPT.get_mut(held).0[0] = table(pd);
+    X86_AP_PDPT_HI.get_mut(held).0[crate::mmu::vpn(kva, 2)] = table(image_pd);
+    for (i, e) in X86_AP_PD.get_mut(held).0.iter_mut().enumerate() {
+        *e = ((i as u64) << 21) | PTE_P | PTE_RW | PTE_PS;
+    }
+    // SAFETY: the caller's contract: no AP runs; the trampoline page is RAM below 1 MiB that only this CPU writes.
     unsafe {
-        // 1:1 first GiB for the trampoline page. The high slot names the image directory.
-        // Under LA57 both PML5 slots name this PML4.
-        (*pml4).0[0] = table(pa_of(pdpt));
-        (*pml4).0[crate::mmu::vpn(kva, 3)] = table(pa_of(pdpt_hi));
-        (*pml5).0[0] = table(pa_of(pml4));
-        (*pml5).0[crate::mmu::vpn(kva, 4)] = table(pa_of(pml4));
-        (*pdpt).0[0] = table(pa_of(pd));
-        (*pdpt_hi).0[crate::mmu::vpn(kva, 2)] = table(image_pd);
-        for (i, e) in (*pd).0.iter_mut().enumerate() {
-            *e = ((i as u64) << 21) | PTE_P | PTE_RW | PTE_PS;
-        }
-
         // Stage code is position independent. The parameters name this page and these tables.
         let src = &raw const x86_ap_trampoline_start;
         let len = (&raw const x86_ap_trampoline_end) as usize - src as usize;
@@ -211,7 +210,7 @@ pub unsafe fn install(image_start: usize, image_end: usize) -> Result<u64, Insta
         put32(&raw const x86_ap_tr_far32, here(&raw const x86_ap_start32));
         put32(&raw const x86_ap_tr_far64, here(&raw const x86_ap_start64));
         let la57 = read_cr4() & (1 << 12) != 0;
-        put32(&raw const x86_ap_tr_cr3, if la57 { pa_of(pml5) } else { pa_of(pml4) } as u32);
+        put32(&raw const x86_ap_tr_cr3, if la57 { pml5 } else { pml4 } as u32);
         put32(&raw const x86_ap_tr_la57, la57 as u32);
     }
     Ok(tramp)

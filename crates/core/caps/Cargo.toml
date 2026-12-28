@@ -31,7 +31,7 @@ install-at-swept-canary = []
 # Host canary (syscall-tests `swap_ctl`): a minted `Cap<Swap>` may also be handed on.
 swap-grant-lendable-canary = []
 # Gate canary (cap-tests): a fork reservation is a live root copy of the parent's capability.
-fork-reserve-live-canary = []
+reservation-is-live-canary = []
 # Host canary (tests/host/shell-tests): `ota rollback` and `config set watchdog_ms` are checked only under the lockdown.
 console-authority-canary = []
 # Host canary (tests/host/shell-tests): a console command the authority table does not name proceeds.

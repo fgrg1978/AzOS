@@ -34,6 +34,9 @@ fn current() -> LaunchSet {
 
 /// May `row` run now? Outside safe mode every row may.
 pub(crate) fn admits(row: &TaskSpec<'_>) -> bool {
+    if canary!("safe-plan-canary") && row.name.as_bytes() == azos_topology::builder::TASK_SH_IMAGE {
+        return !super::seed_hold::held();
+    }
     !super::seed_hold::held() && current().admits(row)
 }
 

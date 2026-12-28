@@ -1780,7 +1780,7 @@ fn commit_effect_record_durable_as(payload: [u8; LOG_PAYLOAD_BYTES], receipt: bo
 }
 
 /// A counted foreign interpreter refusal. Payload 4..8 is the digest head, 8..12 the count, both little-endian.
-pub const EXEC_REFUSED_FOREIGN_INTERP: u8 = 10;
+pub const EXEC_REFUSED_INTERPRETER: u8 = 10;
 
 #[derive(Clone, Copy)]
 struct InterpRefusal {
@@ -1797,7 +1797,7 @@ impl InterpRefusal {
         }
         let mut payload = [0; LOG_PAYLOAD_BYTES];
         payload[0] = SAFETY_EXEC_REFUSED;
-        payload[1] = EXEC_REFUSED_FOREIGN_INTERP;
+        payload[1] = EXEC_REFUSED_INTERPRETER;
         let head = u32::from_be_bytes(self.digest[..4].try_into().unwrap());
         payload[4..8].copy_from_slice(&head.to_le_bytes());
         payload[8..12].copy_from_slice(&self.count.to_le_bytes());
@@ -1813,7 +1813,7 @@ const INTERP_ROWS: usize = 16;
 static INTERP_REFUSALS: SpinLock<[Option<InterpRefusal>; INTERP_ROWS]> = SpinLock::new([None; INTERP_ROWS]);
 
 /// Called after the common loader releases the refused address space.
-pub fn record_foreign_interp(digest: &[u8; 32]) {
+pub fn record_interp_refusal(digest: &[u8; 32]) {
     LOG_SAFETY_COUNT.fetch_add(1, Ordering::Relaxed);
     let first = now_ticks();
     let window = first / azos_time::TIMER_FREQ;

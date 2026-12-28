@@ -257,7 +257,7 @@ fn wake_window_of(tid: u32) -> bool {
 ///
 /// Placement goes through the `Placement` seam: the selection is a `const` and `Legacy` is its one variant, so the `match` has no discriminant to test (a helper function per variant moved LLVM's inlining of `find_best_cpu` and changed seven functions).
 #[inline]
-unsafe fn wake_target_cpu(idx: usize, task: &Task) -> usize {
+fn wake_target_cpu(idx: usize, task: &Task) -> usize {
     #[cfg(feature = "ktest")]
     if KTEST_PLACED_TID.load(Ordering::Relaxed) == task.tid() {
         return KTEST_PLACED_CPU.load(Ordering::Relaxed) as usize;
@@ -300,13 +300,13 @@ fn near_wake_cpu(idx: usize, task: &Task, prio: u32) -> Option<usize> {
     if is_rt_priority(prio) || classes::class_of(idx) != Some(crate::sc::Class::Fair) {
         return None;
     }
-    fairq::wake_cpu((task.context.tp as usize).min(ncpu() - 1))
+    fairq::wake_cpu(task.last_cpu().min(ncpu() - 1))
 }
 
-/// The CPU the energy model picks for the fair task `idx` being woken, `None` where it does not apply and `find_best_cpu` decides. Never for a real-time or deadline task (load-based placement keeps their liveness rule). The candidates are the online CPUs balancing also treats as general: not isolated, no band work in hand. The previous CPU is the one the task last ran on (`context.tp`, as in [`note_wake_move`]).
+/// The CPU the energy model picks for the fair task `idx` being woken, `None` where it does not apply and `find_best_cpu` decides. Never for a real-time or deadline task (load-based placement keeps their liveness rule). The candidates are the online CPUs balancing also treats as general: not isolated, no band work in hand. The previous CPU is the one the task last ran on (as in [`note_wake_move`]).
 #[cfg(feature = "energy")]
 #[inline(never)]
-unsafe fn eas_wake_cpu(idx: usize, task: &Task, prio: u32) -> Option<usize> {
+fn eas_wake_cpu(idx: usize, task: &Task, prio: u32) -> Option<usize> {
     if is_rt_priority(prio) || classes::class_of(idx) != Some(crate::sc::Class::Fair) {
         return None;
     }
@@ -318,14 +318,14 @@ unsafe fn eas_wake_cpu(idx: usize, task: &Task, prio: u32) -> Option<usize> {
     for c in (0..online).filter(|&c| !fairq::is_isolated(c) && !fairq::band_here(c)) {
         candidates.set(c);
     }
-    let prev = (task.context.tp as usize).min(ncpu() - 1);
+    let prev = task.last_cpu().min(ncpu() - 1);
     energy::eas_place(idx, prev, candidates.low_word())
 }
 
 /// The wake-placement record of [`wake_target_cpu`]: only a migration.
 #[inline(never)]
 fn note_wake_move(task: &Task, cpu: usize, prio: u32) {
-    let last = task.context.tp as usize;
+    let last = task.last_cpu();
     if last != cpu && last < ncpu() {
         azos_decision::record(
             azos_decision::Rule::WakePlacement,
@@ -342,7 +342,7 @@ fn note_wake_move(task: &Task, cpu: usize, prio: u32) {
 ///
 /// Through the `Placement` seam, like [`wake_target_cpu`]. The irrefutable `let` compiles only while `Legacy` is the one variant, so a stage that adds `EnergyAware` must decide this path explicitly.
 #[inline]
-pub(super) unsafe fn ipc_wake_target_cpu(idx: usize, task: &Task) -> usize {
+pub(super) fn ipc_wake_target_cpu(idx: usize, task: &Task) -> usize {
     let azos_energy::Placement::Legacy = azos_energy::seams::PLACEMENT;
     #[cfg(feature = "sched-ipc-affinity")]
     if task.affinity() < 0 && rt::lend_cpu(idx).is_none() {
@@ -368,7 +368,7 @@ pub(super) unsafe fn ipc_wake_target_cpu(idx: usize, task: &Task) -> usize {
 /// `blocking` key of `find_best_cpu`'s score for that one CPU.
 #[cfg(all(feature = "sched-ipc-affinity", feature = "sched-o1-placement"))]
 #[inline]
-unsafe fn outranked_on(cpu: usize, prio: u32, a: usize, b: usize) -> bool {
+fn outranked_on(cpu: usize, prio: u32, a: usize, b: usize) -> bool {
     let key_of = |s: usize| if s < MAX_TASKS {
         HIST_KEY[s].load(Ordering::Relaxed)
     } else {
@@ -389,17 +389,17 @@ unsafe fn outranked_on(cpu: usize, prio: u32, a: usize, b: usize) -> bool {
 /// Scan form of the above: stops at the first outranking resident.
 #[cfg(all(feature = "sched-ipc-affinity", not(feature = "sched-o1-placement")))]
 #[inline]
-unsafe fn outranked_on(cpu: usize, prio: u32, a: usize, b: usize) -> bool {
+fn outranked_on(cpu: usize, prio: u32, a: usize, b: usize) -> bool {
     let bucket = prio_bucket(prio);
     for i in 0..MAX_TASKS {
-        if i == a || i == b || !TASK_VALID[i].load(Ordering::Relaxed) {
+        if i == a || i == b {
             continue;
         }
-        let t = &*core::ptr::addr_of!(TASKS[i]);
+        let Some(t) = TASKS.get(i, Ordering::Relaxed) else { continue };
         let home = if let Some(p) = t.pinned() {
             p.min(ncpu() - 1)
         } else {
-            (t.context.tp as usize).min(ncpu() - 1)
+            t.last_cpu().min(ncpu() - 1)
         };
         if home != cpu || !crate::task::resident_competes(t.state()) {
             continue;
@@ -437,8 +437,7 @@ pub fn try_wake_task(idx: usize, pred: &dyn Fn(&WaitReason) -> bool) {
         let reason = attrib::Reason::of(&task.wait_reason.load());
         task.wait_reason.store(WaitReason::None);
         let target_cpu = wake_target_cpu(idx, task);
-        // The saved tp records the CPU this task is enqueued on (as `rebalance_from_offline_cpus`): wake and balance read it as the task's home. Bookkeeping only: `context_switch` saves it and never loads it into the hart's tp, so a stale word misplaces a task but cannot make a hart run as another CPU.
-        task.context.tp = target_cpu as CtxReg;
+        task.set_last_cpu(target_cpu);
         note_wake_cold(task, reason, attrib::Via::Sweep, target_cpu);
         hist_reaccount(idx);
         wake_enqueue_preempting(target_cpu, idx, true);
@@ -490,7 +489,7 @@ pub fn wq_wake_by_tid(tid: u32) {
             let reason = attrib::Reason::of(&task.wait_reason.load());
             task.wait_reason.store(WaitReason::None);
             let target_cpu = wake_target_cpu(i, task);
-            task.context.tp = target_cpu as CtxReg;
+            task.set_last_cpu(target_cpu);
             note_wake_cold(task, reason, attrib::Via::WaitQueue, target_cpu);
             hist_reaccount(i);
             wake_enqueue_preempting(target_cpu, i, true);
@@ -702,7 +701,7 @@ pub(super) unsafe fn reap_one(i: usize) -> Reap {
                 let reason = attrib::Reason::of(&task.wait_reason.load());
                 task.wait_reason.store(WaitReason::None);
                 let target_cpu = wake_target_cpu(i, task);
-                task.context.tp = target_cpu as CtxReg;
+                task.set_last_cpu(target_cpu);
                 note_wake_cold(task, reason, attrib::Via::Reap, target_cpu);
                 hist_reaccount(i);
                 if !wake_enqueue_preempting(target_cpu, i, true) {
@@ -899,7 +898,7 @@ pub(super) unsafe fn dispatched(i: usize, task: &mut Task, ipc: bool, claim_cpu:
                     direct_census::refused(claim_cpu, r);
                 }
                 if why.is_none() {
-                    task.context.tp = claim_cpu as CtxReg;
+                    task.set_last_cpu(claim_cpu);
                     if azos_trace::sched_on() {
                         azos_trace::raw::sched_wakeup(task.tid(), claim_cpu as u32, current_task_tid());
                     }
@@ -917,8 +916,7 @@ pub(super) unsafe fn dispatched(i: usize, task: &mut Task, ipc: bool, claim_cpu:
         if ipc {
             ipc_placement::record(target_cpu);
         }
-        // The saved tp records the enqueue CPU, the task's home for the next wake and balance (bookkeeping only).
-        task.context.tp = target_cpu as CtxReg;
+        task.set_last_cpu(target_cpu);
         note_wake(task, reason, via, target_cpu);
         hist_reaccount(i);
         // The return value matters: a refused enqueue leaves the task `Ready` in no queue at all, worse than the sleep it was meant to end. Counted, not ignored (see `try_wake_task` / `wake_enqueue_preempting`).

@@ -430,7 +430,7 @@ with `files = true`. The stamp lives in the slot's extension word
 lets the holder lend the capability. Without Kconfig `CAP_SLOT_EXT` no server
 takes files. A reply carries one inside the count its caller declared in `reply_caps`
 (`cap_store::reply_fits`): the label is restamped to the caller under the
-caller's descriptor quota, and a caller with no room answers `NoSpace` with the
+caller's descriptor quota, and a caller with no room answers `TableFull` with the
 server's handle and descriptor untouched. A server that opens a file for its
 caller (a portal, `openat` through a server) answers with the file.
 
@@ -555,15 +555,23 @@ lower down left ending. What never ends holds up the revokes of the grants it wa
 below, and no other. The list has a fixed number of places, of which a Domain takes an
 eighth at most. What it has past that is counted in a record of its own (`rest.rs`),
 with the links above any of it and the names of those that went: a revoke waits while a
-Domain that had something below that grant has any of it left, and never for what the
-others do. A lender waits for the loan and not for its other grants, and whoever had a
-write past the list itself hears 0 when that write is over. A record that is full goes on
-in another while half of them are free; past that it names a whole Domain in place of its
-links, and the revokes of that Domain wait together. A step moves 4 KiB at most
+Domain that had something below that grant has any of it left. A lender waits for the
+loan and not for its other grants, and whoever had a write past the list itself hears 0
+when that write is over. A record that is full goes on in another while half of them are
+free; past that it names a whole Domain in place of its links, and the revokes of that
+Domain wait together. A name that finds no place at all is kept by its Domain, and only
+the records it was pushed out of wait for that Domain's revokes. With no record free, each
+place of a table keeps one record for its items and one for its lost links, so a Domain
+never shares a record with another while that one is live. Only a Domain started at the
+place of one whose items still end shares the common record, and a revoke whose name it
+holds waits while any of its items acts. Either way one revoke waits 20 ms of its clock at
+most, asleep while what it waits for is another's to end, and as much for the one before
+it that its Domain still owes: past that it answers
+`Unconfirmed` with the new handle, and the grant is already gone. A step moves 4 KiB at most
 and the authority is asked before each, so a transfer that is cut answers the
 bytes it moved. What was written stays.
 
-**Leases.** A shared file mapping holds a `ty::FILE_MAP` slot, a child of the `Cap<File>` it was made from, with no rights, caveats or deadline. `cap_store::derive_lease` mints it into the caller's own table; the sweep that frees it runs the lease hook, which unmaps the mapping. Closing the file capability re-parents its leases to its own parent first, so a mapping outlives `close(fd)` and a revoke of an ancestor still reaches it: the directory the file was opened through, and what that was made from. A `Cap<File>` bound by a deadline or a `QUOTA`, `EXPIRY` or `RECEIPT` caveat (its warrant keeps those of the directory it was opened through) is refused a lease, so `NODE_MMAP` through it answers `ECAPPERMS`, with a `cap-denial` record: the lease carries no such check, and the mapping would outlive the bound that was checked once at the map. A `Cap<File>` with a lease does not move. The lease is not a typed capability: revoke, derive, dup and send refuse it. `NODE_MMAP` mints the lease before it books or reserves any page: one lease per `Cap<File>` and Domain stands for every cache window mapped through it, shared or private, and a revoke that lands while the call runs fails the call with the capability error and leaves nothing mapped. The last `munmap` of those windows or the Domain's exit returns the slot. A private mapping copies a page from the cache at its first touch only while the lease lives: after the revoke an untouched page faults with a typed error, and the pages already copied stay, as the bytes of a `read()` do. A forked child's private mappings stay in the parent's group, one hold per mapping record, and the fork mints the child a lease of its own for each group they name (`cap_store::copy_lease`): a sibling of the file capability, hanging under that capability's parent, so it outlives the owner's table. One revoke of an ancestor ends the untouched pages of every process of the group, after the owner has exited as before it, and an unmap or exit of one process leaves the group of the others alone. A fork whose child cannot take the lease is refused. A lease inherited this way stays in the child's table until its exit or a revoke; a file with no ancestor above its holder has no revoker but the holder's own. Groups are counted per Domain, not per process: a Domain owns at most a quarter of its table's slots in groups, and past a small share of its own it is served only while a reserve of the pool is untouched, so one Domain cannot leave the others without a group. A leased mapping with no lease hook installed reads nothing. Lock order: the group table is a leaf, taken under a space's lock by the fault's install check and under the group's `mm_lock`, never above either; the capability table is locked only after it is released.
+**Leases.** A shared file mapping holds a `ty::FILE_MAP` slot, a child of the `Cap<File>` it was made from, with no rights or caveats. `cap_store::derive_lease` mints it into the caller's own table; the sweep that frees it runs the lease hook, which unmaps the mapping. Closing the file capability re-parents its leases to its own parent first, so a mapping outlives `close(fd)` and a revoke of an ancestor still reaches it: the directory the file was opened through, and what that was made from. A shared mapping inherits the earliest of its file warrant deadline and its `EXPIRY` caveats. A fault checks that deadline before reading the cache and again before installing the page. The sweeping task wakes for the deadline and removes resident translations when it runs, even if the descriptor has closed. A deadline still refuses a private mapping. A `QUOTA` or `RECEIPT` caveat refuses either mapping. A `Cap<File>` with a lease does not move. The lease is not a typed capability: revoke, derive, dup and send refuse it. `NODE_MMAP` mints the lease before it books or reserves any page: one lease per `Cap<File>` and Domain stands for every cache window mapped through it, shared or private, and a revoke that lands while the call runs fails the call with the capability error and leaves nothing mapped. The last `munmap` of those windows or the Domain's exit returns the slot. A private mapping copies a page from the cache at its first touch only while the lease lives: after the revoke an untouched page faults with a typed error, and the pages already copied stay, as the bytes of a `read()` do. A forked child's private mappings stay in the parent's group, one hold per mapping record, and the fork mints the child a lease of its own for each group they name (`cap_store::copy_lease`): a sibling of the file capability, hanging under that capability's parent, so it outlives the owner's table. One revoke of an ancestor ends the untouched pages of every process of the group, after the owner has exited as before it, and an unmap or exit of one process leaves the group of the others alone. A fork whose child cannot take the lease is refused. A lease inherited this way stays in the child's table until its exit or a revoke; a file with no ancestor above its holder has no revoker but the holder's own. Groups are counted per Domain, not per process: a Domain owns at most a quarter of its table's slots in groups, and past a small share of its own it is served only while a reserve of the pool is untouched, so one Domain cannot leave the others without a group. A leased mapping with no lease hook installed reads nothing. Lock order: the group table is a leaf, taken under a space's lock by the fault's install check and under the group's `mm_lock`, never above either; the capability table is locked only after it is released.
 
 **Revoking a subtree.** An explicit revoke (`SYS_CAP_REVOKE`) of a slot that has
 descendants revokes all of them, across Domains. `cap_store::sweep` finds them:
@@ -894,8 +902,8 @@ Source: `crates/core/caps/src/cap.rs` (`caveat`, `Caveat`, `Caveats`,
 
 ## Where a native syscall may trap
 
-Every non-micro build takes a native syscall only from its number's entry in the
-vDSO code page (`SYSCALL_VDSO_ONLY`, on by default in every posture). A trap
+With `SYSCALL_VDSO_ONLY` enabled (the default on non-micro builds), the kernel
+takes a native syscall only from its number's entry in the vDSO code page. A trap
 anywhere else is answered `Denied` with a bounded `[VDSO]` record and the task
 goes on. `tools/lint/vdso_entry_lint.py` keeps native Rust, C and assembly
 sources free of raw trap instructions, and `tools/lint/vdso_image_trap_scan.py`

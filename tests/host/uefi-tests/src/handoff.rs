@@ -17,8 +17,7 @@ fn seed() -> [u8; 40] {
 }
 
 pub(super) fn chosen<'a>(t: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    // SAFETY: the tree is whole.
-    unsafe { dtb_root_child_prop(t.as_ptr(), b"chosen", name) }
+    dtb_root_child_prop(azos_dtb::check(&t).expect("a whole tree"), b"chosen", name)
 }
 
 fn handed(dt: &[u8], seeds: bool, screen: Option<&GopInfo>) -> Vec<u8> {
@@ -39,8 +38,7 @@ fn handoff_reaches_kernel() {
     assert_eq!(chosen(&t, b"rng-seed"), Some(&seed()[8..]));
     // What the firmware said is still there.
     assert_eq!(chosen(&t, b"stdout-path"), chosen(TREE, b"stdout-path"));
-    // SAFETY: both trees are whole.
-    unsafe { assert_eq!(dtb_stdout_node(t.as_ptr()).is_some(), dtb_stdout_node(TREE.as_ptr()).is_some()) };
+    assert_eq!(dtb_stdout_node(azos_dtb::check(&t).expect("a whole tree")).is_some(), dtb_stdout_node(azos_dtb::check(&TREE).expect("a whole tree")).is_some());
 }
 
 #[test]
@@ -58,8 +56,7 @@ fn firmware_seeds_stay() {
     fill_seeds(&mut t, &seed()).unwrap();
     assert_eq!(chosen(&t, b"rng-seed"), Some(own));
     assert_eq!(chosen(&t, b"kaslr-seed"), Some(&seed()[..8]), "and the one it lacks is added");
-    // SAFETY: both trees are whole.
-    unsafe { assert_eq!(dtb_pci_host(t.as_ptr()), dtb_pci_host(SEEDED.as_ptr())) };
+    assert_eq!(dtb_pci_host(azos_dtb::check(&t).expect("a whole tree")), dtb_pci_host(azos_dtb::check(&SEEDED).expect("a whole tree")));
 }
 
 #[test]
@@ -67,15 +64,13 @@ fn screen_becomes_framebuffer() {
     for (format, name) in [(0, &b"x8b8g8r8"[..]), (1, b"x8r8g8b8")] {
         let s = gop(0x1_8000_0000, 1 << 24, 800, 600, 1024, format, [0; 3]).unwrap();
         let t = handed(TREE, false, Some(&s));
-        // SAFETY: the tree is whole.
-        let f = unsafe { dtb_simple_framebuffer(t.as_ptr()) }.expect("drawn");
+        let f = dtb_simple_framebuffer(azos_dtb::check(&t).expect("a whole tree")).expect("drawn");
         assert_eq!((f.base, f.size, f.width, f.height, f.stride), (0x1_8000_0000, 4096 * 600, 800, 600, 4096));
         assert!(f.format.starts_with(name) && f.format[name.len()] == 0);
     }
     // Ten bits a colour: no format of the binding says it.
     let deep = gop(0x1_8000_0000, 1 << 24, 800, 600, 1024, 2, [0xff << 20, 0xff << 10, 0xff]).unwrap();
-    // SAFETY: as above.
-    assert_eq!(unsafe { dtb_simple_framebuffer(handed(TREE, false, Some(&deep)).as_ptr()) }, None);
+    assert_eq!(dtb_simple_framebuffer(azos_dtb::check(&handed(TREE, false, Some(&deep))).expect("a whole tree")), None);
 }
 
 #[test]

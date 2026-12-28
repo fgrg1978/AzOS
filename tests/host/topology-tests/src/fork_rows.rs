@@ -100,6 +100,7 @@ fn vsbench_row_holds_its_lanes() {
     let row = topo.find_task(&MaybeStr::from_bytes(b"VSBENCH.ELF")).expect("VSBENCH.ELF");
     let autorun = topo.find_task(&MaybeStr::from_bytes(AUTORUN_ROW)).expect("autorun");
     assert!(u64::from(row.instance_count()) >= bench_const("N_LOAD_PEERS") + 2, "the parent, competitors and exiting peer");
+    assert_eq!(row.fork_children, Some(row.instance_count() - 1));
     let fault_lane = bench_const("N_FAULT_PAGES") * bench_const("PAGE") / azos_topology::TOPOLOGY_PAGE;
     // `map+touch/pg` and `fault-anon` each map fresh addresses every round, and an unmap keeps the page tables.
     let table_spans = (2 * bench_const("N_MEM_ROUNDS") * bench_const("N_FAULT_PAGES") * bench_const("PAGE"))

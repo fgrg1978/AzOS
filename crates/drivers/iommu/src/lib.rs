@@ -561,8 +561,8 @@ pub trait IommuUnit: Send {
     fn msi_route(&mut self, _rid: u32, _id: u32, _file: u64) -> Result<IntrMsi, IommuError> {
         Err(NO_REMAP)
     }
-    /// No device raises `id` through this unit any more. `Err`: one still may.
-    fn msi_unroute(&mut self, _id: u32) -> Result<(), IommuError> {
+    /// Function `rid` no longer raises `id` through this unit. `Err`: one still may.
+    fn msi_unroute(&mut self, _rid: u32, _id: u32) -> Result<(), IommuError> {
         Ok(())
     }
 }
@@ -596,7 +596,7 @@ pub trait UnitHandle: Sync {
     fn msi_route(&self, _rid: u32, _id: u32, _file: u64) -> Result<IntrMsi, IommuError> {
         Err(NO_REMAP)
     }
-    fn msi_unroute(&self, _id: u32) -> Result<(), IommuError> {
+    fn msi_unroute(&self, _rid: u32, _id: u32) -> Result<(), IommuError> {
         Ok(())
     }
 }

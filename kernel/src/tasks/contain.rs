@@ -8,6 +8,7 @@ use crate::kprintln;
 fn contain_task(_: usize) {
     let mut applied = false;
     loop {
+        azos_sched::rt::stop_turn();
         azos_mm::contain::contain_serve(&mut applied, azos_caps::cap::degraded_active);
         // Transmit rings the network poller drains wait for the end of containment.
         azos_drv_api::net::kick_worker();

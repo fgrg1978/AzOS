@@ -5,6 +5,7 @@
 mod early;
 pub(crate) mod dt_ram;
 pub(crate) mod dt_source;
+pub(crate) mod dt_handoff;
 mod dtb_placement;
 pub(crate) mod placement;
 pub(crate) mod caches;
@@ -33,7 +34,6 @@ pub(crate) mod floor_loss;
 pub(crate) mod rtc;
 #[cfg(feature = "can-mcp2515")]
 pub(crate) mod can;
-#[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc", feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "gpio-power-key"))]
 pub(crate) mod dt_tree;
 mod config_auth;
 pub(crate) use config_auth::*;

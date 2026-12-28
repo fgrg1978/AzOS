@@ -9,7 +9,7 @@ use azos_arch_api::qos::DtSpec;
 use crate::kprintln;
 
 /// Map and record every controller node this ISA knows.
-pub(crate) fn discover(dtb_ptr: usize) {
+pub(crate) fn discover() {
     let Some(d) = azos_arch::ARCH.qos_dt_controllers() else { return };
     if !d.tags {
         if d.require {
@@ -17,7 +17,7 @@ pub(crate) fn discover(dtb_ptr: usize) {
         }
         return;
     }
-    let found = each(dtb_ptr, &d);
+    let found = each(&d);
     let (w, ids) = d.into.common();
     if d.into.dropped() != 0 {
         azos_records::kwarn!("[QOS] {} {} node(s), {} not recorded (QOS_CONTROLLERS_MAX = {} or an unmappable window): \
@@ -32,17 +32,17 @@ pub(crate) fn discover(dtb_ptr: usize) {
 
 /// No device-tree reader in this build, so nothing is recorded isolated.
 #[cfg(not(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc")))]
-fn each(_dtb_ptr: usize, d: &DtSpec) -> usize {
+fn each(d: &DtSpec) -> usize {
     azos_records::kwarn!("[QOS] {} controllers not looked for: this build has no device-tree reader", d.compat);
     0
 }
 
 /// How many available nodes of `d` were found.
 #[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc"))]
-fn each(dtb_ptr: usize, d: &DtSpec) -> usize {
+fn each(d: &DtSpec) -> usize {
     let mut found = [(0u64, 0u64, None); azos_arch_api::qos::MAX_CONTROLLERS];
     let (mut n, mut extra) = (0, 0);
-    let _ = super::dt_tree::with_tree(dtb_ptr, |fdt| {
+    let _ = super::dt_tree::with_tree(|fdt| {
         fdt.walk(|node| {
             if !fdt.is_available(node) || !fdt.is_compatible(node, d.compat) {
                 return;

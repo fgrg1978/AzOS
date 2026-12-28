@@ -30,7 +30,7 @@ linux-signal-canary	pending	adds rows to the built-in topology (crates/core/topo
 linux-sigpipe-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 linux-tkill-process-canary	pending	
 linux-wait-exited-canary	pending	
-foreign-fork-template-noseal-canary	pending	
+row-template-noseal-canary	pending	-
 foreign-fork-template-tamper-canary	pending	
 native-fork-copy-canary	pending	
 native-fork-no-inherit-canary	pending	

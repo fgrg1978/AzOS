@@ -117,8 +117,7 @@ fn pt_set_lane(locked: bool) -> Option<Measurement> {
 
 /// Writes of this PE's `TTBR0_EL1` with the value it holds, each with a local TLB flush.
 fn ttbr0_ticks(locked: bool) -> Measurement {
-    let root = azos_arch::sysregs::read_ttbr0_el1() as usize;
-    timed(locked, || azos_arch::sysregs::install_ttbr0_flush_local(root))
+    timed(locked, azos_arch::sysregs::reload_ttbr0_flush_local)
 }
 
 pub(crate) fn before_lock() {

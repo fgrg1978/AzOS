@@ -204,7 +204,7 @@ fn hooks_at(m: &Manifest, phase: fn(&BootHook) -> bool) -> Vec<Ev> {
             BootHook::Tasks(f) => f(enable_line),
             BootHook::EffectLoop(l) => spawn(l),
             BootHook::ConfigChanged(f) | BootHook::SecurityReport(f) => f(),
-            BootHook::Enforcer(_) | BootHook::RecoveryCommand(_) => {}
+            BootHook::Enforcer(_) | BootHook::RecoveryCommand(_) | BootHook::Unhealthy(_) => {}
         }
     }
     take()
@@ -220,6 +220,39 @@ pub(crate) fn fresh() -> std::sync::MutexGuard<'static, ()> {
 
 pub(crate) fn install(m: &'static Manifest) {
     assert_eq!(providers::install(m), Ok(()), "`{}` was refused", m.name);
+}
+
+#[test]
+fn service_health_is_rechecked() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    static RESTARTING: AtomicBool = AtomicBool::new(false);
+    static RESOLVER: Manifest = Manifest {
+        name: "resolver",
+        api_level: API_LEVEL,
+        providers: &[],
+        hooks: &[BootHook::Unhealthy(|| DOWN.load(Relaxed).then_some("is down"))],
+    };
+    static INDEX: Manifest = Manifest {
+        name: "index",
+        api_level: API_LEVEL,
+        providers: &[],
+        hooks: &[BootHook::Unhealthy(|| RESTARTING.load(Relaxed).then_some("is restarting"))],
+    };
+
+    let _guard = fresh();
+    install(&MIXED);
+    assert_eq!(providers::unhealthy(), None);
+    install(&RESOLVER);
+    install(&INDEX);
+    DOWN.store(true, Relaxed);
+    RESTARTING.store(true, Relaxed);
+    assert_eq!(providers::unhealthy(), Some(("resolver", "is down")));
+    DOWN.store(false, Relaxed);
+    assert_eq!(providers::unhealthy(), Some(("index", "is restarting")));
+    RESTARTING.store(false, Relaxed);
+    assert_eq!(providers::unhealthy(), None);
 }
 
 fn check_a_manifest_after_the_effects_phase_is_refused(m: &'static Manifest) {

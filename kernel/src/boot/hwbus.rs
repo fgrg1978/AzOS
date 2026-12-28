@@ -89,38 +89,27 @@ pub(crate) fn dt_device(pattern: &str, nth: usize) -> Option<Device> {
     if let (Some(dev), _) = held {
         return Some(dev);
     }
-    let dtb = FW_DTB.load(core::sync::atomic::Ordering::Relaxed);
-    if dtb == 0 {
-        return None;
-    }
+    let tree = super::dt_tree::tree()?;
     let (mut seen, mut found) = (0usize, None);
-    // SAFETY: the firmware's tree `enumerate_firmware` walked; every read is
-    // bounded by its header.
-    unsafe {
-        azos_dtb::dtb_devices(azos_mm::addr::phys_to_virt(dtb) as *const u8, &mut |d: &azos_dtb::DtDevice<'_>| {
-            if found.is_none() && d.compatible.split(|&b| b == 0).any(|c| c == want.as_bytes()) {
-                if seen == nth {
-                    let name = core::str::from_utf8(d.name).unwrap_or("?");
-                    found = Some(Device::dt(name, d.compatible, d.base, d.size, d.irq).with_reg2(d.reg2).with_dt_node(d.dt_node));
-                }
-                seen += 1;
+    azos_dtb::dtb_devices(tree, &mut |d: &azos_dtb::DtDevice<'_>| {
+        if found.is_none() && d.compatible.split(|&b| b == 0).any(|c| c == want.as_bytes()) {
+            if seen == nth {
+                let name = core::str::from_utf8(d.name).unwrap_or("?");
+                found = Some(Device::dt(name, d.compatible, d.base, d.size, d.irq).with_reg2(d.reg2).with_dt_node(d.dt_node));
             }
-        });
-    }
+            seen += 1;
+        }
+    });
     if found.is_some() {
         azos_records::kwarn!("[HWBUS] {} #{} is not on the bus ({} held): taken from the tree", want, nth, held.1);
     }
     found
 }
 
-/// The firmware's tree (a physical address; 0: none), for [`dt_device`].
-#[cfg(any(feature = "starfive", feature = "spacemit", feature = "gpio-power-key"))]
-static FW_DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 /// `f` on the firmware's tree. `None` when there is none or it cannot be read.
 #[cfg(feature = "gpio-power-key")]
 pub(crate) fn with_fw_tree<T>(f: impl FnOnce(&azos_soc::Fdt<'_>) -> T) -> Option<T> {
-    super::dt_tree::with_tree(FW_DTB.load(core::sync::atomic::Ordering::Relaxed), f)
+    super::dt_tree::with_tree(f)
 }
 
 /// The UART the companion's bridge is wired to (Kconfig `UART_BRIDGE_BASE`:
@@ -1031,11 +1020,11 @@ pub(crate) fn add(dev: Device) {
 /// Record the virtio-mmio transports of the machine: the device tree's `virtio,mmio` nodes, or the list of x86_64's boot. QEMU's
 /// layout only in a QEMU build given no tree. Once, before the late windows are mapped.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
+pub(crate) fn note_firmware_virtio() {
     use azos_drv_virtio::virtio::slots::{Window, MAX, SLOTS};
     let mut found = [Window::default(); MAX];
     let mut n = 0;
-    crate::boot_hooks::firmware_virtio(dtb_ptr, &mut |w| {
+    crate::boot_hooks::firmware_virtio(&mut |w| {
         if let Some(slot) = found.get_mut(n) {
             *slot = w;
         }
@@ -1050,27 +1039,22 @@ pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
 /// The transports of a device-tree machine.
 // arch-only: x86_64 lists its own.
 #[cfg(all(any(target_arch = "riscv64", target_arch = "aarch64"), not(any(feature = "starfive", feature = "spacemit"))))]
-pub(crate) fn tree_virtio(dtb_ptr: usize, sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
+pub(crate) fn tree_virtio(sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
     use azos_board::{choose, Choice};
     use azos_drv_virtio::virtio::{slots::Window, VIRTIO_MMIO_BASE, VIRTIO_MMIO_COUNT, VIRTIO_MMIO_STRIDE};
-    if let Choice::Configured = choose(None::<()>, dtb_ptr != 0, azos_drv_base::ON_QEMU) {
+    let tree = super::dt_tree::tree();
+    if let Choice::Configured = choose(None::<()>, tree.is_some(), azos_drv_base::ON_QEMU) {
         for i in 0..VIRTIO_MMIO_COUNT {
             let line = azos_drv_base::platform::hw::VIRTIO_IRQ_BASE + i as u32;
             sink(Window { base: VIRTIO_MMIO_BASE + i * VIRTIO_MMIO_STRIDE, size: VIRTIO_MMIO_STRIDE, line, coherent: false });
         }
     }
-    if dtb_ptr == 0 {
-        return;
-    }
-    let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
-    // SAFETY: the firmware's tree, which `early_main` parsed; every read is bounded by its header.
-    unsafe {
-        azos_dtb::dtb_devices(blob, &mut |d: &azos_dtb::DtDevice<'_>| {
-            if d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio") {
-                sink(Window { base: d.base as usize, size: d.size as usize, line: d.irq, coherent: d.dma_coherent });
-            }
-        })
-    };
+    let Some(tree) = tree else { return };
+    azos_dtb::dtb_devices(tree, &mut |d: &azos_dtb::DtDevice<'_>| {
+        if d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio") {
+            sink(Window { base: d.base as usize, size: d.size as usize, line: d.irq, coherent: d.dma_coherent });
+        }
+    });
 }
 
 /// Map the transports' registers. A run of pages that does not map is no transport: a probe there would fault.
@@ -1087,12 +1071,8 @@ pub(crate) fn map_virtio_windows() {
 }
 
 /// Every range of memory the device tree names, the kernel's or not. `false`: the list is not whole.
-fn dt_memory(dtb_ptr: usize, f: &mut dyn FnMut(u64, u64)) -> bool {
-    if dtb_ptr == 0 {
-        return false;
-    }
-    // SAFETY: the firmware's pointer, which `early_main` already parsed; the walk bounds every read by the blob's own header.
-    unsafe { azos_dtb::dtb_memory(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8, f).is_some() }
+fn dt_memory(f: &mut dyn FnMut(u64, u64)) -> bool {
+    super::dt_tree::tree().and_then(|tree| azos_dtb::dtb_memory(tree, f)).is_some()
 }
 
 /// What the pages of a window ring 3 asks for hold, by the check every device window passes.
@@ -1115,7 +1095,7 @@ fn memory_refusal(base: u64, len: u64, own: Option<hwbus::WindowRefusal>) -> Opt
 
 /// Tell the device-window check what the firmware calls memory and what it keeps, and the bus to ask it and how ring 3 maps windows.
 /// The device tree names them, or the tables `FIRMWARE_WINDOWS` reads. What cannot be listed or recorded costs ring 3 every window.
-fn protect_memory_windows(dtb_ptr: usize) {
+fn protect_memory_windows() {
     use azos_drv_bus::hwbus::WindowRefusal;
     use azos_mm::vmm::{note_span, SpanKind};
     let ok = hwbus::with(|b| {
@@ -1131,7 +1111,7 @@ fn protect_memory_windows(dtb_ptr: usize) {
                 WindowRefusal::OtherDevice => note(SpanKind::Fixed, base, size),
                 _ => b.protect_block(b"", Some(why), &[(base, size)], true),
             }),
-            None => dt_memory(dtb_ptr, &mut |base, size| note(SpanKind::Memory, base, size)),
+            None => dt_memory(&mut |base, size| note(SpanKind::Memory, base, size)),
         };
         ok &= listed;
         if !ok {
@@ -1147,27 +1127,24 @@ fn protect_memory_windows(dtb_ptr: usize) {
         azos_records::kerr!("[HWBUS] no entry left for the kernel's own memory in {:#x}-{:#x} (HWBUS_PROTECTED_RANGES {}): no register window may touch it, and ring 3 gets none",
                             lo, hi, azos_limits::HWBUS_PROTECTED_RANGES);
     }
-    if crate::boot_hooks::FIRMWARE_WINDOWS.is_none() && dtb_ptr != 0 {
-        protect_core_blocks(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8);
+    if let (None, Some(tree)) = (crate::boot_hooks::FIRMWARE_WINDOWS, super::dt_tree::tree()) {
+        protect_core_blocks(tree);
     }
 }
 
 /// Mark every frame of every interrupt controller, IOMMU and firmware screen of the tree, a disabled one too, as one no device window
 /// may show. A tree that cannot be read to its end may hold one that is not marked, so ring 3 gets no window.
-fn protect_core_blocks(blob: *const u8) {
+fn protect_core_blocks(blob: azos_dtb::Dtb<'_>) {
     use azos_drv_bus::hwbus::WindowRefusal;
-    // SAFETY: as `enumerate_firmware`'s own walk: the firmware's pointer, which `early_main` already parsed.
-    let (read, screen) = unsafe {
-        let read = azos_dtb::dtb_frames(blob, &mut |compatible, regs, marks| {
-            let marked = marks.core().map(|c| match c {
-                azos_dtb::CoreBlock::Interrupts => WindowRefusal::InterruptController,
-                azos_dtb::CoreBlock::Iommu => WindowRefusal::Iommu,
-            });
-            hwbus::with(|b| b.protect_block(compatible, marked, &regs.entries, regs.whole));
+    let read = azos_dtb::dtb_frames(blob, &mut |compatible, regs, marks| {
+        let marked = marks.core().map(|c| match c {
+            azos_dtb::CoreBlock::Interrupts => WindowRefusal::InterruptController,
+            azos_dtb::CoreBlock::Iommu => WindowRefusal::Iommu,
         });
-        // The one the boot draws on, by the boot's own reading: a node whose bus states no `ranges` has no address for the walk.
-        (read, azos_dtb::dtb_simple_framebuffer(blob))
-    };
+        hwbus::with(|b| b.protect_block(compatible, marked, &regs.entries, regs.whole));
+    });
+    // The one the boot draws on, by the boot's own reading: a node whose bus states no `ranges` has no address for the walk.
+    let screen = azos_dtb::dtb_simple_framebuffer(blob);
     if let Some(s) = screen {
         let bytes = s.size.max(u64::from(s.stride) * u64::from(s.height));
         hwbus::with(|b| b.protect_block(b"", Some(WindowRefusal::Screen), &[(s.base, bytes)], true));
@@ -1181,7 +1158,7 @@ fn protect_core_blocks(blob: *const u8) {
 /// Link each device a kernel driver matches to the ones it needs, by the tree: the boot binds and the suspend stops them in that
 /// order. A supplier no kernel driver matches (a fixed clock, the root bus) orders nothing.
 #[cfg(feature = "soc")]
-fn link_devices(dtb_ptr: usize) {
+fn link_devices() {
     let mut nodes = [None; hwbus::MAX_DEVICES];
     let mut n = 0;
     let native = |s: &hwbus::Slot| matches!(hwbus::natural(&s.dev, &Rules::new(NATIVE, &[], Policy::BUILD)), Some(Choice::Native(_)));
@@ -1193,7 +1170,7 @@ fn link_devices(dtb_ptr: usize) {
             }
         }
     });
-    let lost = super::dt_tree::with_tree(dtb_ptr, |fdt| {
+    let lost = super::dt_tree::with_tree(|fdt| {
         let mut lost = 0;
         for &(h, node) in nodes[..n].iter().flatten() {
             azos_soc::consumer::suppliers(fdt, azos_soc::NodeId(node), |on| {
@@ -1260,49 +1237,36 @@ const _: () = assert!(azos_dtb::DT_REGS <= hwbus::WINDOWS, "the bus keeps every 
 /// Enumerate what the firmware describes: the device tree's nodes (riscv64,
 /// aarch64) and the populated virtio-mmio windows, then bind the kernel's own
 /// hardware among them. Call after the late MMIO windows are mapped.
-pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
-    #[cfg(any(feature = "starfive", feature = "spacemit", feature = "gpio-power-key"))]
-    FW_DTB.store(dtb_ptr, core::sync::atomic::Ordering::Relaxed);
-    // The USB probes read `dr_mode` of a DWC3 or DWC2 node from the tree.
-    #[cfg(feature = "usb-hc")]
-    super::usb::note_dtb(dtb_ptr);
-    protect_memory_windows(dtb_ptr);
+pub(crate) fn enumerate_firmware() {
+    protect_memory_windows();
     #[cfg(feature = "fw-device-tree")]
-    if dtb_ptr != 0 {
-        let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
-        // SAFETY: the pointer is the one the firmware handed the kernel and
-        // `early_main` already parsed; `dtb_devices` bounds every read by the
-        // blob's own header.
-        let n = unsafe {
-            azos_dtb::dtb_devices(blob, &mut |d: &azos_dtb::DtDevice<'_>| {
-                // The virtio-mmio windows are the next enumerator's: it
-                // reads the device each one holds.
-                if d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio") {
-                    return;
-                }
-                let name = core::str::from_utf8(d.name).unwrap_or("?");
-                if !d.regs.whole {
-                    azos_records::kwarn!("[HWBUS] {} has more than {} register windows: refused to ring 3",
-                                         name, azos_dtb::DT_REGS);
-                }
-                add(Device::dt(name, d.compatible, d.base, d.size, d.irq)
-                    .with_reg2(d.reg2)
-                    .with_regs(&d.regs.entries, d.regs.whole)
-                    .with_dma_mask(d.dma_mask)
-                    .with_dma_offset(d.dma_offset)
-                    .with_dma_coherence(d.dma_coherent, d.dma_coherent_own)
-                    .with_dma_declared(d.dma_noncoherent, d.has_iommu)
-                    .with_dt_node(d.dt_node));
-            })
-        };
+    if let Some(blob) = super::dt_tree::tree() {
+        let n = azos_dtb::dtb_devices(blob, &mut |d: &azos_dtb::DtDevice<'_>| {
+            // The virtio-mmio windows are the next enumerator's: it
+            // reads the device each one holds.
+            if d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio") {
+                return;
+            }
+            let name = core::str::from_utf8(d.name).unwrap_or("?");
+            if !d.regs.whole {
+                azos_records::kwarn!("[HWBUS] {} has more than {} register windows: refused to ring 3",
+                                     name, azos_dtb::DT_REGS);
+            }
+            add(Device::dt(name, d.compatible, d.base, d.size, d.irq)
+                .with_reg2(d.reg2)
+                .with_regs(&d.regs.entries, d.regs.whole)
+                .with_dma_mask(d.dma_mask)
+                .with_dma_offset(d.dma_offset)
+                .with_dma_coherence(d.dma_coherent, d.dma_coherent_own)
+                .with_dma_declared(d.dma_noncoherent, d.has_iommu)
+                .with_dt_node(d.dt_node));
+        });
         if n.is_none() {
             azos_records::kwarn!("[HWBUS] the device tree is malformed: its nodes up to the damage are listed");
         }
         #[cfg(feature = "soc")]
-        link_devices(dtb_ptr);
+        link_devices();
     }
-    #[cfg(not(feature = "fw-device-tree"))]
-    let _ = dtb_ptr;
 
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     {

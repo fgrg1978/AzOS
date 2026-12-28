@@ -14,7 +14,7 @@ use crate::addr::{self, PhysAddr};
 use crate::aging;
 use crate::anon_obj::{self, Spare};
 use crate::aspace::Space;
-pub use crate::aspace::{MmHeld, MmLock, SpaceRef};
+pub use crate::aspace::{MmLock, SpaceRef};
 pub use crate::mapping::{Backing, LeaseOp, MapError, MapSet, Mapping, NO_LEASE};
 use crate::slot::{self, PageMarker, Resolve, SlotWords};
 // Core-only, so a host suite can `#[path]` this sibling.

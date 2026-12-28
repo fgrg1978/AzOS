@@ -124,50 +124,17 @@ fn pick<const W: usize, const N: usize>(
 
 /// `levels` nearest first, each a superset of the one before.
 pub fn pull<R: Rq, const W: usize, const N: usize>(rq: &mut R, me: usize, levels: &[Ring<W, N>], eligible: CpuSet<W, N>, p: &Params) -> Moved {
-    let mut out = Moved::default();
-    if !eligible.test(me) {
-        return out;
-    }
-    let mut seen = CpuSet::of(me);
-    let mut scan = p.scan;
-    for &Ring { mask, level } in levels {
-        let ring = mask & eligible & !seen;
-        seen |= mask;
-        let mut tried = CpuSet::EMPTY;
-        while out.moved < p.moves && scan > 0 {
-            let mine = rq.load(me);
-            let Some((src, sl)) = pick(rq, ring, tried, |a, b| a.scaled(0) > b.scaled(0)) else { break };
-            // The busiest of the ring is not busier than `me`: no task of it
-            // can improve anything, and none of the others can either.
-            if sl.scaled(0) <= mine.scaled(0) {
-                break;
-            }
-            let before = scan;
-            let r = rq.take(src, me, &mut scan, &mut |w| improves(&sl, &mine, w, level));
-            out.scanned += before - scan;
-            match r {
-                Take::Got(t) => {
-                    rq.give(me, t);
-                    out.moved += 1;
-                    out.hop = out.hop.max(level);
-                }
-                Take::Nothing => tried |= CpuSet::of(src),
-                Take::Busy => {
-                    out.busy += 1;
-                    tried |= CpuSet::of(src);
-                }
-            }
-        }
-        // Stop at the nearest level that gave.
-        if out.moved > 0 {
-            break;
-        }
-    }
-    out
+    balance::<true, R, W, N>(rq, me, levels, eligible, p)
 }
 
 /// Hand work to the least loaded CPU of the nearest level where it helps.
 pub fn push<R: Rq, const W: usize, const N: usize>(rq: &mut R, me: usize, levels: &[Ring<W, N>], eligible: CpuSet<W, N>, p: &Params) -> Moved {
+    balance::<false, R, W, N>(rq, me, levels, eligible, p)
+}
+
+fn balance<const PULL: bool, R: Rq, const W: usize, const N: usize>(
+    rq: &mut R, me: usize, levels: &[Ring<W, N>], eligible: CpuSet<W, N>, p: &Params,
+) -> Moved {
     let mut out = Moved::default();
     if !eligible.test(me) {
         return out;
@@ -180,13 +147,15 @@ pub fn push<R: Rq, const W: usize, const N: usize>(rq: &mut R, me: usize, levels
         let mut tried = CpuSet::EMPTY;
         while out.moved < p.moves && scan > 0 {
             let mine = rq.load(me);
-            let Some((dst, dl)) = pick(rq, ring, tried, |a, b| a.scaled(0) < b.scaled(0)) else { break };
-            // The least loaded of the ring is not less loaded than `me`.
-            if dl.scaled(0) >= mine.scaled(0) {
+            let Some((peer, load)) = pick(rq, ring, tried, |a, b| {
+                if PULL { a.scaled(0) > b.scaled(0) } else { a.scaled(0) < b.scaled(0) }
+            }) else { break };
+            let (src, dst, sl, dl) = if PULL { (peer, me, load, mine) } else { (me, peer, mine, load) };
+            if sl.scaled(0) <= dl.scaled(0) {
                 break;
             }
             let before = scan;
-            let r = rq.take(me, dst, &mut scan, &mut |w| improves(&mine, &dl, w, level));
+            let r = rq.take(src, dst, &mut scan, &mut |w| improves(&sl, &dl, w, level));
             out.scanned += before - scan;
             match r {
                 Take::Got(t) => {
@@ -194,13 +163,14 @@ pub fn push<R: Rq, const W: usize, const N: usize>(rq: &mut R, me: usize, levels
                     out.moved += 1;
                     out.hop = out.hop.max(level);
                 }
-                Take::Nothing => tried |= CpuSet::of(dst),
+                Take::Nothing => tried |= CpuSet::of(peer),
                 Take::Busy => {
                     out.busy += 1;
-                    tried |= CpuSet::of(dst);
+                    tried |= CpuSet::of(peer);
                 }
             }
         }
+        // Stop at the nearest level that gave.
         if out.moved > 0 {
             break;
         }

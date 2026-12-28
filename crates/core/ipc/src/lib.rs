@@ -172,7 +172,16 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
     cap::told::close_unreached(tid, endpoint::endpoint_idle, endpoint::endpoint_end_unreached);
     // Shared-memory references booked against this task's Domain: given back
     // by its last member only.
+    #[cfg(not(feature = "exit-hold-bench"))]
     memobj::memobj_release_all(tid);
+    #[cfg(feature = "exit-hold-bench")]
+    {
+        let (windows, peak) = memobj::memobj_exit_holds(tid, azos_time::now);
+        if windows != 0 {
+            azos_records::kprintln!("[MM] exit full_windows={} pages_per_window={} max_hold_ticks={} tick_hz={}",
+                windows, memobj::MAX_MEMOBJ_PAGES, peak, azos_time::freq());
+        }
+    }
     // Event ports owned by this task (safe now that its IRQ bindings are gone).
     port::port_release_all(tid);
     // IO rings owned by this task. A ring caught mid-pass (a submit on another

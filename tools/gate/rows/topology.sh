@@ -4,6 +4,10 @@
 
 # gate-slot: ktest_row 41
 gate_rows_user_va_ceiling_canaries_topology() {
+    host_job mutant_row "signed version: topology float accepted canary" signed-format-float
+    host_job mutant_row "fork: full copy per instance canary" fork-children-charge-instances
+    host_job mutant_row "fork: explicit zero treated as absent canary" fork-zero-lost
+    host_job mutant_row "vsbench: declared child bound lost canary" vsbench-child-budget-lost
     host_job mutant_row "user ceiling: row key of any minor canary" va-row-minor-unasked
     host_job mutant_row "user ceiling: row key unread canary" va-row-unread
     host_job mutant_row "topology: trees of every row fit canary" trees-sixteen
@@ -1072,6 +1076,9 @@ host_job mutant_row "boot-good: claimed row counts canary" boot-row-claimed-coun
 host_job mutant_row "boot-good: facts of another row canary" boot-hold-row-shifted
 host_job mutant_row "boot-good: console program not asked canary" boot-hold-console-lost
 host_job mutant_row "boot-good: packages not asked canary" boot-hold-package-lost
+host_job mutant_row "boot-good: component health not asked canary" boot-hold-extension-lost
+host_job mutant_row "boot-good: unhealthy service accepted canary" boot-health-reason-dropped
+host_job mutant_row "boot-good: later component reported first canary" boot-health-order-reversed
 host_job mutant_row "accounts: erased before the confirmation canary" account-erased-at-boot
 host_job mutant_row "accounts: account no record holds canary" account-used-unwritten
 host_job mutant_row "accounts: erased at every boot canary" account-erase-every-boot
@@ -1154,6 +1161,10 @@ host_job host_feature_row "topology: test image rows (linux-threads-test)" topol
 host_job host_feature_row "topology: shell launches listed (linux-threads-test)" topology-tests linux-threads-test shell_launch_tool_or_listed
 # The QEMU rows' autorun IPC probe starts its children against IPCTEST.ELF's own row (the QEMU rows `aarch64 ipctest`, `kill: dead client released`).
 host_job host_feature_row "topology: IPCTEST.ELF row declares its fork children" topology-tests ipc-endpoint-canary ipctest_row_declares_its_children
+host_job opt_host_row "ipc: phase W notifies the borrower" syscall-tests CONFIG_USERSPACE_IPCTEST=y+CONFIG_IPC_PORT_NOTICES=y+CONFIG_MM_WRITE_REVOKE_NOTICE_MS=20 phase_w_notifies_borrower --features=ipc-endpoint-canary
+host_job opt_host_row "topology: SDK directory child has its own row" topology-tests CONFIG_USERSPACE_SDKTEST=y+CONFIG_FS_SUBDIR_CAPS=y sdk_child_has_own_row --features=ipc-endpoint-canary
+host_job mutant_row "topology: SDK directory child shares its parent row canary" sdkdir-parent-row
+host_job mutant_row "topology: real-time IPC lender canary" ipctest-realtime-lender
 host_job host_feature_row "topology: QEMU topology with IPCTEST.ELF admitted" topology-tests ipc-endpoint-canary qemu_topology_with_ipctest_admitted
 host_job host_feature_row "topology: fork gate admits IPCTEST.ELF's children" topology-tests ipc-endpoint-canary row_admits_ipctest_children
 host_job host_feature_row "topology: IPCTEST.ELF budget holds its window" topology-tests ipc-endpoint-canary ipctests_budget_holds_its_window
@@ -1278,6 +1289,7 @@ host_job host_canary_row "topology: lax unprovisioned canary" topology-tests top
 # gate-slot: usb_limits_row 40
 gate_rows_topology_usb_port_selector_canary() {
 host_job opt_host_row "topology: service edge deadlines at 10 ms" topology-tests CONFIG_PROXY_REPLY_TIMEOUT_MS=10 edge_deadline::
+host_job opt_host_row "topology: band cap under the deadline cap" topology-tests CONFIG_RT_BAND_CAP_PCT=90 a_row_over_the_band_cap_is_admitted_by_deadline_and_refused_by_the_band
 host_job host_canary_row "topology: service edge deadline canary" topology-tests topo-edge-deadline-ignored-canary inadrv_full_wait
 host_job host_canary_row "topology: usb port selector canary" topology-tests usb-port-ignored-canary \
     a_usb_row_can_name_the_root_port_of_an_on_board_device
@@ -1338,12 +1350,12 @@ host_job host_group_row "loader: RELRO range and refusals (host)" sched-wake-tes
 host_job host_canary_row "loader: RELRO writable canary (host)" sched-wake-tests relro-writable-canary relro_range_seals_native
 # The pager keeps the range the loader sealed: no mprotect, munmap or mapping reaches it, a fork's child
 # holds it too, the space's end drops it. Canaries `seal-ignored-canary` (nothing overlaps a seal) and
-# `fork-seal-dropped-canary` (the child has none).
+# `clone-seal-dropped-canary` (the child has none).
 host_job host_group_row "loader: RELRO sealed (host)" syscall-tests relro_seal
 host_job host_group_row "loader: seal set (host)" mm-tests seal_set
 host_job host_canary_row "loader: RELRO mprotect canary (host)" syscall-tests seal-ignored-canary relro_mprotect_refused
 host_job host_canary_row "loader: RELRO mapping canary (host)" syscall-tests seal-ignored-canary relro_mapping_on_top_refused
-host_job host_canary_row "loader: RELRO fork canary (host)" syscall-tests fork-seal-dropped-canary relro_child_holds_the_seal
+host_job host_canary_row "loader: RELRO fork canary (host)" syscall-tests clone-seal-dropped-canary relro_child_holds_the_seal
 host_job host_canary_row "loader: seal set canary (host)" mm-tests seal-ignored-canary a_seal_is_made_once
 host_job host_canary_row "topology: pressure grant list canary" topology-tests pressure-grant-any-domain-canary pressure_grants_only_its_list
 host_job host_canary_row "topology: victim lookup grant canary" topology-tests victim-grant-unchecked-canary pressure_victim_by_grant
@@ -2266,6 +2278,74 @@ gate_rows_toposign_row() {
     par_row toposign_row "topology: tampered, verify skipped (canary)"    rv  ",topo-verify-skip-canary" FAIL
     par_row toposign_row "aarch64 topology: signed set, tampered refused" arm ""                         PASS
     par_row toposign_row "aarch64 topology: verify skipped (canary)"      arm ",topo-verify-skip-canary" FAIL
+
+    # Boot the marked set with a required image absent, then restore both that
+    # image and the older signed set on the same volume.
+    early_floor_row() { # <label> <pass|canary>
+        local label="$1" mode="$2" kimg="$ROW_DIR/kernel" disk="$ROW_DIR/volume.img"
+        local AARCH64_CONFIG="$ROW_DIR/hardened.config" extra="" why=""
+        local log rec floor installed crashed lastlog
+        local -a topo_devices=(-device virtio-rng-device)
+        printf "  %-26s" "${label}..."
+        cat config/defconfigs/generic-sbc-aarch64-dev+qemu.config >"$AARCH64_CONFIG"
+        printf '%s\n' CONFIG_SECURITY_HARDENED=y CONFIG_BOOT_SLOTS=y CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y \
+            CONFIG_SAFE_MODE_SET_SIGNED_MINIMAL=y >>"$AARCH64_CONFIG"
+        if ! logged env KCONFIG_CONFIG="$AARCH64_CONFIG" python3 -m olddefconfig ||
+           ! grep -qx 'CONFIG_TOPOLOGY_EARLY_FLOOR=y' "$AARCH64_CONFIG" ||
+           ! grep -qx 'CONFIG_BOOT_SLOTS=y' "$AARCH64_CONFIG" ||
+           ! grep -qx 'CONFIG_SECURITY_HARDENED=y' "$AARCH64_CONFIG" ||
+           ! grep -qx 'CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y' "$AARCH64_CONFIG" ||
+           ! grep -qx 'CONFIG_SAFE_MODE_SET_SIGNED_MINIMAL=y' "$AARCH64_CONFIG"; then
+            bad; echo "      the cell needs Hardened with early floor and boot slots"; return
+        fi
+        [ "$mode" != canary ] || extra=",early-floor-ignored-canary"
+        topo_kernel arm "$extra" "$kimg" &&
+            floor_volume arm "$disk" TOPO_COUNTER=1 TOPO_FLOOR_NOW=0 &&
+            mcopy -n -i "$disk" ::CAPS.TOM "$ROW_DIR/CAPS.OLD" &&
+            mcopy -n -i "$disk" ::CAPS.SIG "$ROW_DIR/SIG.OLD" &&
+            mcopy -n -i "$disk" ::NAMESD.ELF "$ROW_DIR/NAMESD.ELF" &&
+            floor_set arm "$disk" TOPO_COUNTER=2 TOPO_FLOOR_NOW=1 &&
+            mdel -i "$disk" ::NAMESD.ELF ||
+            { bad; echo "      could not prepare the two signed sets"; return; }
+
+        local missing="[DRVLAUNCH] required image of NAMESD.ELF is missing: safe mode"
+        topo_boot arm "$kimg" "$disk" "$ROW_DIR/boot1.log" "$missing" 300
+        if [ -n "$crashed" ] || ! grep -aqF '(counter 2, floor 0)' "$log" ||
+           ! grep -aqF "$missing" "$log" || grep -aqF '[OTA] Boot marked good' "$log"; then
+            why="boot 1 did not install set 2 and stay unconfirmed for NAMESD"
+        elif [ "$mode" = canary ]; then
+            if [ "$floor" != 0 ] || ! grep -aqF '[TOPO] early-floor mark ignored:' "$log"; then
+                why="boot 1 did not leave the early mark pending"
+            fi
+        elif [ "$floor" != 2 ] || ! grep -aqF 'raised at admission by the signed early-floor mark' "$log"; then
+            why="boot 1 did not persist the signed floor before boot-good"
+        fi
+        if [ -z "$why" ]; then
+            mcopy -o -i "$disk" "$ROW_DIR/CAPS.OLD" ::CAPS.TOM &&
+                mcopy -o -i "$disk" "$ROW_DIR/SIG.OLD" ::CAPS.SIG &&
+                mcopy -o -i "$disk" "$ROW_DIR/NAMESD.ELF" ::NAMESD.ELF ||
+                { bad; echo "      could not restore set 1"; return; }
+            if [ "$mode" = canary ]; then
+                topo_boot arm "$kimg" "$disk" "$ROW_DIR/boot2.log"
+                if [ -n "$crashed" ] || ! grep -aqF '(counter 1, floor 0)' "$log" ||
+                   ! grep -aqF 'tasks, from the signed files in' "$log"; then
+                    why="boot 2 did not accept the older set when the early mark was ignored"
+                fi
+            else
+                topo_boot arm "$kimg" "$disk" "$ROW_DIR/boot2.log" '[TOPO] HALTED: no capability topology installed'
+                if [ -n "$crashed" ] || [ "$floor" != 2 ] ||
+                   ! grep -aqF '[TOPO] REFUSED: the signed topology on the volume: Replay { counter: 1, floor: 2 }' "$log" ||
+                   ! grep -aqF '[TOPO] HALTED: no capability topology installed' "$log" ||
+                   [ -n "$installed" ]; then
+                    why="boot 2 did not halt on replay of set 1"
+                fi
+            fi
+        fi
+        if [ -n "$why" ]; then bad; echo "      $why; logs kept: $ROW_DIR/boot*.log"; return; fi
+        ok; rm -f "$kimg" "$disk" "$ROW_DIR"/boot*.log
+    }
+    par_row -s early_floor_row "topology: Hardened persists the early floor (arm)" pass
+    par_row -s early_floor_row "topology: Hardened early floor ignored canary (arm)" canary
 
     # The RTC sets the clock before the topology is in; a program then reads TAI with the leap seconds of the signed [clock] row.
     boot_tai_row() { # <label> <isa: rv|arm|x86>

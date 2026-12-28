@@ -911,7 +911,6 @@ native	Authority.put	good@rv good@arm good@x86 refused red
 native	Behavior.disable	good@rv good@arm good@x86 refused red
 native	Behavior.enable	good@rv good@arm good@x86 refused red
 native	Behavior.status	good@rv good@arm good@x86 refused red
-native	Block.sectors	refused red
 native	Buzzer.alert	good@rv good@arm good@x86 refused red
 native	Buzzer.beep	good@rv good@arm good@x86 refused red
 native	Buzzer.off	good@rv good@arm good@x86 refused red
@@ -964,7 +963,7 @@ native	DOMAIN_MPROTECT	err:Invalid right exhaust red
 native	DOMAIN_NARROW	good@rv good@arm good@x86 err:Invalid right red
 native	DOMAIN_NET_GETIP	good@rv good@arm good@x86 right red
 native	DOMAIN_PLEDGE	err:Invalid right red
-native	DOMAIN_SET_CLEAR_TID	good@rv good@arm good@x86 err:Invalid err:Unsupported right red
+native	DOMAIN_CLEAR_THREAD_ON_EXIT	good@rv good@arm good@x86 err:Invalid err:Unsupported right red
 native	DOMAIN_SET_FILTER	right red
 native	DOMAIN_SET_THREAD_POINTER	right red
 native	DOMAIN_SOCKET	good@rv good@arm good@x86 err:Invalid err:Unsupported right red

@@ -20,9 +20,10 @@ pub const TREE_RESOURCE_BASE: u32 = 0x4000_0000;
 pub const ROOT_TREE_RESOURCE: u32 = azos_abi::invoke::ROOT_DIR_RESOURCE;
 const _: () = assert!(ROOT_TREE_RESOURCE == TREE_RESOURCE_BASE);
 
-/// Distinct trees the topology can name, across all tasks. A build with every row (the hypervisor's, the installer's, the
-/// records', the USB volume's, the Linux and file test rows') names 17; a tree past the table is refused at seed time.
-pub const MAX_TREES: usize = 32;
+#[path = "seeded_trees.rs"]
+mod seeded_trees;
+use seeded_trees::{components, TreePath, Trees};
+pub use seeded_trees::{TreeError, MAX_TREES, TREE_PATH_MAX};
 
 /// Minted trees under the ones a task holds. None without `FS_SUBDIR_CAPS`.
 pub const MINT_SLOTS: usize = if azos_limits::FS_SUBDIR_CAPS { azos_limits::FS_SUBDIR_CAP_SLOTS as usize } else { 0 };
@@ -35,46 +36,14 @@ pub const MINTED_BASE: usize = MAX_TREES;
 
 const TABLE: usize = MAX_TREES + MINT_SLOTS;
 
-/// Longest root of a tree the topology grants, in bytes (after normalisation).
-pub const TREE_PATH_MAX: usize = 64;
-const _: () = assert!(TREE_PATH_MAX <= u8::MAX as usize, "a tree path length is stored in a byte");
-
 // A descriptor number can never be read as a tree.
 const _: () = assert!((azos_limits::MAX_FDS as u64) < TREE_RESOURCE_BASE as u64);
 
-struct Trees {
-    paths: [[u8; TREE_PATH_MAX]; MAX_TREES],
-    lens:  [u8; MAX_TREES],
-    count: usize,
-}
-
 static TREES: SpinLock<Trees> = SpinLock::new(Trees::with_root());
-
-impl Trees {
-    const fn with_root() -> Self {
-        let mut paths = [[0u8; TREE_PATH_MAX]; MAX_TREES];
-        paths[0][0] = b'/';
-        let mut lens = [0u8; MAX_TREES];
-        lens[0] = 1;
-        Trees { paths, lens, count: 1 }
-    }
-
-    fn root(&self, i: usize) -> Option<&[u8]> {
-        (i < self.count).then(|| &self.paths[i][..self.lens[i] as usize])
-    }
-}
 
 #[inline]
 pub const fn is_tree_resource(resource: u32) -> bool {
     resource >= TREE_RESOURCE_BASE
-}
-
-/// `None` when relative or a component is `.` or `..`. FAT32 directories carry `..`, so those are not resolved here.
-fn components(path: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
-    if path.first() != Some(&b'/') { return None; }
-    let it = path.split(|&b| b == b'/').filter(|c| !c.is_empty());
-    if it.clone().any(|c| c == b"." || c == b"..") { return None; }
-    Some(it)
 }
 
 /// Absolute, and no `.` or `..` component.
@@ -96,24 +65,6 @@ pub fn tree_covers_path(root: &[u8], path: &[u8], strict: bool) -> bool {
             _ => return false,
         }
     }
-}
-
-/// Collapse `//` and drop a trailing `/`. `None` when the target is refused.
-fn normalise(target: &[u8], out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
-    let comps = components(target)?;
-    let mut n = 0usize;
-    for c in comps {
-        let end = n.checked_add(1)?.checked_add(c.len())?;
-        if end > TREE_PATH_MAX { return None; }
-        out[n] = b'/';
-        out[n + 1..end].copy_from_slice(c);
-        n = end;
-    }
-    if n == 0 {
-        out[0] = b'/';
-        n = 1;
-    }
-    Some(n)
 }
 
 /// `f` on the root of `resource` as it is now. `None` if it is no tree, or a folder that is no more.
@@ -150,21 +101,12 @@ impl Pin {
 
 /// Intern `target`. The same path is one entry. `None` if refused or the table is full.
 pub fn tree_resource(target: &[u8]) -> Option<u32> {
-    let mut norm = [0u8; TREE_PATH_MAX];
-    let n = normalise(target, &mut norm)?;
-    let len = u8::try_from(n).ok()?;
-    let mut t = TREES.lock();
-    for i in 0..t.count {
-        if t.lens[i] as usize == n && t.paths[i][..n] == norm[..n] {
-            return Some(TREE_RESOURCE_BASE + i as u32);
-        }
-    }
-    if t.count >= MAX_TREES { return None; }
-    let i = t.count;
-    t.paths[i] = norm;
-    t.lens[i] = len;
-    t.count += 1;
-    Some(TREE_RESOURCE_BASE + i as u32)
+    intern(target).ok()
+}
+
+fn intern(target: &[u8]) -> Result<u32, TreeError> {
+    let path = TreePath::parse(target)?;
+    TREES.lock().intern(path).map(|i| TREE_RESOURCE_BASE + i)
 }
 
 /// A tree for the folder at `path`, and the hold to look at it with: the caller asks the file system whether a directory is there, and
@@ -312,11 +254,16 @@ fn reserved_change(path: &[u8]) -> bool {
 
 /// Mint a tree `Cap<File>` for `target` into `tid`. `None` when the target is refused, the table is full, or `rights` names no class.
 pub fn file_tree_grant_cap(tid: u32, target: &str, rights: DirRights) -> Option<Cap<targets::File>> {
+    seed_tree(tid, target, rights).ok().flatten()
+}
+
+/// Keep a full tree table distinct from a grant declined by the task's table.
+pub fn seed_tree(tid: u32, target: &str, rights: DirRights) -> Result<Option<Cap<targets::File>>, TreeError> {
     if rights == DirRights::NONE {
-        return None;
+        return Ok(None);
     }
-    let resource = tree_resource(target.as_bytes())?;
-    crate::cap_store::grant_dir(tid, rights, resource)
+    let resource = intern(target.as_bytes())?;
+    Ok(crate::cap_store::grant_dir(tid, rights, resource))
 }
 
 /// Empty the table (host tests only).

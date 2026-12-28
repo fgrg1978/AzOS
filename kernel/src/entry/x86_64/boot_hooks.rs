@@ -275,6 +275,7 @@ pub fn cpu_features(_fw: &()) {
         crate::boot::isa::refuse_level(p::LEVEL, missing);
     }
     let f = azos_arch::cpu::features::detect();
+    azos_arch::mmu::set_gbpages(p::GBPAGES.gate(f.gbpages));
     // Split-lock detection needs an MSR read behind its CPUID bit; `n` reads nothing.
     let split_lock = p::SPLIT_LOCK.allowed() && azos_arch::ext::splitlock::probe();
     let e = |name, symbol, policy, present| Ext { name, symbol, policy, present };
@@ -538,16 +539,18 @@ fn widen_pages(mem_end: u64) -> u64 {
 /// directories at physical `pd_pa` (`pd_bytes`, inside the first GiBs the
 /// tables already map).
 fn widen_boot_map(pd_pa: u64, pd_bytes: u64, mem_end: u64) {
-    extern "C" {
-        static mut boot_pdpt: [u64; 512];
+    unsafe extern "C" {
+        safe static boot_pdpt: azos_arch_api::BootTable<[u64; 512]>;
     }
+    // RAM past the boot map would be handed out unmapped.
+    let Some(mut held) = azos_arch_api::BootToken::take() else { panic!("[MM] the boot tables are held: the direct map cannot widen") };
     let pds = azos_mm::addr::phys_to_virt(pd_pa as usize) as *mut [u64; 512];
     // SAFETY: boot CPU, no other running; `pdpt` is boot.S's own table, and the
     // directories are RAM frames of the PMM's reserved prefix, reached through
     // the direct map the boot tables already give below `BOOT_MAP_GIB` GiB.
     let added = unsafe {
         let pds = core::slice::from_raw_parts_mut(pds, (pd_bytes / azos_arch::PAGE_SIZE as u64) as usize);
-        azos_arch::mmu::fill_boot_extension(&mut *core::ptr::addr_of_mut!(boot_pdpt), pds, pd_pa, mem_end)
+        azos_arch::mmu::fill_boot_extension(boot_pdpt.get_mut(&mut held), pds, pd_pa, mem_end)
     };
     azos_mm::vmm::note_kernel_span(pd_pa as usize, (pd_pa + pd_bytes) as usize);
     kprintln!("[MM] Boot direct map widened by {} GiB to {:#x}", added, mem_end);
@@ -665,25 +668,13 @@ fn image_frames() -> (u64, u64) {
 /// spans one, single pages (split) at its edges, so no device page has a
 /// write-back alias. Returns the bytes removed.
 fn unmap_direct_map_holes() -> u64 {
-    const MEGA: usize = 2 << 20;
     let kpt = azos_mm::vmm::kernel_pagetable();
     let end = azos_mm::vmm::ram_end() as u64;
-    let levels = azos_arch::mmu::levels();
     let mut removed = 0u64;
     azos_arch::firmware::bootinfo::for_each_hole_except(platform().memmap(), end, &direct_map_keep(), |s, l| {
-        let (mut pa, e) = (s as usize, (s + l) as usize);
-        while pa < e {
-            let va = azos_mm::addr::phys_to_virt(pa);
-            if pa & (MEGA - 1) == 0 && pa + MEGA <= e && azos_mm::vmm::leaf_level(kpt, va) == Some(1) {
-                let _ = azos_arch::mmu::unmap(&mut DirectTables, kpt, levels, va);
-                pa += MEGA;
-                removed += MEGA as u64;
-            } else {
-                azos_mm::vmm::unmap_kernel(kpt, va);
-                pa += azos_arch::PAGE_SIZE;
-                removed += azos_arch::PAGE_SIZE as u64;
-            }
-        }
+        let va = azos_mm::addr::phys_to_virt(s as usize);
+        azos_mm::vmm::unmap_kernel_range(kpt, va, va + l as usize);
+        removed += l;
     });
     removed
 }
@@ -1107,7 +1098,7 @@ pub fn timebase_hz() -> u64 {
 
 /// The virtio-mmio transports of the machine, from the boot's discovery (the command line, or the microvm's layout): a PC has none.
 /// Their GSIs are already redirected to the boot CPU and masked by [`irqchip_init`].
-pub fn firmware_virtio(_dtb_ptr: usize, sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
+pub fn firmware_virtio(sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
     for d in platform().virtio() {
         sink(azos_drv_virtio::virtio::slots::Window { base: d.base as usize, size: d.size as usize, line: d.gsi, coherent: false });
     }
@@ -1259,7 +1250,13 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     azos_arch_api::MsiHooks {
         supported: || crate::boot::dma::ring3_msi_allowed(false),
         alloc: || azos_arch::irq::apic::msi_alloc_one(|v| azos_irq::desc::settled(v.into())).map(u32::from),
-        free: |v| azos_arch::irq::apic::msi_free(v as u8),
+        free: |v| azos_arch::irq::apic::release_identity(v as u8),
+        unroute: |rid, id| {
+            #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+            { crate::boot::dma::unroute_requester(rid, id as u8) }
+            #[cfg(not(any(feature = "iommu-vtd", feature = "iommu-amdvi")))]
+            { let _ = (rid, id); true }
+        },
         enable: |_, _| true,
         message: |v, cpu, rid| azos_arch::irq::apic::msi_for(rid, cpu as usize, v as u8),
     }

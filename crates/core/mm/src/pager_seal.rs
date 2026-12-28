@@ -41,9 +41,9 @@ pub fn sealed_ranges(r: SpaceRef, out: &mut [(usize, usize)]) -> usize {
     n
 }
 
-/// A fork's child holds what its parent sealed. Canary `fork-seal-dropped-canary`: it does not.
+/// A fork's child holds what its parent sealed. Canary `clone-seal-dropped-canary`: it does not.
 pub(super) fn inherit_seals(parent: SpaceRef, child: SpaceRef) {
-    if cfg!(feature = "fork-seal-dropped-canary") {
+    if cfg!(feature = "clone-seal-dropped-canary") {
         return;
     }
     let seals = parent.lock().filter(|sp| sp.recorded).map(|sp| sp.seals);

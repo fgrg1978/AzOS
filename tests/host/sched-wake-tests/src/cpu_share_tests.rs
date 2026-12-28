@@ -6,15 +6,14 @@ use crate::domain::{self, cpu_share, create, create_child, leave, narrow_share, 
 use std::sync::MutexGuard;
 
 /// The share table is one, and so is the Domain table under it: a test that fills them must be alone with both.
-fn alone() -> Option<MutexGuard<'static, ()>> {
-    let g = super::domain_tests::serial();
-    // Without the option there is no slot to test.
-    (cpu_share::SLOTS != 0).then_some(g)
+fn alone() -> MutexGuard<'static, ()> {
+    super::domain_tests::serial()
 }
 
 #[test]
 fn children_share_their_parent() {
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let top = create().unwrap();
     assert_eq!(share_of(top), None);
     assert!(set_cpu_weight(top, 250));
@@ -39,7 +38,8 @@ fn children_share_their_parent() {
 
 #[test]
 fn full_share_table_refuses() {
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let all: Vec<_> = (0..cpu_share::SLOTS).map(|_| create().unwrap()).collect();
     for &d in &all {
         assert!(set_cpu_weight(d, 100));
@@ -61,7 +61,8 @@ fn full_share_table_refuses() {
 
 #[test]
 fn no_domain_has_no_share() {
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let d = create().unwrap();
     assert!(set_cpu_weight(d, 100));
     assert_eq!(share_of(domain::NONE), None);
@@ -71,7 +72,8 @@ fn no_domain_has_no_share() {
 
 #[test]
 fn ceiling_goes_with_the_share() {
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let top = create().unwrap();
     assert!(!domain::set_cpu_max(top, 25_000, 100_000), "a ceiling needs a share of its own");
     assert!(set_cpu_weight(top, 100) && domain::set_cpu_max(top, 25_000, 100_000));
@@ -98,7 +100,8 @@ fn runs_in(d: Key) -> Option<(u32, u64)> {
 /// `exec-raises-ceiling`.
 #[test]
 fn exec_never_gains_cpu() {
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let d = create().unwrap();
     assert!(set_cpu_weight(d, 100) && domain::set_cpu_max(d, 10_000, 100_000));
     let slot = share_of(d);
@@ -118,7 +121,8 @@ fn exec_never_gains_cpu() {
 /// a ceiling to its parent's. Mutants `exec-leaves-shared-ceiling`, `exec-lower-ceiling-lost`.
 #[test]
 fn exec_stays_in_shared_ceiling() {
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let top = create().unwrap();
     assert!(set_cpu_weight(top, 200) && domain::set_cpu_max(top, 25_001, 100_003));
     let kid = create_child(top).unwrap();
@@ -136,7 +140,8 @@ fn exec_stays_in_shared_ceiling() {
 /// Out of any share a task weighs as one of the default priority, and that is what an exec starts from.
 #[test]
 fn unshared_exec_takes_less() {
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let d = create().unwrap();
     assert!(narrow_share(d, 0, 0, 0) && narrow_share(d, 100, 0, 0) && narrow_share(d, 700, 0, 0));
     assert_eq!(runs_in(d), None, "no more than it had");
@@ -167,7 +172,8 @@ fn tick_never_meets_held_pool() {
     BARE.set(10, 100);
     assert!(!irq_model::landed_well(), "the tick met no held pool: the test proves nothing");
 
-    let Some(_g) = alone() else { return };
+    host_needs!(cpu_share::SLOTS != 0, "CONFIG_SCHED_DOMAIN_SHARE=y");
+    let _g = alone();
     let d = create().unwrap();
     assert!(set_cpu_weight(d, 100));
     let slot = share_of(d).unwrap();

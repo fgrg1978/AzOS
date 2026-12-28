@@ -28,7 +28,7 @@ pub struct Mapping {
     pub backing: Backing,
     /// The object's page that `start` is.
     pub off: usize,
-    /// The lease a private file mapping reads the cache under, or [`NO_LEASE`].
+    /// The lease a file mapping reads the cache under, or [`NO_LEASE`].
     pub lease: u32,
 }
 
@@ -52,7 +52,7 @@ impl Mapping {
         Mapping { start, end, write, backing: Backing::File { obj, shared }, off, lease: NO_LEASE }
     }
 
-    /// A private file mapping's pages are copied from the cache only while `lease` is alive.
+    /// A file mapping faults in cache pages only while `lease` is alive.
     pub const fn leased(self, lease: u32) -> Self {
         Mapping { lease, ..self }
     }

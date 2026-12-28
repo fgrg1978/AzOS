@@ -3,7 +3,6 @@
 //! `azos_dtb::check`: every tree checked in passes, and a cut, damaged or hostile tree is refused for its reason.
 //! Canary `dtb-check-skip-canary`: the structure block is not read, so the token cases pass.
 
-use azos_dtb::fdt::Fdt;
 use azos_dtb::{check, dtb_parse, Damage};
 
 const DIR: &str = env!("CARGO_MANIFEST_DIR");
@@ -89,22 +88,21 @@ fn checked_in() -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn every_checked_in_tree_passes_and_opens() {
+fn corpus_trees_open() {
     let all = checked_in();
     assert!(all.len() >= 10, "{} trees", all.len());
     for (i, b) in all.iter().enumerate() {
         let dtb = check(b).unwrap_or_else(|d| panic!("tree {i}: {d:?}"));
         assert_eq!(dtb.blob().len(), u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize);
-        assert!(dtb.fdt().is_some(), "tree {i}: checked and not opened");
-        // SAFETY: the vector is as long as its header says.
-        assert!(unsafe { Fdt::at(b.as_ptr()) }.is_some(), "tree {i}");
+        assert_eq!(dtb.fdt().name(azos_dtb::fdt::NodeId(0)), Some(""));
+        assert!(dtb_parse(dtb).is_some(), "tree {i}: checked and not read");
     }
 }
 
 #[test]
 fn the_built_tree_passes() {
     let t = tree(&good_structs(), STRINGS);
-    let fdt = check(&t).expect("a tree as dtc writes it").fdt().unwrap();
+    let fdt = check(&t).expect("a tree as dtc writes it").fdt();
     assert!(fdt.find_compatible("azos,test").is_some());
     let mut longer = t.clone();
     longer.extend_from_slice(&[0xff; 64]);
@@ -127,7 +125,7 @@ fn a_cut_tree_is_refused() {
 }
 
 #[test]
-fn hostile_headers_are_refused_each_for_its_reason() {
+fn hostile_headers_are_refused() {
     let good = tree(&good_structs(), STRINGS);
     let with = |field: usize, value: u32| {
         let mut v = good.clone();
@@ -151,9 +149,32 @@ fn hostile_headers_are_refused_each_for_its_reason() {
     assert_eq!(with(4, (good.len() as u32 - 8) & !7), Err(Damage::Reservations), "a reservation list that runs out");
 }
 
+/// Version 16 states no size of the structure block: it runs to the block after it, not over it.
+/// Version 16 padding at header offset 36 has no meaning.
 #[test]
-fn hostile_trees_are_refused_each_for_its_reason() {
-    let cases: [(&str, fn(&mut Vec<u8>), Damage); 11] = [
+fn version_sixteen_bounds_structure() {
+    let mut compact = Vec::new();
+    for w in [0xd00d_feed, 72, 36, 72, 56, 16, 16, 0, 0, BEGIN, 0, END_NODE, END] {
+        word(&mut compact, w);
+    }
+    compact.resize(72, 0);
+    assert!(check(&compact).is_ok(), "the v16 structure can start at byte 36");
+    let mut v = tree(&good_structs(), STRINGS);
+    set(&mut v, 5, 16);
+    set(&mut v, 9, u32::MAX);
+    let dtb = check(&v).expect("the structure block ends where the strings start");
+    assert!(dtb.fdt().find_compatible("azos,test").is_some());
+    let end = v.len() as u32;
+    set(&mut v, 3, end);
+    set(&mut v, 8, 0);
+    assert_eq!(check(&v).map(|_| ()), Err(Damage::Name), "with the strings moved out, the names are not strings");
+}
+
+#[test]
+fn hostile_tokens_are_refused() {
+    let cases: [(&str, fn(&mut Vec<u8>), Damage); 13] = [
+        ("named root", |s| { begin(s, b"x"); word(s, END_NODE); word(s, END); }, Damage::Nesting),
+        ("property after child", |s| { begin(s, b""); begin(s, b"x"); word(s, END_NODE); prop(s, 0, b"x"); word(s, END_NODE); word(s, END); }, Damage::Token),
         ("no FDT_END", |s| { begin(s, b""); word(s, END_NODE); }, Damage::Token),
         ("FDT_END inside a node", |s| { begin(s, b""); word(s, END); }, Damage::Nesting),
         ("an end with no node open", |s| { begin(s, b""); word(s, END_NODE); word(s, END_NODE); word(s, END); }, Damage::Nesting),
@@ -171,8 +192,6 @@ fn hostile_trees_are_refused_each_for_its_reason() {
         build(&mut s);
         let t = tree(&s, STRINGS);
         assert_eq!(check(&t).map(|_| ()), Err(want), "{what}");
-        // SAFETY: the vector is as long as its header says.
-        assert!(unsafe { Fdt::at(t.as_ptr()) }.is_none(), "{what}: opened by pointer");
     }
     let mut unterminated = Vec::new();
     begin(&mut unterminated, b"");
@@ -183,11 +202,11 @@ fn hostile_trees_are_refused_each_for_its_reason() {
 }
 
 #[test]
-fn nesting_is_held_to_the_depth_the_lookups_follow() {
+fn nesting_respects_lookup_depth() {
     let nested = |depth: usize| {
         let mut s = Vec::new();
-        for _ in 0..depth {
-            begin(&mut s, b"n");
+        for i in 0..depth {
+            begin(&mut s, if i == 0 { b"" } else { b"n" });
         }
         for _ in 0..depth {
             word(&mut s, END_NODE);
@@ -201,7 +220,7 @@ fn nesting_is_held_to_the_depth_the_lookups_follow() {
 
 /// Mutations of the checked-in trees: what passes opens and walks inside its blob, and some are refused.
 #[test]
-fn a_damaged_tree_passes_only_whole() {
+fn accepted_mutations_walk_safely() {
     let (mut refused, mut taken) = (0usize, 0usize);
     azos_fuzz_replay::bounded(DIR, "dtb", "dtb_walks", 3000, |b| {
         let Ok(dtb) = check(b) else {
@@ -209,16 +228,64 @@ fn a_damaged_tree_passes_only_whole() {
             return;
         };
         taken += 1;
-        let blob = dtb.blob().to_vec();
-        let fdt = Fdt::parse(&blob).expect("a checked tree opens");
+        let blob = dtb.blob();
+        let fdt = dtb.fdt();
         let mut nodes = 0usize;
         fdt.walk(|n| {
             let _ = (fdt.name(n), fdt.props(n).count(), fdt.reg(n));
             nodes += 1;
         });
         assert!(nodes * 8 <= blob.len());
-        // SAFETY: the copy is exactly as long as its header says.
-        let _ = unsafe { dtb_parse(blob.as_ptr()) };
+        let _ = dtb_parse(dtb);
     });
     assert!(refused > 0 && taken > 0, "{refused} refused, {taken} taken: the mutations did not reach both sides");
+}
+
+#[test]
+fn structure_ends_at_terminator() {
+    let mut s = good_structs();
+    word(&mut s, BEGIN);
+    let mut b = tree(&s, STRINGS);
+    assert_eq!(check(&b).err(), Some(Damage::Token));
+    set(&mut b, 9, 0);
+    assert_eq!(check(&b).err(), Some(Damage::Layout));
+}
+
+#[test]
+fn empty_strings_cannot_hide_overlap() {
+    let mut b = vec![0u8; 96];
+    for (i, w) in [0xd00d_feed, 96, 48, 44, 40, 17, 16, 0, 0, 16].into_iter().enumerate() {
+        set(&mut b, i, w);
+    }
+    for (i, w) in [BEGIN, 0, END_NODE, END].into_iter().enumerate() {
+        set(&mut b, 12 + i, w);
+    }
+    assert_eq!(check(&b).err(), Some(Damage::Layout));
+}
+
+#[test]
+fn damaged_seed_is_untouched() {
+    let mut s = Vec::new();
+    begin(&mut s, b"");
+    begin(&mut s, b"chosen");
+    prop(&mut s, 0, &[1, 2, 3]);
+    word(&mut s, END_NODE);
+    word(&mut s, END); // root still open
+    let mut b = tree(&s, b"rng-seed\0");
+    let before = b.clone();
+    assert_eq!(azos_dtb::DtbMut::check(&mut b).err(), Some(Damage::Nesting));
+    assert_eq!(b, before);
+}
+
+#[test]
+fn relocated_tree_borrows_destination() {
+    let src = tree(&good_structs(), STRINGS);
+    let dst = src.clone();
+    let layout = check(&src).unwrap().layout();
+    drop(src);
+    // SAFETY: dst is the complete, immutable copy of the validated tree.
+    let moved = unsafe { layout.relocated(dst.as_ptr()) };
+    assert_eq!(moved.blob().as_ptr(), dst.as_ptr());
+    assert_eq!(moved.blob().len(), dst.len());
+    assert!(moved.fdt().find_compatible("azos,test").is_some());
 }

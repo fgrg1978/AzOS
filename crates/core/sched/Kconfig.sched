@@ -92,7 +92,7 @@ config SCHED_TIMER_WAKES_PER_IRQ
       for all of them. How many threads sleep to one instant is a user's to
       choose; the ones left stay due, and the same interrupt arms the timer
       for their deadline, so the next one comes as soon as interrupts open
-      (among sleepers due at the same instant, the more urgent class first):
+      (due Stop, deadline and RT sleepers ahead of the fair backlog):
       any pending interrupt, and the first woken tasks, run in between. Linux
       has no such bound for its hard-interrupt hrtimers, only a retry limit
       after the pass.
@@ -981,8 +981,7 @@ config SCHED_IDLE_POLL_US
 
 config SCHED_CORE
     bool "Core scheduling: SMT siblings run one Domain at a time"
-    default y if SECURITY_CONFIDENTIAL
-    default y if (PRESET_SERVER || USE_DESKTOP) && NR_CPUS != 1
+    default y if SECURITY_HARDENED || SECURITY_CONFIDENTIAL
     default n
     help
       The hardware threads of one core (the topology's `smt` level, from the
@@ -1006,12 +1005,10 @@ config SCHED_CORE
       on a core-scheduled hart; across Domains it goes through the queue.
 
       A hart without SMT siblings, or a kernel whose topology names none (a
-      device tree without `cpu-map`, QEMU), is not affected. On by default
-      under the Confidential posture, whose workloads are kept apart from
-      the host, and in the server, desktop, laptop and ia presets; off
-      elsewhere: a robot, an industrial or a small board has no hostile
-      Domain to keep off the sibling thread, and the cost is a short lock per
-      switch and, when Domains share a core, idle siblings.
+      device tree without `cpu-map`, QEMU), is not affected. Hardened and
+      Confidential enable core scheduling by default. On SMT hardware it
+      costs a short lock per switch and, when Domains share a core, idle
+      siblings.
 
 config SCHED_CORE_PATIENCE_US
     int "Core scheduling: wait before a fair task displaces its siblings (us)"

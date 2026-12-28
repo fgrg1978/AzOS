@@ -37,8 +37,8 @@ impl NumaScan {
 /// (a node whose `compatible` is `numa-distance-map-v1` counts too).
 /// `None` when the blob is malformed, a memory node's `reg` is not a whole number of entries (the root's `#address-cells` and `#size-cells` give the entry, 2 and 1 when absent), a CPU's `reg` is not one `/cpus` `#address-cells` wide (2 when absent), or the matrix is not whole triples.
 /// Items already reported before a `None` must be dropped by the caller.
-pub fn numa_scan(blob: &[u8], f: &mut dyn FnMut(NumaItem)) -> Option<NumaScan> {
-    let mut c = TokCursor::open(blob)?;
+pub fn numa_scan(tree: Dtb<'_>, f: &mut dyn FnMut(NumaItem)) -> Option<NumaScan> {
+    let mut c = tree.cursor();
     let (mut ac, mut sc) = (2u32, 1u32);
     let mut cpus = false;
     let mut cpu_ac = 2u32;

@@ -142,6 +142,7 @@ config/axes/{Kconfig.build,Kconfig.preset,Kconfig.structure}	build-gate
 tools/**	build-gate
 kernel/Cargo.toml	build-gate
 kernel/build.rs	build-gate
+kernel/build/**	build-gate
 tests/fuzz/**	build-gate
 third_party/**	build-gate
 Cargo.toml	build-gate
@@ -312,6 +313,7 @@ tools/gate/rows/fs.{sh,tsv,d/**}	fs
 tools/lint/areas/fs/**	fs
 tools/gate/qemu_tap.py	gate
 tools/lint/test_image*	gate
+tools/lint/host_silent_return_lint.py	gate
 kernel/src/smokes/**	gate
 tests/qemu_boot.sh	gate
 tests/run_all.sh	gate

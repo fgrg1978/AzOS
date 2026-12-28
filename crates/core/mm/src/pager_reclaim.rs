@@ -562,8 +562,8 @@ pub struct ForkHold(Option<SpaceRef>);
 impl ForkHold {
     /// A hold on `r`, whose [`fork_begin`] succeeded (none: a root no space has).
     pub(crate) fn new(r: Option<SpaceRef>) -> Self {
-        // Canary `fork-hold-canary`: the hold ends with the walk, so a sibling's restore or store runs while the markers are copied.
-        if cfg!(feature = "fork-hold-canary") {
+        // Canary `clone-hold-canary`: the hold ends with the walk, so a sibling's restore or store runs while the markers are copied.
+        if cfg!(feature = "clone-hold-canary") {
             if let Some(r) = r {
                 fork_end(r);
             }
@@ -772,21 +772,14 @@ pub fn reserve(r: SpaceRef, start: usize, end: usize, write: bool) -> Result<(),
             }
         }
     }
-    let fresh = anon_obj::create(lo, hi - lo).ok_or(MapError::Full)?;
-    let res = match r.lock() {
-        Some(mut sp) => {
-            sp.open();
-            let res = sp.set.insert(Mapping::anon(start, end, write, fresh.id(), lo));
-            if res.is_err() && sp.set.is_empty() {
-                sp.close_unused();
-            }
-            res
-        }
-        None => Err(MapError::Full),
-    };
-    match res {
-        Ok(()) => _ = fresh.hand_over(),
-        Err(_) => fresh.destroy(r.root()),
+    let fresh = anon_obj::create(r.root(), lo, hi - lo).ok_or(MapError::Full)?;
+    let mut sp = r.lock().ok_or(MapError::Full)?;
+    sp.open();
+    let res = sp.set.insert(Mapping::anon(start, end, write, fresh.id(), lo));
+    if res.is_ok() {
+        fresh.hand_over();
+    } else {
+        sp.close_unused();
     }
     res
 }

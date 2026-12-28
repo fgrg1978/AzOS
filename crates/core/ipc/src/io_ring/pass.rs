@@ -229,6 +229,7 @@ pub(super) fn run_pass(
         }
 
         left::take(ring_id as usize);
+        rt_writer::take(ring_id as usize);
         let mut head = SQ_HEAD[ring_id as usize].load(Ordering::Acquire);
         let tail = (*ring).sq_tail.load(Ordering::Acquire);
         if head != tail {
@@ -448,6 +449,7 @@ pub(super) fn run_pass(
         (*ring).sq_head.store(head, Ordering::Release);
         if head == tail {
             left::settle_labels(ring_id as usize);
+            rt_writer::drained(ring_id as usize);
         }
         if completions == 0 && cq_full { IO_ERR_CQ_FULL } else { completions }
     };

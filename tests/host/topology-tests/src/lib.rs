@@ -28,6 +28,11 @@
 
 #[cfg(test)]
 #[macro_use]
+#[path = "../../host_tool.rs"]
+mod host_tool;
+
+#[cfg(test)]
+#[macro_use]
 #[path = "../../host_skip.rs"]
 mod host_skip;
 
@@ -58,7 +63,7 @@ const AUTORUN_COMMANDER: &[&str] = match (AUTORUN_DRIVETRAIN, azos_limits::USERS
 };
 
 // Two peer endpoints, the native tests' meeting point, and launch grants for TOOLBOX, ABICHILD, UHELLO, EPSRV, VSSRV,
-// NTEST, NTFILES, SDKTEST and IPCTEST.
+// NTEST, NTFILES, SDKDIR and IPCTEST.
 #[cfg(test)]
 const AUTORUN_IPC_GRANTS: usize = if cfg!(feature = "ipc-endpoint-canary") {
     3 + azos_limits::USERSPACE_TOOLBOX as usize + azos_limits::USERSPACE_ABICHILD as usize
@@ -127,7 +132,7 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b"ABICHILD.ELF", ipc && k::USERSPACE_ABICHILD),
         (b"IPCTEST.ELF", ipc && k::USERSPACE_IPCTEST),
         (b"NTEST.ELF", ipc && k::USERSPACE_NTEST),
-        (b"SDKTEST.ELF", ipc && k::USERSPACE_SDKTEST && k::FS_SUBDIR_CAPS),
+        (b"SDKDIR.ELF", ipc && k::USERSPACE_SDKTEST && k::FS_SUBDIR_CAPS),
         (b"NTFILES.ELF", ipc && k::USERSPACE_NTFILES),
         (b"HELLO.ELF", b::console_image() == Some(b"HELLO.ELF")),
         (b::TASK_ZENOHD_IMAGE, b::ZENOH_GW_ROW),
@@ -174,6 +179,13 @@ pub(crate) fn optional_row<'t, 'a>(
         eprintln!("skip: {name} is not in this configuration");
     }
     row
+}
+
+/// The row of `image` in `topo`, for a test that said with `host_needs!` the option that ships it.
+#[cfg(test)]
+pub(crate) fn shipped_row<'t, 'a>(topo: &'t azos_topology::Topology<'a>, image: &[u8]) -> &'t azos_topology::TaskSpec<'a> {
+    let row = topo.tasks().iter().find(|t| t.name.as_bytes() == image);
+    row.unwrap_or_else(|| panic!("{}: no row", String::from_utf8_lossy(image)))
 }
 
 /// `got` of the decision ring is `want` where the configuration has the ring
@@ -503,7 +515,7 @@ mod ipctest_row;
 #[path = "../../../../crates/core/sched/src/row_gate.rs"]
 pub mod row_gate;
 /// The region `IPCTEST.ELF` maps in phase C, which its row's budget must hold.
-#[cfg(all(test, feature = "ipc-endpoint-canary"))]
+#[cfg(all(test, feature = "ipc-endpoint-canary", not(feature = "vsbench-row")))]
 #[path = "../../../../userspace/tests/ipctest/src/window.rs"]
 mod ipctest_window;
 /// The shipped seccomp profiles, which decide the rows boot admission counts as forking.
@@ -980,9 +992,9 @@ mod nodump_tests;
 mod auditor_tests;
 
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
-const _: () = assert!(azos_arch_api::API_LEVEL == 22);
+const _: () = assert!(azos_arch_api::API_LEVEL == 23);
 const _: () = assert!(azos_drv_api::API_LEVEL == 13);
 const _: () = assert!(azos_devif::API_LEVEL == 35);
 const _: () = assert!(azos_hwbus::API_LEVEL == 19);
 const _: () = assert!(azos_idl::API_LEVEL == 3);
-const _: () = assert!(azos_topology::API_LEVEL == 54);
+const _: () = assert!(azos_topology::API_LEVEL == 55);

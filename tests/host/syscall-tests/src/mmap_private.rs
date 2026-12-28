@@ -606,6 +606,8 @@ fn scrub_keeps_private_group() {
 /// By hand: deleting either call from `install_memobj_hooks` turns it red (no host run reaches the kernel's boot code).
 #[test]
 fn boot_sets_both_lease_hooks() {
+    let worker = include_str!("../../../../kernel/src/tasks/capsweep.rs");
+    assert!(worker.lines().any(|line| line.trim() == "file_lease::end_due();"));
     let boot = include_str!("../../../../kernel/src/boot/ipc/mod.rs");
     let body = &boot[boot.find("fn install_memobj_hooks").expect("installer")..];
     let body = &body[..body.find("\n}\n").expect("end of the installer")];

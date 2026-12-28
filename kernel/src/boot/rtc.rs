@@ -19,6 +19,8 @@ use azos_syscall::clock::RtcHost;
 #[cfg(not(feature = "rtc-ring3"))]
 use crate::kprintln;
 
+#[cfg(all(feature = "rtc-alarm-wake-test", target_arch = "aarch64", not(feature = "rtc-ring3")))]
+mod alarm_ktest;
 #[cfg(feature = "rtc-ring3")]
 mod ring3;
 #[cfg(feature = "rtc-ring3")]

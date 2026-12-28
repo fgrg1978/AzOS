@@ -4,6 +4,8 @@
 # tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
 board:vf2	n2	tools/dev/farm/** tools/dev/test_farm.py kernel/src/ktest.rs crates/core/ktest/** arch/riscv/boot/linker.ld config/defconfigs/robot-sbc-riscv64+vf2.config
 board:vf2 pstore boot counter	n2	tools/dev/farm/** tools/dev/test_farm.py kernel/src/pstore.rs crates/fs/** arch/riscv/boot/linker.ld config/defconfigs/robot-sbc-riscv64+vf2.config
+limits: build range check skipped canary	n1	tests/host/gate-tools-tests/** tools/build/limits_split.py tools/test/mutants.tsv tools/test/mutate.py
+SMT: default follows preset	n1	crates/core/sched/Kconfig.sched tests/host/gate-tools-tests/** tools/test/mutants.tsv tools/test/mutate.py
 preset boot: SSH server awaited with SSHD off canary	n1	tests/host/gate-tools-tests/** tools/gate/rows/arch-hal.sh tools/test/mutants.tsv tools/test/mutate.py
 preset boot: SSH server started with SSHD off unseen canary	n1	tests/host/gate-tools-tests/** tools/gate/rows/arch-hal.sh tools/test/mutants.tsv tools/test/mutate.py
 preset boot: option off written raw canary	n1	tests/host/gate-tools-tests/** tools/gate/rows/arch-hal.sh tools/test/mutants.tsv tools/test/mutate.py

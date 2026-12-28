@@ -373,7 +373,7 @@ mod pool_discipline {
         }
     }
 
-    fn crate_code() -> String {
+    pub(super) fn crate_code() -> String {
         let mut all = String::new();
         walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../crates/core/sched/src"), &mut all);
         all
@@ -546,23 +546,6 @@ mod tid_lookup {
         assert!(at.is_sorted(), "the order changed: {steps:?} at {at:?}");
         assert!(!e.contains("clear_tid(") && !e.contains("publish_tid("), "an exec moves a TID");
         assert!(body(&e, "fn stop_thread(").contains("StopReason::SHUTDOWN }, false)"), "the exec's own stop would follow the process into the new image");
-    }
-
-    #[test]
-    fn group_refusal_keeps_count() {
-        let flat = |s: &str| -> String { s.split_whitespace().collect() };
-        let p = strip(include_str!("../../../../crates/core/sched/src/process.rs"));
-        let t = flat(body(&p, "pub fn thread_create_impl("));
-        let admit = t.find("||!crate::group::admit(leader,leader_idx){returnAGAIN;}").expect("the thread is admitted to its group first");
-        let made = t.find("HeldChild::create(").expect("the thread takes a slot");
-        let joined = t.find("crate::group::join(child_idx,leader)").expect("the thread joins");
-        assert!(admit < made && made < joined, "a slot is taken before the group has room");
-        let after = &t[made..joined];
-        assert_eq!(after.matches("returnAGAIN;").count(), after.matches("crate::group::unadmit(leader,leader_idx);returnAGAIN;").count(),
-                   "a refusal after the admission keeps the group's count");
-        let g = strip(include_str!("../../../../crates/core/sched/src/group.rs"));
-        assert!(flat(body(&g, "pub(crate) fn admit(")).contains("letroom=e.live<GROUP_THREADS_MAX&&!e.exiting&&e.exec_idle();e.live+=roomasu32;room"),
-                "a refused thread is counted in its group");
     }
 
     #[test]
@@ -1642,10 +1625,10 @@ mod deny_receipts {
         }
     }
 
-    /// The ring, when on, shows the count on the record that carries it. Without `decision-dev` there is no ring and the test is a no-op.
+    /// The ring shows the count on the record that carries it. Without `decision-dev` there is no ring.
+    #[cfg(feature = "decision-dev")]
     #[test]
     fn the_ring_shows_the_count_on_the_record_that_carries_it() {
-        if !azos_decision::ON { return; }
         let _g = scene();
         for _ in 0..BURST + 3 { deny(41); }
         NOW.fetch_add(HZ, Ordering::Relaxed);

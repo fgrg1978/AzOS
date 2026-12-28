@@ -76,6 +76,51 @@ fn touch(t: &Task, va: usize) -> u32 {
 }
 
 #[test]
+fn deadline_ends_resident_mapping() {
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let a = task(7201, 51);
+    let _h = hooked(&a);
+    azos_caps::cap::set_clock(|| 1);
+    let plain = open_as(&a, b'A', READ_WRITE);
+    let timed = super::harness::caveated(a.tid, plain, azos_caps::cap::caveat::EXPIRY, 8);
+    let other = mmap_ok(&a, plain, PAGE_SIZE, 0, RW, SHARED);
+    touch(&a, other);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WOKEN: AtomicBool = AtomicBool::new(false);
+    WOKEN.store(false, Ordering::SeqCst);
+    cap_store::set_sweeper_hook(|| WOKEN.store(true, Ordering::SeqCst));
+    let va = mmap_ok(&a, timed, 2 * PAGE_SIZE, 0, RW, SHARED);
+    cap_store::__clear_sweeper_hook_for_tests();
+    assert!(WOKEN.load(Ordering::SeqCst));
+    touch(&a, va);
+    assert_eq!(mmap_as(&a, timed, PAGE_SIZE, 0, RW, PRIVATE), Status::CapPerms.to_syscall_ret());
+    assert_eq!(crate::file_lease::next_end(), Some(8));
+    close_cap(&a, timed);
+    let slots = cap_store::occupied(a.tid);
+    azos_caps::cap::set_clock(|| 7);
+    crate::file_lease::end_due();
+    assert!(mapped(&a, va));
+    azos_mm::pager::shim_set_install_hook(Some(|| azos_caps::cap::set_clock(|| 8)));
+    let late = demand_page(&a, va + PAGE_SIZE);
+    azos_mm::pager::shim_set_install_hook(None);
+    assert!(late.is_err());
+    assert!(!mapped(&a, va + PAGE_SIZE));
+    assert!(demand_page(&a, va + PAGE_SIZE).is_err());
+    crate::file_lease::end_due();
+    assert!(!mapped(&a, va));
+    assert_eq!(cap_store::occupied(a.tid), slots - 1);
+    use azos_mm::vmm::{handle_user_fault, Access, UserFault};
+    assert_eq!(handle_user_fault(azos_sched::shim_space(a.pt), va, Access::Write), UserFault::No);
+    assert!(mapped(&a, other));
+    assert_eq!(crate::file_lease::next_end(), None);
+    azos_caps::cap::set_clock(|| u64::MAX);
+    drop(a);
+    clean();
+}
+
+#[test]
 fn revoke_ends_shared_mappings() {
     let _g = serial();
     clean();
@@ -421,7 +466,7 @@ fn lease_paths_do_not_deadlock() {
     let c = cur.clone();
     spawn(Box::new(move || {
         for _ in 0..400 {
-            if let Ok(l) = cap_store::derive_lease(tid, CapHandle::from_word(c.load(Ordering::SeqCst)).expect("a table handle"), 0x00FF_FFFF) {
+            if let Ok((l, _)) = cap_store::derive_lease(tid, CapHandle::from_word(c.load(Ordering::SeqCst)).expect("a table handle"), 0x00FF_FFFF) {
                 cap_store::close_lease(tid, l);
             }
         }

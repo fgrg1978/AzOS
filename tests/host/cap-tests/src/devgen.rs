@@ -38,9 +38,7 @@ fn the_generation_sits_between_the_badge_and_the_rights() {
 #[test]
 fn spare_extension_bits_stay_zero() {
     let _g = guard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let (a, b) = (fresh_task(), fresh_task());
     let mint = |rights_hi: u8| {
         cap_store::with_table(a.tid, |t| {

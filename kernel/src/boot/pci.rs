@@ -633,7 +633,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
         _ if soc_host.is_some() => (0, "SoC host bridge", (0, 0)),
         Some(h) if h.ecam_size >= PCI_ECAM_BUS0_SIZE as u64 => (h.ecam_base as usize, "dtb", (0, 0)),
         // A tree that names no bridge is believed.
-        _ if cfg!(feature = "qemu") && early.dtb_ptr == 0 => (PCI_ECAM_DEFAULT, "built-in", PCI_MEM32_DEFAULT),
+        _ if cfg!(feature = "qemu") && crate::boot::dt_tree::tree().is_none() => (PCI_ECAM_DEFAULT, "built-in", PCI_MEM32_DEFAULT),
         _ => (0, "none: no host bridge in the tree", (0, 0)),
     };
     #[cfg(target_arch = "x86_64")]
@@ -735,7 +735,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
     // blocked until the driver enables it. One that does not is unconfined, one nobody binds is blocked, and `iommu_settle`
     // blocks what a driver left unfinished. Behind a unit no function masters the bus until a driver enables it.
     #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
-    boot::iommu_init(&mut cfg, &funcs[..pci_n], &mut window, early.dtb_ptr, &quiet);
+    boot::iommu_init(&mut cfg, &funcs[..pci_n], &mut window, &quiet);
 
     // `virt,aia=aplic-imsic` only. A PLIC machine has no MSI target.
     // The self-tests map their rings through the NIC's own DMA domain, as its driver does.
@@ -745,7 +745,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
         if let Some(net) = boot::hwbus::function_for("virtio-net-pci", &funcs[..pci_n]) {
             use azos_drv_virtio::virtio::pci::msix_selftest;
             let held = azos_irq::irqchip::msi_ids_held();
-            let mut route = msix_selftest::AiaRoute::new(hart, crate::boot_hooks::identity_unrouted);
+            let mut route = msix_selftest::AiaRoute::new(hart, net.bdf.requester_id(), crate::boot_hooks::identity_unrouted);
             msix_said(net.bdf, msix_selftest::tx_selftest(&mut cfg, net, &mut window, &mut route,
                 &azos_drv_virtio::virtio::Dma::pci(net.bdf.requester_id())), ("id", "count"));
             kprintln!("[IRQ] MSI ids held before={} after={}", held, azos_irq::irqchip::msi_ids_held());
@@ -972,9 +972,9 @@ fn note_groups<C: ConfigSpace>(cfg: &mut C, funcs: &[Option<azos_pci::FunctionIn
 /// (`None`: a unit that is a PCI function, which the tree gives no such address). A tree that says nothing, or damage, puts
 /// no function behind it.
 #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3"))]
-pub(crate) fn iommu_ids(dtb_ptr: usize, unit: Option<u64>, funcs: &[Option<azos_pci::FunctionInfo>]) -> azos_iommu::idmap::IdMap {
+pub(crate) fn iommu_ids(unit: Option<u64>, funcs: &[Option<azos_pci::FunctionInfo>]) -> azos_iommu::idmap::IdMap {
     use azos_iommu::idmap::IdMap;
-    let map = crate::boot::dt_tree::with_tree(dtb_ptr, |fdt| {
+    let map = crate::boot::dt_tree::with_tree(|fdt| {
         let bridge = fdt.find_compatible("pci-host-ecam-generic")?;
         let phandle = match unit {
             Some(base) => {
@@ -1073,8 +1073,8 @@ use boot::hwbus::PciFn;
 
 /// One-vector MSI route for the boot hart. Its vectors come from the interrupt domain of the machine, not from a table of drivers.
 #[cfg(target_arch = "riscv64")]
-pub(super) fn boot_route(_f: &azos_pci::FunctionInfo) -> azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute {
-    azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32, crate::boot_hooks::identity_unrouted)
+pub(super) fn boot_route(f: &azos_pci::FunctionInfo) -> azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute {
+    azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32, f.bdf.requester_id(), crate::boot_hooks::identity_unrouted)
 }
 #[cfg(target_arch = "aarch64")]
 pub(super) fn boot_route(f: &azos_pci::FunctionInfo) -> crate::entry::aarch64::ext::its_route::ItsRoute {
@@ -1092,7 +1092,7 @@ pub(super) fn boot_route(f: &azos_pci::FunctionInfo) -> crate::entry::x86_64::ex
 pub(crate) fn probe_nvme(p: PciFn<'_>, dev: &Device) -> Result<(), ProbeError> {
     #[cfg(target_arch = "riscv64")]
     let mut route = azos_drv_block::nvme::PerCpuRoute::new(|cpu| {
-        azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(cpu as u32, crate::boot_hooks::identity_unrouted)
+        azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(cpu as u32, p.f.bdf.requester_id(), crate::boot_hooks::identity_unrouted)
     });
     // The ITS slots 8-15 are the first controller's. One more is polled.
     #[cfg(target_arch = "aarch64")]
@@ -1204,7 +1204,7 @@ pub(crate) fn probe_e1000e(p: PciFn<'_>, dev: &Device) -> Result<(), ProbeError>
 pub(crate) fn probe_igc(p: PciFn<'_>, dev: &Device) -> Result<(), ProbeError> {
     #[cfg(target_arch = "riscv64")]
     let mut route = azos_drv_net::per_cpu::PerCpu::<_, _, { azos_drv_net::igc::RX_QUEUES + 1 }>::new(|cpu| {
-        if cpu == 0 { boot_route(p.f) } else { azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(cpu as u32, crate::boot_hooks::identity_unrouted) }
+        if cpu == 0 { boot_route(p.f) } else { azos_drv_virtio::virtio::pci::msix_selftest::AiaRoute::new(cpu as u32, p.f.bdf.requester_id(), crate::boot_hooks::identity_unrouted) }
     });
     // The ITS has only the boot CPU's collection: every queue's interrupt is taken there and wakes the queue's CPU.
     #[cfg(target_arch = "aarch64")]

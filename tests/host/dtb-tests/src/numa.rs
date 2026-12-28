@@ -59,11 +59,12 @@ impl Fdt {
     fn finish(mut self) -> Vec<u8> {
         self.end();
         self.st.extend_from_slice(&9u32.to_be_bytes());
-        let total = 40 + self.st.len() + self.strs.len();
+        let total = 56 + self.st.len() + self.strs.len();
         let mut b = Vec::new();
-        for w in [0xd00d_feedu32, total as u32, 40, 40 + self.st.len() as u32, 40, 17, 16, 0, self.strs.len() as u32, self.st.len() as u32] {
+        for w in [0xd00d_feedu32, total as u32, 56, 56 + self.st.len() as u32, 40, 17, 16, 0, self.strs.len() as u32, self.st.len() as u32] {
             b.extend_from_slice(&w.to_be_bytes());
         }
+        b.extend_from_slice(&[0; 16]);
         b.extend_from_slice(&self.st);
         b.extend_from_slice(&self.strs);
         b
@@ -72,7 +73,7 @@ impl Fdt {
 
 fn scan(blob: &[u8]) -> Option<(NumaScan, Vec<NumaItem>)> {
     let mut items = Vec::new();
-    let s = numa_scan(blob, &mut |i| items.push(i))?;
+    let s = numa_scan(azos_dtb::check(blob).ok()?, &mut |i| items.push(i))?;
     Some((s, items))
 }
 
@@ -167,8 +168,8 @@ fn damaged_blob_is_refused() {
     f.cells(2, 2);
     f.memory("memory@0", &[0, 0, 0, 0x1000_0000], Some(0));
     let b = f.finish();
-    assert!(numa_scan(&[], &mut |_| ()).is_none());
-    assert!(numa_scan(&b[..b.len() - 8], &mut |_| ()).is_none(), "a blob shorter than its totalsize");
+    assert!(scan(&[]).is_none());
+    assert!(scan(&b[..b.len() - 8]).is_none(), "a blob shorter than its totalsize");
 }
 
 fn cpu(reg: u64, domain: u32) -> NumaItem {

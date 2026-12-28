@@ -27,4 +27,5 @@ pub(super) fn push_vsbench_row(topo: &mut Topology<'static>) {
         .expect("default_minimal_topology: VSBENCH.ELF push failed");
     topo.set_last_task_mem_pages(VSBENCH_MEM_PAGES);
     topo.set_last_task_instances(VSBENCH_INSTANCES);
+    topo.set_last_task_fork_children(VSBENCH_INSTANCES - 1);
 }

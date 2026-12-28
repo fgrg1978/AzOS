@@ -363,6 +363,44 @@ static ARM_CALLS: AtomicU32 = AtomicU32::new(0);
 /// when the slot is freed or reused.
 static EXEMPT: crate::stop_loops::StopLoops<MAX_TASKS> = crate::stop_loops::StopLoops::new();
 
+#[cfg(feature = "wcet")]
+static STOP_TIME: [crate::stop_timing::Timing; MAX_TASKS] = [const { crate::stop_timing::Timing::new() }; MAX_TASKS];
+
+/// Start an iteration of the current kernel safety loop.
+#[inline]
+pub fn stop_turn() {
+    #[cfg(feature = "wcet")]
+    super::on_this_hart(|cpu| {
+        let idx = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
+        if EXEMPT.has(idx) {
+            STOP_TIME[idx].turn(now());
+        }
+    });
+}
+
+#[cfg(feature = "wcet")]
+pub(super) fn stop_switch(prev: usize, next: usize) {
+    let (left, entered) = (EXEMPT.has(prev), EXEMPT.has(next));
+    if left || entered {
+        let at = now();
+        if left { STOP_TIME[prev].leave(at); }
+        if entered { STOP_TIME[next].enter(at); }
+    }
+}
+
+/// Shortest observed iteration spacing and longest on-CPU iteration, in timebase ticks.
+pub fn report_stop_times() {
+    #[cfg(feature = "wcet")]
+    for (idx, timing) in STOP_TIME.iter().enumerate() {
+        let sample = super::budget::task_at(idx, |tid, t| timing.observed().map(|times| (tid, t.name, times)));
+        if let Some((tid, name, (period, ran))) = sample.flatten() {
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            azos_records::kconsoleln!("[WCET] stop {} tid={} min_period_ticks={} max_run_ticks={}",
+                core::str::from_utf8(&name[..end]).unwrap_or("?"), tid, period, ran);
+        }
+    }
+}
+
 /// Whether task `idx` is exempt from the band budget. `rt-exempt-canary`:
 /// nobody is.
 #[inline(always)]
@@ -558,7 +596,7 @@ fn runner(cpu: usize, holder: usize) -> Option<usize> {
     if ready_here(holder) {
         return Some(holder);
     }
-    proxy_of(holder).filter(|&s| ready_here(s) && task_ref(s).context.tp as usize == cpu)
+    proxy_of(holder).filter(|&s| ready_here(s) && task_ref(s).last_cpu() == cpu)
 }
 
 /// The slot of the hart whose reservation `idx` runs on: its own, else the one
@@ -1901,6 +1939,8 @@ fn clear_resv_if_empty(cpu: usize) {
 pub(super) fn release(idx: usize) {
     if idx < MAX_TASKS {
         EXEMPT.forget(idx);
+        #[cfg(feature = "wcet")]
+        STOP_TIME[idx].clear();
         LATCH[idx].store(0, Ordering::Relaxed);
     }
     unbook(idx, true);
@@ -2097,6 +2137,14 @@ pub fn check(r: &Reservation) -> Result<usize, Refusal> {
         .map(|(_, h)| h)
 }
 
+pub(super) fn leaving_realtime(idx: usize, task: &crate::task::Task) {
+    let base = task.base_priority.load(Ordering::Relaxed);
+    if crate::task::is_rt_priority(base) || crate::class::SchedClass::raw_is_realtime(task.sched_class_raw) {
+        let tid = task.tid();
+        crate::task_hooks::rt_left(crate::group::proc_of(idx, tid), tid, base);
+    }
+}
+
 /// Undo what [`reserve`] and [`set_base_priority`] gave the running task `idx`
 /// through `SYS_SCHEDCTL`: its reservation, if any, goes and its base priority
 /// is `base` again.
@@ -2114,6 +2162,9 @@ pub fn set_base_priority(idx: usize, prio: u32) {
     use crate::donation::DonationCell;
     if idx >= MAX_TASKS {
         return;
+    }
+    if !crate::task::is_rt_priority(prio) && !crate::class::SchedClass::raw_is_realtime(task_ref(idx).sched_class_raw) {
+        leaving_realtime(idx, task_ref(idx));
     }
     let c = super::TaskDonation::new(idx, 0);
     c.lock();

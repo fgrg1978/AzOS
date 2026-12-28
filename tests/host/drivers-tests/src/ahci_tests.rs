@@ -2018,9 +2018,7 @@ fn completions_ordered_before_data() {
     assert!(up > start, "the identify data");
     assert_eq!(read(&hw, 40, 1).0, HwStatus::Ok);
     assert_eq!(count(Barrier::IoRmb), up + 1, "PxCI");
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     let hw = new_ahci(&Mock::ncq(1, 0, 256, 32), false);
     let up = count(Barrier::IoRmb);
     assert_eq!(read(&hw, 40, 1).0, HwStatus::Ok);
@@ -2427,9 +2425,7 @@ fn a_disk_or_an_hba_without_ncq_gets_one_command_at_a_time() {
 /// A disk that takes priorities is told of the urgent command, and a slot is there for it however many ordinary ones are sent.
 #[test]
 fn urgent_command_is_marked() {
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     let sent = |priority: bool, urgent: bool| {
         let m = Mock::ncq(1, 0, 64, 32);
         m.with(|m| m.priority = priority);
@@ -2464,9 +2460,7 @@ fn urgent_command_is_marked() {
 /// Canary: drop `p.wr(P_SACT, bit)` in `kick` (a queued command without its bit), or `claim` answering only slot 0.
 #[test]
 fn with_ncq_several_commands_are_in_the_disk_at_once() {
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 4096, 32);
     let hw: &'static Ahci<Mock> = Box::leak(Box::new(new_ahci(&m, false)));
     assert_eq!(hw.queue_counts().0, MAX_SLOTS);
@@ -2492,9 +2486,7 @@ fn with_ncq_several_commands_are_in_the_disk_at_once() {
 /// apply the `PRDBC` check to queued commands (every one `Io`).
 #[test]
 fn queued_commands_end_out_of_order_each_with_its_own_data() {
-    if MAX_SLOTS < 4 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 4, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 512, 32);
     m.with(|m| m.lifo = true);
     let hw = new_ahci(&m, false);
@@ -2512,9 +2504,7 @@ fn queued_commands_end_out_of_order_each_with_its_own_data() {
 /// Canary: drop `(!c.queued && st.queued != 0)` in `kick` (the flush is issued with `PxSACT` set).
 #[test]
 fn a_flush_waits_for_the_queue_to_drain_and_what_follows_waits_for_it() {
-    if MAX_SLOTS < 5 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 5, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 256, 32);
     m.with(|m| m.latency = 4);
     let hw = new_ahci(&m, false);
@@ -2536,9 +2526,7 @@ fn a_flush_waits_for_the_queue_to_drain_and_what_follows_waits_for_it() {
 /// read the tag from the log's byte 1.
 #[test]
 fn an_ncq_error_fails_the_tag_the_log_names_and_issues_the_others_again() {
-    if MAX_SLOTS < 4 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 4, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 256, 32);
     m.with(|m| m.bad.push(40));
     let hw = new_ahci(&m, false);
@@ -2568,9 +2556,7 @@ fn an_ncq_error_fails_the_tag_the_log_names_and_issues_the_others_again() {
 /// Canary: drop the `retried` test in `ncq_log_step` (the good read is sent a third time and ends `Ok`).
 #[test]
 fn a_command_two_ncq_errors_stopped_fails() {
-    if MAX_SLOTS < 3 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 3, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 256, 32);
     m.with(|m| m.bad.extend([10, 20]));
     let hw = new_ahci(&m, false);
@@ -2600,9 +2586,7 @@ fn reap_for(hw: &Ahci<Mock>, ms: u64) {
 /// Canaries include ending the other commands with `Io`, reissuing them, or latching dead on the first timeout.
 #[test]
 fn an_ncq_command_past_its_budget_resets_once_and_the_others_end_reset() {
-    if MAX_SLOTS < 3 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 3, "CONFIG_AHCI_NCQ_DEPTH=32");
     crate::recovery_records::listen();
     let m = Mock::ncq(1, 0, 256, 32);
     let hw = new_ahci(&m, false);
@@ -2637,9 +2621,7 @@ fn an_ncq_command_past_its_budget_resets_once_and_the_others_end_reset() {
 /// and the next two reads meet the disk's old tags.
 #[test]
 fn an_interface_error_with_commands_queued_resets_the_disk_before_tags_are_reused() {
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 64, 4);
     let hw = new_ahci(&m, false);
     let first = [start_read(&hw, 4, 1), start_read(&hw, 9, 2)];
@@ -2671,9 +2653,7 @@ fn an_interface_crc_error_resets_the_link_and_may_be_retried() {
     assert!(!hw.is_dead());
     assert_eq!(read(&hw, 8, 4), (HwStatus::Ok, m.disk(8, 4)));
     expect(&m, 0);
-    if MAX_SLOTS < 3 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 3, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 256, 32);
     let hw = new_ahci(&m, false);
     m.with(|m| m.crc.push(40));
@@ -2718,9 +2698,7 @@ fn sleeping_link_survives_its_reset() {
 /// Canary `ahci-no-hr-comreset-canary`: the reset trusts `GHC.HR`, and the reads after it meet the disk's old tags.
 #[test]
 fn a_timeout_reset_resets_the_disk_where_the_hba_reset_does_not() {
-    if MAX_SLOTS < 3 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 3, "CONFIG_AHCI_NCQ_DEPTH=32");
     crate::recovery_records::listen();
     let m = Mock::ncq(1, 0, 256, 32);
     m.with(|m| m.hr_comresets = false);
@@ -2765,9 +2743,7 @@ fn an_error_that_halted_the_engine_while_idle_is_cleared_before_the_next_command
 /// (the test reports it, it does not hang).
 #[test]
 fn a_port_restart_does_not_hold_the_lock_of_the_other_callers() {
-    if MAX_SLOTS < 3 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 3, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 64, 4);
     let hw: &'static Ahci<Mock> = Box::leak(Box::new(new_ahci(&m, false)));
     let first = [start_read(hw, 4, 1), start_read(hw, 9, 1)];
@@ -3004,9 +2980,7 @@ fn swapped_disk_is_never_reached() {
     }));
     assert_eq!((read(&hw, 4, 1).0, hw.is_dead()), (HwStatus::Reset, true));
 
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 64, 4);
     let hw = new_ahci(&m, false);
     let first = start_read(&hw, 4, 1);
@@ -3064,9 +3038,7 @@ fn pulled_disk_is_counted() {
 /// Canary: compare only `sectors` and `flush_ext` in `same_disk_started`.
 #[test]
 fn a_reset_that_finds_another_queue_depth_latches_dead() {
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     crate::recovery_records::listen();
     let m = Mock::ncq(1, 0, 64, 32);
     let hw = new_ahci(&m, false);
@@ -3095,9 +3067,7 @@ fn layer_write(hw: &'static Ahci<Mock>, lba: u64, count: u32, flags: u32) -> (Re
 /// Canary: `fpdma_fis(.., cmd.fua)` -> `fpdma_fis(.., false)` in `start` (the data stays in the cache).
 #[test]
 fn a_fua_write_with_ncq_is_on_the_medium_when_it_completes() {
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 1024, 32);
     m.with(|m| m.fua = true);
     let hw: &'static Ahci<Mock> = Box::leak(Box::new(new_ahci(&m, false)));
@@ -3389,9 +3359,7 @@ fn a_port_error_raised_by_interrupt_is_not_lost() {
 /// `IS_SDBS` left out of `IE_MASK` (the sleeping reaper is woken only by its slice).
 #[test]
 fn ncq_by_interrupt_and_its_error_recovery() {
-    if MAX_SLOTS < 2 {
-        return;
-    }
+    host_needs!(MAX_SLOTS >= 2, "CONFIG_AHCI_NCQ_DEPTH=32");
     let m = Mock::ncq(1, 0, 2048, 32);
     let hw: &'static Ahci<Mock> = Box::leak(Box::new(new_ahci(&m, true)));
     crate::wait_fake::install();

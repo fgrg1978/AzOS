@@ -41,15 +41,16 @@ pub fn set_writer_hook(f: PoolWriter) {
 }
 
 /// `None` past [`MAX_PAGES`].
-pub fn pages_for(ram: usize, levels: usize, entries: usize, stack_tables: usize, margin: usize) -> Option<usize> {
-    let mut span = PAGE_SIZE * entries;
-    let mut pages = 1;
-    // The direct map is blocks of the level-1 span, one table of each level above it per span reached.
-    for _ in 1..levels - 1 {
-        span *= entries;
-        pages += ram.div_ceil(span) + 1;
+pub fn pages_for(ram: usize, levels: usize, entries: usize, giga: bool, stack_tables: usize, margin: usize) -> Option<usize> {
+    let mut span = PAGE_SIZE.checked_mul(entries)?;
+    let mut pages = 1usize;
+    for level in 1..levels.checked_sub(1)? {
+        span = span.checked_mul(entries)?;
+        let tables = ram.div_ceil(span).checked_add(1)?;
+        // With level-2 leaves only the two partial GiBs may need a level-1 table.
+        pages = pages.checked_add(if giga && level == 1 { tables.min(2) } else { tables })?;
     }
-    let total = pages + stack_tables + margin;
+    let total = pages.checked_add(stack_tables)?.checked_add(margin)?;
     (total <= MAX_PAGES).then_some(total)
 }
 

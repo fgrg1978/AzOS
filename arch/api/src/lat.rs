@@ -83,6 +83,30 @@ fn track(kind: Kind, hart: usize) -> Option<&'static Track> {
     TRACKS.get(hart).map(|t| &t[kind as usize])
 }
 
+/// The site value the bookkeeping stores for a `Location`.
+#[inline(always)]
+pub fn site(loc: &'static core::panic::Location<'static>) -> usize {
+    loc as *const core::panic::Location<'static> as usize
+}
+
+/// Record IRQ transitions using the processor's CPU and clock readers.
+#[macro_export]
+macro_rules! lat_irq_hooks {
+    ($hart:ident, $now:ident) => {
+        /// Record an IRQ window just after masking.
+        #[inline(never)]
+        pub fn irq_off(loc: &'static core::panic::Location<'static>) {
+            $crate::lat::open($crate::lat::Kind::Irq, $hart(), $now(), $crate::lat::site(loc));
+        }
+
+        /// Close an IRQ window while interrupts are still masked.
+        #[inline(never)]
+        pub fn irq_on(loc: &'static core::panic::Location<'static>) {
+            $crate::lat::close($crate::lat::Kind::Irq, $hart(), $now(), $crate::lat::site(loc));
+        }
+    };
+}
+
 /// An already-open window is counted in `unpaired` and dropped, not extended.
 #[inline]
 pub fn open(kind: Kind, hart: usize, now: u64, site: usize) {

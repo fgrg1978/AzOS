@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `mem = "locked"` is a reservation and must declare `mem_pages`. Anything else is a ceiling. A ring-3 row with none takes `RING3_MEM_PAGES_DEFAULT`.
 //! A topology page is 4 KiB on every ISA, including a 16 or 64 KiB granule. [`frames_for`] is `ceil(n * 4 KiB / PAGE_SIZE)`. [`units_for`] is `f * PAGE_SIZE / 4 KiB`.
-//! A COW break is observed, not charged. A row that may fork is counted twice. A locked row never forks.
+//! A COW break is observed, not charged. A row that may fork reserves a copy per declared fork child, or one per instance by default. A locked row never forks.
 //! `instances = N` is N live tasks. A fork child is one of them.
 //!
 //! # The rule
 //!
-//! `Σ N × locked pages + Σ N × ceiling pages × (2 if it may fork, else 1)
+//! `Σ N × locked pages + Σ (N + allowed COW copies) × ceiling pages
 //! + kernel reserve <= free pages`, over the ring-3 rows, with `free pages`
 //! read from the page allocator after the kernel heap and the DMA pool are
 //! taken. Kernel rows (`supervisor`, `companion_link`, ...) run on the kernel's
@@ -19,7 +19,7 @@
 //!
 //! An image with no row of its own that is spawned runs under the profile
 //! default and is not counted (nor limited in number). A fork child's own
-//! COW breaks are not charged to it; the ×2 is the bound.
+//! COW breaks are not charged to it; the COW reservation covers them.
 
 use crate::types::{TaskSpec, Topology};
 use crate::AdmissionError;
@@ -302,11 +302,11 @@ impl<'a> Topology<'a> {
                 continue;
             }
             let n = t.instance_count() as u64;
-            let pages = t
+            let base = t
                 .budget_pages(default_pages)
                 .ok_or(AdmissionError::Memory(MemoryRefusal::LockedWithoutPages { task: i as u16 }))?
-                as u64
-                * n;
+                as u64;
+            let pages = base * n;
             r.rows += 1;
             r.instances += n as u32;
             // The base is what is counted; the growth a ceiling allows past it
@@ -342,7 +342,7 @@ impl<'a> Topology<'a> {
                 r.ceiling_pages += pages;
                 if may_fork(t) {
                     r.fork_rows += 1;
-                    r.cow_pages += pages;
+                    r.cow_pages += base * t.fork_children.map_or(n, u64::from);
                 }
             }
         }

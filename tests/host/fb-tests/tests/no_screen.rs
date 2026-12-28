@@ -19,5 +19,5 @@ fn no_screen_answers_at_once() {
 #[test]
 fn no_screen_is_told() {
     let boot = include_str!("../../../../kernel/src/boot/fb.rs");
-    assert!(boot.contains("discover(dtb_ptr) else {\n        kwarn!(\"[FB] no framebuffer: this start has no screen\");\n        return;\n    };"));
+    assert!(boot.contains("discover() else {\n        kwarn!(\"[FB] no framebuffer: this start has no screen\");\n        return;\n    };"));
 }

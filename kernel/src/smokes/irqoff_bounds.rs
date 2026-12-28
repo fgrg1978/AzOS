@@ -26,7 +26,7 @@ fn slot() -> usize {
 
 /// The first and the last place in the wake order of the sleepers `flags` marks.
 fn wake_places(flags: &[AtomicBool]) -> (u32, u32) {
-    let mut places = (0..flags.len()).filter(|&i| flags[i].load(Ordering::Acquire)).map(azos_sched::ktest_wake_order);
+    let mut places = (0..flags.len()).filter(|&i| flags[i].load(Ordering::Acquire)).map(azos_sched::ktest_wake_order).filter(|&p| p != 0);
     let first = places.next().unwrap_or(0);
     places.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)))
 }
@@ -39,7 +39,7 @@ fn block_until(at: u64) {
     azos_sched::task_block(WaitReason::Timer(at));
 }
 
-fn storm_sleeper(_: usize) {
+fn storm_sleeper(index: usize) {
     FAIR_SLOT[slot()].store(true, Ordering::Release);
     STORM_READY.fetch_add(1, Ordering::AcqRel);
     let mut at = STORM_AT.load(Ordering::Acquire);
@@ -47,7 +47,9 @@ fn storm_sleeper(_: usize) {
         azos_sched::task_yield();
         at = STORM_AT.load(Ordering::Acquire);
     }
-    block_until(at);
+    // One fair timer shares the urgent instant. The others form an older backlog.
+    let early = index % (3 * azos_limits::SCHED_TIMER_WAKES_PER_IRQ + 1);
+    block_until(at.saturating_sub(early as u64));
     STORM_WOKEN.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -159,8 +161,8 @@ fn storm_with(k: usize, mid: impl FnOnce() -> Result<(), &'static str>) -> Resul
         u.store(false, Ordering::Release);
     }
     let _watch = Watch::start(cpu as usize);
-    for _ in 0..k {
-        if azos_sched::try_task_create_affinity("irqoff-storm", storm_sleeper, 0, azos_sched::DEFAULT_PRIORITY, cpu).is_none() {
+    for i in 0..k {
+        if azos_sched::try_task_create_affinity("irqoff-storm", storm_sleeper, i, azos_sched::DEFAULT_PRIORITY, cpu).is_none() {
             return Err("no free task slot for a sleeper");
         }
     }
@@ -175,9 +177,9 @@ fn storm_with(k: usize, mid: impl FnOnce() -> Result<(), &'static str>) -> Resul
     mid()?;
     STEP.fetch_add(1, Ordering::AcqRel);
     let _ = azos_sched::ktest_take_tick_pass_max();
-    azos_sched::ktest_wake_order_reset();
     // Far enough for every sleeper to commit its block first, on any host.
     let at = azos_time::now() + azos_time::TIMER_FREQ / 5;
+    azos_sched::ktest_wake_order_reset(at);
     STORM_AT.store(at, Ordering::Release);
     crate::ktest::wait("the sleepers did not all wake", || {
         STORM_WOKEN.load(Ordering::Acquire) == k && URGENT_WOKEN.load(Ordering::Acquire) == URGENT
@@ -202,9 +204,9 @@ azos_ktest::ktest_late! {
             if popped > azos_limits::SCHED_TIMER_WAKES_PER_IRQ {
                 return Err("one masked pass woke past SCHED_TIMER_WAKES_PER_IRQ");
             }
-            // Same instant: class order, not slot order. The urgent sleepers took the highest slots.
-            if azos_limits::SCHED_CLASS_RT && !STORM_LATE.load(Ordering::Acquire) && urgent_last > fair_first {
-                return Err("an urgent sleeper woke behind a fair one of the same instant");
+            // A tick whose snapshot preceded the urgent deadline could only wake fair sleepers.
+            if azos_limits::SCHED_CLASS_RT && !STORM_LATE.load(Ordering::Acquire) && (urgent_last == 0 || fair_first == 0 || urgent_last > fair_first) {
+                return Err("a due urgent sleeper missed its place ahead of the fair backlog");
             }
             // Instructions only under -icount, which this option's rows run.
             if azos_sync::lockdep::HOLD_ENFORCE && ns > azos_sync::lockdep::MAX_HOLD_US * 1_000 {

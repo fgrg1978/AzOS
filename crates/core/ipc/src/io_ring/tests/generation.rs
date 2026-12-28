@@ -221,12 +221,9 @@ fn a_bare_ring_index_never_resolves() {
 /// correctly-generationed capability in its own table, naming an object it
 /// did not create.
 ///
-/// **Canary.** Delete the `caller_tid != owner_tid` check from
-/// `io_ring_submit_ref`: `OTHER`'s submit succeeds, `CALLS` reads 1
-/// instead of 0, and the final assertion (`OWNER` submitting its own entry)
-/// finds nothing queued.
+/// Canary `borrowed-ring-runs-canary`: the holder runs the owner's entry.
 #[test]
-fn a_moved_capability_does_not_borrow_the_creators_device_authority() {
+fn borrowed_ring_refuses_entry() {
     let (_g, id, phys) = setup_unpriv();
     let r = io_ring_ref(id).expect("live");
 

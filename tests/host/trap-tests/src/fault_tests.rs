@@ -37,6 +37,22 @@ macro_rules! on_each_isa {
 }
 
 #[test]
+fn user_faults_can_sleep() {
+    on_each_isa!(true, true, 0x5000, |f| {
+        with(|s| s.cow = vec![Cow::Resolved]);
+        assert!(matches!(pf(&mut f), Ended::Returned));
+        let events = logged();
+        let enabled = events.iter().position(|e| e == "interrupts_on").unwrap();
+        let cow = events.iter().position(|e| e.starts_with("cow ")).unwrap();
+        assert!(enabled < cow);
+    });
+    on_each_isa!(false, false, 0x5000, |f| {
+        let _ = pf(&mut f);
+        assert!(!saw("interrupts_on"));
+    });
+}
+
+#[test]
 fn a_resolved_cow_break_is_silent() {
     on_each_isa!(true, true, 0x5000, |f| {
         with(|s| s.cow = vec![Cow::Resolved]);

@@ -47,6 +47,8 @@ gate	row_layout.py	placed	-
 gate	serial_rows.py	placed	-
 gate	serial_rows.tsv	placed	-
 gate	row_args.py	placed	-
+gate	row_vars_lint.py	placed	-
+gate	mutant_rows_lint.py	placed	-
 gate	table_cell.py	placed	-
 gate	row_kernels.py	placed	-
 gate	kernel_variants.py	placed	-
@@ -97,6 +99,7 @@ gate	vmmd_withhold_row.sh	placed	-
 gate	azos_sim/	incoming	-
 lint	test_image_lint.py	placed	-
 lint	test_images.tsv	placed	-
+lint	host_silent_return_lint.py	placed	-
 gate	sysnr_scan.sh	placed	-
 gate	sysnr_scan_selftest.sh	placed	-
 gate	linux_native.tsv	placed	-

@@ -4,51 +4,9 @@
 
 use super::*;
 
-/// The blob at `ptr`, as long as its header says. `None`: no pointer, no magic, or an extent no tree has.
-///
-/// # Safety
-/// [`FDT_HEADER_SIZE`] bytes at `ptr` are readable, and so is the `totalsize` they state; nothing writes there during `'a`.
-pub(crate) unsafe fn blob_at<'a>(ptr: *const u8) -> Option<&'a [u8]> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: the caller's contract.
-    let header = unsafe { core::slice::from_raw_parts(ptr, FDT_HEADER_SIZE) };
-    let total = be32_at(header, 4)? as usize;
-    if be32_at(header, 0)? != FDT_MAGIC || !(FDT_HEADER_SIZE..=MAX_DTB_SIZE).contains(&total) {
-        return None;
-    }
-    // SAFETY: the same.
-    Some(unsafe { core::slice::from_raw_parts(ptr, total) })
-}
-
-/// [`blob_at`] for a caller outside the crate.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`]; nothing writes to the blob during `'a`.
-pub unsafe fn dtb_blob<'a>(ptr: *const u8) -> Option<&'a [u8]> {
-    // SAFETY: the caller's contract.
-    unsafe { blob_at(ptr) }
-}
-
-/// The firmware's tree, to take from it what is taken once.
-///
-/// # Safety
-/// As [`dtb_parse`], the bytes are writable, and nothing else reads or writes them during `'a`.
-pub unsafe fn dtb_blob_mut<'a>(ptr: *mut u8) -> Option<&'a mut [u8]> {
-    // SAFETY: the caller's contract; the shared view ends before the mutable one is made.
-    let len = unsafe { blob_at(ptr) }?.len();
-    // SAFETY: the same.
-    Some(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
-}
-
 /// The tree was made from ACPI tables and says it leaves `what` of the machine out (`/chosen`, `azos,missing`).
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_leaves_out(ptr: *const u8, what: &[u8]) -> bool {
-    // SAFETY: the caller's precondition.
-    let names = unsafe { dtb_root_child_prop(ptr, b"chosen", b"azos,missing") };
+pub fn dtb_leaves_out(tree: Dtb<'_>, what: &[u8]) -> bool {
+    let names = dtb_root_child_prop(tree, b"chosen", b"azos,missing");
     names.is_some_and(|names| lists(names, what))
 }
 
@@ -90,35 +48,8 @@ pub(crate) struct TokCursor<'a> {
 }
 
 impl<'a> TokCursor<'a> {
-    /// # Safety
-    /// Same as [`blob_at`].
-    pub(crate) unsafe fn new(ptr: *const u8) -> Option<Self> {
-        // SAFETY: the caller's contract.
-        Self::open(unsafe { blob_at(ptr) }?)
-    }
-
-    pub(crate) fn open(blob: &'a [u8]) -> Option<Self> {
-        let field = |off| be32_at(blob, off).map(|v| v as usize);
-        if be32_at(blob, 0)? != FDT_MAGIC || field(20)? < 16 {
-            return None;
-        }
-        let blob = blob.get(..field(4)?)?;
-        let (struct_off, strings_off) = (field(8)?, field(12)?);
-        if struct_off >= blob.len() {
-            return None;
-        }
-        // Version 16 has no size of the block. A cut blob is read up to the cut.
-        let struct_end = match field(36)? {
-            0 => blob.len(),
-            size => struct_off.checked_add(size)?.min(blob.len()),
-        };
-        let strings = blob.get(strings_off..strings_off.checked_add(field(32)?)?)?;
-        Some(Self { blob, strings, struct_off, struct_end, cursor: 0, name: &[], whole: false })
-    }
-
-    /// The structure block the header states is all in the blob.
-    pub(crate) fn struct_fits(&self) -> bool {
-        be32_at(self.blob, 36).is_some_and(|size| self.struct_off.saturating_add(size as usize) <= self.blob.len())
+    pub(crate) fn new(blob: &'a [u8], strings: &'a [u8], struct_off: usize, struct_end: usize) -> Self {
+        Self { blob, strings, struct_off, struct_end, cursor: 0, name: &[], whole: false }
     }
 
     pub(crate) fn rewind(&mut self) {

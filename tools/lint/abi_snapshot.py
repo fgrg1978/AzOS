@@ -955,8 +955,8 @@ PROVISIONAL_FACTS = {
 # Facts of a native surface that serve the Linux personality alone: tracked where their numbers live (so no native
 # name takes one) and never part of the promise.
 FOREIGN_FACTS = {
-    "syscall": re.compile(r"const (?:SYS_FOREIGN_\w+|SYS_GETPID|SUBREAPER_\w+|FUTEX_OP_PI_NAME|FUTEX_PI_FOREIGN|MODULE_ARG_MAX)$"),
-    "invoke": re.compile(r"const (?:DOMAIN_CHILD_CAP|DOMAIN_SUBREAPER|DOMAIN_SET_CLEAR_TID|NODE_SEEK)$"),
+    "syscall": re.compile(r"const (?:SYS_FOREIGN_\w+|SYS_GETPID|ADOPT_ORPHANS_\w+|FUTEX_OP_PI_NAME|FUTEX_PI_FOREIGN|MODULE_ARG_MAX)$"),
+    "invoke": re.compile(r"const (?:DOMAIN_CHILD_CAP|DOMAIN_ADOPT_ORPHANS|DOMAIN_CLEAR_THREAD_ON_EXIT|NODE_SEEK)$"),
     # The number of FILE_CURSOR stays checked: it shares its word with FILE_END and every offset.
     "abi_types": re.compile(r"variant Place::Cursor$|(?:struct Cursor|field Cursor\.\w+|fn Cursor::\w+)$"),
 }

@@ -37,8 +37,7 @@ fn dt_has(bit: Dt) -> bool {
 
 pub struct Firmware {
     info: Option<azos_dtb::DtbInfo>,
-    /// The tree the firmware gave, read or not. 0: none.
-    dtb: usize,
+    supplied: bool,
     /// The boot hart is CPU 0, then `/cpus` in document order.
     cpus: azos_percpu::CpuMap,
 }
@@ -52,8 +51,7 @@ static FIRMWARE_CONSOLE: AtomicBool = AtomicBool::new(false);
 pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
     use azos_board::{choose, BoardSource, Choice, ConsoleKind};
     use azos_drv_base::platform::hw;
-    // SAFETY: the firmware's tree, which `early_main` just parsed in place.
-    let board = dt.and_then(|_| unsafe { azos_board::Dtb::new(fw_table as *const u8) }.probe().ok());
+    let board = dt.and_then(|_| crate::boot::dt_tree::early(|tree| azos_board::Dtb::new(Some(tree)).probe().ok()).flatten());
     let named = board.and_then(|b| azos_board::publish(b).ok()).and_then(|b| b.console).filter(|c| {
         let dw = match c.kind {
             ConsoleKind::Ns16550 => false,
@@ -112,12 +110,8 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
 
 }
 
-pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
-    if dtb_ptr == 0 {
-        return None;
-    }
-    // SAFETY: the firmware's device-tree pointer, as `dtb_parse` reads it.
-    unsafe { azos_dtb::dtb_bootargs(dtb_ptr as *const u8, out) }
+pub fn kernel_cmdline(_fw_table: usize, out: &mut [u8]) -> Option<usize> {
+    crate::boot::dt_tree::early(|tree| azos_dtb::dtb_bootargs(tree, out))?
 }
 
 /// One of [`policy::Level::tokens`] in the parsed tree. A token the parser does not read is one no hart has.
@@ -177,11 +171,8 @@ pub fn firmware_table(hart_id: usize, dtb_ptr: usize, mut dt: Option<azos_dtb::D
         // The one reader of the tree's V: the kernel's own users, the hwcap and a `require` all follow it.
         info.isa_v &= azos_arch::cpu::errata::vector_allowed(id);
     }
-    let dropped = match &mut dt {
-        // SAFETY: `info` is what `dtb_parse` returned for this tree.
-        Some(info) => unsafe { azos_dtb::dtb_drop_harts(dtb_ptr as *const u8, info, hart_id as u64, has_required) },
-        None => azos_dtb::DroppedHarts::NONE,
-    };
+    let dropped = dt.as_mut().and_then(|info| crate::boot::dt_tree::early(|tree|
+        azos_dtb::dtb_drop_harts(tree, info, hart_id as u64, has_required))).unwrap_or(azos_dtb::DroppedHarts::NONE);
     match &dt {
         Some(info) => {
             let compat = azos_dtb::dtb_compatible_str(info);
@@ -198,8 +189,8 @@ pub fn firmware_table(hart_id: usize, dtb_ptr: usize, mut dt: Option<azos_dtb::D
         None => {}
     }
     crate::entry::riscv64::smp::note_dropped_harts(dropped.regs());
-    let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, hart_id, dropped.regs(), |reg| reg as usize);
-    Firmware { info: dt, dtb: dtb_ptr, cpus }
+    let cpus = crate::boot::dtb_cpu_map(hart_id, dropped.regs(), |reg| reg as usize);
+    Firmware { info: dt, supplied: dtb_ptr != 0, cpus }
 }
 
 /// Before the MMIO mapping and the IRQ init. Both consult the selection.
@@ -215,7 +206,7 @@ pub fn irqchip_probe(fw: &Firmware) {
         }
         clear
     });
-    match choose(named, fw.dtb != 0, azos_drv_base::ON_QEMU) {
+    match choose(named, fw.supplied, azos_drv_base::ON_QEMU) {
         Choice::Found(p) => {
             if p.harts == 0 {
                 azos_records::kerr!("[DTB] PLIC {:#x}: no hart context map read: no hart takes its interrupts", p.base);
@@ -239,7 +230,7 @@ pub fn irqchip_probe(fw: &Firmware) {
         kprintln!("[DTB] AIA: APLIC={:#x} sources={} IMSIC={:#x} ids={} stride={:#x}",
             info.aplic_base, info.aplic_num_sources, info.imsic_base,
             info.imsic_num_ids, layout.hart_stride);
-        let (files, entries) = imsic_files(fw.dtb);
+        let (files, entries) = imsic_files();
         if files == entries && files != 0 {
             kprintln!("[DTB] IMSIC: {} of {} harts have a supervisor file", files, entries);
         } else {
@@ -250,10 +241,9 @@ pub fn irqchip_probe(fw: &Firmware) {
 
 /// Publishes the supervisor file of every hart the S-level IMSIC node names.
 /// Returns `(files, harts named)`. A hart without one takes no MSI.
-fn imsic_files(dtb: usize) -> (usize, usize) {
+fn imsic_files() -> (usize, usize) {
     use azos_arch::irq::imsic::{self, File, Geometry};
-    // SAFETY: the firmware's tree, which `firmware_table` read.
-    let Some(t) = (unsafe { azos_dtb::dtb_imsic_files(dtb as *const u8) }) else { return (0, 0) };
+    let Some(t) = crate::boot::dt_tree::early(azos_dtb::dtb_imsic_files).flatten() else { return (0, 0) };
     let lines = &t.harts[..t.n as usize];
     let named = lines.iter().filter(|&&h| h != azos_dtb::IMSIC_NO_HART).count();
     let regions = &t.regions[..t.n_regions as usize];
@@ -578,8 +568,8 @@ pub fn irq_enable_early() {
 
 /// The virtio-mmio transports of the machine.
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-pub fn firmware_virtio(dtb_ptr: usize, sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
-    crate::boot::hwbus::tree_virtio(dtb_ptr, sink)
+pub fn firmware_virtio(sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
+    crate::boot::hwbus::tree_virtio(sink)
 }
 
 /// The returned hart is the context [`kernel_line_release`] masks, whichever hart that runs on.
@@ -651,13 +641,8 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     azos_arch_api::MsiHooks {
         supported: || azos_irq::irqchip::is_aia() && crate::boot::dma::ring3_msi_allowed(false),
         alloc: azos_irq::irqchip::user_msi_alloc,
-        free: |id| {
-            if !identity_unrouted(id) {
-                azos_records::kwarn!("[IRQ] message identity {} stays with its function: the IOMMU did not let it go", id);
-                return;
-            }
-            azos_irq::irqchip::user_msi_free(id)
-        },
+        free: azos_irq::irqchip::user_msi_free,
+        unroute: identity_unrouted,
         enable: azos_irq::irqchip::user_msi_enable,
         message: |id, hart, rid| {
             let file = azos_irq::irqchip::msi_target_addr(hart)?;
@@ -672,12 +657,12 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
 }
 
 /// No function raises identity `id` through an IOMMU any more, so it can be another's.
-pub fn identity_unrouted(id: u32) -> bool {
+pub fn identity_unrouted(rid: u32, id: u32) -> bool {
     #[cfg(feature = "iommu-riscv")]
-    let gone = crate::boot::dma::msi_unroute(id);
+    let gone = crate::boot::dma::msi_unroute(rid, id);
     #[cfg(not(feature = "iommu-riscv"))]
     let gone = {
-        let _ = id;
+        let _ = (rid, id);
         true
     };
     gone

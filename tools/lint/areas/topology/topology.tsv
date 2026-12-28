@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 54
+# api_level 55
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -268,7 +268,7 @@ builder::fn vmmd_pages	#[cfg(feature = "builtin-images")] fn vmmd_pages(guests: 
 builder::mod test_rows	#[cfg(feature = "builtin-images")]
 builder::struct BootGap	struct BootGap<'a>
 builder::struct RowFacts	struct RowFacts
-builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#0578d9281f
+builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#efc9aa9623
 builder::test_rows::enum Sched	enum Sched
 builder::test_rows::enum Sched/Fixed(&'static [u8], u8)	
 builder::test_rows::enum Sched/OfAutorun	
@@ -331,7 +331,7 @@ builder::~sensors::const INA219_DECLARED	const INA219_DECLARED: bool = INA219.1 
 builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec { name: MaybeStr::from_bytes(b"main"), partition: matc...#3fc632247a
 builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
 builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
-crate::const API_LEVEL	const API_LEVEL: u16 = 54
+crate::const API_LEVEL	const API_LEVEL: u16 = 55
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -696,7 +696,7 @@ memory::fn program_ceiling	const fn program_ceiling(ram_pages: u64, limit: u64) 
 memory::fn units_for	const fn units_for(frames: u64, page_size: u64) -> u64
 memory::struct MemReport	struct MemReport
 memory::struct RowMem	struct RowMem<'a>
-minors::const Minor::ALL	const ALL: [Minor; 27] = [Minor::LazyStart, Minor::PeerMeasurement, Minor::SafeKey, Minor::StringHea...#8531c738cf
+minors::const Minor::ALL	const ALL: [Minor; 28] = [Minor::LazyStart, Minor::PeerMeasurement, Minor::SafeKey, Minor::StringHea...#6530088246
 minors::const Minor::LATEST	const LATEST: Minor = Minor::ALL[Minor::ALL.len() - 1]
 minors::const RESERVED	const RESERVED: [(u16, &str); 10] = [(15, "[signer.NAME] index_keys, index_threshold, stamp_key"), (...#d2a9718195
 minors::enum Minor	#[repr(u16)] enum Minor
@@ -706,6 +706,7 @@ minors::enum Minor/DeviceAllow = 13
 minors::enum Minor/DeviceOps = 24	
 minors::enum Minor/EarlyFloor = 19	
 minors::enum Minor/FolderClasses = 31	
+minors::enum Minor/ForkChildren = 38	
 minors::enum Minor/ImageKey = 7	
 minors::enum Minor/InstallKeys = 8	
 minors::enum Minor/IrqThreads = 29	
@@ -804,7 +805,7 @@ paired::trait Medium/fn read	fn read(&self, copy: usize, out: &mut [u8; SECTOR])
 paired::trait Medium/fn write	fn write(&self, copy: usize, data: &[u8; SECTOR]) -> bool @req
 parser::const ACTUATOR_ROW_MINOR	const ACTUATOR_ROW_MINOR: u16 = Minor::ActuatorKeys.number()
 parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 1
-parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 37
+parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 38
 parser::const CPU_SHARE_ROW_MINOR	const CPU_SHARE_ROW_MINOR: u16 = Minor::CpuShareKeys.number()
 parser::const DEVICE_ALLOW_MINOR	const DEVICE_ALLOW_MINOR: u16 = Minor::DeviceAllow.number()
 parser::const DEVICE_VECTORS_MINOR	const DEVICE_VECTORS_MINOR: u16 = Minor::IrqVectors.number()
@@ -1380,6 +1381,7 @@ types::field TaskSpec.exports_count	u32
 types::field TaskSpec.exports_start	u32
 types::field TaskSpec.filled	bool
 types::field TaskSpec.filled_by	Option<FilledBy<'a>>
+types::field TaskSpec.fork_children	Option<u16>
 types::field TaskSpec.image	MaybeStr<'a>
 types::field TaskSpec.imports_count	u32
 types::field TaskSpec.imports_start	u32
@@ -1665,6 +1667,7 @@ types::fn Topology::set_last_task_cpu_max	fn set_last_task_cpu_max(&mut self, ma
 types::fn Topology::set_last_task_cpu_weight	fn set_last_task_cpu_weight(&mut self, weight: u16) -> bool
 types::fn Topology::set_last_task_export_decisions	fn set_last_task_export_decisions(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_exports	fn set_last_task_exports(&mut self, entries: &[ExportSpec<'a>]) -> Result<(), AdmissionError>
+types::fn Topology::set_last_task_fork_children	fn set_last_task_fork_children(&mut self, n: u16) -> bool
 types::fn Topology::set_last_task_image	fn set_last_task_image(&mut self, path: MaybeStr<'a>) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_imports	fn set_last_task_imports(&mut self, names: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_install	fn set_last_task_install(&mut self, install: InstallMode, filled_by: Option<FilledBy<'a>>) -> Result<bool, AdmissionError>

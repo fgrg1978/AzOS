@@ -316,16 +316,19 @@ pub fn memobj_with_word_ref<R>(
     Ok(out)
 }
 
+impl crate::pmm::FrameRun for MemObj {
+    fn first_frame(&self, bytes: usize) -> Option<usize> {
+        let page = azos_arch::PAGE_SIZE;
+        // A purged object has no first frame.
+        let first = self.frame(0)?;
+        (1..bytes.div_ceil(page)).all(|k| self.frame(k) == Some(first + k * page)).then_some(first)
+    }
+}
+
 /// The first `bytes` of `region` as the kernel maps them. `None` when they are not one piece, or a frame is missing.
 pub(super) fn direct_map(region: &MemObj, bytes: usize) -> Option<SharedMap<'_>> {
-    let page = azos_arch::PAGE_SIZE;
-    // A purged object has no first frame.
-    let first = region.frame(0)?;
-    if (1..bytes.div_ceil(page)).any(|k| region.frame(k) != Some(first + k * page)) {
-        return None;
-    }
     // The object's frames go back only under the table lock, which whoever reaches `region` by reference holds.
-    crate::pmm::shared_run(region, first, bytes)
+    crate::pmm::shared_run(region, bytes)
 }
 
 /// Run `f` on the kernel's view of the first `bytes`, table locked across `f`.
@@ -493,11 +496,15 @@ pub fn memobj_buffer_unpin(r: u32, key: u32) {
 
 /// Give back the reference [`memobj_frames_pin`] or [`memobj_dma_pin`] took on `r`.
 pub fn memobj_frames_unpin(r: u32) {
+    unpin_with(r, &MEMOBJS);
+}
+
+pub(super) fn unpin_with(r: u32, table: &impl release::ExitTable) {
     let mut freed = Reclaim::new();
-    let mut regions = MEMOBJS.lock();
+    let mut regions = table.lock();
     if let Ok(i) = live_index(&regions, r) {
         release_locked(&mut regions[i], MEMOBJ_KERNEL_OWNER, &mut freed);
     }
     drop(regions);
-    freed.free();
+    freed.free_with(table);
 }

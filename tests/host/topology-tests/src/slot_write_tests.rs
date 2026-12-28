@@ -21,9 +21,7 @@ fn replaced() -> (u32, u32) {
 /// Canary (mutant `principal-written-unheld`): the next program is the agent the old one was to be.
 #[test]
 fn principal_misses_next_task() {
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = crate::harness::serial();
     label::__reset_for_tests();
     let (old, next) = replaced();
@@ -37,9 +35,7 @@ fn principal_misses_next_task() {
 /// Canary (mutant `apart-written-unheld`): the next program keeps its requests apart, which its row does not say.
 #[test]
 fn apart_misses_next_task() {
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = crate::harness::serial();
     label::__reset_for_tests();
     let (old, next) = replaced();
@@ -51,9 +47,7 @@ fn apart_misses_next_task() {
 /// Canary (mutant `answer-label-written-unheld`): an answer's label is held by a program that never asked.
 #[test]
 fn answer_label_misses_next_task() {
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = crate::harness::serial();
     label::__reset_for_tests();
     let (old, next) = replaced();
@@ -77,9 +71,7 @@ fn answer_label_misses_next_task() {
 /// Canary (mutants `ring-label-written-unheld`, `ring-kept-label-written-unheld`): it holds the label.
 #[test]
 fn ring_label_misses_next_task() {
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = crate::harness::serial();
     label::__reset_for_tests();
     for tell in [label::receive, label::keep] {
@@ -136,9 +128,7 @@ fn marks_and_bytes_are_ordered() {
 /// Canary (mutants `label-read-unconfirmed`, `gone-task-unlabelled`, `gone-thread-marks-ring`).
 #[test]
 fn labels_read_miss_next_task() {
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = crate::harness::serial();
     label::__reset_for_tests();
     let (old, next) = replaced();
@@ -167,9 +157,7 @@ fn labels_read_miss_next_task() {
 #[test]
 fn ending_task_stays_labelled() {
     use azos_sched::scheduler::shim_set_exiting;
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = crate::harness::serial();
     label::__reset_for_tests();
     let tid = fresh_tid();

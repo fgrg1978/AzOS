@@ -39,6 +39,12 @@ fn body(src: &str, f: &str) -> String {
 fn the_fork_claims_its_row_before_the_child_exists_and_gives_it_back() {
     let raw = include_str!("../../../../crates/core/sched/src/process.rs");
     let fork = code(&body(raw, "fn fork_hooked_inner("));
+    let bound = fork.find("Claim::take(parent_row,limit)").expect("the row reserves its COW copy");
+    let clone = fork.find("take_current_pt_build()").expect("child page-table setup");
+    assert!(bound < clone);
+    assert!(fork[bound..clone].contains("Rule::CopiedChildren,azos_decision::Verdict::Refuse"));
+    assert!(fork[bound..clone].contains("note_fork_refusal(ForkRefusalSite::Instances)"));
+    assert!(fork.contains("claim.install(child_idx)"));
     let claim = fork.find("row_claim_for_fork(parent_row)").expect("the fork claims its row");
     let create = fork.find("HeldChild::create(").expect("the child is created");
     assert!(claim < create, "the claim comes before the child exists");

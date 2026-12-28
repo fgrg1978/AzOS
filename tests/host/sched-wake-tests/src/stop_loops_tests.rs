@@ -128,3 +128,23 @@ fn queues_keep_stop_count() {
         ordered(body(SCHED, f), &["rt::stop_left(cpu, idx, prio);", ".queued.store(false"]);
     }
 }
+
+#[test]
+fn safety_loops_mark_iterations() {
+    let loops = [
+        ("system_wdt_task", include_str!("../../../../crates/core/actuation/src/sys_wdt.rs")),
+        ("enforce_task", include_str!("../../../../crates/core/actuation/src/enforce.rs")),
+        ("contain_task", include_str!("../../../../kernel/src/tasks/contain.rs")),
+        ("kill_switch_task", include_str!("../../../../crates/drivers/kill-switch/src/lib.rs")),
+        ("imu_task", include_str!("../../../../crates/domains/robot/safety-core/src/sensor_tasks.rs")),
+        ("rt_motor_task", include_str!("../../../../crates/domains/robot/safety-core/src/rt_motor.rs")),
+        ("flight_control_task", include_str!("../../../../crates/domains/robot/safety-core/src/flight_ctrl.rs")),
+    ];
+    for (name, source) in loops {
+        let start = format!("fn {name}(");
+        let (_, tail) = source.split_once(start.as_str()).unwrap();
+        let body = tail.split_once("\n}").unwrap().0;
+        let (_, iteration) = body.split_once("loop {").unwrap();
+        assert!(iteration.lines().any(|l| l.trim() == "azos_sched::rt::stop_turn();"), "{name}");
+    }
+}

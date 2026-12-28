@@ -979,7 +979,7 @@ pub fn sys_exit(code: u64) -> i64 {
 
 /// Does the caller host a foreign program: a thread that registered a foreign entry? Canary `native-getpid-served-canary`: every caller does.
 #[inline]
-pub(crate) fn hosts_foreign_program() -> bool {
+pub(crate) fn hosts_guest_program() -> bool {
     #[cfg(feature = "personality-foreign")]
     if azos_sched::foreign::current_entry() != 0 {
         return true;
@@ -991,7 +991,7 @@ pub(crate) fn hosts_foreign_program() -> bool {
 /// and has no number of its own; one that asks is told the call is not served.
 #[inline]
 pub fn sys_getpid() -> i64 {
-    if !hosts_foreign_program() {
+    if !hosts_guest_program() {
         return azos_abi::error::Status::Unsupported.to_syscall_ret();
     }
     azos_sched::current_proc_tid() as i64
@@ -3410,7 +3410,7 @@ pub(crate) fn request_may_grow() -> bool {
 }
 
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-pub(crate) fn chunks_within_base_canary() -> bool { cfg!(feature = "fork-chunks-within-base-canary") }
+pub(crate) fn chunks_within_base_canary() -> bool { cfg!(feature = "clone-chunks-within-base-canary") }
 
 /// Where a new mapping of `span` bytes (a page multiple) goes: `sys_mmap`'s
 /// and a private file mapping's (`crate::file_map`). The start, or the

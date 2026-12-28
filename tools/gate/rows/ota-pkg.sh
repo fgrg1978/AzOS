@@ -283,6 +283,7 @@ host_job host_canary_row "ota: an unlisted directory taken as cleared canary" ot
 # test, alone, must go red.
 host_job host_canary_row "ota: confirm slot canary" ota-tests update-canary-confirm-slot a_mark_after_a_kernel_install_confirms_nothing
 host_job mutant_row "ota: refused mark does what a confirmed one may canary" boot-mark-refused-settles-all
+host_job mutant_row "ota: operator pin reaches TPM in log-flush canary" operator-pin-tpm-inline
 host_job host_canary_row "ota: boot-good unconditional canary" ota-tests boot-good-unconditional-canary refused_manager_rolls_back --test=boot_storage
 host_job host_canary_row "ota: recv trial canary" ota-tests update-canary-recv-guards a_receive_during_a_trial_is_refused
 host_job host_canary_row "ota: recv unconfirmed canary" ota-tests update-canary-recv-guards a_receive_before_the_boot_is_confirmed_is_refused
@@ -1105,7 +1106,7 @@ host_job mutant_row "exec: a twin with other calls canary" exec-twin-other-calls
 
 # gate-slot: usb_limits_row 371
 gate_rows_pkg_volume() {
-host_job opt_host_row "azpkg: volume is the installer's alone" topology-tests CONFIG_PKG_VOLUME=y package_volume_is_the_installers_alone
+host_job opt_host_row "azpkg: volume is the installer's alone" topology-tests CONFIG_PKG_VOLUME=y "package_volume_is_the_installers_alone small_package_fits"
 host_job preset_host_row "azpkg: volume alone (desktop)" topology-tests desktop-desktop-riscv64-dev+qemu+gui CONFIG_PKG_VOLUME=y package_volume_is_the_installers_alone
 host_job preset_host_row "console: locked desktop resolves only" topology-tests desktop-desktop-riscv64-dev+qemu+gui CONFIG_CONSOLE_LOCKDOWN=y locked_console_only_resolves
 host_job preset_host_row "console: locked desktop powers off" topology-tests desktop-desktop-riscv64-dev+qemu+gui CONFIG_CONSOLE_LOGIN=y the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it

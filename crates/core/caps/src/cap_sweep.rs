@@ -79,7 +79,8 @@ pub(super) fn hooks_ended() {
     }
 }
 
-pub(crate) fn wake_sweeper() {
+/// An earlier deadline or new work is ready for the sweeping task.
+pub fn wake_sweeper() {
     if let Some(wake) = SWEEPER_HOOK.get() {
         wake();
     }
@@ -169,6 +170,7 @@ impl Sweep {
         REVOKED.store(self.st.revoked, Ordering::Relaxed);
         crate::cap::senders::flush();
         crate::cap::serving::flush();
+        crate::cap::message_refs::flush();
         !self.done
     }
 
@@ -214,7 +216,8 @@ impl Sweep {
         self.st.passes += 1;
         if !self.changed {
             self.done = true;
-            if HOOKS_INFLIGHT.load(Ordering::Acquire) != 0 && !cfg!(feature = "hooks-inflight-ignored-canary") {
+            crate::cap::message_refs::flush();
+            if (crate::cap::message_refs::busy() || HOOKS_INFLIGHT.load(Ordering::Acquire) != 0) && !cfg!(feature = "hooks-inflight-ignored-canary") {
                 crate::cap::sweep_owed();
                 return;
             }

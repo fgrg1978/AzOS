@@ -266,3 +266,20 @@ fn failed_irq_install_line_unknown() {
     assert!(!blk::irq_mode());
     assert_eq!(blk::irq(7), None, "a refused line must not be claimed or acknowledged");
 }
+
+/// A staging buffer is the CPU's to fill only for the slot's holder with nothing of it in the device, and to read back only
+/// once the device returned it. Mutants `blk-staging-open-inflight`, `blk-staging-open-unclaimed`, `blk-staging-read-early`.
+#[test]
+fn staging_belongs_to_the_slot_holder() {
+    let (slots, t) = (8, 3);
+    let busy = 1u32 << t;
+    assert!(staging_open(busy, false, t, slots));
+    assert!(!staging_open(busy, true, t, slots), "the device holds it");
+    assert!(!staging_open(busy & !(1 << t), false, t, slots), "nobody claimed it");
+    assert!(!staging_open(u32::MAX, false, slots, slots), "past the slots");
+    assert!(!staging_open(u32::MAX, false, 40, 64), "past the claim word");
+    assert!(staging_returned(busy, true, true, t, slots));
+    assert!(!staging_returned(busy, true, false, t, slots), "the device may still write it");
+    assert!(!staging_returned(busy, false, true, t, slots), "no command was sent");
+    assert!(!staging_returned(0, true, true, t, slots), "released");
+}

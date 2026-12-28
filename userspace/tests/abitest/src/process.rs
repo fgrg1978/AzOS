@@ -494,7 +494,7 @@ const ORPHAN_ADOPTED: i32 = 0x5A;
 /// behaviour (no re-link, notices dropped); every adoption line goes red.
 pub(crate) fn check_orphans() {
     let me = self_tid() as u32;
-    expect_eq(b"orphans: a native program has no subreaper mark", task_subreaper(azos_abi::syscall_nr::SUBREAPER_SET), -(sys::Status::Unsupported as isize));
+    expect_eq(b"orphans: a native program has no subreaper mark", task_subreaper(azos_abi::syscall_nr::ADOPT_ORPHANS_SET), -(sys::Status::Unsupported as isize));
 
     // 1. Init adopts.
     // The orphan stays alive once it saw itself adopted, until this task has

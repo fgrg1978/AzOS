@@ -188,6 +188,7 @@ pub static CONTIG_PROBE_HOOK: std::sync::Mutex<Option<fn(u64)>> = std::sync::Mut
 
 /// Called by `pte_make_leaf` with `(pa, level)` when set: lets a test change a page-table word between a rewrite's load of it and its store, the way the MMU or another thread does. Copied out of the lock before the call.
 pub static MAKE_LEAF_HOOK: std::sync::Mutex<Option<fn(usize, usize)>> = std::sync::Mutex::new(None);
+pub static NO_GIGAPAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Called by `tlb_shootdown` with `(root_phys, va, len)` before it counts,
 /// when set: lets a test look at the page table at the instant the real
@@ -241,6 +242,9 @@ impl Mmu for Arch {
     }
 
     fn pte_make_leaf(&self, pa: usize, perms: PagePerms, level: usize) -> Result<u64, MmuError> {
+        if level == 2 && NO_GIGAPAGES.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(MmuError::UnrepresentablePerms);
+        }
         let probe = *MAKE_LEAF_HOOK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = probe {
             f(pa, level);

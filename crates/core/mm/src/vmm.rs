@@ -338,10 +338,11 @@ struct PtMetadata {
     merged: bool,
     /// The [`WINDOW_BLOCK`]s of the task's stack, `[first, end)`, from before its first page is mapped until teardown starts ([`note_stack`]). A page may be reserved or swapped out: no walk of the table would find it.
     stack: [u32; 2],
+    image: [u32; 2],
 }
 
 static PT_META: SpinLock<[PtMetadata; MAX_PT_TRACKED]> = SpinLock::new({
-    const EMPTY: PtMetadata = PtMetadata { pt: 0, refcount: 0, merged: false, stack: [0; 2] };
+    const EMPTY: PtMetadata = PtMetadata { pt: 0, refcount: 0, merged: false, stack: [0; 2], image: [0; 2] };
     [EMPTY; MAX_PT_TRACKED]
 });
 
@@ -363,6 +364,7 @@ fn meta_add(pt: usize) -> KResult<()> {
             slot.refcount = 1;
             slot.merged = false;
             slot.stack = [0; 2];
+            slot.image = [0; 2];
             return Ok(());
         }
     }
@@ -380,6 +382,7 @@ fn meta_remove(pt: usize) {
         meta[idx].refcount = 0;
         meta[idx].merged = false;
         meta[idx].stack = [0; 2];
+        meta[idx].image = [0; 2];
     }
 }
 
@@ -408,6 +411,7 @@ pub fn pt_release(pt: usize) -> KResult<i32> {
             meta[idx].refcount = 0;
             meta[idx].merged = false;
             meta[idx].stack = [0; 2];
+            meta[idx].image = [0; 2];
             // Drop the lock first: `destroy_pagetable` may allocate locks.
             drop(meta);
             destroy_pagetable(pt);
@@ -461,12 +465,12 @@ pub fn create_pagetable() -> KResult<usize> {
 
 /// The kernel's root: the pool's first page when the kernel half has one,
 /// otherwise a table-zone page.
-fn create_kernel_pagetable(ram: usize) -> KResult<usize> {
+fn create_kernel_pagetable(ram: usize, giga: bool) -> KResult<usize> {
     #[cfg(not(feature = "pt-pool"))]
-    let _ = ram;
+    let _ = (ram, giga);
     #[cfg(feature = "pt-pool")]
     {
-        let pages = crate::ptpool::pages_for(ram, ARCH.levels(), entries_per_table(), crate::kstack::TABLES, azos_limits::PT_POOL_MARGIN as usize)
+        let pages = crate::ptpool::pages_for(ram, ARCH.levels(), entries_per_table(), giga, crate::kstack::TABLES, azos_limits::PT_POOL_MARGIN as usize)
             .ok_or(KernelError::OutOfMemory)?;
         crate::ptpool::init(pmm::alloc_contiguous(pages)?, pages);
         let page = crate::ptpool::take(root_level())?;

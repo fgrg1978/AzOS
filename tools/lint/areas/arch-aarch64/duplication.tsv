@@ -8,6 +8,6 @@
 # tokens	file	file
 652	kernel/src/entry/aarch64/arch_entry.rs	kernel/src/entry/riscv64/arch_entry.rs
 403	arch/aarch64/src/firmware.rs	arch/riscv/src/firmware.rs
-274	arch/aarch64/src/ext/hv/stub.rs	crates/core/hyp-mon/src/arch/entry.rs
+273	arch/aarch64/src/ext/hv/stub.rs	crates/core/hyp-mon/src/arch/entry.rs
 244	arch/aarch64/src/firmware.rs	arch/aarch64/src/firmware.rs
 162	kernel/src/entry/aarch64/trap.rs	kernel/src/entry/x86_64/trap.rs

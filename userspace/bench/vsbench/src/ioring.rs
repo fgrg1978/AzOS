@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! io_ring lanes: batched ops, IDL calls, receive and SQPOLL.
 #[cfg(feature = "azos")]
-use crate::bench_core::{batch, ns_per_op, ticks_to_ns, Abi, Net};
+use crate::bench_core::{batch, ns_per_op, ticks_to_ns, Net};
+use crate::bench_core::Abi;
+use crate::{put_i, put_u};
 #[cfg(feature = "azos")]
-use crate::{put_i, put_u, report};
+use crate::report;
 
 /// Ops per ioring point, divisible by every batch below so each point runs the same count. Shared with `crate::abi_linux::ioring_lanes`, as are the batches and the label builder: the comparison joins on the label bytes.
 pub(crate) const N_IORING_OPS: u64 = 1920;
@@ -41,6 +43,14 @@ fn ring_err_word(e: azos_libsys::call_error::RingError) -> i64 {
     -(e.code() as i64)
 }
 
+pub(super) fn batch_failure(abi: &impl Abi, prefix: &[u8], bad: u32, last: i64) {
+    abi.write(prefix);
+    put_i(abi, last);
+    abi.write(b" in ");
+    put_u(abi, bad as u64);
+    abi.write(b" batches\n");
+}
+
 /// `ioring-batch`: N operations through one `SYS_RING_ENTER` against the same N as N syscalls. Linux drives real `io_uring` for the same three operations (`crate::abi_linux::ioring_lanes`): the two here, plus a pipe write and read this kernel's ring has no entry for.
 /// `nop` is the mechanism alone, a NOP entry against the null syscall. `tmr` is a timer whose deadline has passed (completes 1, parks nothing) against `SYS_SLEEP_UNTIL(0)`. Each is quoted per operation, ring and syscall. Completions are checked after the batch (result and refusal flag). A wrong one prints `FAIL rc=`, which `tools/bench/vsbench_aarch64.sh` refuses. A number from refused entries (a seccomp row without the typed call) would be the cost of a refusal. The per-batch CQ drain is inside the measurement.
 #[cfg(feature = "azos")]
@@ -71,11 +81,7 @@ pub(crate) fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     let fail = |what: &[u8], bad: u32, last: i64| {
         abi.write(b"[VSBENCH] ioring-batch ");
         abi.write(what);
-        abi.write(b": FAIL rc=");
-        put_i(abi, last);
-        abi.write(b" in ");
-        put_u(abi, bad as u64);
-        abi.write(b" batches\n");
+        batch_failure(abi, b": FAIL rc=", bad, last);
     };
 
     let mut twin_bad = 0u32;
@@ -193,11 +199,7 @@ pub(crate) fn ioring_deep_lanes(abi: &impl Abi, floor_ns: u64) {
             if got != n { bad += 1; }
         });
         if bad != 0 {
-            abi.write(b"[VSBENCH] ioring-deep: FAIL rc=");
-            put_i(abi, last);
-            abi.write(b" in ");
-            put_u(abi, bad as u64);
-            abi.write(b" batches\n");
+            batch_failure(abi, b"[VSBENCH] ioring-deep: FAIL rc=", bad, last);
             continue;
         }
         let (label, len) = label_n(b"ioring-deep x", n);

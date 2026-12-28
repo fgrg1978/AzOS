@@ -1870,8 +1870,8 @@ fn phase_r() {
 // authority, so the enter must be refused `CapPerms` and run nothing: the entry the client had
 // queued is still there afterwards and completes at the client's own enter.
 //
-// Canary (by hand): drop the owner test of `claim_ring_ref` (`io_ring/claim.rs`): the server's
-// enter answers 1 and the client finds its entry already run.
+// Canary `borrowed-ring-runs-canary`: the server's enter answers 1 and the
+// client finds its entry already run.
 
 const Q_REQ_TAG: u64 = 0x0051_0000;
 /// The client found the entry untouched and ran it itself.

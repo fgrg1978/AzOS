@@ -411,7 +411,7 @@ const ADMISSION_REASONS: [&str; 38] = [
 pub const INDEX_REASONS: [&str; 19] = [
     "index truncated", "index magic", "index format", "index length", "index algorithm", "index signer",
     "index signature", "index text", "index syntax", "index unknown key", "index repeated key", "index value",
-    "index missing key", "index too many entries", "index body format", "index older than the stored one",
+    "index missing key", "index too many entries", "index body format: write 1 or \"1.0\"", "index older than the stored one",
     "index differs from the stored one at the same serial", "index slot belongs to another signer",
     "index expired",
 ];

@@ -101,8 +101,7 @@ pub fn tree(tables: Vec<Vec<u8>>) -> Made {
 /// The `prop` of the node that lists `compatible`.
 pub fn prop(t: &[u8], compatible: &[u8], prop: &[u8]) -> Option<Vec<u8>> {
     (0..t.len() as u32).step_by(4).find_map(|n| {
-        // SAFETY: the tree is whole; the reader bounds the node offset.
-        let get = |name: &[u8]| unsafe { dtb_node_prop(t.as_ptr(), n, name) };
+        let get = |name: &[u8]| dtb_node_prop(azos_dtb::check(&t).expect("a whole tree"), n, name);
         get(b"compatible")?.split(|&b| b == 0).any(|c| c == compatible).then(|| get(prop).map(<[u8]>::to_vec))?
     })
 }
@@ -114,28 +113,23 @@ pub fn words(v: &[u8]) -> Vec<u32> {
 /// `(compatible, base, size, second reg, irq, is stdout)` of every device node.
 pub fn devices(t: &[u8]) -> Vec<(String, u64, u64, Option<(u64, u64)>, u32, bool)> {
     let mut out = vec![];
-    // SAFETY: the tree is whole.
-    unsafe {
-        let stdout = dtb_stdout_node(t.as_ptr());
-        dtb_devices(t.as_ptr(), &mut |d| {
-            let first = d.compatible.split(|&b| b == 0).next().unwrap();
-            out.push((String::from_utf8(first.to_vec()).unwrap(), d.base, d.size, d.reg2, d.irq, stdout == Some(d.dt_node)));
-        })
-    }.expect("well formed");
+    let stdout = dtb_stdout_node(azos_dtb::check(&t).expect("a whole tree"));
+    dtb_devices(azos_dtb::check(&t).expect("a whole tree"), &mut |d| {
+        let first = d.compatible.split(|&b| b == 0).next().unwrap();
+        out.push((String::from_utf8(first.to_vec()).unwrap(), d.base, d.size, d.reg2, d.irq, stdout == Some(d.dt_node)));
+    }).expect("well formed");
     out
 }
 
 /// What the kernel reads of a TPM on a machine described by `tables`, whose `TPM2` is absent, sound and damaged.
 pub fn tpm_told(tables: Vec<Vec<u8>>, tree: impl Fn(Vec<Vec<u8>>) -> Made) {
-    // SAFETY: the tree is whole.
-    let told = |t: &[u8]| unsafe { azos_dtb::dtb_leaves_out(t.as_ptr(), b"tpm") };
+    let told = |t: &[u8]| azos_dtb::dtb_leaves_out(azos_dtb::check(&t).expect("a whole tree"), b"tpm");
     let sound = table(b"TPM2", 52, &[(48, 4, 6)]);
     let mut damaged = sound.clone();
     damaged[40] ^= 1;
     let (t, gaps) = tree(tables.clone()).unwrap();
     assert!(!told(&t) && !gaps.contains(&&b"tpm"[..]));
-    // SAFETY: as above.
-    assert!(unsafe { azos_dtb::dtb_leaves_out(t.as_ptr(), b"power-button") }, "the reader reads the list");
+    assert!(azos_dtb::dtb_leaves_out(azos_dtb::check(&t).expect("a whole tree"), b"power-button"), "the reader reads the list");
     for tpm2 in [sound, damaged] {
         let mut v = tables.clone();
         v.push(tpm2);
@@ -167,16 +161,16 @@ fn kernel_reads_arm_machine() {
     assert!(gaps.is_empty());
     let mut cpus = [0; 4];
     // SAFETY (this and the readers below): the tree is whole.
-    assert_eq!(unsafe { dtb_cpu_regs(t.as_ptr(), &mut cpus) }, Some(2));
+    assert_eq!(dtb_cpu_regs(azos_dtb::check(&t).expect("a whole tree"), &mut cpus), Some(2));
     assert_eq!(cpus[..2], [0, 0x1_0000_0100]);
     assert_eq!(devices(&t).into_iter().filter(|d| d.0.starts_with("arm")).collect::<Vec<_>>(), [
         ("arm,gic-v3-its".into(), 0x808_0000, 0x2_0000, None, 0, false),
         ("arm,gic-v3".into(), 0x800_0000, 0x1_0000, Some((0x80a_0000, 0xf6_0000)), 0, false),
         ("arm,pl011".into(), 0x900_0000, 0x1000, None, 33, true),
     ]);
-    assert_eq!(unsafe { dtb_pl011_irq(t.as_ptr()) }, Some(Pl011Irq { base: 0x900_0000, intid: 33, edge: false }));
-    assert_eq!(unsafe { dtb_cpu_line(t.as_ptr(), CpuLine::Pmu, 3) }, Some(LineId::Ppi(23)));
-    let host = unsafe { dtb_pci_host(t.as_ptr()) }.unwrap();
+    assert_eq!(dtb_pl011_irq(azos_dtb::check(&t).expect("a whole tree")), Some(Pl011Irq { base: 0x900_0000, intid: 33, edge: false }));
+    assert_eq!(dtb_cpu_line(azos_dtb::check(&t).expect("a whole tree"), CpuLine::Pmu, 3), Some(LineId::Ppi(23)));
+    let host = dtb_pci_host(azos_dtb::check(&t).expect("a whole tree")).unwrap();
     assert_eq!((host.ecam_base, host.mem32.unwrap().cpu_base), (0x40_1000_0000, 0x1000_0000));
     assert_eq!(prop(&t, b"arm,psci-0.2", b"method").unwrap(), b"hvc\0");
     let timer = |p| prop(&t, b"arm,armv8-timer", p).unwrap();
@@ -264,12 +258,10 @@ fn missing_console_and_windows_named() {
     v[3] = spcr(0x0e);
     let (t, gaps) = tree(v).unwrap();
     assert_eq!(gaps, [b"console-kind"]);
-    // SAFETY: the tree is whole.
-    assert_eq!(unsafe { dtb_stdout_node(t.as_ptr()) }, None);
+    assert_eq!(dtb_stdout_node(azos_dtb::check(&t).expect("a whole tree")), None);
     let mut v = virt();
     v[4] = table(b"MCFG", 60, &[(44, 8, 0x40_1000_0000), (52, 2, 3), (55, 1, 255)]);
     let (t, gaps) = tree(v).unwrap();
     assert_eq!(gaps, [b"pci-memory-windows"], "no root bridge for segment 3");
-    // SAFETY: as above.
-    assert_eq!(unsafe { dtb_pci_host(t.as_ptr()) }, None);
+    assert_eq!(dtb_pci_host(azos_dtb::check(&t).expect("a whole tree")), None);
 }

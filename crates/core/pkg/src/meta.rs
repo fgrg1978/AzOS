@@ -548,14 +548,9 @@ impl<'a> Meta<'a> {
 
 /// The minor of `"1.N"`, up to [`META_FORMAT_MINOR`], or 0 for the bare major `1`; an unquoted `1.0` is a float to a TOML reader.
 fn format_version(v: &[u8]) -> Result<u32, MetaError> {
-    let dotted = |s: &[u8]| s.iter().position(|&b| b == b'.').map(|dot| (uint(&s[..dot]), uint(&s[dot + 1..])));
-    match quoted(v) {
-        Some(text) => match dotted(text) {
-            Some((Some(META_FORMAT), Some(minor))) if minor <= META_FORMAT_MINOR => Ok(minor),
-            _ => Err(MetaError::Format),
-        },
-        None if dotted(v).is_some_and(|(major, _)| major.is_some()) => Err(MetaError::FormatWriteAsString),
-        None if uint(v) == Some(META_FORMAT) => Ok(0),
+    match azos_abi::version::read_text(v) {
+        Ok((major, minor)) if major == u64::from(META_FORMAT) && u32::from(minor) <= META_FORMAT_MINOR => Ok(u32::from(minor)),
+        Err(azos_abi::version::TextError::WriteAsString) => Err(MetaError::FormatWriteAsString),
         _ => Err(MetaError::Format),
     }
 }

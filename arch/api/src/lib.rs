@@ -43,7 +43,7 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 22;
+pub const API_LEVEL: u16 = 23;
 
 pub use azos_percpu::CpuMask;
 
@@ -1571,6 +1571,8 @@ pub mod vuln;
 pub mod ras;
 mod user_copy;
 pub mod kstack_slots;
+pub mod boot_table;
+pub use boot_table::{BootTable, BootToken};
 pub use frame::{FaultKind, Frame, TrapClass};
 
 // ──────────────────────────────────────────────────────────────────────────

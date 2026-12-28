@@ -22,6 +22,7 @@ const BEAT_MS: u64 = 100;
 pub fn enforce_task(_: usize) {
     let mut due = [0u64; MAX_ENFORCERS];
     loop {
+        azos_sched::rt::stop_turn();
         let t = now();
         let mut next = u64::MAX;
         let mut i = 0;

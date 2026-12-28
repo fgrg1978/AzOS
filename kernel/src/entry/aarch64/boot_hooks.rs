@@ -33,11 +33,11 @@ fn entered_at_el2() -> bool {
 
 /// Before `uart::init`. Its spinlock is the first atomic, and the MMU must already be on.
 #[inline(always)]
-pub fn pre_console(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
+pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
     arch_timer::clock_init();
     SCTLR_BEFORE_FIRST_LOCK.store(azos_arch::sysregs::read_sctlr_el1(), Ordering::Relaxed);
-    console_probe(dtb_ptr, dt);
-    publish_board(dtb_ptr, dt);
+    console_probe(fw_table, dt);
+    publish_board(dt);
     // Before the first lock. `+lse` or `+rcpc` would fault on an older core at that atomic.
     let regs = azos_arch::cpu::features::read_id_regs();
     if let Some(missing) = azos_arch::cpu::features::level_missing(&regs, policy::LEVEL_MINOR) {
@@ -48,21 +48,21 @@ pub fn pre_console(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
 }
 
 
-fn publish_board(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
+fn publish_board(dt: Option<&azos_dtb::DtbInfo>) {
     use azos_board::BoardSource;
     if dt.is_none() {
         return;
     }
-    // SAFETY: the loader's tree, readable through the bootstrap map.
-    if let Ok(b) = unsafe { azos_board::Dtb::new(dtb_ptr as *const u8) }.probe() {
+    if let Some(Ok(b)) = crate::boot::dt_tree::early(|tree| azos_board::Dtb::new(Some(tree)).probe()) {
         let _ = azos_board::publish(b);
     }
 }
 
 /// The UART the tree names, or none: QEMU's PL011 stays only in a QEMU build given no tree. The early trap follows.
-fn console_probe(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
+fn console_probe(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
     use azos_board::{choose, Choice};
-    match choose(console_from_dt(dtb_ptr, dt), dtb_ptr != 0, azos_drv_base::ON_QEMU) {
+    let named = crate::boot::dt_tree::early(|tree| console_from_dt(fw_table, tree, dt)).flatten();
+    match choose(named, fw_table != 0, azos_drv_base::ON_QEMU) {
         Choice::Found(()) | Choice::Configured => {}
         Choice::Absent => {
             azos_console::uart::select_no_console();
@@ -77,41 +77,34 @@ static DT_CONSOLE_AUX: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 static DT_DEVICE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 /// What the tree does not call RAM leaves the bootstrap maps, which took the whole DRAM gigabyte for it: a Pi 3's console sits there, and is Device after this. A tree that gives no map is refused in `early_main`.
-fn restrict_window(tree: *const u8) {
+fn restrict_window(at: usize, tree: azos_dtb::Dtb<'_>) {
     let mut map = azos_dtb::BootMemMap::EMPTY;
-    // SAFETY: the loader's tree, readable through the bootstrap map.
-    let (read, size) = unsafe { (azos_dtb::dtb_mem_map(tree, azos_arch::PAGE_SIZE as u64, &mut map), azos_dtb::dtb_probe(tree)) };
-    let (Ok(()), Some((_, size)), false) = (read, size, map.ram().is_empty()) else { return };
+    let (Ok(()), false) = (azos_dtb::dtb_mem_map(tree, azos_arch::PAGE_SIZE as u64, &mut map), map.ram().is_empty()) else { return };
     let pa = |va: usize| azos_mm::addr::virt_to_phys(va) as u64;
     let image = (pa(&raw const crate::_text_start as usize), pa(&raw const crate::_kernel_end as usize));
-    let tree = (tree as u64, tree as u64 + size as u64);
+    let tree = (at as u64, at as u64 + tree.blob().len() as u64);
     let meets = |r: (u64, u64), s: u64, e: u64| r.0 < e && s < r.1;
     let n = crate::entry::aarch64::early_restrict_window(|s, e| map.mappable(s, e) || meets(image, s, e) || meets(tree, s, e));
     DT_DEVICE_BLOCKS.store(n as u64, Ordering::Relaxed);
 }
 
 /// A console past both gigabytes of the bootstrap map gets its own block.
-fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) -> Option<()> {
+fn console_from_dt(at: usize, tree: azos_dtb::Dtb<'_>, dt: Option<&azos_dtb::DtbInfo>) -> Option<()> {
     dt?;
-    let p = dtb_ptr as *const u8;
-    restrict_window(p);
-    // SAFETY: the loader's tree, readable through the bootstrap map.
-    let node = unsafe { azos_dtb::dtb_stdout_node(p) }?;
+    restrict_window(at, tree);
+    let node = azos_dtb::dtb_stdout_node(tree)?;
     let mut found = None;
-    // SAFETY: as above.
-    unsafe {
-        azos_dtb::dtb_devices(p, &mut |d| {
-            if d.dt_node != node {
-                return;
-            }
-            let lists = |name: &[u8]| d.compatible.split(|&b| b == 0).any(|c| c == name);
-            if lists(b"arm,pl011") {
-                found = Some((d.base as usize, azos_console::uart::ConsoleUart::Pl011));
-            } else if lists(b"brcm,bcm2835-aux-uart") {
-                found = Some((d.base as usize, azos_console::uart::ConsoleUart::Bcm2835Aux));
-            }
-        });
-    }
+    azos_dtb::dtb_devices(tree, &mut |d| {
+        if d.dt_node != node {
+            return;
+        }
+        let lists = |name: &[u8]| d.compatible.split(|&b| b == 0).any(|c| c == name);
+        if lists(b"arm,pl011") {
+            found = Some((d.base as usize, azos_console::uart::ConsoleUart::Pl011));
+        } else if lists(b"brcm,bcm2835-aux-uart") {
+            found = Some((d.base as usize, azos_console::uart::ConsoleUart::Bcm2835Aux));
+        }
+    });
     // Past both gigabytes (a Pi 5, past 64 GiB) gets its own Device block. One the map cannot reach is not selected.
     let (base, kind) = found.filter(|&(base, _)| crate::entry::aarch64::early_map_device(base as u64))?;
     azos_console::uart::select_console(base, kind);
@@ -163,16 +156,12 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
 
     // ---- FDT handoff proof (task 1) ----
     //
-    // `dtb_probe` reads only the header (magic + totalsize); `dtb_parse`
-    // below does the full structure-block walk for mem_base/mem_size.
-    // Kept separate so this marker asserts the x0 handoff itself,
-    // independent of whether the fuller walk finds a `/memory` node.
-    let dtb_probe = if dtb_ptr != 0 {
-        unsafe { azos_dtb::dtb_probe(dtb_ptr as *const u8) }
-    } else {
-        None
-    };
-    match dtb_probe {
+    // The checked tree's header; the marker asserts the x0 handoff itself, whether or not a walk finds a `/memory` node.
+    let header = crate::boot::dt_tree::early(|tree| {
+        let b = tree.blob();
+        (u32::from_be_bytes([b[0], b[1], b[2], b[3]]), b.len())
+    });
+    match header {
         // MARKER, asserted by the gate. Canary: boot the plain ELF
         // (skip the `llvm-objcopy -O binary` step) instead of the
         // `.img` — QEMU hands x0 == 0 for that load method, so this line
@@ -191,25 +180,18 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
 }
 
 
-pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
-    if dtb_ptr == 0 {
-        return None;
-    }
-    // SAFETY: the firmware's device-tree pointer, as `dtb_parse` reads it.
-    unsafe { azos_dtb::dtb_bootargs(dtb_ptr as *const u8, out) }
+pub fn kernel_cmdline(_fw_table: usize, out: &mut [u8]) -> Option<usize> {
+    crate::boot::dt_tree::early(|tree| azos_dtb::dtb_bootargs(tree, out))?
 }
 
 #[inline(always)]
-pub fn firmware_table(_hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbInfo>) -> Firmware {
+pub fn firmware_table(_hart_id: usize, _fw_table: usize, dt: Option<azos_dtb::DtbInfo>) -> Firmware {
     // The boot PE is CPU 0. Each `/cpus` node's `reg` is an MPIDR affinity.
     let boot = azos_arch::cpu::read_mpidr().affinity_key() as usize;
-    let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, boot, &[],
+    let cpus = crate::boot::dtb_cpu_map(boot, &[],
         |reg| azos_arch::cpu::mpidr_affinity_key(reg) as usize);
     #[cfg(feature = "hyp-monitor")]
-    crate::entry::aarch64::ext::hyp_monitor::report_dma_hole(dtb_ptr, dt.is_some());
-    if dtb_ptr == 0 {
-        return Firmware { info: None, cpus, gic: None };
-    }
+    crate::entry::aarch64::ext::hyp_monitor::report_dma_hole(dt.is_some());
     match &dt {
         Some(info) if info.mem_size != 0 => {
             kprintln!("[DTB] Parsed FDT — mem={:#x}+{:#x} ({} CPUs)",
@@ -218,21 +200,21 @@ pub fn firmware_table(_hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbI
         Some(_) => kprintln!("[DTB] Parsed FDT but no usable /memory node — falling back"),
         None => azos_records::kerr!("[DTB] Parse failed (invalid or unsupported FDT)"),
     }
-    let gic = if dt.is_some() { dtb_gic(dtb_ptr) } else { None };
-    if dt.is_some() {
-        spin_table_release(dtb_ptr, &cpus);
-    }
+    let gic = dt.as_ref().and_then(|_| crate::boot::dt_tree::early(|tree| {
+        let gic = dtb_gic(tree);
+        spin_table_release(tree, &cpus);
+        gic
+    }).flatten());
     Firmware { info: dt, cpus, gic }
 }
 
 /// Released now. The release word is a physical address the bootstrap map still reaches. The null guard later takes that page out of the linear map.
-fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
+fn spin_table_release(tree: azos_dtb::Dtb<'_>, cpus: &azos_percpu::CpuMap) {
     unsafe extern "C" {
         fn _aarch64_spin_pen();
     }
     let mut spin = [azos_dtb::SpinCpu::default(); azos_percpu::NR_CPUS];
-    // SAFETY: the firmware's tree, readable through the bootstrap map.
-    let found = unsafe { azos_dtb::dtb_spin_table(dtb_ptr as *const u8, &mut spin) };
+    let found = azos_dtb::dtb_spin_table(tree, &mut spin);
     #[cfg(feature = "hyp-monitor")]
     crate::entry::aarch64::ext::hyp_monitor::refuse_spin_table(found.unwrap_or(0));
     let Some(n) = found else { return };
@@ -252,23 +234,19 @@ fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
 }
 
 
-fn dtb_gic(dtb_ptr: usize) -> Option<azos_irq::gic::Gic> {
-    let p = dtb_ptr as *const u8;
+fn dtb_gic(tree: azos_dtb::Dtb<'_>) -> Option<azos_irq::gic::Gic> {
     let mut found = azos_irq::gic::Finder::new();
-    // SAFETY: the firmware's device-tree pointer, as `dtb_cpu_map` reads it.
-    let _ = unsafe {
-        azos_dtb::dtb_devices_with_regs(p, &mut |d, reg| {
-            // One or two cells, as Linux takes it.
-            let stride = azos_dtb::dtb_node_prop(p, d.dt_node, b"redistributor-stride")
-                .map_or(0, |v| v.iter().fold(0u64, |n, &b| n << 8 | b as u64));
-            found.node(&azos_irq::gic::Node {
-                compatible: d.compatible,
-                reg,
-                rdist_regions: azos_dtb::dtb_node_u32(p, d.dt_node, b"#redistributor-regions").unwrap_or(1),
-                rdist_stride: stride,
-            })
+    let _ = azos_dtb::dtb_devices_with_regs(tree, &mut |d, reg| {
+        // One or two cells, as Linux takes it.
+        let stride = azos_dtb::dtb_node_prop(tree, d.dt_node, b"redistributor-stride")
+            .map_or(0, |v| v.iter().fold(0u64, |n, &b| n << 8 | b as u64));
+        found.node(&azos_irq::gic::Node {
+            compatible: d.compatible,
+            reg,
+            rdist_regions: azos_dtb::dtb_node_u32(tree, d.dt_node, b"#redistributor-regions").unwrap_or(1),
+            rdist_stride: stride,
         })
-    };
+    });
     found.done()
 }
 
@@ -848,14 +826,14 @@ pub fn timebase_hz() -> u64 {
 /// table went live and are in the device-only TTBR0, so no mapping is
 /// written into a live table here (the reason a TLB flush once followed it).
 #[inline(always)]
-pub fn irqchip_init(_hart_id: usize, dtb_ptr: usize) {
+pub fn irqchip_init(_hart_id: usize, _fw_table: usize) {
     kprintln!();
 
     // Per-CPU IRQ stack: magic word + published [base, top), BEFORE
     // anything below can take an interrupt — same ordering
     // constraint riscv64's `irq_stacks_arm()` documents.
     crate::aarch64_irq_stacks_arm();
-    timer_line(dtb_ptr);
+    timer_line();
 
     if bcm2836::active() {
         let [(local, _), (armctrl, _)] = bcm2836::windows();
@@ -879,7 +857,7 @@ pub fn irqchip_init(_hart_id: usize, dtb_ptr: usize) {
         gic::enable_ppi(0);
         kprintln!("[GIC] GICv2 distributor + CPU interface initialized, PPI {} + SGI 0 enabled",
             crate::entry::aarch64::timer_ppi());
-        pmu_irq(dtb_ptr);
+        pmu_irq();
         return;
     }
 
@@ -921,7 +899,7 @@ pub fn irqchip_init(_hart_id: usize, dtb_ptr: usize) {
     gic::enable_ppi(0);
     kprintln!("[GIC] distributor + redistributor(0) + CPU interface \
                initialized, PPI {} + SGI 0 enabled", crate::entry::aarch64::timer_ppi());
-    pmu_irq(dtb_ptr);
+    pmu_irq();
 }
 
 /// The controller the device tree named, and so the driver the boot took, is the one the distributor says it is; else
@@ -938,22 +916,18 @@ fn gic_named_or_halt(named: u32, rev: u32) {
 }
 
 /// The INTID of a line each CPU has its own of, as the tree wires it to the controller the boot drives.
-fn cpu_line(dtb_ptr: usize, what: azos_dtb::CpuLine) -> Option<u32> {
-    if dtb_ptr == 0 {
-        return None;
-    }
+fn cpu_line(tree: azos_dtb::Dtb<'_>, what: azos_dtb::CpuLine) -> Option<u32> {
     let cells = if bcm2836::active() { 2 } else { 3 };
-    // SAFETY: the firmware's DTB, mapped at its linear-map address (as `console_irq` reads it).
-    match unsafe { azos_dtb::dtb_cpu_line(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8, what, cells) }? {
+    match azos_dtb::dtb_cpu_line(tree, what, cells)? {
         azos_dtb::LineId::Ppi(intid) => Some(intid),
         azos_dtb::LineId::Local(source) => bcm2836::local_intid(source),
     }
 }
 
 /// The tick's line, from the timer node, before any CPU enables it.
-fn timer_line(dtb_ptr: usize) {
-    let found = cpu_line(dtb_ptr, azos_dtb::CpuLine::VirtTimer);
-    if dtb_ptr != 0 && !found.is_some_and(gic::set_virt_timer_ppi) {
+fn timer_line() {
+    let Some(tree) = crate::boot::dt_tree::tree() else { return };
+    if !cpu_line(tree, azos_dtb::CpuLine::VirtTimer).is_some_and(gic::set_virt_timer_ppi) {
         azos_records::kwarn!("[TIMER] the device tree gives no line for the virtual timer: INTID {}, the architecture's",
             gic::virt_timer_ppi());
     }
@@ -964,8 +938,8 @@ fn timer_line(dtb_ptr: usize) {
 pub fn irq_enable_early() {}
 
 /// The virtio-mmio transports of the machine.
-pub fn firmware_virtio(dtb_ptr: usize, sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
-    crate::boot::hwbus::tree_virtio(dtb_ptr, sink)
+pub fn firmware_virtio(sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
+    crate::boot::hwbus::tree_virtio(sink)
 }
 
 /// Enable a kernel driver's line (`boot::blk_irq`): the SPI routed to this
@@ -998,11 +972,11 @@ pub fn net_mmio_unmask(_hart: usize, line: u32) {
 /// `secondary_irq_init`, and enabled on this PE. The PMU raises it only
 /// while the profiler has a counter's `PMINTENSET_EL1` bit set. Without
 /// one the profiler samples on the tick.
-fn pmu_irq(dtb_ptr: usize) {
+fn pmu_irq() {
     if !azos_limits::PROFILER_PMU {
         return;
     }
-    match cpu_line(dtb_ptr, azos_dtb::CpuLine::Pmu) {
+    match crate::boot::dt_tree::tree().and_then(|tree| cpu_line(tree, azos_dtb::CpuLine::Pmu)) {
         Some(intid) => {
             azos_arch::pmu::set_irq(intid);
             gic::enable_ppi(intid);
@@ -1032,14 +1006,7 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
     // the PE here (`ARCH.enable_all()` is below), and a byte already
     // waiting in the FIFO raises the level line as soon as they are not.
     {
-        let found = if dtb_ptr != 0 {
-            unsafe {
-                azos_dtb::dtb_pl011_irq(
-                    azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8)
-            }
-        } else {
-            None
-        };
+        let found = crate::boot::dt_tree::tree().and_then(azos_dtb::dtb_pl011_irq);
         match found {
             Some(p) if p.base == azos_console::uart::mmio_base() => {
                 if !crate::boot::line_handlers::bind(p.intid, crate::boot::line_handlers::console, azos_irq::desc::THREADABLE) {
@@ -1153,6 +1120,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
             supported: ring3::supported,
             alloc: ring3::alloc,
             free: ring3::free,
+            unroute: ring3::unroute,
             enable: |_, _| true,
             message: ring3::message,
         }
@@ -1164,6 +1132,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
             supported: || false,
             alloc: || None,
             free: |_| {},
+            unroute: |_, _| true,
             enable: |_, _| false,
             message: |_, _, _| None,
         }
@@ -1249,9 +1218,9 @@ fn its_up(i: usize, its_base: usize) {
 
 /// The PSCI conduit.
 #[inline(always)]
-pub fn smp_probe(dtb_ptr: usize) {
+pub fn smp_probe(_fw_table: usize) {
     #[cfg(all(feature = "pci", feature = "fw-device-tree", not(feature = "hyp-monitor")))]
-    crate::entry::aarch64::ext::its_route::note_firmware(dtb_ptr);
+    crate::entry::aarch64::ext::its_route::note_firmware();
     let entry_el_2 = entered_at_el2();
     // PSCI conduit — must be selected before ANY `cpu_on` (Phase 4's
     // `wake_harts`, near the end of this function). Prefer the FDT's
@@ -1261,17 +1230,8 @@ pub fn smp_probe(dtb_ptr: usize) {
     // alone is not always right (`virtualization=on` makes `HVC` from
     // EL1 trap to OUR OWN unhandled EL2 vector instead of reaching
     // QEMU's PSCI shim).
-    let psci_from_fdt = if dtb_ptr != 0 {
-        // The DTB sits in RAM at a PHYSICAL address the bootloader chose.
-        // Once the low half stops mapping RAM, reading it through that raw
-        // number faults — the kernel's own view is what resolves.
-        unsafe {
-            azos_arch::firmware::select_conduit_from_fdt(
-                azos_mm::addr::phys_to_virt(dtb_ptr) as u64)
-        }
-    } else {
-        false
-    };
+    let psci_from_fdt = crate::boot::dt_tree::tree().and_then(azos_dtb::dtb_psci_method)
+        .is_some_and(azos_arch::firmware::select_psci_method);
     if !psci_from_fdt {
         azos_arch::firmware::select_conduit_from_entry_el(entry_el_2);
     }

@@ -156,7 +156,7 @@ fn placement_over_budget_maps_nothing() {
 fn a_placement_over_a_kernel_mapping_is_einval() {
     let _g = serial();
     let (_, hi) = win();
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     azos_mm::vmm::map_mmio_region(hi - PAGE_SIZE, PAGE_SIZE).unwrap();
     let pt = fresh();
     azos_mm::vmm::copy_kernel_entries_to_user(pt);

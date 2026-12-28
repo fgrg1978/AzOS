@@ -642,7 +642,7 @@ pub fn load<I: VmcsIo + ?Sized>(io: &mut I, k: &Controls, site: &Site, host: &Ho
 
     let cr0 = img.rd64(off::CR0);
     let cr4 = img.rd64(off::CR4);
-    let (real0, real4) = ((cr0 | k.cr0_forced) & k.cr0_fixed1, (cr4 | k.cr4_forced) & k.cr4_fixed1 & !cr4::PKE);
+    let (real0, real4) = ((cr0 | k.cr0_forced) & k.cr0_fixed1, (cr4 | k.cr4_forced) & k.cr4_fixed1 & !GUEST_KEYS);
     w(io, GUEST_CR0, real0);
     w(io, GUEST_CR3, img.rd64(off::CR3));
     w(io, GUEST_CR4, real4);
@@ -650,7 +650,7 @@ pub fn load<I: VmcsIo + ?Sized>(io: &mut I, k: &Controls, site: &Site, host: &Ho
     w(io, CR4_GUEST_HOST_MASK, cr4_owned(k));
     // A write that clears a forced CR0 bit exits. Forced CR4 (`VMXE`) reads as the guest set it.
     w(io, CR0_READ_SHADOW, real0 & k.cr0_forced);
-    w(io, CR4_READ_SHADOW, cr4 & cr4_owned(k));
+    w(io, CR4_READ_SHADOW, cr4 & cr4_owned(k) & !PKS);
     w(io, GUEST_DR7, img.rd64(off::DR7));
     w(io, GUEST_RSP, img.rd64(off::RSP));
     w(io, GUEST_RIP, img.rd64(off::RIP));
@@ -905,9 +905,12 @@ fn gpr(regs: &mut VmxRegs, n: u32) -> Option<&mut u64> {
 /// A guest that only touches `CR8` must still let the thread see a stop request.
 const MAX_INLINE: u32 = 64;
 
-/// `CR4` bits the host owns: the forced ones, and `PKE`, which no guest gets ([`cr4::PKE`]).
+const PKS: u64 = crate::mmu::ptwin::CR4_PKS;
+const GUEST_KEYS: u64 = cr4::PKE | PKS;
+
+/// The forced bits and the two protection-key controls belong to the host.
 const fn cr4_owned(k: &Controls) -> u64 {
-    k.cr4_forced | cr4::PKE
+    k.cr4_forced | GUEST_KEYS
 }
 
 /// The #GP(0) goes in with the next entry and `RIP` stays on the `MOV`.
@@ -917,13 +920,13 @@ fn gp_inline<I: VmcsIo + ?Sized>(io: &mut I) {
     io.write(field::ENTRY_ERROR_CODE, 0);
 }
 
-/// `MOV` to or from `CR8`, and a `MOV` to `CR4` that sets `PKE`. Qualification: CR 3:0, access 5:4 (0 to CR, 1
+/// `MOV` to or from `CR8`, and a `MOV` to `CR4` that enables protection keys. Qualification: CR 3:0, access 5:4 (0 to CR, 1
 /// from CR), register 11:8. `false`: not one of them.
 fn emulate_cr<I: VmcsIo + ?Sized>(io: &mut I, img: &mut Vmcb, regs: &mut VmxRegs) -> bool {
     let q = io.read(field::EXIT_QUALIFICATION);
     let (cr, ty, reg) = ((q & 0xF) as u32, (q >> 4 & 3) as u32, (q >> 8 & 0xF) as u32);
     let mut value = |io: &mut I| if reg == 4 { io.read(field::GUEST_RSP) } else { gpr(regs, reg).map_or(0, |r| *r) };
-    if cr == 4 && ty == 0 && value(io) & cr4::PKE != 0 {
+    if cr == 4 && ty == 0 && value(io) & GUEST_KEYS != 0 {
         gp_inline(io);
         return true;
     }

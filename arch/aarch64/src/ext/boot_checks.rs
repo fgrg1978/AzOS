@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 #[cfg(any(test, feature = "hyp-monitor"))]
-pub fn dma_coverage<T>(ptr: usize, parsed: bool, walk: impl FnOnce(usize) -> Option<T>) -> Option<T> {
-    if ptr == 0 || (!parsed && !cfg!(all(test, feature = "boot-dma-parsed-canary"))) { return None; }
-    walk(ptr)
+pub fn dma_coverage<B, T>(tree: Option<B>, parsed: bool, walk: impl FnOnce(B) -> Option<T>) -> Option<T> {
+    if !parsed && !cfg!(all(test, feature = "boot-dma-parsed-canary")) { return None; }
+    walk(tree?)
 }
 
 #[cfg(any(test, feature = "hyp-monitor"))]
@@ -62,7 +62,7 @@ mod tests {
             (0x1000, true, None, None),
             (0x1000, true, Some(1), Some(1)),
         ] {
-            let masters = dma_coverage(ptr, parsed, |address| {
+            let masters = dma_coverage((ptr != 0).then_some(ptr), parsed, |address| {
                 assert!(parsed && address != 0, "walked an unvalidated device tree");
                 assert_eq!(address, ptr);
                 walked

@@ -194,14 +194,14 @@ fn boot_disk_outlives_the_firmware_tree() {
     let disk = BootPath { partition: GUID, named: true, ..Default::default() };
     let mut out = vec![0; TREE.len() + HANDOFF_ROOM];
     with_handoff(TREE, &[0x5a; 32], Some(&disk), true, None, &mut out).expect("a sound tree");
-    assert_eq!(azos_dtb::dt_image::boot_disk(&out), Some(&disk.handed()[..]));
-    assert_eq!(azos_dtb::dt_image::boot_disk(TREE), None);
+    assert_eq!(azos_dtb::dt_image::boot_disk(azos_dtb::check(&out).unwrap()), Some(&disk.handed()[..]));
+    assert_eq!(azos_dtb::dt_image::boot_disk(azos_dtb::check(TREE).unwrap()), None);
     let source = include_str!("../../../../kernel/src/boot/dt_source.rs");
-    let before = source.find("let disk = boot_disk(firmware).and_then(BootPartition::handed);").expect("the firmware's tree is not asked");
-    assert!(before < source.find("let done = merge(TREE, firmware,").unwrap());
-    assert!(source.contains("|(pa, _, disk)| (pa, disk))"), "with the image's tree the disk is lost");
-    assert!(source.contains("azos_dtb::dtb_root_child_prop(p, b\"chosen\", b\"azos,boot-disk\")") && source.contains("(fw_table, disk.and_then(BootPartition::handed))"));
+    let before = source.find("let disk = boot_disk(firmware.tree()).and_then(BootPartition::handed);").expect("the firmware's tree is not asked");
+    assert!(before < source.find("let done = merge(image, firmware,").unwrap());
+    assert!(source.contains("|(tree, _, disk)| (Ok(tree), disk))"), "with the image's tree the disk is lost");
+    assert!(source.contains("tree.ok().and_then(azos_dtb::dt_image::boot_disk)") && source.contains("(fw_table, tree, disk.and_then(BootPartition::handed))"));
     let early = include_str!("../../../../kernel/src/boot/early.rs");
-    assert!(early.contains("let (fw_table, own_disk) = super::dt_source::select(fw_table);"));
+    assert!(early.contains("let (fw_table, checked, own_disk) = unsafe { super::dt_source::select(fw_table) };"));
     assert!(early.contains("super::boot_part::note(a.boot_partition().or(own_disk), "), "the kernel does not read it");
 }

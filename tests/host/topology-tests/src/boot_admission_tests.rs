@@ -92,9 +92,8 @@ fn nothing_profiled_writes_no_band_record() {
 #[test]
 fn a_row_over_the_band_cap_is_admitted_by_deadline_and_refused_by_the_band() {
     let cap = azos_limits::RT_BAND_CAP_PCT as u32;
-    if cap >= azos_limits::RT_DL_CAP_PCT as u32 {
-        return; // the CPU's own cap refuses first: no band budget to exceed.
-    }
+    // At the CPU's own cap or above, that cap refuses first: no band budget to exceed.
+    host_needs!(cap < azos_limits::RT_DL_CAP_PCT as u32, "CONFIG_RT_BAND_CAP_PCT=90");
     let t = topo(row("a", (cap + 1) * 100, 1));
     assert_eq!(receipts(&t, 1), [
         rc(Rule::DeadlineAdmission, Verdict::Admit, 1, [1, 1, 0]),

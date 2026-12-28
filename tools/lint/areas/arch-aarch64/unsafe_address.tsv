@@ -6,7 +6,3 @@
 # path	fns	structs
 arch/aarch64/src/mmu/mte.rs	2	0
 arch/aarch64/src/platform_impl.rs	1	0
-kernel/src/entry/aarch64/arch_entry.rs	7	0
-kernel/src/entry/aarch64/boot_hooks.rs	8	0
-kernel/src/entry/aarch64/ext/its_route.rs	1	0
-kernel/src/entry/aarch64/ext/rpi_mbox.rs	1	0

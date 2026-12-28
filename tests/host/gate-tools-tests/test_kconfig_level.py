@@ -71,6 +71,20 @@ class LevelMoves(unittest.TestCase):
         self.kconf.load_config(str(self.path))
         return kl.values(self.kconf)
 
+    def test_smt_follows_level(self):
+        from kconfig_posture import Expander, ISAS
+        ex = Expander(REPO, self.dir.name, monitor=True)
+        for isa in ISAS:
+            for preset in ("GENERIC", "DESKTOP"):
+                for level, expected in (("GENERAL", "n"), ("HARDENED", "y"), ("SEPARATION_STATIC", "n"), ("CONFIDENTIAL", "y")):
+                    with self.subTest(isa=isa, preset=preset, level=level):
+                        settings = (f"ARCH_{isa}=y", f"PRESET_{preset}=y", f"SECURITY_{level}=y")
+                        ex.load(*settings)
+                        self.assertEqual(ex.value("SECURITY_" + level), "y")
+                        self.assertEqual(ex.value("SCHED_CORE"), expected)
+                        ex.load(*settings, "SCHED_CORE=n")
+                        self.assertEqual(ex.value("SECURITY_WEAKER_SCHED_CORE"), expected)
+
     def test_the_line_changed_in_the_file_gives_the_level_from_the_start(self):
         want = self.scratch(*ROBOT_DEV, "CONFIG_SECURITY_HARDENED=y")
         self.full(*ROBOT_DEV)

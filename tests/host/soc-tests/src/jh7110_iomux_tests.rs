@@ -5,7 +5,6 @@
 use crate::support::*;
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_PINCTRL};
-use azos_soc::fdt::Fdt;
 use azos_soc::jh7110::iomux::{funcsel, gpiomux, DOUT_NONE, GPI_NONE};
 use azos_soc::jh7110::Jh7110Iomux;
 use azos_soc::pinctrl::{Bias, Conf, Pinctrl, PinctrlOps};
@@ -68,7 +67,7 @@ fn rig() -> (std::rc::Rc<Log>, TraceBus) {
 #[test]
 fn the_dt_nodes_become_the_blocks_their_compatible_names() {
     let blob = blob();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     assert!(Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap(), &mut scratch()).is_some());
     assert!(Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(AON_PH).unwrap(), &mut scratch()).is_some());
     // Only the pad-controller compatibles.
@@ -78,7 +77,7 @@ fn the_dt_nodes_become_the_blocks_their_compatible_names() {
 #[test]
 fn the_default_state_programs_both_blocks_in_the_trace_the_tables_give() {
     let blob = blob();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let (log, bus) = rig();
     let mut fx = Sink::new(&log);
     // Registers as the hardware leaves them: the TX pad's doen field is set, GPIO5 pad config is the reset value of GPIO1..3-like pads (IE, PU).
@@ -339,7 +338,7 @@ impl PinctrlOps for Bare {
 #[test]
 fn a_controller_without_the_property_stops_the_walk_after_the_record() {
     let blob = blob();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let (log, _bus) = rig();
     let mut fx = Sink::new(&log);
     let mut bare = Bare;
@@ -355,7 +354,7 @@ fn a_controller_without_the_property_stops_the_walk_after_the_record() {
 #[test]
 fn a_refused_configuration_writes_nothing() {
     let blob = blob();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let (log, bus) = rig();
     let mut fx = Sink::new(&log).refusing(|e| e.op == Op::SetConf);
     let mut sys = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap(), &mut bus.windows()).unwrap();
@@ -374,7 +373,7 @@ mod boot {
     #[test]
     fn the_boot_step_registers_the_pad_controllers_and_drops_one_whose_window_is_refused() {
         let blob = blob();
-        let fdt = Fdt::parse(&blob).unwrap();
+        let fdt = azos_dtb::check(&blob).unwrap().fdt();
         let u = by_path(&fdt, "/soc/serial@10000000").unwrap();
         let (log, bus) = rig();
         let mut fx = Sink::new(&log);

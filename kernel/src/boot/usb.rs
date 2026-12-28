@@ -584,17 +584,9 @@ mod host {
         up
     }
 
-    /// Device tree physical address, or 0. The probes read one property from it.
-    static DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-    /// Remember the device tree, before the hardware bus binds anything.
-    pub(crate) fn note_dtb(dtb_ptr: usize) {
-        DTB.store(dtb_ptr, core::sync::atomic::Ordering::Relaxed);
-    }
-
     /// What `f` makes of the device tree. `None` when the tree cannot be read.
     fn dt_blob<T>(f: impl FnOnce(&azos_soc::Fdt<'_>) -> T) -> Option<T> {
-        crate::boot::dt_tree::with_tree(DTB.load(core::sync::atomic::Ordering::Relaxed), f)
+        crate::boot::dt_tree::with_tree(f)
     }
 
     /// What `f` makes of `dr_mode` at `node` (`None` when the node has none). `None` when the tree cannot be read.

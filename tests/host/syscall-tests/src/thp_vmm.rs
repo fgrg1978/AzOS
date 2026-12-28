@@ -811,9 +811,7 @@ fn a_fault_on_a_word_a_run_break_has_parked_waits_for_the_plain_leaf() {
     region(RW);
     let va = BLOCK_A + 3 * PAGE_SIZE;
     touch(pt, va);
-    if level(pt, va) != Some(0) {
-        return;
-    }
+    assert_eq!(level(pt, va), Some(0), "one touch maps a 4 KiB leaf");
     let _b = Bbm::arm(pt, true);
     let slot = l0_slot(pt, va);
     let leaf = unsafe { *slot };

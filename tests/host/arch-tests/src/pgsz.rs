@@ -178,9 +178,8 @@ mod partial_unmap {
 
     #[test]
     fn one_page_taken_from_a_run_leaves_the_rest_plain_and_mapped() {
-        if a64::CONT_PAGES != 16 {
-            return; // the 4 KiB granule's 64 KiB run is what both ISAs share
-        }
+        // The 4 KiB granule's 64 KiB run is what both ISAs share.
+        host_needs!(a64::CONT_PAGES == 16, "CONFIG_PAGE_SHIFT=12");
         let pa = 0x8004_0000usize;
         let hint = |w: u64, rv: bool| if rv { napot::is_napot(w) } else { a64::is_contig(w) };
         for (rv, (words, brk)) in [(true, rv_run(pa)), (false, a64_run(pa))] {

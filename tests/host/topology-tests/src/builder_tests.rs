@@ -234,7 +234,8 @@ fn default_topology_has_supervisor_and_the_robots_companion_link() {
 #[test]
 fn the_ml_service_row_grants_exactly_its_endpoints() {
     let t = default_minimal();
-    let Some(task) = crate::optional_row(&t, b"MLSRV.ELF", azos_limits::USERSPACE_MLSRV) else { return };
+    host_needs!(crate::optional_row(&t, b"MLSRV.ELF", azos_limits::USERSPACE_MLSRV).is_some(), "CONFIG_USERSPACE_MLSRV=y");
+    let task = crate::shipped_row(&t, b"MLSRV.ELF");
     use azos_abi::cap::{CapKind, CapPerms};
     let caps = t.caps_of(task);
     assert_eq!(caps.len(), 3, "the inference endpoint, memctl and its directory, nothing else");
@@ -543,9 +544,7 @@ fn default_topology_has_autorun_motor_and_driver_registry_grants() {
 #[test]
 fn ring3_driver_rows_grant_one_service_and_one_device() {
     use azos_abi::cap::{CapKind, CapPerms};
-    if !azos_topology::builder::BUZZDRV_ROW {
-        return; // no board I/O, no driver rows
-    }
+    host_needs!(azos_topology::builder::BUZZDRV_ROW, "CONFIG_USERSPACE_BUZZDRV=y");
     let t = default_minimal();
     // The buzzer: the endpoint it serves, then its channel.
     let task = t.find_task(&MaybeStr::from_bytes(b"BUZZDRV.ELF")).expect("driver row present");

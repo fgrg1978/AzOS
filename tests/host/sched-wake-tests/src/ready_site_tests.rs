@@ -16,12 +16,27 @@ fn every_hart_survives_the_tag() {
     }
 }
 
+fn empty_task() -> Box<Task> {
+    // SAFETY: an all-zero `Task` is the empty slot the scheduler starts from.
+    Box::new(unsafe { core::mem::zeroed() })
+}
+
 #[test]
 fn task_keeps_whole_tag() {
-    // SAFETY: an all-zero `Task` is the empty slot the scheduler starts from.
-    let t: Box<Task> = Box::new(unsafe { core::mem::zeroed() });
+    let t = empty_task();
     t.ready_site.store(ready_site::at(ready_site::REBALANCE, LAST), Ordering::Relaxed);
     let tag = t.ready_site.load(Ordering::Relaxed);
     assert_eq!(ready_site::hart(tag), LAST);
     assert_eq!(ready_site::name(tag), "rebalance");
+}
+
+#[test]
+fn placement_survives_context_save() {
+    let mut task = empty_task();
+    for cpu in 0..=LAST {
+        task.set_last_cpu(cpu);
+        assert_eq!(task.context.tp, cpu as crate::task::CtxReg);
+        task.context.tp = u64::MAX;
+        assert_eq!(task.last_cpu(), cpu);
+    }
 }

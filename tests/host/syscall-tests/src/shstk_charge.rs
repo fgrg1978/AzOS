@@ -20,7 +20,7 @@ struct Program {
 impl Program {
     /// A program with `limit` pages (0: any number), whose first thread runs.
     fn start(limit: u32) -> Self {
-        azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).expect("a kernel root");
+        azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).expect("a kernel root");
         for tid in THREADS {
             azos_sched::shim_bind_domain(tid, 1);
             azos_sched::shim_set_exiting(tid, false);

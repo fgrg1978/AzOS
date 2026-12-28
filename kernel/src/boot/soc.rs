@@ -51,17 +51,12 @@ unsafe impl Send for State {}
 static SOC: azos_sync::SpinLock<Option<State>> = azos_sync::SpinLock::new(None);
 
 /// After the hardware bus enumerated the tree (its `soc` ids are bound to the same nodes), before any driver that would ask for a clock.
-pub(crate) fn install(dtb_ptr: usize) {
-    if dtb_ptr == 0 {
+pub(crate) fn install() {
+    let Some(tree) = super::dt_tree::tree() else {
         kprintln!("[SOC] no device tree: no frameworks");
         return;
-    }
-    // SAFETY: the firmware handed the kernel this pointer and `early_main` already parsed the header; the kernel keeps the tree.
-    let tree: Option<Fdt<'static>> = unsafe { Fdt::at(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) };
-    let Some(fdt) = tree else {
-        azos_records::kwarn!("[SOC] the device tree is not readable: no frameworks");
-        return;
     };
+    let fdt = tree.fdt();
     let storage: &'static mut Storage<Window> = Box::leak(Box::new(Storage::new()));
     // A provider whose window is not mapped is dropped: reading its registers would be a kernel fault.
     let win = storage.scan(&fdt, Families { jh7110: cfg!(feature = "soc-jh7110"), k1: cfg!(feature = "soc-k1") }, |base, size| {

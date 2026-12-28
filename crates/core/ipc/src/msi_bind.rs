@@ -29,6 +29,9 @@ pub struct Hooks {
     pub mask: fn(rid: u16, k: u16, gone: &dyn Fn() -> bool),
 }
 
+// A move cannot recreate the translation of a generation that already retired.
+static ROUTES: SpinLock<()> = SpinLock::new(());
+
 static HOOKS: SpinLock<Option<Hooks>> = SpinLock::new(None);
 
 /// Functions that were reset or left the bus, counted before their bindings are ended. A bind reads it before it asks who its function
@@ -61,7 +64,7 @@ pub enum MsiError {
 
 /// Is the binding `serial` of vector `k` of `rid` there still? Asked under the table hold that mints its handle.
 pub fn binding_live(rid: u16, k: u16, serial: u64) -> bool {
-    function_slot(rid, k).is_some_and(|slot| stands(slot, serial))
+    function_slot(rid, k).is_some_and(|slot| lines::message_generation_live(slot, serial))
 }
 
 /// Undo a bind whose handle could not be minted.
@@ -69,10 +72,6 @@ pub fn unbind_generation<C: IrqChip>(chip: &C, rid: u16, k: u16, tid: u32, seria
     if let Some(slot) = function_slot(rid, k) {
         irq_bind::irq_unbind_generation(chip, slot, tid, serial);
     }
-}
-
-fn stands(slot: u32, serial: u64) -> bool {
-    lines::message_where(|b| b.irq == slot && b.serial == serial).is_some()
 }
 
 /// The resource of the handle that acknowledges `bound`.
@@ -97,9 +96,8 @@ pub fn bind<C: IrqChip>(
             return Err(MsiError::OverCeiling);
         }
         let bound = irq_bind::irq_bind_port(slot, tid, port_ref, key, route).map_err(MsiError::Bind)?;
-        // The store went under the table's hold and `end_all` counts before it takes that hold: either it finds this binding, or the
-        // count read here has moved.
-        let current = || stands(slot, bound.serial) && none_ended(seen);
+        // A reset snapshots the last binding serial under the same lock as the store.
+        let current = || none_ended(seen) && lines::message_where(|b| b.irq == slot && b.serial == bound.serial && b.cpu == bound.cpu).is_some();
         if current() && bound.msi.is_some_and(|m| (hooks.program)(rid, k, (m.address, m.data), &current)) {
             return Ok((rid, bound));
         }
@@ -127,11 +125,20 @@ pub fn function_gone<C: IrqChip>(chip: &C, rid: u16) {
 }
 
 fn end_all<C: IrqChip>(chip: &C, rid: u16, why: Status) {
-    ENDED.fetch_add(1, Ordering::SeqCst);
-    while let Some((slot, tid)) = lines::message_where(|b| slot_function(b.irq).is_some_and(|(r, _)| r == rid)).map(|b| (b.irq, b.owner_task)) {
-        if !irq_bind::end_binding(chip, slot, tid, why) {
-            return;
-        }
+    let last = {
+        let bindings = lines::IRQ_BINDINGS.lock_irqsave();
+        ENDED.fetch_add(1, Ordering::SeqCst);
+        bindings.last_serial()
+    };
+    end_through(chip, rid, why, last);
+}
+
+/// End only generations present when the reset took the table lock.
+pub(crate) fn end_through<C: IrqChip>(chip: &C, rid: u16, why: Status, last: u64) {
+    while let Some(b) = lines::message_where(|b| {
+        last.wrapping_sub(b.serial) <= i64::MAX as u64 && slot_function(b.irq).is_some_and(|(r, _)| r == rid)
+    }) {
+        irq_bind::end_generation(chip, b.irq, b.owner_task, b.serial, why);
     }
 }
 
@@ -144,15 +151,32 @@ pub(crate) fn silence(slot: u32) {
     }
 }
 
-/// The identity of `slot` moved to `cpu`: a function's entry is written again. `None` for a slot whose device is its driver's to
-/// program, else the task to wake, since a message sent to the CPU that stopped is lost.
-pub(crate) fn moved(slot: u32, cpu: u32) -> Option<u32> {
+/// Remove bindings whose last ACK handle went, after dropping the capability table lock.
+pub fn retire_unheld() {
+    while let Some(b) = lines::retiring_message() {
+        irq_bind::end_generation(&azos_irq::CHIP, b.irq, b.owner_task, b.serial, Status::Revoked);
+    }
+}
+
+/// Retire the requester's translation before its identity may be reused. Anonymous MSI slots use direct messages.
+pub(crate) fn retire(slot: u32, vector: u32) -> bool {
+    let Some((rid, _)) = slot_function(slot) else { return true };
+    let _hold = ROUTES.lock_irqsave();
+    lines::msi_ops().is_some_and(|o| (o.unroute)(u32::from(rid), vector))
+}
+
+/// Reprogram only the binding whose identity moved. A later move or rebind supersedes this notice.
+pub(crate) fn moved(slot: u32, cpu: u32, serial: u64) -> Option<u32> {
     let (rid, k) = slot_function(slot)?;
-    let b = lines::message_where(|b| b.irq == slot)?;
-    let message = lines::msi_ops().and_then(|o| (o.message)(b.hw, cpu, u32::from(rid)));
+    let binding = || lines::message_where(|b| b.irq == slot && b.serial == serial && b.cpu == cpu);
+    let (owner, message) = {
+        let _hold = ROUTES.lock_irqsave();
+        let b = binding()?;
+        (b.owner_task, (lines::msi_ops()?.message)(b.hw, cpu, u32::from(rid)))
+    };
     let hooks = *HOOKS.lock();
     if let (Some(hooks), Some(message)) = (hooks, message) {
-        (hooks.program)(rid, k, message, &|| stands(slot, b.serial));
+        (hooks.program)(rid, k, message, &|| binding().is_some());
     }
-    Some(b.owner_task)
+    Some(owner)
 }

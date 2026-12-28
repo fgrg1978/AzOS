@@ -243,11 +243,18 @@ fn a_write_revoke_tells_the_writers_it_reaches_and_settles_when_they_unmap() {
     assert_eq!(azos_mm::shim_pages_in_use(), 0);
 }
 
-/// Who waits: nobody with the option 0, while contained, or for a real-time revoker.
 #[test]
-fn a_write_revoke_waits_only_with_time_set_uncontained_and_not_real_time() {
+fn write_notice_follows_configured_time() {
     assert!(write_revoke_waits(20, false, false));
     assert!(!write_revoke_waits(0, false, false));
+}
+
+#[test]
+fn containment_skips_write_notice() {
     assert!(!write_revoke_waits(20, true, false));
+}
+
+#[test]
+fn real_time_skips_write_notice() {
     assert!(!write_revoke_waits(20, false, true));
 }

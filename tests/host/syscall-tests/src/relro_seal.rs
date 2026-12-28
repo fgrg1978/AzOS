@@ -18,7 +18,7 @@
 // * `unmapped_page_fails_the_seal`: a launch is refused when a page of a range is not mapped.
 // * `relro_seals_are_made_once`: an overlapping range is refused, as is a fifth.
 //
-// Canaries: `seal-ignored-canary` (the range is not held), `fork-seal-dropped-canary` (the child has none).
+// Canaries: `seal-ignored-canary` (the range is not held), `clone-seal-dropped-canary` (the child has none).
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

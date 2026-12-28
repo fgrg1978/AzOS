@@ -72,6 +72,12 @@ fn plan_rows(view: &str) -> Vec<Row<'_>> {
         .collect()
 }
 
+/// The build has a native shell session (Kconfig CONSOLE_PROGRAM): the shell and the terminal server start at boot.
+fn shell_session(topo: &azos_topology::Topology<'_>) -> bool {
+    topo.tasks().iter().any(|r| r.name.as_bytes() == azos_topology::builder::TASK_SH_IMAGE && r.start)
+        && topo.find_task(&azos_topology::MaybeStr::from_bytes(azos_topology::builder::TASK_TERMD_IMAGE)).is_some_and(|r| r.start)
+}
+
 fn row_of<'a>(view: &'a str, image: &str) -> Vec<&'a str> {
     view.lines().find(|l| l.starts_with(&format!("{image} "))).expect("row in the view").split(' ').collect()
 }
@@ -83,11 +89,7 @@ fn row_of<'a>(view: &'a str, image: &str) -> Vec<&'a str> {
 #[test]
 fn the_shell_depends_on_the_name_server_and_the_terminal_server() {
     let topo = azos_topology::default_minimal();
-    if !topo.tasks().iter().any(|r| r.name.as_bytes() == azos_topology::builder::TASK_SH_IMAGE && r.start)
-        || topo.find_task(&azos_topology::MaybeStr::from_bytes(azos_topology::builder::TASK_TERMD_IMAGE)).is_none_or(|r| !r.start)
-    {
-        return; // no native shell session in this build (Kconfig CONSOLE_PROGRAM)
-    }
+    host_needs!(shell_session(&topo), "CONFIG_CONSOLE_PROGRAM_SH=y");
     let v = view(&topo);
     let sh = row_of(&v, "SH.ELF");
     assert!(sh[3].split(',').any(|n| n == "endpoint.term"), "SH.ELF needs: {}", sh[3]);
@@ -163,11 +165,7 @@ fn tree_over(view: &str, w: &mut impl Host) -> Tree {
 #[test]
 fn the_terminal_server_needs_the_login_service_only_when_the_build_has_one() {
     let topo = azos_topology::default_minimal();
-    if !topo.tasks().iter().any(|r| r.name.as_bytes() == azos_topology::builder::TASK_SH_IMAGE && r.start)
-        || topo.find_task(&azos_topology::MaybeStr::from_bytes(azos_topology::builder::TASK_TERMD_IMAGE)).is_none_or(|r| !r.start)
-    {
-        return; // no native shell session in this build (Kconfig CONSOLE_PROGRAM)
-    }
+    host_needs!(shell_session(&topo), "CONFIG_CONSOLE_PROGRAM_SH=y");
     let v = view(&topo);
     let needs = row_of(&v, "TERMD.ELF")[3].trim_end().to_string();
     let want = if azos_topology::builder::LOGIND_ROW { "endpoint.login" } else { "-" };

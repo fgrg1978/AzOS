@@ -6,6 +6,10 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "The SDK's own test: a std program for *-unknown-azos that runs the user-code harness (#[azos::test], TAP on the console) over what the std port provides: the allocator, threads, thread-locals, locks, channels, the clock, the environment, stdio. Built by `make build` (Kconfig SDK_TEST_PROGRAMS); the gate's `<isa>: sdktest boots` rows run it as the autorun program. Excluded from workspace; built standalone."
 
+[[bin]]
+name = "sdkdir"
+path = "src/sdkdir.rs"
+
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
 
@@ -21,7 +25,7 @@ panic = "abort"
 # The scenario volumes carry it (`disk-<isa>-sdktest.img`, autorun); no
 # configuration starts it.
 [package.metadata.azos]
-images = ["SDKTEST.ELF"]
+images = ["SDKTEST.ELF", "SDKDIR.ELF"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

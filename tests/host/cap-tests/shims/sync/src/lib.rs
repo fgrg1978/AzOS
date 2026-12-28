@@ -155,6 +155,9 @@ pub mod kmutex {
         pub fn lock(&self) -> Guard<'_, T> {
             self.inner.lock()
         }
+        pub fn lock_checked(&self) -> Result<Guard<'_, T>, core::convert::Infallible> {
+            Ok(self.lock())
+        }
         pub fn try_lock(&self) -> Option<Guard<'_, T>> {
             self.inner.try_lock()
         }
@@ -323,12 +326,25 @@ pub mod waitqueue {
         pub fn wait_if_for_ns(&self, _site: crate::waitstat::Site, _max_ns: u64, should_sleep: impl Fn() -> bool) {
             if should_sleep() { std::thread::yield_now(); }
         }
+        /// As the real one: no sleep for a caller that is no task. A sleep is counted ([`sleeps`]) and yields.
+        pub fn wait_if_up_to(&self, _ns: u64, should_sleep: impl Fn() -> bool) {
+            let tid = caller_tid();
+            if tid == 0 || tid & 1 << 31 != 0 || !should_sleep() {
+                return;
+            }
+            SLEEPS.with(|s| s.set(s.get() + 1));
+            std::thread::yield_now();
+        }
         pub fn wake_all(&self) -> usize { 0 }
     }
 
     std::thread_local! {
         static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+        static SLEEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
+
+    /// Host tests: the sleeps of [`WaitQueue::wait_if_up_to`] on this thread.
+    pub fn sleeps() -> u32 { SLEEPS.with(|s| s.get()) }
 
     /// No scheduler: the real one's pre-registration answer, `u32::MAX`,
     /// until a test thread gives itself a task id ([`set_caller_tid`]).
@@ -391,6 +407,11 @@ pub mod pi_names {
     pub static NAMES: ThreadNames = ThreadNames;
     static NAMED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
     impl ThreadNames {
+        pub fn reset(&self, _task: u32) {}
+        pub fn form(&self, _group: usize, _leader: u32) {}
+        pub fn join(&self, _group: usize, _member: usize, _task: u32) -> Option<crate::pi_futex::PiName> { None }
+        pub fn leave(&self, _group: usize, _member: usize) {}
+        pub fn dissolve(&self, _group: usize) {}
         pub fn set_foreign(&self, t: u32, name: Option<crate::pi_futex::PiName>) {
             NAMED.lock().unwrap_or_else(|e| e.into_inner()).push((t, name.map_or(0, |n| n.raw())));
         }

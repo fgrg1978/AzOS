@@ -30,6 +30,66 @@
 //! older, never newer. Every surface started at [`ABI_V1`]; from there it only
 //! grows by adding, each with its own minor.
 
+/// Syntax errors in a signed TOML format value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextError {
+    /// The number or its delimiter is invalid.
+    BadValue,
+    /// Put the dotted version in quotes to preserve its minor.
+    WriteAsString,
+    /// The string has no closing quote.
+    Unterminated,
+    /// The quoted version exceeds the signed format's length bound.
+    TooLong,
+    /// The string contains an escape or a line break.
+    Unsupported,
+}
+
+/// Read a trimmed format value: a bare decimal major or a quoted decimal major and minor.
+pub fn read_text(value: &[u8]) -> Result<(u64, u16), TextError> {
+    fn decimal(s: &[u8]) -> Result<u64, TextError> {
+        if s.is_empty() || (s.len() > 1 && s[0] == b'0') {
+            return Err(TextError::BadValue);
+        }
+        s.iter().try_fold(0u64, |n, &b| {
+            if !b.is_ascii_digit() {
+                return Err(TextError::BadValue);
+            }
+            n.checked_mul(10).and_then(|v| v.checked_add(u64::from(b - b'0'))).ok_or(TextError::BadValue)
+        })
+    }
+
+    let quoted = value.starts_with(b"\"");
+    let text = if quoted {
+        let body = &value[1..];
+        let end = body.iter().position(|&b| matches!(b, b'"' | b'\\' | b'\r' | b'\n')).ok_or(TextError::Unterminated)?;
+        if body[end] != b'"' {
+            return Err(TextError::Unsupported);
+        }
+        if end > 11 {
+            return Err(TextError::TooLong);
+        }
+        if end + 1 != body.len() {
+            return Err(TextError::BadValue);
+        }
+        &body[..end]
+    } else {
+        value
+    };
+    match text.iter().position(|&b| b == b'.') {
+        Some(dot) => {
+            let major = decimal(&text[..dot])?;
+            if !quoted {
+                return Err(TextError::WriteAsString);
+            }
+            let minor = u16::try_from(decimal(&text[dot + 1..])?).map_err(|_| TextError::BadValue)?;
+            Ok((major, minor))
+        }
+        None if !quoted => Ok((decimal(text)?, 0)),
+        None => Err(TextError::BadValue),
+    }
+}
+
 /// The version every surface froze at. A surface's major stays its major; its
 /// minor grows with each addition.
 pub const ABI_V1: Version = Version::new(1, 0);

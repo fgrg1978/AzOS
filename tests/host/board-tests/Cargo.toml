@@ -11,6 +11,7 @@ description = "Host-side tests for crates/drivers/board: one device tree per boa
 
 [dependencies]
 azos_board = { path = "../../../crates/drivers/board" }
+azos_dtb = { path = "../../../crates/drivers/dtb" }
 
 [features]
 board-field-falls-to-literal = ["azos_board/board-field-falls-to-literal"]

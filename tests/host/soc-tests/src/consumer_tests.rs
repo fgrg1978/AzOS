@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::support::*;
 use azos_soc::consumer::{self, Sel};
-use azos_soc::fdt::Fdt;
 use azos_soc::Error;
 
 #[test]
@@ -17,7 +16,7 @@ fn entries_are_split_by_each_providers_cells() {
         .strs("clock-names", &["a", "b", "", "d", "e"])
         .end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let dev = by_path(&fdt, "/dev").unwrap();
     let get = |i| consumer::entry(&fdt, dev, "clocks", "#clock-cells", i);
     let e0 = get(0).unwrap();
@@ -35,7 +34,7 @@ fn entries_are_split_by_each_providers_cells() {
 #[test]
 fn names_select_entries() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let u = uart(&fdt);
     let by = |n| consumer::lookup(&fdt, u, "clocks", "clock-names", "#clock-cells", Sel::Name(n));
     assert_eq!(by("baudclk").unwrap().id(), Ok(146));
@@ -52,20 +51,20 @@ fn a_provider_without_its_cells_property_is_a_bad_spec() {
     b.begin("ctl").ph(2).end();
     b.begin("dev").cells("clocks", &[2, 1]).end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let dev = by_path(&fdt, "/dev").unwrap();
     assert_eq!(consumer::entry(&fdt, dev, "clocks", "#clock-cells", 0).unwrap_err(), Error::BadSpec);
     let mut b = Builder::new();
     b.begin("dev").cells("clocks", &[42]).end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let dev = by_path(&fdt, "/dev").unwrap();
     assert_eq!(consumer::entry(&fdt, dev, "clocks", "#clock-cells", 0).unwrap_err(), Error::NotFound);
     let mut b = Builder::new();
     b.begin("ctl").cells("#clock-cells", &[2]).ph(2).end();
     b.begin("dev").cells("clocks", &[2, 1]).end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let dev = by_path(&fdt, "/dev").unwrap();
     assert_eq!(consumer::entry(&fdt, dev, "clocks", "#clock-cells", 0).unwrap_err(), Error::BadSpec);
 }
@@ -73,7 +72,7 @@ fn a_provider_without_its_cells_property_is_a_bad_spec() {
 #[test]
 fn single_phandles_and_lists() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let u = uart(&fdt);
     assert_eq!(consumer::phandle(&fdt, u, "vdd-supply").unwrap(), fdt.by_phandle(VDD).unwrap());
     assert_eq!(consumer::phandle(&fdt, u, "vio-supply").unwrap_err(), Error::NotFound);
@@ -103,7 +102,7 @@ fn suppliers_follow_every_named_node() {
         .cells("clock-frequency", &[2])
         .end().end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut got = Vec::new();
     consumer::suppliers(&fdt, by_path(&fdt, "/i2c/dev").unwrap(), |n| got.push(n));
     got.sort_by_key(|n| n.0);

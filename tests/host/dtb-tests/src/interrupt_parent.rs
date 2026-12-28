@@ -15,8 +15,7 @@ fn cells(v: &[u32]) -> Vec<u8> {
 /// `(name, line, trigger cell)` of every device.
 fn lines(blob: &[u8]) -> Vec<(String, u32, u32)> {
     let mut v = vec![];
-    // SAFETY: a whole tree.
-    unsafe { dtb_devices(blob.as_ptr(), &mut |d| v.push((String::from_utf8_lossy(d.name).into_owned(), d.irq, d.irq_flags))) }
+    dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d| v.push((String::from_utf8_lossy(d.name).into_owned(), d.irq, d.irq_flags)))
         .expect("well formed");
     v
 }
@@ -97,8 +96,7 @@ fn named_parent_wins() {
 fn console_line_skips_the_bridge() {
     for says in [Says::Itself, Says::Nothing] {
         let blob = pi5(says, &|b| device(b, "serial@30000", "arm,pl011", &[("interrupts", &[0, 25, 4])]));
-        // SAFETY: a whole tree.
-        let got = unsafe { dtb_pl011_irq(blob.as_ptr()) };
+        let got = dtb_pl011_irq(azos_dtb::check(&blob).expect("a whole tree"));
         assert_eq!(got, Some(Pl011Irq { base: 0x10_7d00_1000, intid: 153, edge: false }), "{says:?}");
     }
 }
@@ -107,8 +105,7 @@ fn console_line_skips_the_bridge() {
 fn trigger_types_skip_the_bridge() {
     for says in [Says::Itself, Says::Nothing] {
         let blob = pi5(says, &|b| device(b, "dma@40000", "v,dma", &[("interrupts", &[0, 40, 1])]));
-        // SAFETY: a whole tree.
-        let t = unsafe { dtb_irq_triggers(blob.as_ptr(), IrqController::GicV2) }.expect("the GIC");
+        let t = dtb_irq_triggers(azos_dtb::check(&blob).expect("a whole tree"), IrqController::GicV2).expect("the GIC");
         assert_eq!((t.edge(153), t.edge(72)), (Some(false), None), "{says:?}");
     }
 }
@@ -124,8 +121,7 @@ fn cpu_line_only_from_gic() {
             }
             b.end();
         });
-        // SAFETY: a whole tree.
-        unsafe { dtb_cpu_line(blob.as_ptr(), CpuLine::Pmu, 3) }
+        dtb_cpu_line(azos_dtb::check(&blob).expect("a whole tree"), CpuLine::Pmu, 3)
     };
     assert_eq!(pmu(&[]), None, "the bridge's");
     assert_eq!(pmu(&[GIC]), Some(LineId::Ppi(23)));

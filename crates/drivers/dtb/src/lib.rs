@@ -4,6 +4,7 @@
 
 // Host regression tests include this crate root as a module, where `no_std` does not apply.
 #![cfg_attr(any(target_os = "none", target_os = "azos"), no_std)]
+#![deny(unsafe_code)]
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_BEGIN_NODE: u32 = 1;
@@ -1044,12 +1045,8 @@ pub fn dma_ranges_window(ranges: &[u8], child_ac: u32, parent_ac: u32, size_cell
 ///
 /// A new function, not a [`DtbInfo`] field, for the reason [`dtb_cpu_regs`]
 /// gives.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_pci_host(ptr: *const u8) -> Option<PciHost> {
-    // SAFETY: the caller's precondition.
-    let mut walker = Walker::new(unsafe { TokCursor::new(ptr) }?);
+pub fn dtb_pci_host(tree: Dtb<'_>) -> Option<PciHost> {
+    let mut walker = Walker::new(tree.cursor());
     walker.walk();
     // A walk that stopped inside the node still commits what it read in full.
     walker.pci_commit();
@@ -1152,10 +1149,7 @@ impl CpuLine {
 /// Where the tree wires `what`, from the first enabled node that says. `cells` is the `#interrupt-cells` of the controller
 /// the boot drives: 3 for a GIC, 2 for the BCM2836's. `None`: no such node, a line that is no PPI, or one that goes to another
 /// controller.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_cpu_line(ptr: *const u8, what: CpuLine, cells: usize) -> Option<LineId> {
+pub fn dtb_cpu_line(tree: Dtb<'_>, what: CpuLine, cells: usize) -> Option<LineId> {
     #[derive(Clone, Copy, Default)]
     struct Node {
         named: bool,
@@ -1165,9 +1159,7 @@ pub unsafe fn dtb_cpu_line(ptr: *const u8, what: CpuLine, cells: usize) -> Optio
         level: Level,
     }
     let chip = if cells == 2 { Chip::Bcm2836Local } else { Chip::Gic };
-    // SAFETY: the caller's precondition.
-    let blob = unsafe { blob_at(ptr) }?;
-    let (controllers, mut c) = (Controllers::find(blob), TokCursor::open(blob)?);
+    let (controllers, mut c) = (Controllers::find(tree), tree.cursor());
     let mut st = [Node::default(); IRQ_SCAN_DEPTH];
     let mut depth = 0usize;
     loop {
@@ -1314,11 +1306,8 @@ const IRQ_SCAN_DEPTH: usize = 16;
 ///
 /// A PLIC has no trigger configuration and its binding carries none
 /// (`#interrupt-cells = 1`), so there is no PLIC variant.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<IrqTriggers> {
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_irq_triggers(tree: Dtb<'_>, ctrl: IrqController) -> Option<IrqTriggers> {
+    let mut c = tree.cursor();
 
     // Pass 1: the controller's phandle and #interrupt-cells.
     let (want, not_if): (&[&[u8]], &[u8]) = match ctrl {
@@ -1452,35 +1441,16 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
     Some(out)
 }
 
-/// Parse the Flattened Device Tree blob at `ptr` and return a [`DtbInfo`]
-/// with the extracted hardware description.
-///
-/// Returns `None` if the magic number does not match or the header is
-/// obviously invalid.
-///
-/// # Safety
-/// `ptr` must point to a valid, complete FDT blob that remains readable
-/// for its entire `totalsize`.  The pointer does **not** need to be
-/// aligned.
-///
-/// **At least [`FDT_HEADER_SIZE`] bytes at `ptr` must be readable.** This
-/// is the caller's guarantee and the one precondition this function cannot
-/// check: `totalsize` — the bound every other read is validated against —
-/// lives *inside* the header, so the header must be read before anything
-/// is known about the blob's extent. Everything after that point is
-/// defensive against a hostile or truncated blob; this first 40 bytes is
-/// not, and cannot be.
-pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
-    // SAFETY: the caller's precondition.
-    let blob = unsafe { blob_at(ptr) }?;
-    let mut walker = Walker::new(TokCursor::open(blob)?);
+/// The hardware description of a checked tree.
+pub fn dtb_parse(tree: Dtb<'_>) -> Option<DtbInfo> {
+    let mut walker = Walker::new(tree.cursor());
     walker.walk();
     // A walk that stopped inside a `cpu@` node still commits what it read.
     walker.commit_cpu_isa();
     walker.commit_cbo_blocks();
     let isa = if walker.cpus_isa_seen { walker.cpus_isa } else { 0 };
     apply_isa(&mut walker.info, isa);
-    let (base, size) = dt_memory::ram_span(blob);
+    let (base, size) = dt_memory::ram_span(tree);
     (walker.info.mem_base, walker.info.mem_size) = (base as usize, size as usize);
     Some(walker.info)
 }
@@ -1495,14 +1465,8 @@ pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
 /// [`crate`]-external `azos_arch_aarch64::mpidr::mpidr_affinity_key`, not
 /// here (this crate has no ISA dependency). On RISC-V it is the hart id
 /// directly.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`]: at least [`FDT_HEADER_SIZE`] bytes at
-/// `ptr` must be readable, extending to the blob's own `totalsize` once that
-/// is known.
-pub unsafe fn dtb_cpu_regs(ptr: *const u8, out: &mut [u64]) -> Option<usize> {
-    // SAFETY: the caller's contract.
-    let walker = unsafe { walk_cpus(ptr) }?;
+pub fn dtb_cpu_regs(tree: Dtb<'_>, out: &mut [u64]) -> Option<usize> {
+    let walker = walk_cpus(tree)?;
     let n = walker.cpu_reg_count.min(out.len());
     out[..n].copy_from_slice(&walker.cpu_reg[..n]);
     Some(walker.cpu_reg_count)
@@ -1524,13 +1488,9 @@ impl DroppedHarts {
 
 /// Leave out of `info` every hart `usable` refuses. `usable` reads the `isa_*` fields of one hart. A refused hart is no longer counted,
 /// and the extensions of `info` are those the kept harts share. `boot` is always kept, so `info` still shows what it lacks.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`], and `info` is what it returned for `ptr`.
-pub unsafe fn dtb_drop_harts(ptr: *const u8, info: &mut DtbInfo, boot: u64, usable: impl Fn(&DtbInfo) -> bool) -> DroppedHarts {
+pub fn dtb_drop_harts(tree: Dtb<'_>, info: &mut DtbInfo, boot: u64, usable: impl Fn(&DtbInfo) -> bool) -> DroppedHarts {
     let mut out = DroppedHarts::NONE;
-    // SAFETY: the caller's contract.
-    let Some(w) = (unsafe { walk_cpus(ptr) }) else { return out };
+    let Some(w) = walk_cpus(tree) else { return out };
     let (mut shared, mut blocks) = (None, None);
     for ((&reg, &isa), &cbo) in w.cpu_reg.iter().zip(&w.cpu_isas).zip(&w.cpu_cbo_blocks).take(w.cpu_reg_count) {
         let mut hart = DtbInfo::zeroed();
@@ -1551,11 +1511,8 @@ pub unsafe fn dtb_drop_harts(ptr: *const u8, info: &mut DtbInfo, boot: u64, usab
     out
 }
 
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-unsafe fn walk_cpus<'a>(ptr: *const u8) -> Option<Walker<'a>> {
-    // SAFETY: the caller's precondition.
-    let mut walker = Walker::new(unsafe { TokCursor::new(ptr) }?);
+fn walk_cpus<'a>(tree: Dtb<'a>) -> Option<Walker<'a>> {
+    let mut walker = Walker::new(tree.cursor());
     walker.walk();
     // A walk that stopped inside a `cpu@` node still commits what it read.
     walker.commit_cpu_isa();
@@ -1566,11 +1523,8 @@ unsafe fn walk_cpus<'a>(ptr: *const u8) -> Option<Walker<'a>> {
 ///
 /// Matched by `compatible`: QEMU `virt` names the node `pl011@9000000`, which the `serial`/`uart` name match behind
 /// [`DtbInfo::uart_base`] never sees. The caller compares [`Pl011Irq::base`] with the UART it drives before wiring the line.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
 #[cfg(not(target_arch = "riscv64"))]
-pub unsafe fn dtb_pl011_irq(ptr: *const u8) -> Option<Pl011Irq> {
+pub fn dtb_pl011_irq(tree: Dtb<'_>) -> Option<Pl011Irq> {
     let mut found = None;
     let mut look = |d: &DtDevice<'_>| {
         if found.is_none() && compatible_has(d.compatible, b"arm,pl011") {
@@ -1578,8 +1532,7 @@ pub unsafe fn dtb_pl011_irq(ptr: *const u8) -> Option<Pl011Irq> {
             found = spi.map(|(intid, edge)| Pl011Irq { base: d.base as usize, intid, edge });
         }
     };
-    // SAFETY: the caller's precondition. The nodes before a damaged part count.
-    let _ = unsafe { dtb_devices(ptr, &mut look) };
+    let _ = dtb_devices(tree, &mut look);
     found
 }
 
@@ -1588,33 +1541,29 @@ pub unsafe fn dtb_pl011_irq(ptr: *const u8) -> Option<Pl011Irq> {
 /// bytes copied, or `None` for an invalid header, a malformed structure
 /// block, or no such property. A walk of its own, not a [`DtbInfo`] field:
 /// only `kernel_main` reads it, once.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_bootargs(ptr: *const u8, out: &mut [u8]) -> Option<usize> {
-    // SAFETY: the caller's precondition.
-    let line = trim_trailing_nuls(root_child_prop(unsafe { blob_at(ptr) }?, b"chosen", b"bootargs")?);
+pub fn dtb_bootargs(tree: Dtb<'_>, out: &mut [u8]) -> Option<usize> {
+    let line = trim_trailing_nuls(dtb_root_child_prop(tree, b"chosen", b"bootargs")?);
     let n = line.len().min(out.len());
     out[..n].copy_from_slice(&line[..n]);
     Some(n)
 }
 
-/// Copy the available prefix of `/chosen/rng-seed` and erase its entire value.
-/// Zero bytes are returned when the copied prefix contains no seed material.
-pub fn dtb_take_rng_seed(blob: &mut [u8], out: &mut [u8]) -> usize {
-    if blob.len() < FDT_HEADER_SIZE {
-        return 0;
+impl Dtb<'_> {
+    /// The value bytes boot may erase before publishing the permanent mapping.
+    pub fn seed_range(self) -> Option<core::ops::Range<usize>> {
+        self.chosen_range(b"rng-seed")
     }
-    let total = u32::from_be_bytes(blob[4..8].try_into().unwrap()) as usize;
-    if total > blob.len() {
-        return 0;
+
+    fn chosen_range(self, name: &[u8]) -> Option<core::ops::Range<usize>> {
+        let value = dtb_root_child_prop(self, b"chosen", name)?;
+        let start = value.as_ptr() as usize - self.blob().as_ptr() as usize;
+        Some(start..start + value.len())
     }
-    let Some((off, len)) = root_child_prop(blob, b"chosen", b"rng-seed").map(|v| (v.as_ptr() as usize - blob.as_ptr() as usize, v.len()))
-    else {
-        return 0;
-    };
-    let value = &mut blob[off..off + len];
-    let n = len.min(out.len());
+}
+
+/// Copy the available seed prefix and erase the entire property value.
+pub fn take_seed(value: &mut [u8], out: &mut [u8]) -> usize {
+    let n = value.len().min(out.len());
     let taken = if value[..n].iter().any(|&b| b != 0) {
         out[..n].copy_from_slice(&value[..n]);
         n
@@ -1625,19 +1574,43 @@ pub fn dtb_take_rng_seed(blob: &mut [u8], out: &mut [u8]) -> usize {
     taken
 }
 
-/// The value of property `prop` of the child of the root named `node`
-/// (`chosen`, `aliases`), as a slice of the blob, untrimmed.
-/// `None` for a null pointer, a malformed blob or no such property.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`]; the slice borrows the blob for `'a`.
-pub unsafe fn dtb_root_child_prop<'a>(ptr: *const u8, node: &[u8], prop: &[u8]) -> Option<&'a [u8]> {
-    // SAFETY: the caller's precondition.
-    root_child_prop(unsafe { blob_at(ptr) }?, node, prop)
+/// The first method in a PSCI node. An absent node selects no conduit;
+/// a present node without a method leaves the boot fallback in charge.
+pub fn dtb_psci_method(tree: Dtb<'_>) -> Option<Option<&[u8]>> {
+    const NAME_BYTES: usize = 64;
+    if tree.blob().as_ptr() as usize % 4 != 0 { return None; }
+    let mut c = tree.cursor();
+    let mut psci = [false; fdt::MAX_DEPTH];
+    let (mut depth, mut seen) = (0usize, false);
+    while let Some(tok) = c.next() {
+        match tok {
+            Tok::Begin => {
+                let name = c.node_name();
+                if name.len() >= NAME_BYTES { return None; }
+                let named = name == b"psci" || name.starts_with(b"psci@");
+                *psci.get_mut(depth)? = named;
+                seen |= named;
+                depth += 1;
+            }
+            Tok::End => depth = depth.checked_sub(1)?,
+            Tok::Prop(name, off, len) if *psci.get(depth.checked_sub(1)?)? => {
+                let name = c.prop_name(name)?;
+                if name.len() >= NAME_BYTES { return None; }
+                if name != b"method" { continue; }
+                let value = c.bytes(off, len);
+                return Some(Some(&value[..value.iter().position(|&b| b == 0)?]));
+            }
+            Tok::Prop(..) | Tok::Nop => {}
+        }
+    }
+    (!seen && c.whole).then_some(None)
 }
 
-fn root_child_prop<'a>(blob: &'a [u8], node: &[u8], prop: &[u8]) -> Option<&'a [u8]> {
-    let mut c = TokCursor::open(blob)?;
+/// The value of property `prop` of the child of the root named `node`
+/// (`chosen`, `aliases`), as a slice of the blob, untrimmed.
+/// Returns `None` when the node or property is absent.
+pub fn dtb_root_child_prop<'a>(tree: Dtb<'a>, node: &[u8], prop: &[u8]) -> Option<&'a [u8]> {
+    let mut c = tree.cursor();
     let (mut depth, mut inside) = (0usize, false);
     loop {
         match c.next()? {
@@ -1672,31 +1645,22 @@ fn trim_trailing_nuls(value: &[u8]) -> &[u8] {
 /// the line settings (`115200n8`), which are not read. `None` for a malformed
 /// blob, no `stdout-path`, an alias `/aliases` does not define, or a path no
 /// node of the tree has.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_stdout_node(ptr: *const u8) -> Option<u32> {
-    // SAFETY: the caller's precondition.
-    let blob = unsafe { blob_at(ptr) }?;
-    let value = root_child_prop(blob, b"chosen", b"stdout-path")?;
+pub fn dtb_stdout_node(tree: Dtb<'_>) -> Option<u32> {
+    let value = dtb_root_child_prop(tree, b"chosen", b"stdout-path")?;
     let spec = trim_trailing_nuls(value).split(|&b| b == b':').next()?;
     let path = match *spec.first()? {
         b'/' => spec,
-        _ => trim_trailing_nuls(root_child_prop(blob, b"aliases", spec)?),
+        _ => trim_trailing_nuls(dtb_root_child_prop(tree, b"aliases", spec)?),
     };
-    node_at_path(blob, path)
+    node_at_path(tree, path)
 }
 
 /// Property `prop` of the node whose `FDT_BEGIN_NODE` token is at structure
 /// offset `node` (a [`DtDevice::dt_node`], 0 for the root): the node's own
 /// properties, not its children's, as a slice of the blob. `None` for a
 /// malformed blob, an offset that is not a node, or no such property.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`]; the slice borrows the blob for `'a`.
-pub unsafe fn dtb_node_prop<'a>(ptr: *const u8, node: u32, prop: &[u8]) -> Option<&'a [u8]> {
-    // SAFETY: the caller's precondition.
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_node_prop<'a>(tree: Dtb<'a>, node: u32, prop: &[u8]) -> Option<&'a [u8]> {
+    let mut c = tree.cursor();
     c.cursor = node as usize;
     if !matches!(c.next()?, Tok::Begin) {
         return None;
@@ -1711,11 +1675,8 @@ pub unsafe fn dtb_node_prop<'a>(ptr: *const u8, node: u32, prop: &[u8]) -> Optio
 }
 
 /// The first cell of property `prop` of the node at `node` ([`dtb_node_prop`]).
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_node_u32(ptr: *const u8, node: u32, prop: &[u8]) -> Option<u32> {
-    let v = unsafe { dtb_node_prop(ptr, node, prop) }?;
+pub fn dtb_node_u32(tree: Dtb<'_>, node: u32, prop: &[u8]) -> Option<u32> {
+    let v = dtb_node_prop(tree, node, prop)?;
     Some(u32::from_be_bytes(v.get(..4)?.try_into().ok()?))
 }
 
@@ -1755,11 +1716,8 @@ impl PlicContexts {
 ///
 /// Two passes: the CPUs' controller phandles, then the PLIC node, whose
 /// properties are read at its end (their order is the writer's).
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_plic_contexts(ptr: *const u8) -> Option<PlicContexts> {
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_plic_contexts(tree: Dtb<'_>) -> Option<PlicContexts> {
+    let mut c = tree.cursor();
     let (intc, n_intc) = cpu_controllers(&mut c)?;
     let intc = &intc[..n_intc];
     c.rewind();
@@ -1848,11 +1806,8 @@ struct ImsicNode {
 
 /// The first `riscv,imsics` node with an S-mode external entry (cause 9):
 /// the supervisor files. `None` for a malformed blob or no such node.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_imsic_files(ptr: *const u8) -> Option<ImsicFiles> {
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_imsic_files(tree: Dtb<'_>) -> Option<ImsicFiles> {
+    let mut c = tree.cursor();
     let (intc, n_intc) = cpu_controllers(&mut c)?;
     let intc = &intc[..n_intc];
     c.rewind();
@@ -2012,8 +1967,8 @@ fn cpu_controllers(c: &mut TokCursor<'_>) -> Option<([(u32, u32); MAX_CPU_REG], 
 
 /// The structure-block offset of the node at `path` (`/a/b@1`), `None` when
 /// the tree has none.
-fn node_at_path(blob: &[u8], path: &[u8]) -> Option<u32> {
-    let mut c = TokCursor::open(blob)?;
+fn node_at_path(tree: Dtb<'_>, path: &[u8]) -> Option<u32> {
+    let mut c = tree.cursor();
     let want: &[u8] = path.strip_prefix(b"/")?;
     // `matched` is how many leading components of `want` the open nodes
     // name: a node at depth d + 1 (the root is depth 1) is a match when the
@@ -2075,12 +2030,8 @@ pub struct SpinCpu {
 /// `cpu-release-addr` is a 64-bit value in two cells whatever the parent's
 /// `#address-cells` (Linux `Documentation/arch/arm64/booting.rst`); `reg` is
 /// read with `/cpus`' `#address-cells`.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_spin_table(ptr: *const u8, out: &mut [SpinCpu]) -> Option<usize> {
-    // SAFETY: the caller's precondition.
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_spin_table(tree: Dtb<'_>, out: &mut [SpinCpu]) -> Option<usize> {
+    let mut c = tree.cursor();
     let (mut depth, mut in_cpus, mut in_cpu, mut cpus_ac) = (0usize, false, false, 1usize);
     let (mut reg, mut spin, mut release) = (None, false, None);
     let mut found = 0usize;
@@ -2131,22 +2082,6 @@ pub unsafe fn dtb_spin_table(ptr: *const u8, out: &mut [SpinCpu]) -> Option<usiz
     }
 }
 
-/// Probe the firmware handoff without walking the structure block. Returns the magic
-/// and declared size, or `None` for a null pointer or a magic mismatch.
-///
-/// # Safety
-/// Same as [`dtb_parse`]: `ptr` must point to at least `FDT_HEADER_SIZE`
-/// readable bytes.
-pub unsafe fn dtb_probe(ptr: *const u8) -> Option<(u32, u32)> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: the caller's precondition.
-    let header = unsafe { core::slice::from_raw_parts(ptr, FDT_HEADER_SIZE) };
-    let magic = be32_at(header, 0).filter(|&m| m == FDT_MAGIC)?;
-    Some((magic, be32_at(header, 4)?))
-}
-
 /// Return the compatible string from a [`DtbInfo`] as a byte slice
 /// (up to the first NUL or end of buffer).
 pub fn dtb_compatible_str(info: &DtbInfo) -> &[u8] {
@@ -2171,6 +2106,17 @@ pub struct SimpleFb {
     pub format: [u8; 16],
 }
 
+fn read_cell_counts(cells: &mut (u32, u32), is: impl Fn(&[u8]) -> bool, scalar: impl Fn() -> Option<u32>) -> bool {
+    if is(b"#address-cells") {
+        cells.0 = scalar().unwrap_or(2);
+    } else if is(b"#size-cells") {
+        cells.1 = scalar().unwrap_or(1);
+    } else {
+        return false;
+    }
+    true
+}
+
 /// The first enabled node whose `compatible` names `simple-framebuffer` and
 /// that carries `reg`, `width`, `height`, `stride` and `format`, or `None`
 /// (invalid header, malformed blob, no such node). A `reg` is read with the
@@ -2179,12 +2125,8 @@ pub struct SimpleFb {
 ///
 /// A walk of its own, not a [`DtbInfo`] field, for the reason
 /// [`dtb_bootargs`] gives: only the framebuffer's boot step reads it, once.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
-    // SAFETY: the caller's precondition.
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_simple_framebuffer(tree: Dtb<'_>) -> Option<SimpleFb> {
+    let mut c = tree.cursor();
 
     const DEPTH: usize = 16;
     // (address cells, size cells) a node's children are read with.
@@ -2225,21 +2167,20 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
                 if depth > 0 && depth < DEPTH {
                     let val = c.bytes(off, len);
                     let is = |n: &[u8]| c.name_is(name, n);
-                    let u32_val = || if len == 4 { Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])) } else { None };
-                    if is(b"#address-cells") {
-                        cells[depth].0 = u32_val().unwrap_or(2);
-                    } else if is(b"#size-cells") {
-                        cells[depth].1 = u32_val().unwrap_or(1);
-                    } else if is(b"compatible") {
+                    let scalar = || (len == 4).then(|| c.be32(off, 0));
+                    if read_cell_counts(&mut cells[depth], &is, scalar) {
+                        continue;
+                    }
+                    if is(b"compatible") {
                         is_fb = compatible_has(val, b"simple-framebuffer");
                     } else if is(b"status") {
                         enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
                     } else if is(b"width") {
-                        width = u32_val();
+                        width = scalar();
                     } else if is(b"height") {
-                        height = u32_val();
+                        height = scalar();
                     } else if is(b"stride") {
-                        stride = u32_val();
+                        stride = scalar();
                     } else if is(b"format") {
                         let n = len.min(format.len() - 1);
                         format = [0u8; 16];
@@ -2378,12 +2319,8 @@ impl Marks {
 /// ancestors': a disabled block still answers at its address. Return whether
 /// that is all of them, `false` when the tree nests deeper than the walk
 /// follows; `None` for a blob [`dtb_devices`] refuses.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_frames(ptr: *const u8, f: &mut dyn FnMut(&[u8], &Regs, Marks)) -> Option<bool> {
-    // SAFETY: the caller's precondition.
-    dtb_walk(unsafe { blob_at(ptr) }?, &mut |d, marks, _, _| f(d.compatible, &d.regs, marks))
+pub fn dtb_frames(tree: Dtb<'_>, f: &mut dyn FnMut(&[u8], &Regs, Marks)) -> Option<bool> {
+    dtb_walk(tree, &mut |d, marks, _, _| f(d.compatible, &d.regs, marks))
 }
 
 /// Call `f` for every device node of the tree, in document order, and return
@@ -2406,25 +2343,17 @@ pub unsafe fn dtb_frames(ptr: *const u8, f: &mut dyn FnMut(&[u8], &Regs, Marks))
 ///
 /// A walk of its own, not a [`DtbInfo`] field, for the reason [`dtb_bootargs`]
 /// gives: only the bus's boot step reads it, once.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> Option<usize> {
-    // SAFETY: the caller's precondition.
-    unsafe { dtb_devices_with_regs(ptr, &mut |d, _| f(d)) }
+pub fn dtb_devices(tree: Dtb<'_>, f: &mut dyn FnMut(&DtDevice<'_>)) -> Option<usize> {
+    dtb_devices_with_regs(tree, &mut |d, _| f(d))
 }
 
 /// The `n`th `reg` entry of a node, translated like the first. `None` past the last, or for one no `ranges` covers.
 pub type RegAt<'r> = &'r dyn Fn(usize) -> Option<(u64, u64)>;
 
 /// [`dtb_devices`] for a node that can have more than [`DT_REGS`] windows.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_devices_with_regs(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, RegAt<'_>)) -> Option<usize> {
+pub fn dtb_devices_with_regs(tree: Dtb<'_>, f: &mut dyn FnMut(&DtDevice<'_>, RegAt<'_>)) -> Option<usize> {
     let mut count = 0usize;
-    // SAFETY: the caller's precondition.
-    let walked = dtb_walk(unsafe { blob_at(ptr) }?, &mut |d, _, device, reg| {
+    let walked = dtb_walk(tree, &mut |d, _, device, reg| {
         if device {
             f(d, reg);
             count += 1;
@@ -2437,8 +2366,8 @@ pub unsafe fn dtb_devices_with_regs(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<
 /// or of its children goes. Any cell of an `interrupts-extended` or
 /// `interrupt-map` counts: a specifier that happens to equal it only makes the
 /// answer stricter.
-fn names_interrupt_parent(blob: &[u8], phandle: u32) -> bool {
-    let Some(mut c) = TokCursor::open(blob) else { return true };
+fn names_interrupt_parent(tree: Dtb<'_>, phandle: u32) -> bool {
+    let mut c = tree.cursor();
     while let Some(tok) = c.next() {
         let Tok::Prop(name, off, len) = tok else { continue };
         let names = c.name_is(name, b"interrupt-parent") || c.name_is(name, b"interrupts-extended") || c.name_is(name, b"interrupt-map");
@@ -2451,8 +2380,8 @@ fn names_interrupt_parent(blob: &[u8], phandle: u32) -> bool {
 
 /// Every node with a `reg`, and whether it is a device node as [`dtb_devices`]
 /// says. Whether the walk reached every node.
-fn dtb_walk(blob: &[u8], f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>)) -> Option<bool> {
-    let mut c = TokCursor::open(blob)?;
+fn dtb_walk(tree: Dtb<'_>, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>)) -> Option<bool> {
+    let mut c = tree.cursor();
 
     const DEPTH: usize = 16;
     #[derive(Clone, Copy)]
@@ -2494,7 +2423,7 @@ fn dtb_walk(blob: &[u8], f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>
         marks: Marks { interrupts: false, msi: false, iommu: false, gpio: false, feeds: false }, phandle: 0, interrupts: None, interrupts_extended: None, fed: false,
         level: Level { at: 0, parent: None, controls: false },
     };
-    let controllers = Controllers::find(blob);
+    let controllers = Controllers::find(tree);
     /// An address of `cells` cells at `off` of `v`: a 3-cell one is its
     /// first cell (the PCI `phys.hi`, or a flags cell) and a 64-bit address;
     /// a 1- or 2-cell one is the address alone.
@@ -2604,7 +2533,7 @@ fn dtb_walk(blob: &[u8], f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>
                         stack[depth - 1].fed = true;
                     }
                     if n.marks.interrupts && n.marks.gpio {
-                        n.marks.feeds = n.fed || (n.phandle != 0 && names_interrupt_parent(blob, n.phandle));
+                        n.marks.feeds = n.fed || (n.phandle != 0 && names_interrupt_parent(tree, n.phandle));
                     }
                     let enabled = stack[1..=depth].iter().all(|a| a.enabled);
                     if let Some(reg) = n.reg {
@@ -2657,12 +2586,11 @@ fn dtb_walk(blob: &[u8], f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>
                 if depth > 0 && depth < DEPTH {
                     let val = c.bytes(off, len);
                     let is = |n: &[u8]| c.name_is(name, n);
-                    let u32_val = || if len == 4 { Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])) } else { None };
-                    if is(b"#address-cells") {
-                        stack[depth].cells.0 = u32_val().unwrap_or(2);
-                    } else if is(b"#size-cells") {
-                        stack[depth].cells.1 = u32_val().unwrap_or(1);
-                    } else if is(b"compatible") {
+                    let scalar = || (len == 4).then(|| c.be32(off, 0));
+                    if read_cell_counts(&mut stack[depth].cells, &is, scalar) {
+                        continue;
+                    }
+                    if is(b"compatible") {
                         stack[depth].compatible = Some(val);
                     } else if is(b"status") {
                         stack[depth].enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
@@ -2689,9 +2617,9 @@ fn dtb_walk(blob: &[u8], f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>
                     } else if is(b"device_type") {
                         stack[depth].pci_bus = val.starts_with(b"pci\0") || val.starts_with(b"pciex\0");
                     } else if is(b"phandle") || is(b"linux,phandle") {
-                        stack[depth].phandle = u32_val().unwrap_or(0);
+                        stack[depth].phandle = scalar().unwrap_or(0);
                     } else if is(b"interrupt-parent") {
-                        stack[depth].level.parent = Some(u32_val().unwrap_or(0));
+                        stack[depth].level.parent = Some(scalar().unwrap_or(0));
                     } else if is(b"#interrupt-cells") {
                         stack[depth].level.controls = true;
                     } else if is(b"interrupts") {
@@ -2710,10 +2638,7 @@ fn dtb_walk(blob: &[u8], f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>
 /// Call `f` for every range of memory the tree names: each `reg` entry of each `memory` node, enabled or not, each region of
 /// `/reserved-memory`, and the header's reservation block. `None` for a blob that does not read to its end, or a memory node
 /// whose cells are not one or two wide: some range is then missing.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_memory(ptr: *const u8, f: &mut dyn FnMut(u64, u64)) -> Option<()> {
+pub fn dtb_memory(tree: Dtb<'_>, f: &mut dyn FnMut(u64, u64)) -> Option<()> {
     #[derive(Clone, Copy, PartialEq)]
     enum Holds {
         Nothing,
@@ -2722,8 +2647,7 @@ pub unsafe fn dtb_memory(ptr: *const u8, f: &mut dyn FnMut(u64, u64)) -> Option<
         /// Its children's are.
         Regions,
     }
-    // SAFETY: the caller's precondition.
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+    let mut c = tree.cursor();
     let mut entry = be32_at(c.blob, 16)? as usize;
     // A blob with no reservation block says so with a zero offset.
     while entry != 0 {
@@ -2791,10 +2715,7 @@ const RAM_BACKED: [&[u8]; 4] =
 /// windows. Returns how many there were, which may exceed `out.len()` (the
 /// rest were not stored); `None` for a blob [`dtb_devices`] refuses. Nodes
 /// that describe RAM ([`RAM_BACKED`]) are not windows.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_mem_windows(ptr: *const u8, lo: u64, hi: u64, out: &mut [(u64, u64)]) -> Option<usize> {
+pub fn dtb_mem_windows(tree: Dtb<'_>, lo: u64, hi: u64, out: &mut [(u64, u64)]) -> Option<usize> {
     let mut n = 0usize;
     let mut note = |base: u64, size: u64| {
         if size != 0 && base < hi && base.saturating_add(size) > lo {
@@ -2809,10 +2730,8 @@ pub unsafe fn dtb_mem_windows(ptr: *const u8, lo: u64, hi: u64, out: &mut [(u64,
             d.regs.entries.iter().for_each(|&(b, s)| note(b, s));
         }
     };
-    // SAFETY: the caller's precondition.
-    let walked = unsafe { dtb_devices(ptr, &mut each) };
-    // SAFETY: as above.
-    if let Some(h) = unsafe { dtb_pci_host(ptr) } {
+    let walked = dtb_devices(tree, &mut each);
+    if let Some(h) = dtb_pci_host(tree) {
         note(h.ecam_base, h.ecam_size);
         for w in [h.io, h.mem32, h.mem64].into_iter().flatten() {
             note(w.cpu_base, w.size);
@@ -2842,12 +2761,8 @@ pub struct DtSpiSlave {
 /// no `ranges` and the device list skips it by design. Which controller (the
 /// bus number) the node sits under is the SPI driver's numbering, not the
 /// tree's, and is left to the caller.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSlave> {
-    // SAFETY: the caller's precondition.
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+pub fn dtb_spi_slave(tree: Dtb<'_>, compatible: &[u8]) -> Option<DtSpiSlave> {
+    let mut c = tree.cursor();
 
     const DEPTH: usize = 16;
     #[derive(Clone, Copy)]
@@ -2909,15 +2824,15 @@ pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSl
 
 #[path = "cursor.rs"]
 mod cursor;
-pub use cursor::{dtb_blob, dtb_blob_mut, dtb_leaves_out};
-use cursor::{be32_at, be64_at, blob_at, Tok, TokCursor};
+pub use cursor::dtb_leaves_out;
+use cursor::{be32_at, be64_at, Tok, TokCursor};
 
 #[path = "fdt.rs"]
 pub mod fdt;
 
 #[path = "check.rs"]
 mod check;
-pub use check::{check, Damage, Dtb};
+pub use check::{check, extent, Damage, Dtb, DtbMut, Layout, HEADER};
 
 #[path = "dt_energy.rs"]
 mod dt_energy;

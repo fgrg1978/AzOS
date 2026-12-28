@@ -108,9 +108,7 @@ fn the_waker_is_read_only_for_a_source_that_names_one() {
 
 #[test]
 fn the_irq_cell_is_per_cpu_and_cleared_after_the_delivery() {
-    if !ENABLED {
-        return;
-    }
+    host_needs!(ENABLED, "CONFIG_WAKE_RING_ENTRIES=32");
     irq_enter(1, 7);
     assert_eq!(irq_line(1), Some(7));
     assert_eq!(irq_line(2), None, "another CPU's cell is not set");

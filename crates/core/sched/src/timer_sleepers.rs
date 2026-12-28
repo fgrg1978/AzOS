@@ -500,7 +500,7 @@ impl crate::timer_heap::DueSleepers<MAX_TASKS> for Due {
             return;
         }
         #[cfg(feature = "ktest")]
-        crate::wait::ktest_note_timer_wake(slot);
+        crate::wait::ktest_note_timer_wake(slot, now);
         super::try_wake_task(slot, &|r: &WaitReason| {
             matches!(r, WaitReason::Timer(d) if now >= *d)
         });

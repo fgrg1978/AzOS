@@ -28,6 +28,11 @@ static SEALS: [AtomicUsize; SYSIMAGES] = [const { AtomicUsize::new(0) }; SYSIMAG
 /// Runtime canary `sysimage-calls-writable`: a client keeps the pages its image calls it through as the loader filled them.
 pub static CANARY_CALLS_WRITABLE: AtomicBool = AtomicBool::new(false);
 
+/// Temporary frames for the image file read at boot.
+pub fn file_buffer(size: usize) -> Result<azos_mm::pmm::NewFrames, SysImageFileRefusal> {
+    azos_mm::pmm::NewFrames::zeroed(size.div_ceil(azos_arch::PAGE_SIZE)).map_err(|_| SysImageFileRefusal::NoMemory)
+}
+
 /// Publish the image boot verified as image `which` and say where. Its addresses are moved in the new frames before they are
 /// mapped anywhere: once sealed, no mapping of them is writable and nothing writes them again.
 /// Once. Refused: no place was drawn and the build requires one, it was already published, or the seal ran out of memory.
@@ -43,17 +48,21 @@ fn publish(which: usize, digest: [u8; 32], at: &SysImageFile, file: &[u8]) -> Re
         return Err(SysImageFileRefusal::Place);
     };
     // Both parts are written, and both have room among the sealed runs, before the kernel keeps either: a refused image keeps no frame.
+    let text = file.get(at.window + split..at.window + at.len).filter(|s| !s.is_empty()).ok_or(SysImageFileRefusal::Layout)?;
+    if split == 0 { return Err(SysImageFileRefusal::Layout); }
+    let mut refusal = SysImageFileRefusal::NoMemory;
     let ro = sealed::draft(split / azos_arch::PAGE_SIZE, false, |run| {
-        elf_bounds::sysimage_rodata(file, at, place.wrapping_sub(at.base), run).is_ok()
+        match elf_bounds::sysimage_rodata(file, at, place.wrapping_sub(at.base), run) {
+            Ok(_) => true,
+            Err(e) => { refusal = e; false }
+        }
     });
-    let rx = file.get(at.window + split..at.window + at.len).and_then(|text| {
-        sealed::draft(text.len().div_ceil(azos_arch::PAGE_SIZE), true, |run| {
-            run[..text.len()].copy_from_slice(text);
-            true
-        })
+    let rx = sealed::draft(text.len().div_ceil(azos_arch::PAGE_SIZE), true, |run| {
+        run[..text.len()].copy_from_slice(text);
+        true
     });
     let runs = ro.zip(rx).and_then(|(ro, rx)| sealed::seal_all([ro, rx]));
-    let Some([ro, rx]) = runs else { return Err(SysImageFileRefusal::Missing) };
+    let Some([ro, rx]) = runs else { return Err(refusal) };
     let guarded = at.pads && azos_arch::ARCH.guards_user_text() && !cfg!(feature = "user-bti-unguarded-canary");
     let image = SysImage { digest, base: at.base as u64, len: at.len as u32, data: (at.span - at.len) as u32 };
     LOADED.lock_irqsave()[which] = Some(Window { placed: PlacedImage { image, at: place }, text: place + split, ro, rx, guarded });

@@ -54,7 +54,7 @@ fn revoke_runs_the_lease_hook() {
     let a = wtask(44);
     arm();
     let f = file(a.tid, 5);
-    let l = cap_store::derive_lease(a.tid, f, 9).expect("a lease");
+    let (l, _) = cap_store::derive_lease(a.tid, f, 9).expect("a lease");
     assert!(held(a.tid, l));
     cap_store::revoke_confirmed(a.tid, f).expect("confirmed");
     cap_store::__clear_lease_hook_for_tests();
@@ -71,14 +71,14 @@ fn ancestor_revoke_ends_copy_lease() {
     let fa = file(a.tid, 5);
     let fb = child_file(&a, &b, fa, 6);
     let fc = child_file(&b, &c, fb, 7);
-    let l = cap_store::derive_lease(c.tid, fc, 3).expect("a lease");
+    let (l, _) = cap_store::derive_lease(c.tid, fc, 3).expect("a lease");
     cap_store::revoke_confirmed(b.tid, fb).expect("B revokes what it lent");
     assert_eq!(leased(), vec![(3, cap_store::domain_key_of(c.tid))], "revoking the middle copy ends the mapping");
     assert!(!held(c.tid, l));
     cap_store::__clear_lease_hook_for_tests();
 }
 
-/// A file capability with a deadline, a quota or a receipt caveat is refused a lease; one with a static caveat still gets it.
+/// A quota or receipt refuses a lease. A lease keeps the earliest deadline.
 /// Canary `file-lease-bounded-cap-canary`: the lease is minted for a bounded capability, which its mapping then outlives.
 #[test]
 fn bounded_cap_gets_no_lease() {
@@ -96,11 +96,16 @@ fn bounded_cap_gets_no_lease() {
     };
     let one = |kind, arg| Caveats::NONE.with(Caveat::new(kind, arg)).expect("a known caveat");
     let bounded = [
-        with(0, one(caveat::EXPIRY, u64::MAX)),
         with(0, one(caveat::QUOTA, 1)),
         with(0, one(caveat::RECEIPT, 0)),
-        with(u64::MAX, Caveats::NONE),
     ];
+    for (own, caveat, end) in [(0, 5, 5), (3, 5, 3), (7, 5, 5)] {
+        let h = with(own, one(caveat::EXPIRY, caveat));
+        let (lease, deadline) = cap_store::derive_lease(a.tid, h, 8).unwrap();
+        assert_eq!(deadline, end);
+        cap_store::close_lease(a.tid, lease);
+        cap_store::with_table(a.tid, |t| t.delete(Cap::<File>::from_raw(h)));
+    }
     for (i, h) in bounded.into_iter().enumerate() {
         assert_eq!(cap_store::derive_lease(a.tid, h, 10 + i as u32), Err(CapError::MissingPerms), "bounded cap {i}");
     }
@@ -117,7 +122,7 @@ fn close_keeps_lease_under_parent() {
     arm();
     let fa = file(a.tid, 5);
     let fb = child_file(&a, &b, fa, 6);
-    let l = cap_store::derive_lease(b.tid, fb, 4).expect("a lease");
+    let (l, _) = cap_store::derive_lease(b.tid, fb, 4).expect("a lease");
     cap_store::with_table(b.tid, |t| t.delete(Cap::<File>::from_raw(fb)));
     crate::cap::sweep_owed();
     cap_store::sweep();
@@ -133,7 +138,7 @@ fn closed_root_leaves_unrevokable_lease() {
     let a = wtask(44);
     arm();
     let f = file(a.tid, 5);
-    let l = cap_store::derive_lease(a.tid, f, 6).expect("a lease");
+    let (l, _) = cap_store::derive_lease(a.tid, f, 6).expect("a lease");
     cap_store::with_table(a.tid, |t| t.delete(Cap::<File>::from_raw(f)));
     let other = file(a.tid, 7);
     cap_store::revoke_confirmed(a.tid, other).expect("an unrelated revoke");
@@ -149,7 +154,7 @@ fn lease_handle_is_no_capability() {
     let _g = wguard();
     let (a, b) = (wtask(44), wtask(45));
     let f = file(a.tid, 5);
-    let l = cap_store::derive_lease(a.tid, f, 2).expect("a lease");
+    let (l, _) = cap_store::derive_lease(a.tid, f, 2).expect("a lease");
     assert_eq!(cap_store::revoke_confirmed(a.tid, l), Err(RevokeError::Cap(CapError::WrongKind)));
     let mut out = [azos_abi::cap::CAP_NULL; 1];
     assert!(cap_store::move_caps(a.tid, b.tid, &[CapXfer::new(l, true)], false, &mut out).is_err(), "no DUP of a lease");
@@ -285,8 +290,8 @@ fn last_lease_closed_file_moves() {
     let _g = wguard();
     let (a, b) = (wtask(44), wtask(45));
     let f = file(a.tid, 5);
-    let l1 = cap_store::derive_lease(a.tid, f, 1).expect("a lease");
-    let l2 = cap_store::derive_lease(a.tid, f, 2).expect("a second lease");
+    let (l1, _) = cap_store::derive_lease(a.tid, f, 1).expect("a lease");
+    let (l2, _) = cap_store::derive_lease(a.tid, f, 2).expect("a second lease");
     let mut out = [azos_abi::cap::CAP_NULL; 1];
     cap_store::close_lease(a.tid, l1);
     assert_eq!(cap_store::move_cap(a.tid, b.tid, f, None), Err(CapError::MissingPerms), "one lease is still live");

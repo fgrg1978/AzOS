@@ -7,6 +7,7 @@ publish = false
 description = "Userspace syscall ABI conformance test: exercises the libsys wrappers whose argument shape was verified against crates/core/syscall/src/{dispatch,handlers}.rs and asserts the kernel returns what the docs promise."
 
 [dependencies]
+azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_lx_sys = { path = "../../lib/lx-sys" }

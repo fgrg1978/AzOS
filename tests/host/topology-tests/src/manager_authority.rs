@@ -20,7 +20,7 @@ fn the_managers_row_follows_its_image() {
 
 #[test]
 fn compmgr_budget() {
-    if !azos_topology::builder::COMPMGR_ROW { return; }
+    host_needs!(azos_topology::builder::COMPMGR_ROW, "CONFIG_USERSPACE_COMPMGR=y");
     let topo = azos_topology::default_minimal();
     let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(TASK_COMPMGR_IMAGE)).unwrap();
     let frames = azos_topology::memory::frames_for(row.mem_pages.into(), 1 << azos_limits::PAGE_SHIFT);
@@ -154,9 +154,7 @@ fn manager_launches(topo: &azos_topology::Topology<'_>) -> Vec<String> {
 /// of the buzzer fails.
 #[test]
 fn the_manager_may_launch_exactly_the_rows_it_starts() {
-    if !azos_topology::builder::COMPMGR_ROW {
-        return; // no row, no grants (`the_managers_row_follows_its_image`)
-    }
+    host_needs!(azos_topology::builder::COMPMGR_ROW, "CONFIG_USERSPACE_COMPMGR=y");
     let topo = azos_topology::default_minimal();
     let wanted: Vec<String> = topo.tasks().iter().filter(|r| manager_starts(r)).map(|r| r.name.as_str().to_string()).collect();
     assert_eq!(manager_launches(&topo), wanted);
@@ -339,10 +337,7 @@ fn why_row_covers_shipped_image() {
 fn compcli_row_covers_image() {
     host_needs!(azos_topology::builder::COMPCLI_ROW && azos_limits::ARCH_RISCV64, "CONFIG_USERSPACE_COMPCLI=y+CONFIG_ARCH_RISCV64=y");
     // The host table holds the programs of its own configuration, which has no robot; a real image build refuses the row when COMPCLI.ELF is missing.
-    let Some((layout, _)) = azos_topology::builder::built_layout(b"COMPCLI.ELF") else {
-        println!("COMPCLI.ELF is not in this table: nothing to measure");
-        return;
-    };
+    let Some((layout, _)) = azos_topology::builder::built_layout(b"COMPCLI.ELF") else { host_lacks_tool!("COMPCLI.ELF") };
     let top = if azos_limits::RISCV_DRAM_BASE == 0 { 0x8000_0000 } else { azos_limits::RISCV_DRAM_BASE as u64 };
     let image = azos_topology::memory::image_frames(layout, top, 12, 3).unwrap();
     // One page and two page tables for each of the ring and receive mappings,

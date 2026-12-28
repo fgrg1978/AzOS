@@ -10,6 +10,8 @@ composition root by nature (it binds several groups; a root file is not counted 
 From outside a group only its contract crate (role `contract`) may be used; member access is allowed only for
 existing (unit, crate) pairs in service_edges.baseline. The aggregate baseline also limits edges and references per
 ordered group pair. `--update-baseline` only removes exceptions or lowers counts.
+Ranked groups can depend on their own level or lower, including through contracts.
+Existing private-edge exceptions also cover their upward edges.
 
 An edge is a (unit, crate) pair: unit = a crate (Cargo dependency or source use of its `azos_*` name) or a file of
 the kernel crate (source use). A reference is one `azos_*` identifier in code with comments, strings and
@@ -56,7 +58,7 @@ CONTRACT_CODE = re.compile(
 
 def read_map(path):
     """{crates: {name: (group, role)}, paths: [(prefix, group)], lanes: [(lane, file, fns)]}; a root row is a path row of group root"""
-    out = {"crates": {}, "paths": [], "lanes": [], "scope": [], "roots": {}}
+    out = {"crates": {}, "paths": [], "lanes": [], "scope": [], "roots": {}, "levels": {}}
     contracts = set()
     with open(path, encoding="utf-8") as f:
         for ln, line in enumerate(f, 1):
@@ -65,7 +67,11 @@ def read_map(path):
                 continue
             p = line.split("\t")
             kind = p[0]
-            if kind == "crate" and len(p) in (3, 4):
+            if kind == "level" and len(p) == 3 and p[1] in GROUPS + ("base",) and p[2].isdecimal():
+                if p[1] in out["levels"]:
+                    raise ValueError(f"{path}:{ln}: duplicate level for {p[1]}")
+                out["levels"][p[1]] = int(p[2])
+            elif kind == "crate" and len(p) in (3, 4):
                 if p[1] in out["crates"]:
                     raise ValueError(f"{path}:{ln}: {p[1]} placed twice")
                 name, group = p[1:3]
@@ -161,27 +167,34 @@ def rs_files(root, dir_):
     return [f for f in found if f not in tests]
 
 
-def kernel_groups(mp, files):
+def kernel_groups(mp, files, stale_out=None):
     """{file of the kernel crate: group of the longest path row}; a file no row names is an error."""
     out = {}
+    used = set()
     for f in files:
-        rows = [(len(p), g) for p, g in mp["paths"] if f.startswith(p)]
-        top = max(rows, default=(0, None))
-        if len({g for n, g in rows if n == top[0]}) > 1:
+        rows = [(p, g) for p, g in mp["paths"] if f.startswith(p)]
+        prefix, group = max(rows, key=lambda row: len(row[0]), default=("", None))
+        if sum(p == prefix for p, _ in rows) > 1:
             raise ValueError(f"{MAP}: {f} is placed twice")
-        out[f] = top[1]
+        used.add(prefix)
+        out[f] = group
     if None in out.values():
         raise ValueError(f"{MAP}: files with no path row {sorted(f for f, g in out.items() if g is None)}")
+    stale = sorted({p for p, _ in mp["paths"]} - used)
+    if stale_out is not None:
+        stale_out.extend(f"unused path: {p}" for p in stale)
+    elif stale:
+        raise ValueError(f"{MAP}: unused paths {stale}")
     return out
 
 
-def units(root, mp, pkgs, clo):
+def units(root, mp, pkgs, clo, stale_out=None):
     """[(unit name, group, file)] over the production source of the kernel's crates."""
     out = []
     for c in sorted(clo):
         files = list(rs_files(root, pkgs[c]))
         if c == KERNEL:
-            for f, g in kernel_groups(mp, files).items():
+            for f, g in kernel_groups(mp, files, stale_out).items():
                 out.append((f, g, f))
         else:
             out.extend((c, mp["crates"][c][0], f) for f in files)
@@ -207,31 +220,37 @@ def check_contracts(root, mp, pkgs):
                 raise ValueError(f"{path}: contract crates must contain declarations only")
 
 
-def measure(root, mp, pkgs, edges, stale_out=None):
-    """Return counts by group pair and the set of cross-group member edges. A row for a crate the kernel does not link
-    goes into `stale_out` when it is given, and the ratchet still measures the real edges; a crate without a row stops it."""
+def measure(root, mp, pkgs, edges, stale_out=None, upward=None):
+    """Return group-pair counts and member edges, collecting stale placements and upward edges when requested."""
     clo = closure(edges)
     missing = sorted(c for c in clo if c != KERNEL and c not in mp["crates"])
     stale = sorted(c for c in mp["crates"] if c not in clo)
     if missing or (stale and stale_out is None):
         raise ValueError(f"{MAP}: crates without a row {missing}, rows for crates the kernel does not link {stale}")
     if stale_out is not None:
-        stale_out.extend(stale)
+        stale_out.extend(f"unlinked crate: {c}" for c in stale)
     idents = {c.replace("-", "_"): c for c in clo}
     pairs = defaultdict(lambda: [set(), 0])
+    levels = mp.get("levels", {})
+
+    def observe(a, ga, b, refs):
+        gb, role = mp["crates"][b]
+        if upward is not None and ga in levels and gb in levels and levels[ga] < levels[gb]:
+            upward.add((a, b))
+        if counted(ga, gb, role):
+            pairs[(ga, gb)][0].add((a, b))
+            pairs[(ga, gb)][1] += refs
+
     for a, b in edges:
         if a in clo and b in clo and a != KERNEL:
-            ga, (gb, role) = mp["crates"][a][0], mp["crates"][b]
-            if counted(ga, gb, role):
-                pairs[(ga, gb)][0].add((a, b))
-    for name, ga, f in units(root, mp, pkgs, clo):
+            observe(a, mp["crates"][a][0], b, 0)
+    for name, ga, f in units(root, mp, pkgs, clo, stale_out):
         with open(os.path.join(root, f), encoding="utf-8", errors="replace") as h:
             code = strip(h.read())
         for ident in references(code):
             b = idents.get(ident)
-            if b and b in mp["crates"] and counted(ga, *mp["crates"][b]) and name != b:
-                pairs[(ga, mp["crates"][b][0])][0].add((name, b))
-                pairs[(ga, mp["crates"][b][0])][1] += 1
+            if b and b in mp["crates"] and name != b:
+                observe(name, ga, b, 1)
     counts = {k: (len(v[0]), v[1]) for k, v in pairs.items()}
     return counts, {edge for edges, _ in pairs.values() for edge in edges}
 
@@ -254,8 +273,13 @@ def write_edges(path, edges):
             f.write(f"{source}\t{' '.join(deps)}\n")
 
 
-def check_edges(edges, path, *, update=False):
+def check_edges(edges, path, *, update=False, upward=None):
     base = read_edges(path)
+    if upward:
+        forbidden = upward - (edges & base)
+        if forbidden:
+            detail = "\n".join(f"  {source} -> {target}" for source, target in sorted(forbidden))
+            raise ValueError(f"dependencies on higher service levels:\n{detail}")
     new = edges - base
     if new:
         detail = "\n".join(f"  {source} -> {target}" for source, target in sorted(new))
@@ -339,7 +363,7 @@ def self_test():
               counts == {("memory", "io"): (1, 2)} and private == {("azos_a", "azos_b")})
         stale, with_stale = [], dict(mp, crates=dict(mp["crates"], azos_zz=("io", "member")))
         check("a row for a crate the kernel does not link is reported and the ratchet still measures",
-              measure(td, with_stale, pkgs, edges, stale) == (counts, private) and stale == ["azos_zz"])
+              measure(td, with_stale, pkgs, edges, stale) == (counts, private) and stale == ["unlinked crate: azos_zz"])
         with open(lib, encoding="utf-8") as h:
             code = h.read()
         with open(lib, "w", encoding="utf-8") as h:
@@ -355,8 +379,11 @@ def self_test():
             h.write(code)
         service_map = Path(td) / MAP
         service_map.parent.mkdir(parents=True)
+        levels = dict.fromkeys(GROUPS + ("base",), 0)
+        levels["memory"] = 1
+        level_rows = "".join(f"level\t{g}\t{n}\n" for g, n in levels.items())
         service_map.write_text(
-            "".join(f"crate\t{name}\t{group}\n" for name, (group, _) in mp["crates"].items())
+            level_rows + "".join(f"crate\t{name}\t{group}\n" for name, (group, _) in mp["crates"].items())
             + "root\tcrates/azos_kernel/\ttest root\n", encoding="utf-8"
         )
         (Path(td) / BASELINE).write_text("memory\tio\t1\t2\n", encoding="utf-8")
@@ -364,6 +391,18 @@ def self_test():
         write_edges(base, private)
         with redirect_stdout(StringIO()):
             admitted = main([], root=td)
+        map_text = service_map.read_text()
+        service_map.write_text(map_text.replace("level\tio\t0", "level\tio\t2"))
+        with redirect_stdout(StringIO()):
+            legacy = main([], root=td)
+        check("listed private inversion passes", legacy == 0)
+        service_map.write_text(map_text + "path\tkernel/gone.rs\tio\nroot\tkernel/old.rs\tformer glue\ncrate\tazos_zz\tio\n")
+        with redirect_stdout(StringIO()) as output:
+            status = main([], root=td)
+        check("stale placement fails", status == 1 and "unused path: kernel/gone.rs" in output.getvalue()
+              and "unused path: kernel/old.rs" in output.getvalue()
+              and "unlinked crate: azos_zz" in output.getvalue() and "all within the baseline" in output.getvalue())
+        service_map.write_text(map_text)
         crate_a = Path(td) / pkgs["azos_a"]
         for file in ("Cargo.toml", "src/lib.rs"):
             path = crate_a / file
@@ -397,6 +436,24 @@ def self_test():
                 status = main([], root=td)
             check(f"contract lint: {error or 'declarations pass'}",
                   status == 2 and error in output.getvalue() if error else status == 0)
+        path.write_text("pub trait Service { fn run(&self); }", encoding="utf-8")
+        map_text = service_map.read_text()
+        service_map.write_text(map_text.replace("level\tio\t0", "level\tio\t2"))
+        for manifest, source in ((True, False), (False, True)):
+            (crate_a / "Cargo.toml").write_text(
+                f'[package]\nname = "azos_a"\n[dependencies]\n' + ('azos_d = "*"\n' if manifest else ""),
+                encoding="utf-8",
+            )
+            (crate_a / "src/lib.rs").write_text("use azos_d::Service;\n" if source else "", encoding="utf-8")
+            with redirect_stdout(StringIO()) as output:
+                status = main([], root=td)
+            check(f"upward {'manifest' if manifest else 'source'} fails",
+                  status == 2 and "higher service levels" in output.getvalue()
+                  and "azos_a -> azos_d" in output.getvalue())
+        service_map.write_text(map_text.replace("level\tio\t0", "level\tio\t1"))
+        with redirect_stdout(StringIO()):
+            status = main([], root=td)
+        check("peer contract passes", status == 0)
         service_map = Path(td) / "services.tsv"
         service_map.write_text("crate\tazos_b\tio\tcontract\ncrate\tazos_d\tio\tcontract\n", encoding="utf-8")
         try:
@@ -468,12 +525,16 @@ def main(argv, *, root=ROOT):
 
     def compute():
         mp = read_map(os.path.join(root, MAP))
+        missing = sorted(set(GROUPS + ("base",)) - mp["levels"].keys())
+        if missing:
+            raise ValueError(f"{MAP}: groups without a level {missing}")
         pkgs, dependencies = graph(root)
         check_contracts(root, mp, pkgs)
-        counts, edges = measure(root, mp, pkgs, dependencies, stale)
+        upward = set()
+        counts, edges = measure(root, mp, pkgs, dependencies, stale, upward)
         removed = 0
         if not {"--report", "--list"}.intersection(argv):
-            removed = check_edges(edges, Path(root) / EDGE_BASELINE, update="--update-baseline" in argv)
+            removed = check_edges(edges, Path(root) / EDGE_BASELINE, update="--update-baseline" in argv, upward=upward)
         rows = sorted(counts.items(), key=lambda kv: (-kv[1][0], -kv[1][1]))
         lines = [f"{a:>14} -> {b:<14} {e:5d} edges {r:6d} refs" for (a, b), (e, r) in rows]
         summary = f"{len(mp['crates'])} crates placed, {len(edges)} cross-group edges in {len(counts)} pairs"
@@ -484,7 +545,7 @@ def main(argv, *, root=ROOT):
     status = cli("service_map_lint", argv, self_test, compute, BASELINE, "service_map_lint.py ratchet: from group, to group, edges, references.",
                  "a new edge from a group to another group's crate: use that group's contract crate (services.tsv)", root=root)
     if stale:
-        print(f"service_map_lint: {MAP}: rows for crates the kernel does not link {stale}: remove them")
+        print(f"service_map_lint: {MAP}: stale rows {stale}: remove them")
     return status or (1 if stale and not {"--report", "--list"}.intersection(argv) else 0)
 
 

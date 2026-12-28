@@ -760,6 +760,7 @@ fn still_owned(table: usize, owner: u32) -> bool {
 fn notices() {
     crate::cap::senders::flush();
     crate::cap::serving::flush();
+    crate::cap::message_refs::flush();
     if crate::cap::sweep_pending() {
         sweep_soon();
     }
@@ -893,7 +894,7 @@ pub use ending::{end_withdrawn, set_end_hook, withdrawn_waits, EndHook};
 #[path = "cap_sweep.rs"]
 mod sweeper;
 pub use sweeper::{last_sweep, set_sweeper_hook, sweep, sweep_ready, Sweep, SweepStats, SweeperHook};
-pub(crate) use sweeper::wake_sweeper;
+pub use sweeper::wake_sweeper;
 use sweeper::{end_soon, hooks_ended, sweep_soon, sweeper_set};
 #[cfg(not(target_os = "none"))]
 pub use {below::{__set_room_for_tests, __unknown_links_for_tests}, rest::{__rested_for_tests, __set_rests_for_tests}, ending::__clear_end_hook_for_tests, sweeper::__clear_sweeper_hook_for_tests};
@@ -1479,16 +1480,18 @@ fn outlives_refusal(kind: crate::cap::CapType, perms: CapPerms) -> bool {
 static OWED_EPOCH: [core::sync::atomic::AtomicU64; MAX_TASKS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_TASKS];
 
 /// Sweep until epoch `target` is confirmed, and wait until nothing acts that was below `name` ([`below::acts`]). The sweep that confirms
-/// it may belong to another hart, so this helps (owes and runs a sweep) instead of waiting for it. `false` after [`CONFIRM_WAIT_NS`] on
-/// the registered clock (without one, after [`CONFIRM_PASSES`] passes).
+/// it may belong to another hart, so this helps (owes and runs a sweep) instead of waiting for it. What another ends, a call, a close or
+/// an unmap, it sleeps for. `false` after [`CONFIRM_WAIT_NS`] on the registered clock (without one, after [`CONFIRM_PASSES`] passes,
+/// none of them asleep).
 fn confirm(target: u64, name: u64) -> bool {
     let start = crate::cap::clock_ns();
     let mut previous = start;
     let mut stagnant = 0;
     while stagnant < CONFIRM_PASSES {
+        let seen = ending::overs();
         let swept = crate::cap::swept_epoch() >= target;
-        let busy = || if swept { below::acts(name) } else { HOOKS_INFLIGHT.load(Ordering::Acquire) != 0 };
-        if !busy() {
+        let busy = if swept { below::acts(name) } else { HOOKS_INFLIGHT.load(Ordering::Acquire) != 0 };
+        if !busy {
             if swept {
                 return true;
             }
@@ -1500,9 +1503,8 @@ fn confirm(target: u64, name: u64) -> bool {
         if waited >= CONFIRM_WAIT_NS {
             break;
         }
-        if sweeper_set() {
-            // What the sweeping task has to end may need this CPU.
-            ending::wait(busy);
+        if busy && start != u64::MAX {
+            ending::wait_past(seen, CONFIRM_WAIT_NS - waited);
         }
         stagnant = if now > previous { 0 } else { stagnant + 1 };
         previous = previous.max(now);
@@ -1599,7 +1601,7 @@ pub fn held_below(tid: u32, handle: CapHandle, key: u32, kind: crate::cap::CapTy
 
 /// Mint, in `tid`'s table, the lease of a shared mapping made from the file capability `handle`
 /// (`CapTable::derive_lease`). Runs no sweep, so it may run under a Domain's `mm_lock`.
-pub fn derive_lease(tid: u32, handle: CapHandle, group: u32) -> Result<CapHandle, CapError> {
+pub fn derive_lease(tid: u32, handle: CapHandle, group: u32) -> Result<(CapHandle, u64), CapError> {
     loop {
         let Some((idx, owner)) = slot_owner(tid) else { return Err(CapError::Stale) };
         let table = CAP_TABLES[idx].lock();
@@ -1650,6 +1652,16 @@ pub(crate) fn close_lease_when(tid: u32, handle: CapHandle, still: impl Fn(&CapT
     let table = CAP_TABLES[idx].lock();
     let lease = table.peek_stored(handle).is_some_and(|(k, _, _)| k == crate::cap::ty::FILE_MAP);
     if still_owned(idx, owner) && lease && still(&table) {
+        table.close_lease_raw(handle);
+    }
+}
+
+/// Give back an expired group's slot after its translations have been removed.
+pub fn close_expired_lease(owner: u32, handle: CapHandle, group: u32) {
+    let idx = azos_sched::domain::index(owner);
+    let Some(cell) = CAP_TABLES.get(idx) else { return };
+    let table = cell.lock();
+    if still_owned(idx, owner) && table.peek_stored(handle).is_some_and(|(k, _, r)| k == crate::cap::ty::FILE_MAP && r == group) {
         table.close_lease_raw(handle);
     }
 }
@@ -2283,8 +2295,10 @@ pub fn revoke_derived(tid: u32, handle: CapHandle) -> Result<CapHandle, CapError
             #[cfg(test)]
             crate::cap::between_loads::run_held();
             folder.inspect(|&r| crate::file_cap::tree_delta(r, 1));
+            crate::cap::message_refs::delta(kind, resource, 1);
             table.revoke_raw(handle);
             let new = table.grant_warranted(kind, perms, resource, ext, warrant);
+            crate::cap::message_refs::delta(kind, resource, -1);
             folder.inspect(|&r| crate::file_cap::tree_delta(r, -1));
             let new = new.ok_or(CapError::NoSpace)?;
             if crate::cap::made::lists(kind) {

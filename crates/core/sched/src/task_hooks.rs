@@ -6,6 +6,8 @@
 use azos_common::hook::Hook;
 
 pub struct TaskHooks {
+    /// A shared ring may still contain entries this RT thread published.
+    pub rt_left: fn(u32, u32, u32),
     /// Before the address space goes.
     pub exit: fn(u32),
     /// `(tid, old_root)`. `old_root` 0 means none. Before the old space is destroyed.
@@ -24,6 +26,7 @@ pub struct TaskHooks {
 
 #[repr(C)]
 struct Slots {
+    rt_left: Hook<fn(u32, u32, u32)>,
     exit: Hook<fn(u32)>,
     exec: Hook<fn(u32, usize)>,
     #[cfg(any(test, feature = "personality-linux"))]
@@ -36,6 +39,7 @@ struct Slots {
 
 #[cfg_attr(target_os = "none", link_section = ".data.ro_after_init")]
 static SLOTS: Slots = Slots {
+    rt_left: Hook::new("TaskHooks::rt_left"),
     exit: Hook::new("TaskHooks::exit"),
     exec: Hook::new("TaskHooks::exec"),
     #[cfg(any(test, feature = "personality-linux"))]
@@ -53,6 +57,7 @@ pub const fn view_hook(admin_pages: usize, f: fn(usize)) -> Option<fn(usize)> {
 
 /// Once, during boot, before the seal.
 pub fn install_task_hooks(h: &'static TaskHooks) {
+    SLOTS.rt_left.set(h.rt_left);
     SLOTS.exit.set(h.exit);
     SLOTS.exec.set(h.exec);
     #[cfg(any(test, feature = "personality-linux"))]
@@ -64,6 +69,13 @@ pub fn install_task_hooks(h: &'static TaskHooks) {
     #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
     if !cfg!(feature = "task-hook-unset-canary") {
         SLOTS.fork.set(h.fork);
+    }
+}
+
+#[inline]
+pub(crate) fn rt_left(owner: u32, tid: u32, priority: u32) {
+    if let Some(f) = SLOTS.rt_left.get() {
+        f(owner, tid, priority);
     }
 }
 

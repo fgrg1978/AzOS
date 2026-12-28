@@ -1623,7 +1623,8 @@ config FILE_LEASE_GROUPS
       crates/core/syscall/src/file_lease.rs, MAX_GROUPS: one group for each
       process and file it maps, shared or private, whatever the number of its
       mappings. Revoking the file ends what the group lists. With every group
-      taken a map answers NoMemory.
+      taken a map answers NoMemory. A group slot that exhausts its 31-bit
+      identifier's generation field stays unavailable until reboot.
 
       Static RAM: about 300 bytes per unit. Making a group walks the table
       with interrupts off, so a value above the default makes the longest map
@@ -3059,6 +3060,9 @@ config SDK_THREAD_STACK_KB
       whole, when it is made, so a program with a tight `mem_pages` row wants
       this small; a deep recursion wants it large. Rounded up to the page
       size, with a guard page below and above.
+
+config USERSPACE_SDKTEST
+    select USERSPACE_SDKDIR if FS_SUBDIR_CAPS
 
 config SDK_TEST_PROGRAMS
     bool "Native SDK: build the SDK's own test and the TLS probe with the system"

@@ -301,9 +301,7 @@ fn derive_keeps_or_drops_serve() {
     use azos_abi::cap::registry::op_class::endpoint::SERVE;
     use azos_abi::invoke::op;
     let _g = wguard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let t = Box::new(crate::cap::CapTable::empty());
     crate::cap::set_clock(clock);
     let grant = |w| t.grant_warranted(ty::ENDPOINT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w).unwrap();

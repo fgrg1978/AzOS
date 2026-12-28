@@ -25,6 +25,20 @@ use azos_arch_api::{Frame, TrapClass};
 // to arch-riscv64's `trap` + `cpu` modules.
 use azos_arch::trap::{TrapFrame, INTERRUPT_BIT, TRAP_ECALL_FROM_U};
 
+/// # Safety
+/// Boot hart with translation off and exclusive access to the loader's tree and image.
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn riscv64_early_kaslr(dtb: usize, img: u64, img_end: u64, rela: u64, rela_end: u64) {
+    // SAFETY: boot.S supplies physical addresses before any relocation.
+    unsafe {
+        let identity_end = azos_arch::mmu::kaslr::BOOT_GIGAPAGES << 30;
+        let available = identity_end.saturating_sub(dtb).min(2 << 20);
+        let seed = crate::boot::dt_handoff::kaslr_seed(dtb, available, img, img_end);
+        azos_arch::mmu::kaslr_boot::boot_or_park(seed, img, img_end, rela, rela_end);
+    }
+}
+
 // ── Top-level dispatch ──────────────────────────────────────────────────────
 //
 // `trap_entry.S` calls these; the cause decode is `Frame::class`, the policy

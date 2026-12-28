@@ -7,6 +7,7 @@ use crate::kprintln;
 
 use azos_caps::cap::serving;
 use azos_sync::waitstat::Site;
+use azos_syscall::file_lease;
 
 static WORK: azos_sync::WaitQueue = azos_sync::WaitQueue::new();
 
@@ -20,8 +21,10 @@ fn capsweep_task(_: usize) {
     loop {
         // No wake is lost: the debt is stored before `wake` asks whether anyone waits, which takes the queue's lock, and it is read
         // here under that lock.
-        let end = serving::next_end();
-        let nothing = || !azos_caps::cap_store::sweep_ready() && serving::next_end() == end;
+        let file_end = file_lease::next_end();
+        let serve_end = serving::next_end();
+        let end = serve_end.min(file_end.unwrap_or(serving::NEVER));
+        let nothing = || !azos_caps::cap_store::sweep_ready() && serving::next_end() == serve_end && file_lease::next_end() == file_end;
         // The end of a serve capability wakes nobody: the sleep is cut to it.
         let left = serving::time_left(end);
         if left == 0 {
@@ -29,11 +32,12 @@ fn capsweep_task(_: usize) {
         } else if azos_caps::cap_store::withdrawn_waits() {
             // A step of a transfer that ends wakes nobody when no capability was asked for it.
             WORK.wait_if_for_ns(Site::Claim, left, nothing);
-        } else if end != serving::NEVER {
+        } else if end != serving::NEVER || file_end.is_some() {
             WORK.wait_if_up_to(left, nothing);
         } else {
             WORK.wait_if(nothing);
         }
+        file_lease::end_due();
         serving::end_due();
         azos_caps::cap_store::end_withdrawn();
         azos_caps::cap_store::sweep();

@@ -40,8 +40,7 @@ fn host(e: McfgEntry, bridges: &[Bridge]) -> Result<Option<PciHost>, &'static st
     let written = node(&mut f, &e, bridges, |_, _| Ok(()), |_| Ok(()))?;
     f.end();
     f.finish().expect("fits");
-    // SAFETY: the tree is whole.
-    let host = unsafe { dtb_pci_host(out.as_ptr()) };
+    let host = dtb_pci_host(azos_dtb::check(&out).expect("a whole tree"));
     assert_eq!(host.is_some(), written);
     Ok(host)
 }

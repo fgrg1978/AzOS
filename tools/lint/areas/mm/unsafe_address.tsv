@@ -10,9 +10,9 @@ crates/core/mm/src/kheap.rs	1	0
 crates/core/mm/src/memobj/word.rs	1	0
 crates/core/mm/src/pmm.rs	5	0
 crates/core/mm/src/text_poke.rs	1	0
-crates/core/mm/src/vmm.rs	2	0
-crates/core/mm/src/vmm_user.rs	7	0
-crates/core/mm/src/vmm_walk.rs	22	0
+crates/core/mm/src/vmm.rs	1	0
+crates/core/mm/src/vmm_user.rs	4	0
+crates/core/mm/src/vmm_walk.rs	2	0
 kernel/src/boot/stacks.rs	1	0
 userspace/lib/ualloc/src/chunk.rs	3	0
 userspace/lib/ualloc/src/engine.rs	2	0

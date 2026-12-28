@@ -63,7 +63,7 @@ fn task_info_id(flags: u64) -> Result<TaskId, DomainError> {
 pub struct Spawned {
     /// `READ | WRITE` on the child's Domain: stop it, and with Kconfig `DOMAIN_CAP` narrow and watch it. `None` when the kernel wrote none.
     pub task: Option<Cap<Domain>>,
-    /// The kernel's id for the task, the same number [`reap_any`] returns.
+    /// The kernel's id for the task, the same number [`next_child_exit`] returns.
     pub id: u32,
 }
 
@@ -296,10 +296,10 @@ fn label_of(task: azos_abi::cap::HandleWord) -> Result<u64, DomainError> {
 }
 }
 
-/// Reap the first child to end, timeout as [`wait`]. `Pending` if none ended, and also when `timeout_ns` is 0 and there is no child.
+/// Take the next child exit notice from the caller's Domain, with timeout as in [`wait`]. `Pending` if none ended, and also when `timeout_ns` is 0 and there is no child.
 /// `NotHeld` when the wait would sleep and no child could end.
 #[inline(always)]
-pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
+pub fn next_child_exit(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
     let (r, rep) = invoke_values::<DOMAIN_WAIT>(DOMAIN_SELF.to_word(), [timeout_ns, 0, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));

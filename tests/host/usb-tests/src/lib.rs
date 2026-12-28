@@ -49,6 +49,11 @@
 //! | `canary-dwc2-halt-ignored` | a DWC2 channel that never halted is taken for halted | `dwc2::a_channel_that_will_not_halt_kills_the_controller` |
 //! | `canary-arena-clean` | an arena page zeroed and never cleaned for a non-coherent controller | `a_noncoherent_controller_enumerates_through_a_hub_and_reuses_its_pages` |
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 pub mod devices;
 #[cfg(any(test, fuzzing))]
 pub mod fuzz_class;

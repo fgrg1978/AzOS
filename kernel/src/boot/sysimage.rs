@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Read `SYSIMG.ELF` and `STDIMG.ELF`, hash each, and admit it only as the image this build sealed. A missing or refused file leaves that image out: its clients are refused by name and every other program runs.
-//! Every outcome is a `Rule::BootChain` record, subject [`STAGE`]: the first 8 bytes of the file's SHA-256 (0 if it did not read), the first 8 of the sealed digest, and [`reason`] (0 when admitted). A refusal is `Refuse`, so it reaches the durable sink.
+//! Every outcome is a `Rule::BootChain` record, subject [`STAGE`]: the first 8 bytes of the file's SHA-256 (0 if it did not read), the first 8 of the sealed digest, and the system-image refusal code (0 when admitted). A refusal is `Refuse`, so it reaches the durable sink.
 
 use azos_arch::PAGE_SIZE;
 use azos_decision::numbers::BootStage;
@@ -15,17 +15,6 @@ const PATHS: [&str; SYSIMAGES] = ["/fat/SYSIMG.ELF", "/fat/STDIMG.ELF"];
 const MAX_FILE: usize = 0x20_0000 + PAGE_SIZE + 0x20_0000 / 63 + 16;
 /// The boot-chain stage a system-image record names (CPU microcode is 6).
 pub(crate) const STAGE: u32 = BootStage::SystemImage as u32;
-
-fn reason(r: SysImageFileRefusal) -> u64 {
-    match r {
-        SysImageFileRefusal::NotBuilt => 1,
-        SysImageFileRefusal::Missing => 2,
-        SysImageFileRefusal::Digest => 3,
-        SysImageFileRefusal::Layout => 4,
-        SysImageFileRefusal::Reloc => 5,
-        SysImageFileRefusal::Place => 6,
-    }
-}
 
 fn head(d: &[u8; 32]) -> u64 {
     u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
@@ -66,7 +55,7 @@ fn install(which: usize, expected: [u8; 32]) {
             let receipt = if canary!("sysimage-unrecorded") {
                 0
             } else {
-                azos_decision::numbers::record_boot_stage(Verdict::Refuse, BootStage::SystemImage, [head(&got), head(&expected), reason(r)])
+                azos_decision::numbers::record_boot_stage(Verdict::Refuse, BootStage::SystemImage, [head(&got), head(&expected), r as u64])
             };
             if receipt != 0 {
                 kprintln!("[SYSIMG] refusal recorded (BootChain stage {}, receipt {})", STAGE, receipt);
@@ -86,11 +75,11 @@ fn load(which: usize, expected: [u8; 32]) -> (Result<(usize, usize), SysImageFil
     if size == 0 || size > MAX_FILE {
         return (Err(SysImageFileRefusal::Layout), [0; 32]);
     }
-    let pages = size.div_ceil(PAGE_SIZE);
-    let Ok(pa) = azos_mm::pmm::alloc_contiguous(pages) else { return (Err(SysImageFileRefusal::Missing), [0; 32]) };
-    // SAFETY: a run of `pages` frames just allocated, reached through the
-    // kernel's map of RAM and freed below before anything else sees it.
-    let buf = unsafe { core::slice::from_raw_parts_mut(azos_mm::addr::phys_to_virt(pa.as_usize()) as *mut u8, size) };
+    let mut frames = match azos_sched::sysimage::file_buffer(size) {
+        Ok(frames) => frames,
+        Err(why) => return (Err(why), [0; 32]),
+    };
+    let buf = &mut frames.bytes()[..size];
     let mut digest = [0u8; 32];
     let res = match azos_fs::vfs_read_whole(path, buf, usize::MAX, &mut |_| {}) {
         super::topology::FileRead::Read(n) if n == size => {
@@ -99,6 +88,5 @@ fn load(which: usize, expected: [u8; 32]) -> (Result<(usize, usize), SysImageFil
         }
         _ => Err(SysImageFileRefusal::Missing),
     };
-    azos_mm::pmm::free_run(pa, pages);
     (res, digest)
 }

@@ -234,3 +234,17 @@ fn borrow_ceiling_follows_the_row() {
         assert_eq!(borrow_limit_for(pages, pct, kib), want, "{pages} pages, {pct} %, {kib} KiB");
     }
 }
+
+#[test]
+fn charge_spans_are_separate() {
+    let clock = core::cell::Cell::new(0u64);
+    let advance = |delta| clock.set(clock.get() + delta);
+    let map = || { advance(11); Ok(0x4000) };
+    let touch = |va| { assert_eq!(va, 0x4000); advance(17); };
+    let unmap = |va| { assert_eq!(va, 0x4000); advance(23); Ok(()) };
+    let t = super::fault_cost::measure::<true>(2, || clock.get(), map, touch, unmap).unwrap();
+    assert_eq!((t.map, t.fault, t.unmap), (22, 34, 46));
+    let t = super::fault_cost::measure::<false>(2, || clock.get(), map, touch, unmap).unwrap();
+    assert_eq!((t.map, t.fault, t.unmap), (0, 34, 0));
+    assert!(matches!(super::fault_cost::measure::<true>(2, || clock.get(), map, touch, |_| Err(-1)), Err(-1)));
+}

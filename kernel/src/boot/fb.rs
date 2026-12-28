@@ -50,8 +50,7 @@ impl core::fmt::Display for Reach {
     }
 }
 
-fn discover(dtb_ptr: usize) -> Option<Found> {
-    let _ = dtb_ptr;
+fn discover() -> Option<Found> {
     if let Some(g) = azos_drv_virtio::virtio::gpu::framebuffer() {
         return Some(Found {
             source: "virtio-gpu",
@@ -88,12 +87,8 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
-    if dtb_ptr != 0 {
-        // SAFETY: the boot's own DTB pointer, as `read_cmdline` uses it.
-        let node = unsafe {
-            azos_dtb::dtb_simple_framebuffer(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8)
-        };
-        if let Some(n) = node {
+    {
+        if let Some(n) = crate::boot::dt_tree::tree().and_then(azos_dtb::dtb_simple_framebuffer) {
             let Some(format) = PixelFormat::from_dt(&n.format) else {
                 kwarn!("[FB] simple-framebuffer format {:?} is not drawn", core::str::from_utf8(&n.format).unwrap_or("?"));
                 return None;
@@ -104,8 +99,8 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
     None
 }
 
-pub(crate) fn init(dtb_ptr: usize) {
-    let Some(Found { source, info, over, ram }) = discover(dtb_ptr) else {
+pub(crate) fn init() {
+    let Some(Found { source, info, over, ram }) = discover() else {
         kwarn!("[FB] no framebuffer: this start has no screen");
         return;
     };

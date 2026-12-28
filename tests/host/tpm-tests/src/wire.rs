@@ -214,13 +214,13 @@ fn a_named_tpm_counts_as_found() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
     let body = |head: &str| tpm.split(head).nth(1).and_then(|f| f.split("\n}\n").next()).unwrap_or_else(|| panic!("no {head}"));
     let found = "FOUND.store(true, Ordering::Relaxed);";
-    let x86 = body("fn probe(_dtb_ptr: usize) -> Option<Probed> {");
+    let x86 = body("#[cfg(target_arch = \"x86_64\")]\nfn probe() -> Option<Probed> {");
     let named = x86.find("p.acpi.tpm2").unwrap();
     let kept = x86.find(found).expect("an ACPI table that names a TPM is not kept as one found");
     assert!(named < kept && !x86[..kept].contains("return None"), "the boot gives up before it says a TPM is named");
     assert!(kept < x86.find("Tpm2Table::parse(").unwrap());
-    let tree = body("fn probe(dtb_ptr: usize) -> Option<Probed> {");
-    let asked = tree.find("    if unsafe { azos_dtb::dtb_leaves_out(blob, b\"tpm\") } {").expect("the ACPI-made tree is not asked");
+    let tree = body("#[cfg(not(target_arch = \"x86_64\"))]\nfn probe() -> Option<Probed> {");
+    let asked = tree.find("    if azos_dtb::dtb_leaves_out(blob, b\"tpm\") {").expect("the ACPI-made tree is not asked");
     let branch = tree[asked..].split("\n    }\n").next().unwrap();
     assert!(branch.contains(found), "a TPM only AML describes is not kept as one found");
     let node = tree.find("    if FOUND.load(Ordering::Relaxed) {\n        return spi;\n    }\n").expect("the name is asked over a node");
@@ -347,7 +347,7 @@ fn gone_floor_is_a_loss() {
 fn lost_floor_stops_or_asks() {
     let main = include_str!("../../../../kernel/src/main.rs");
     let at = |what: &str| main.find(what).unwrap_or_else(|| panic!("no {what}"));
-    let stop = at("    boot::floor_loss::stop_without_floor(dtb_ptr);");
+    let stop = at("    boot::floor_loss::stop_without_floor();");
     assert!(at("    boot::recover_persistent_state();") < stop, "the running slot is not known yet");
     assert!(stop < at("boot::network_allowed() && install_net()") && stop < at("    boot::init_scheduler("), "the start goes on first");
     let loss = include_str!("../../../../kernel/src/boot/floor_loss.rs");
@@ -484,7 +484,7 @@ fn entropy_credit_follows_the_tpm() {
     assert!(credit.contains("CpuCredit::Credit if !bus.credits(trusted) => CpuCredit::MixOnly"), "a TPM on a board bus keeps its credit");
     assert!(credit.contains("azos_limits::TPM_BUS_TRUSTED"));
     let used = entropy.find("tpm::credit()").expect("the entropy step reads the configured credit, not the TPM's");
-    assert!(entropy.find("tpm::init(dtb_ptr)").unwrap() < used, "the credit is read before a TPM is found");
+    assert!(entropy.find("tpm::init()").unwrap() < used, "the credit is read before a TPM is found");
     assert!(!entropy.contains("let credit = crate::boot::tpm::CREDIT"));
     let bus = &tpm[tpm.find("fn bus(&self) -> azos_tpm::Bus").expect("Iface does not forward the bus")..];
     assert!(bus[..bus.find("\n    }\n").unwrap()].contains("Iface::Crb(c) => c.bus()"));
@@ -713,8 +713,7 @@ fn tree(spi_status: Option<&str>, children: impl FnOnce(&mut Fdt)) -> Vec<u8> {
 }
 
 fn find(blob: &[u8]) -> Option<azos_dtb::DtSpiSlave> {
-    // SAFETY: `blob` is a complete tree this test built.
-    unsafe { azos_dtb::dtb_spi_slave(blob.as_ptr(), b"tcg,tpm_tis-spi") }
+    azos_dtb::dtb_spi_slave(azos_dtb::check(&blob).expect("a whole tree"), b"tcg,tpm_tis-spi")
 }
 
 #[test]
@@ -726,8 +725,7 @@ fn dt_node_cs_and_clock() {
     assert_eq!(find(&blob), Some(azos_dtb::DtSpiSlave { cs: 0, max_hz: 0 }));
     // The device list skips the node (a chip select is not a window), which is why the kernel walks for it.
     let mut listed = 0;
-    // SAFETY: as above.
-    unsafe { azos_dtb::dtb_devices(blob.as_ptr(), &mut |d: &azos_dtb::DtDevice<'_>| {
+    { azos_dtb::dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &azos_dtb::DtDevice<'_>| {
         assert!(!d.name.starts_with(b"tpm"), "a SPI slave must not be a bus device");
         listed += 1;
     }) };
@@ -752,14 +750,14 @@ fn device_tree_tpm_node_refusals() {
         tpm_node(f, "tpm@2", None, Some(2), Some(1_000_000));
     });
     assert_eq!(find(&two), Some(azos_dtb::DtSpiSlave { cs: 2, max_hz: 1_000_000 }));
-    // A truncated or foreign blob is None, not a read past the end.
+    // A truncated or foreign blob is refused before any lookup, not read past its end.
     let good = tree(None, |f| tpm_node(f, "tpm@1", None, Some(1), None));
     let mut cut = good.clone();
     let total = cut.len() as u32 - 8;
     cut[4..8].copy_from_slice(&total.to_be_bytes());
     cut.truncate(total as usize);
-    assert_eq!(find(&cut), None);
-    assert_eq!(find(&[0u8; 64]), None);
+    assert!(azos_dtb::check(&&cut[..]).is_err(), "a truncated tree");
+    assert!(azos_dtb::check(&&[0u8; 64][..]).is_err(), "no tree at all");
 }
 
 fn packet(tag: &str, code: u32, body: &str) -> String {

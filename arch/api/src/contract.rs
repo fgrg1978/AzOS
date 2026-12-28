@@ -314,6 +314,8 @@ pub struct MsiHooks {
     pub supported: fn() -> bool,
     pub alloc: fn() -> Option<u32>,
     pub free: fn(u32),
+    /// Retire the translation for this requester and identity; keep the identity reserved on failure.
+    pub unroute: fn(rid: u32, id: u32) -> bool,
     /// riscv64: an IMSIC file is enabled by its own hart; another hart is asked by mailbox and IPI, so the identity is on a moment later.
     pub enable: fn(u32, u32) -> bool,
     /// Address and data a function writes to raise `vector` on `cpu`. `rid` is its requester id. riscv64 needs it behind an IOMMU,

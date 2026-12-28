@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A name is looked up in the caller's process only. The graph and the state pool are process globals.
 
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 use azos_sync_tests::pi_futex::{block_commit, *};
 use azos_sync_tests::pi_names::*;
 use azos_sync_tests::waitgraph::*;
@@ -144,9 +148,7 @@ fn two_processes() -> ThreadNames {
 /// process): B's thread is taken as the owner and boosted.
 #[test]
 fn a_forged_name_of_another_process_boosts_nothing() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let _g = setup();
     let n = two_processes();
     let foreign = n.native_of(7).expect("B's third member has a name").raw();
@@ -171,9 +173,7 @@ fn a_forged_name_of_another_process_boosts_nothing() {
 /// the slot's new thread is taken as the owner and boosted.
 #[test]
 fn a_stale_slot_boosts_nothing() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let _g = setup();
     let n = two_processes();
     let old = n.native_of(2).expect("a member's name");
@@ -207,9 +207,7 @@ fn a_stale_slot_boosts_nothing() {
 /// is handed the word with `FUTEX_OWNER_DIED`.
 #[test]
 fn never_issued_name_is_stale() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let _g = setup();
     let n = two_processes();
     let b_third = n.native_of(7).expect("B's third member");
@@ -235,9 +233,7 @@ fn never_issued_name_is_stale() {
 /// A never issued read as ended.
 #[test]
 fn ended_ignores_other_processes() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let n = two_processes();
     let a_second = n.native_of(3).expect("A's second member");
     assert_eq!(n.native_of(6), Some(a_second), "B's second member has the same name");
@@ -259,9 +255,7 @@ fn ended_ignores_other_processes() {
 /// ended member's word answers stale once its process is alone.
 #[test]
 fn lone_process_keeps_names() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let n = ThreadNames::new();
     n.form(0, 1);
     let first = n.join(0, 0, 2).expect("a name");
@@ -288,9 +282,7 @@ fn lone_process_keeps_names() {
 /// **Canary.** `PiBucket::owner_ended` false: the locker gets `CapStale`.
 #[test]
 fn ended_owner_word_is_marked() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let _g = setup();
     let n = two_processes();
     let mut w = word(&n, Words::Native, 0);
@@ -315,9 +307,7 @@ fn ended_owner_word_is_marked() {
 /// Mutants `pi-broken-lock-reopens`, `pi-broken-lock-taken`.
 #[test]
 fn unrepaired_lock_is_closed() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let _g = setup();
     let n = two_processes();
     n.set_foreign(3, PiName::new(502));
@@ -350,9 +340,7 @@ fn closed_word_names_nobody() {
 /// **Canary.** `PiBucket::robust` false: the native heir gets the word unmarked.
 #[test]
 fn ended_owner_heir_is_told() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     for words in [Words::Native, Words::Foreign] {
         let _g = setup();
         let n = two_processes();
@@ -386,9 +374,7 @@ fn ended_owner_heir_is_told() {
 /// thread's name): the waiter finds its own name in the word, `Deadlock`.
 #[test]
 fn a_real_owner_is_boosted_and_unboosted() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let _g = setup();
     let n = two_processes();
     let mut w = word(&n, Words::Native, 0);
@@ -418,9 +404,7 @@ fn a_real_owner_is_boosted_and_unboosted() {
 /// one): the id gives nobody and the urgent thread is refused.
 #[test]
 fn a_hosted_linux_lock_boosts_the_thread_its_id_names() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let _g = setup();
     let n = two_processes();
     for (t, id) in [(1, 500), (2, 501), (3, 502), (4, 600), (5, 502)] {
@@ -462,9 +446,7 @@ fn a_linux_tid_of_another_process_names_nobody() {
 /// a group's first thread keeps it; a slot's names stay below the owner field.
 #[test]
 fn names_fit_the_word() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let n = ThreadNames::new();
     assert_eq!(n.native_of(1), Some(FIRST));
     assert_eq!(n.resolve_native(1, FIRST), Some(1), "a process's only thread");
@@ -486,9 +468,7 @@ fn names_fit_the_word() {
 /// lookup: `nothing_registered_is_enosys`).
 #[test]
 fn with_futex_pi_off_no_name_gives_a_thread() {
-    if ON {
-        return;
-    }
+    host_needs!(!ON, "CONFIG_FUTEX_PI=n");
     let n = ThreadNames::new();
     n.form(0, 1);
     assert_eq!(n.join(0, 0, 2), None);
@@ -501,9 +481,7 @@ fn with_futex_pi_off_no_name_gives_a_thread() {
 /// A thread that is not the first one execs: it ends, and the first thread runs the image, with the name it always had.
 #[test]
 fn exec_by_member_keeps_first() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FUTEX_PI=y");
     let n = ThreadNames::new();
     n.form(0, 1);
     let m = n.join(0, 0, 2).expect("a name");

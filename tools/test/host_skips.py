@@ -27,6 +27,9 @@ PRINTS = r"(?:e?print(?:ln)?!\([^;]*\);\s*)?"
 IF_RE = r"^%s    if ([^{}\n]*(?:\n[^{}\n]*)?)\{\s*" + PRINTS + r"return;?\s*\}"
 LET_RE = r"^%s    let [^;{}]*\belse\s*\{\s*" + PRINTS + r"return;?\s*\}"
 CONST_RE = re.compile(r"\b[A-Z][A-Z0-9_]{1,}\b")
+# Files whose bare early returns another block converts; an entry whose file has none left fails
+# (tools/gate/gate_rows.py --check-skips, tools/lint/host_silent_return_lint.py).
+BARE_OWED = {"tests/host/syscall-tests/src/motor_guards.rs": "the motor block"}
 CALL_RE = re.compile(r"!?\w+\(\)")
 
 
@@ -148,6 +151,7 @@ ROWS = {
     "anon_run_host_row": lambda a: ("syscall-tests", on("CONFIG_MM_ANON_RUNS", "y"), ["anon_runs"]),
     "lazy_host_row": lambda a: ((a[3:] or ["topology-tests"])[0], on("CONFIG_LAZY_START", a[1]), [a[2]]),
     "suspend_host_row": lambda a: (a[2], on("CONFIG_SUSPEND_FREEZER", a[1]), [a[3]]),
+    "pi_names_off_row": lambda a: ("sync-tests", on("CONFIG_FUTEX_PI", "n"), ["with_futex_pi_off"]),
 }
 
 

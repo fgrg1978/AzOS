@@ -6,6 +6,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Ring-3 memory pressure driver: fills past RAM under a frame budget, so the kernel's reclaim task compresses and swaps real pages, then verifies them, round-trips a purgeable object and runs into the limit."
 
+[features]
+pressure-freeze-test = []
+
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
@@ -25,4 +28,5 @@ panic = "abort"
 # USERSPACE_MEMPRESS, the reclaim overlay); no preset does.
 [package.metadata.azos]
 images = ["MEMPRESS.ELF"]
+check_addons = ["pressure-freeze-test"]
 start = "MM_RECLAIM_COMPRESS"

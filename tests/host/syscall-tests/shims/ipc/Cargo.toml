@@ -7,6 +7,7 @@ publish = false
 description = "Host stand-in for azos_ipc, used only by tests/host/syscall-tests. NOT part of the kernel."
 
 [features]
+borrowed-ring-runs-canary = []
 # Mirrors azos_caps's (the pulled-in cap_store.rs): the Linux fork copies its descriptors through it.
 default = ["personality-linux"]
 personality-linux = []
@@ -278,7 +279,7 @@ swap-grant-lendable-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 install-at-swept-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
-fork-reserve-live-canary = []
+reservation-is-live-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
 endpoint-device-gen-after-grant-canary = []

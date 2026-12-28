@@ -9,6 +9,13 @@ use azos_arch_api::kaslr::*;
 
 mod elf;
 
+#[path = "../../../../kernel/src/boot/dt_handoff.rs"]
+mod dt_handoff;
+
+fn take_seed(blob: &mut [u8]) -> Option<u64> {
+    azos_dtb::DtbMut::check(blob).ok()?.take_kaslr_seed()
+}
+
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_BEGIN_NODE: u32 = 1;
 const FDT_END_NODE: u32 = 2;
@@ -242,11 +249,10 @@ fn a_relative_entry_naming_a_symbol_is_refused() {
 }
 
 #[test]
-fn a_zero_seed_is_no_source() {
+fn zero_seed_gives_none() {
     let z = [0u8; 8];
     let mut b = fdt_props(&[("kaslr-seed", &z[..])], "chosen");
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
+    assert_eq!(take_seed(&mut b), None);
 }
 
 #[test]
@@ -304,48 +310,78 @@ fn fdt(seed: u64, seed_len: u32, chosen_name: &str) -> Vec<u8> {
     st.extend(be(FDT_END_NODE));
     st.extend(be(FDT_END_NODE));
     st.extend(be(FDT_END));
-    let off_struct = 40u32;
+    let off_struct = 56u32;
     let off_strings = off_struct + st.len() as u32;
     let total = off_strings + strings.len() as u32;
     let mut b = Vec::new();
-    for v in [FDT_MAGIC, total, off_struct, off_strings, 0 /* off_mem_rsvmap */, 17, 16, 0, strings.len() as u32, st.len() as u32] {
+    for v in [FDT_MAGIC, total, off_struct, off_strings, 40, 17, 16, 0, strings.len() as u32, st.len() as u32] {
         b.extend(be(v));
     }
+    b.extend([0; 16]);
     b.extend(&st);
     b.extend(strings);
     b
 }
 
 #[test]
-fn the_dt_seed_is_returned_and_erased() {
+fn supplied_damage_is_fatal() {
+    use azos_dtb::Damage;
+    let valid = fdt(23, 8, "chosen");
+    assert_eq!(dt_handoff::failure(azos_dtb::check(&valid), true), None);
+    assert_eq!(dt_handoff::failure(Err(Damage::Short), false), None);
+    assert_eq!(dt_handoff::failure(Err(Damage::Magic), true), Some(Damage::Magic));
+}
+
+#[test]
+fn handoff_retains_validation() {
+    use azos_dtb::Damage;
+    let bytes = Box::leak(fdt(7, 8, "chosen").into_boxed_slice());
+    let len = bytes.len();
+    let at = bytes.as_mut_ptr() as usize;
+    for (available, img, end, error) in [
+        (len - 1, 0, 0, Some(Damage::Short)),
+        (len, at as u64 + 48, at as u64 + 52, Some(Damage::Layout)),
+        (len, 0, 0, None),
+    ] {
+        // SAFETY: this test owns the leaked, writable tree throughout both stages.
+        let seed = unsafe { dt_handoff::kaslr_seed(at, available, img, end) };
+        let result = dt_handoff::take_prechecked(at).expect("boot receives the validation result");
+        assert_eq!(seed, error.is_none().then_some(7));
+        assert_eq!(result.as_ref().err().copied(), error);
+        if let Ok(mut tree) = result {
+            assert_eq!(tree.take_kaslr_seed(), None);
+            assert_eq!(tree.into_tree().blob().as_ptr() as usize, at);
+        }
+        assert!(dt_handoff::take_prechecked(at).is_none());
+    }
+}
+
+#[test]
+fn chosen_seed_is_erased() {
     let mut b = fdt(0x0123_4567_89AB_CDEF, 8, "chosen");
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0x0123_4567_89AB_CDEF));
+    assert_eq!(take_seed(&mut b), Some(0x0123_4567_89AB_CDEF));
     // Erased in place: asking again finds a zero seed, which is no source.
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
+    assert_eq!(take_seed(&mut b), None);
     assert!(!b.windows(8).any(|w| w == 0x0123_4567_89AB_CDEFu64.to_be_bytes()), "the seed is gone from memory");
     assert!(b.windows(8).any(|w| w == 0x1111_1111_1111_1111u64.to_be_bytes()), "the decoy was not touched");
 }
 
 #[test]
-fn the_dt_seed_is_read_only_from_chosen_and_only_when_eight_bytes() {
+fn requires_chosen_seed_word() {
     let mut b = fdt(5, 8, "chosen2"); // not /chosen
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
+    assert_eq!(take_seed(&mut b), None);
     let mut b = fdt(5, 4, "chosen"); // 4 bytes
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
+    assert_eq!(take_seed(&mut b), None);
     let mut b = fdt(5, 16, "chosen"); // 16 bytes
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
+    assert_eq!(take_seed(&mut b), None);
 }
 
 #[test]
-fn a_damaged_or_foreign_blob_gives_none_without_reading_outside_it() {
+fn damaged_blob_gives_no_seed() {
     // Not a device tree.
     let mut z = vec![0u8; 64];
-    assert_eq!(unsafe { take_dt_seed(z.as_mut_ptr(), 64) }, None);
-    // Every truncation of a good tree is None or the seed, never a crash.
+    assert_eq!(take_seed(&mut z), None);
+    // A cut tree must not supply a seed.
     let good = fdt(0xAA, 8, "chosen");
     // The bytes past the cut are set to two different values: a read past
     // it would make the two answers differ.
@@ -353,29 +389,27 @@ fn a_damaged_or_foreign_blob_gives_none_without_reading_outside_it() {
         let (mut zeros, mut ones) = (good.clone(), good.clone());
         zeros[cut..].fill(0x00);
         ones[cut..].fill(0xFF);
-        let a = unsafe { take_dt_seed(zeros.as_mut_ptr(), cut) };
-        let b = unsafe { take_dt_seed(ones.as_mut_ptr(), cut) };
+        let a = take_seed(&mut zeros[..cut]);
+        let b = take_seed(&mut ones[..cut]);
         assert_eq!(a, b, "cut at {cut}: the answer depends on bytes past the cap");
     }
     // The cap wins over a header that claims more than the caller owns.
     let mut b = good.clone();
     let cap = b.len() - 1;
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), cap) }, Some(0xAA), "the seed lies before the cut");
+    assert_eq!(take_seed(&mut b[..cap]), None, "even a cut after the seed invalidates the tree");
     let mut b = good.clone();
     let cap = b.len() - 10; // cuts the name of the property
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), cap) }, None, "a cut inside the strings hides the name");
+    assert_eq!(take_seed(&mut b[..cap]), None, "a cut inside the strings hides the name");
     // Lengths designed to overflow offset arithmetic.
     let mut b = good.clone();
     b[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
+    assert_eq!(take_seed(&mut b), None);
     // Every word of the structure block replaced by 0xFFFFFFFF in turn.
     let mut b = good.clone();
     for i in 40..b.len().saturating_sub(4) {
         let saved: [u8; 4] = b[i..i + 4].try_into().unwrap();
         b[i..i + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-        let n = b.len();
-        let _ = unsafe { take_dt_seed(b.as_mut_ptr(), n) };
+        let _ = take_seed(&mut b);
         b[i..i + 4].copy_from_slice(&saved);
     }
 }
@@ -411,13 +445,14 @@ fn fdt_props(props: &[(&str, &[u8])], chosen_name: &str) -> Vec<u8> {
     st.extend(be(FDT_END_NODE));
     st.extend(be(FDT_END_NODE));
     st.extend(be(FDT_END));
-    let off_struct = 40u32;
+    let off_struct = 56u32;
     let off_strings = off_struct + st.len() as u32;
     let total = off_strings + strings.len() as u32;
     let mut b = Vec::new();
-    for v in [FDT_MAGIC, total, off_struct, off_strings, 0, 17, 16, 0, strings.len() as u32, st.len() as u32] {
+    for v in [FDT_MAGIC, total, off_struct, off_strings, 40, 17, 16, 0, strings.len() as u32, st.len() as u32] {
         b.extend(be(v));
     }
+    b.extend([0; 16]);
     b.extend(&st);
     b.extend(&strings);
     b
@@ -435,50 +470,38 @@ fn slide_preserves_pool_input() {
         let mut expected = blob.clone();
         let at = expected.windows(8).position(|w| w == kaslr).unwrap();
         expected[at..at + 8].fill(0);
-        // SAFETY: the test owns the complete writable tree.
-        let seed = unsafe { take_dt_seed(blob.as_mut_ptr(), blob.len()) };
+        let seed = take_seed(&mut blob);
         assert_eq!(seed, Some(u64::from_be_bytes(kaslr)));
         assert_eq!(blob, expected);
-        // SAFETY: same tree, with only rng-seed left.
-        assert_eq!(unsafe { take_dt_seed(blob.as_mut_ptr(), blob.len()) }, None);
+        assert_eq!(take_seed(&mut blob), None);
         assert_eq!(blob, expected);
     }
 }
 
 #[test]
-fn truncation_preserves_taken_seed() {
+fn truncation_preserves_seed() {
     let r = [7u8; 8];
     let want = u64::from_be_bytes(r);
     let good = fdt_props(&[("kaslr-seed", &r[..]), ("bootargs", b"x\0")], "chosen");
     let mut b = good.clone();
-    let n = b.len();
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(want));
-    // Every truncation: the seed is either still in memory (and the call may
-    // say None) or erased, and then it must have been reported.
-    let mut saw_erased = false;
+    assert_eq!(take_seed(&mut b), Some(want));
     for cut in 0..good.len() {
         let mut t = good[..cut].to_vec();
-        let had = t.windows(8).any(|w| w == r);
-        let got = unsafe { take_dt_seed(t.as_mut_ptr(), cut) };
-        let erased = had && !t.windows(8).any(|w| w == r);
-        if erased {
-            saw_erased = true;
-            assert_eq!(got, Some(want), "cut {cut}: erased implies reported");
-        }
+        assert_eq!(take_seed(&mut t), None);
+        assert_eq!(t, good[..cut]);
     }
-    assert!(saw_erased, "the property was complete in at least one truncation");
 }
 
 
 #[test]
-fn the_tree_is_measured_by_its_header_not_by_the_window() {
+fn firmware_extent_fits_window() {
     let mut b = fdt(0xAA, 8, "chosen");
     let n = b.len();
-    assert_eq!(unsafe { fdt_size(b.as_ptr(), 1 << 20) }, Some(n), "the header's totalsize");
-    assert_eq!(unsafe { fdt_size(b.as_ptr(), 20) }, Some(20), "capped at what the caller owns");
-    assert_eq!(unsafe { fdt_size(b.as_ptr(), 4) }, None, "too short for the header");
+    assert_eq!(azos_dtb::extent(&b, 1 << 20), Ok(n));
+    assert_eq!(azos_dtb::extent(&b, 20), Err(azos_dtb::Damage::Short));
+    assert_eq!(azos_dtb::extent(&b[..4], n), Err(azos_dtb::Damage::Short));
     b[0] ^= 1;
-    assert_eq!(unsafe { fdt_size(b.as_ptr(), n) }, None, "not a device tree");
+    assert_eq!(azos_dtb::extent(&b, n), Err(azos_dtb::Damage::Magic));
     // QEMU virt (aarch64): the tree at the base of DRAM, the Image 512 KiB above it. The window
     // the identity map gives the tree (the rest of the gigabyte) covers the image; the tree
     // itself does not, and that is the bound the overlap guard uses.

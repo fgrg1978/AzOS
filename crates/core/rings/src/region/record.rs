@@ -86,7 +86,7 @@ pub const MAGIC: u32 = u32::from_le_bytes(*b"REC1");
 /// [`crate::version`] layout. Byte 4 holds the major in the low half and the
 /// minor in the high half. 2.0: `cpu` has 16 bits and a slot no longer repeats
 /// its ring's source.
-pub const VERSION_OF: Version = Version::new(2, 0);
+pub const VERSION_OF: Version = Version::new(2, 1);
 /// [`VERSION_OF`] packed into the header word.
 pub const VERSION: u32 = VERSION_OF.major as u32 | (VERSION_OF.minor as u32) << 16;
 /// Surface name a [`FormatError`] for this region carries.
@@ -164,6 +164,10 @@ pub struct Envelope {
     pub len: u16,
     pub cpu: u16,
     pub flags: u8,
+}
+
+impl Envelope {
+    const EMPTY: Self = Self { seq: 0, ts: 0, clock: 0, source: 0, kind: 0, len: 0, cpu: 0, flags: 0 };
 }
 
 /// Producer-side description of one ring.
@@ -871,17 +875,20 @@ pub struct Merge<const P: usize> {
 }
 
 impl<const P: usize> Merge<P> {
+    /// An idle reader with no mapped rings, suitable for static storage.
+    pub const EMPTY: Self = Self {
+        region: Region { rings: 0, ts_hz: 0, geom: [Geom::NONE; MAX_RINGS] },
+        cursor: [0; MAX_RINGS],
+        have: [false; MAX_RINGS],
+        env: [Envelope::EMPTY; MAX_RINGS],
+        buf: [[0; P]; MAX_RINGS],
+        lost: [0; MAX_RINGS],
+        stale: [0; MAX_RINGS],
+    };
+
     /// A reader of `region` that starts at the oldest record of each ring.
     pub fn oldest(region: Region) -> Self {
-        let mut m = Merge {
-            region,
-            cursor: [0; MAX_RINGS],
-            have: [false; MAX_RINGS],
-            env: [Envelope::default(); MAX_RINGS],
-            buf: [[0; P]; MAX_RINGS],
-            lost: [0; MAX_RINGS],
-            stale: [0; MAX_RINGS],
-        };
+        let mut m = Self { region, ..Self::EMPTY };
         for i in 0..region.rings() {
             m.cursor[i] = region.ring(i).map_or(0, |r| r.oldest());
         }

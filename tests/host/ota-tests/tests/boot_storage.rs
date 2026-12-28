@@ -286,6 +286,8 @@ fn reset() -> MutexGuard<'static, ()> {
         vfs_mount_fs(b"/fat", &Volume).unwrap();
         floor_anchor::install(&ANCHOR);
     });
+    slots::ota_floor_task(false);
+    let _ = slots::ota_floor_pass();
     floor::install(&BACKEND, HELD.load(SeqCst));
     FAULT.store(Fault::None as u8, SeqCst);
     UNREADABLE.store(0, SeqCst);
@@ -1341,6 +1343,35 @@ fn confirm_commits_the_verified_epoch() {
     assert_eq!(raises(), before + 1);
 }
 
+/// With a floor task the boot-good mark, run in `log-flush`, leaves the TPM alone: the verified epoch reaches it in the
+/// task's pass, once. The kernel makes the task before the mark can be asked, and wakes it after the ask let BOOTMETA go.
+/// **Mutants** `mark-writes-tpm-in-flush`, `floor-pass-forgets-version`, `floor-owed-unseen`, `floor-task-unasked`, `floor-woken-inside-ask`: red.
+#[test]
+fn tpm_floor_in_own_task() {
+    let _guard = reset();
+    let held = HELD.load(SeqCst);
+    assert!(slots::ota_boot_validate().recorded);
+    slots::ota_retain_verified_epoch(SLOT_A, held + 2);
+    slots::ota_floor_task(true);
+    let before = raises();
+    assert!(!slots::ota_floor_owed());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    assert_eq!((HELD.load(SeqCst), raises()), (held, before), "the mark reached the TPM");
+    assert!(slots::ota_floor_owed(), "nobody is told to wake the floor task");
+    assert!(slots::ota_floor_pass());
+    assert_eq!((HELD.load(SeqCst), raises()), (held + 2, before + 1));
+    assert!(!slots::ota_floor_owed() && !slots::ota_floor_pass(), "a floor owed twice");
+    slots::ota_floor_task(false);
+
+    let squeezed = |s: &str| s.lines().map(|l| l.split("//").next().unwrap()).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect::<String>();
+    let kernel = squeezed(include_str!("../../../../kernel/src/boot/ota.rs"));
+    let at = |s: &str| kernel.find(s).unwrap_or_else(|| panic!("kernel/src/boot/ota.rs lost `{s}`"));
+    assert!(at("azos_ota::ota_floor_task(floor_task_made);") < at("set_boot_good_hook(azos_ota::OTA_BOOT_GOOD_DELAY_S,ask_boot_good);"));
+    assert!(at("letsettled=mark.settles(") < at("FLOOR_WQ.wake_all()"), "the task is woken while the ask holds BOOTMETA");
+    assert!(kernel.contains("ifazos_ota::ota_floor_owed(){FLOOR_ASKS.fetch_add(1,core::sync::atomic::Ordering::SeqCst);FLOOR_WQ.wake_all();}"));
+    assert!(kernel.contains("letseen=FLOOR_ASKS.load(SeqCst);let_=azos_ota::ota_floor_pass();FLOOR_WQ.wait_if(||FLOOR_ASKS.load(SeqCst)==seen);"));
+}
+
 /// A hardware floor that was gone and is there again rises to what this boot verified: at the confirmation, or at once in a
 /// boot that is confirmed already. The anchor's files are written from the next raise on.
 /// **Mutants** `floor-back-unraised`, `floor-back-before-good`, `floor-back-anchor-unread`: red.
@@ -1529,7 +1560,8 @@ fn old_record_keeps_held_floors() {
 
 /// The module floors held for the boot-good mark reach the anchor in one extend, one the record already had with them, and
 /// an older BOOTMETA brings none down. A refused mark anchors nothing. One test: a granted mark holds for the process.
-/// **Mutants** `mod-floor-held-unanchored`, `mod-floor-anchored-one-by-one`: red.
+/// With a floor task the extend waits for its pass: the mark, in `log-flush`, leaves the TPM alone.
+/// **Mutants** `mod-floor-held-unanchored`, `mod-floor-anchored-one-by-one`, `mod-floors-in-flush`, `floor-pass-forgets-modules`: red.
 #[test]
 fn held_module_floors_reach_the_anchor() {
     let _guard = reset();
@@ -1543,7 +1575,12 @@ fn held_module_floors_reach_the_anchor() {
     assert_eq!(slots::ota_commit_mod_floors(false), slots::ModFloorsCommit { raised: 0, failed: false });
     assert_eq!(*NV.lock().unwrap(), Some(before), "a refused mark reached the anchor");
 
+    slots::ota_floor_task(true);
     assert_eq!(slots::ota_commit_mod_floors(true), slots::ModFloorsCommit { raised: 1, failed: false });
+    assert_eq!(*NV.lock().unwrap(), Some(before), "the mark reached the TPM");
+    assert!(slots::ota_floor_owed() && slots::ota_floor_pass());
+    assert_ne!(*NV.lock().unwrap(), Some(before), "the floor task anchored nothing");
+    slots::ota_floor_task(false);
     let made_over = read(OTA_FLOOR_PATHS[0], |f| f[4..36].to_vec()).expect("no floor file");
     assert_eq!(made_over, before, "more than one extend");
     put_back(&old[..3]);

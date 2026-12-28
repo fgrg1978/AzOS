@@ -131,8 +131,7 @@ impl pc::Platform for KernelPlatform {
 
     fn wrmsr(&mut self, cpu: usize, msr: u32, v: u64) -> bool {
         if cpu == self.this_cpu() {
-            azos_arch::cpu::wrmsr(msr, v);
-            return true;
+            return azos_arch::cpu::wrmsr_listed(msr, v);
         }
         remote(cpu, true, msr, v).is_some()
     }
@@ -218,8 +217,7 @@ pub(crate) fn call_ipi() {
     let result = if !pc::is_remote_msr(msr) {
         0
     } else if CALL.write.load(Ordering::Relaxed) {
-        azos_arch::cpu::wrmsr(msr, CALL.value.load(Ordering::Relaxed));
-        1
+        azos_arch::cpu::wrmsr_listed(msr, CALL.value.load(Ordering::Relaxed)) as u64
     } else {
         azos_arch::cpu::rdmsr(msr)
     };

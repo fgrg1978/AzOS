@@ -425,6 +425,21 @@ fn anchored_state_decides_boot() {
     assert_eq!((boot().latch, boot().distrust), (BootLatch::Armed(STOP), false), "the serial that moved is vouched for too");
 }
 
+#[test]
+fn operator_pin_defers_tpm() {
+    let _g = begin_anchored();
+    let (asked, extends) = (stop_state_vouch_requests(), with(|m| m.extends));
+    assert!(logger_defer_io(|| {
+        assert!(log_operator_key_pin_durable(&pin(6)).is_ok());
+    }));
+    logger_flusher_pass();
+    assert_eq!(with(|m| m.extends), extends);
+    assert_ne!(stop_state_vouch_requests(), asked);
+    assert_eq!(vouch(), VouchStep::Idle);
+    assert_eq!(with(|m| m.extends), extends + 1);
+    assert_eq!(boot().operator_key_pin, Some(pin(6)));
+}
+
 const CHANGE: KeyChange = KeyChange { act: azos_decision::numbers::KeyAct::SshKeySet, subject: 7, key: 9 };
 
 /// **From before the intent is in the log until its end is there, every boot is sent to the log, whatever write is half done. The stop
@@ -889,10 +904,10 @@ fn no_volume_reaches_the_screen() {
         assert!(at.is_sorted(), "{steps:?}");
     };
     order(include_str!("../../../../kernel/src/boot/sched_init.rs"),
-        &["install_topology(num_cpus, dtb_ptr);", "boot::fb::init(dtb_ptr);", "boot::show_no_volume(false);", "azos_sched::init();"]);
+        &["install_topology(num_cpus);", "boot::fb::init();", "boot::show_no_volume(false);", "azos_sched::init();"]);
     let topology = include_str!("../../../../kernel/src/boot/topology.rs");
     let halt = topology.split("fn halt_without_topology(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
-    order(halt, &["super::fb::init(dtb_ptr);", "super::show_no_volume(true);", "[TOPO] HALTED", "loop {"]);
+    order(halt, &["super::fb::init();", "super::show_no_volume(true);", "[TOPO] HALTED", "loop {"]);
     let board = include_str!("../../../../kernel/src/boot/board.rs");
     let start = board.split("pub(crate) fn start_without_recorder(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
     assert!(start.contains("*NO_VOLUME.lock() = Some((why, replay.is_some()));"));
@@ -931,7 +946,7 @@ fn no_volume_notice_outlasts_a_question() {
 #[test]
 fn first_users_code_reaches_the_screen() {
     let init = include_str!("../../../../kernel/src/boot/sched_init.rs");
-    let steps = ["boot::keys::install_keystore_roots();", "boot::fb::init(dtb_ptr);", "boot::show_no_volume(false);", "boot::identity::show_code();", "azos_sched::init();"];
+    let steps = ["boot::keys::install_keystore_roots();", "boot::fb::init();", "boot::show_no_volume(false);", "boot::identity::show_code();", "azos_sched::init();"];
     let at: Vec<usize> = steps.iter().map(|s| init.find(s).unwrap_or_else(|| panic!("{s} is gone"))).collect();
     assert!(at.is_sorted(), "{steps:?}");
     assert!(!include_str!("../../../../kernel/src/boot/keys.rs").contains("show_code"));

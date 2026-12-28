@@ -9,6 +9,11 @@ description = "Host-side tests for crates/core/syscall/src/handlers.rs. Excluded
 # Run with:  cd tests/host/syscall-tests && cargo test --release
 
 [features]
+ipc-endpoint-canary = ["azos_topology/ipc-endpoint-canary"]
+block-sectors-unopened-canary = []
+# The shared scheduler image loader names these canaries.
+mem-locked-canary = []
+relro-writable-canary = []
 spawn-args-ptr-trusted-canary = []
 # Gate canaries (syscall-tests `clock_guards`): a sample credits the source its caller names, not its badge;
 # a sampler's badge writes the RTC chip; every step writes the chip.
@@ -465,7 +470,7 @@ swap-skip-unrecorded-canary = ["azos_mm/swap-skip-unrecorded-canary"]
 swap-skip-every-page-canary = ["azos_mm/swap-skip-every-page-canary"]
 fault-block-leaf-canary = ["azos_mm/fault-block-leaf-canary"]
 keep-leaf-first-canary = ["azos_mm/keep-leaf-first-canary"]
-fork-hold-canary = ["azos_mm/fork-hold-canary"]
+clone-hold-canary = ["azos_mm/clone-hold-canary"]
 mega-cow-no-split-canary = ["azos_mm/mega-cow-no-split-canary"]
 cow-reuse-unlocked-canary = ["azos_mm/cow-reuse-unlocked-canary"]
 fork-demotes-canary = ["azos_mm/fork-demotes-canary"]
@@ -485,7 +490,7 @@ slot-chunk-kept-canary = ["azos_mm/slot-chunk-kept-canary"]
 cow-slot-canary = ["azos_mm/cow-slot-canary"]
 cow-shared-write-canary = ["azos_mm/cow-shared-write-canary"]
 fork-marker-canary = ["azos_mm/fork-marker-canary"]
-fork-chunks-within-base-canary = []
+clone-chunks-within-base-canary = []
 mm-rmap-missing-canary = ["azos_mm/mm-rmap-missing-canary"]
 phys-memtype-canary = ["azos_mm/phys-memtype-canary"]
 exec-shared-record-canary = ["azos_mm/exec-shared-record-canary"]
@@ -517,7 +522,7 @@ phys-unmap-any-canary = []
 vdso-page-kept-canary = []
 phys-inherit-ignored-canary = ["azos_mm/phys-inherit-ignored-canary"]
 seal-ignored-canary = ["azos_mm/seal-ignored-canary"]
-fork-seal-dropped-canary = ["azos_mm/fork-seal-dropped-canary"]
+clone-seal-dropped-canary = ["azos_mm/clone-seal-dropped-canary"]
 fork-passes-nothing-canary = ["azos_mm/fork-passes-nothing-canary"]
 exec-no-space-canary = ["azos_mm/exec-no-space-canary"]
 release-one-pass-canary = ["azos_mm/release-one-pass-canary"]
@@ -528,7 +533,7 @@ buf-sink-rights-ignored-canary = []
 shm-release-record-kept-canary = []
 stale-record-kept-canary = []
 fork-file-count-late-canary = ["azos_mm/fork-file-count-late-canary"]
-cow-break-during-fork-canary = ["azos_mm/cow-break-during-fork-canary"]
+cow-break-during-clone-canary = ["azos_mm/cow-break-during-clone-canary"]
 fork-leafless-frame-canary = ["azos_mm/fork-leafless-frame-canary"]
 cow-reuse-canary = ["azos_mm/cow-reuse-canary"]
 as-stale-ref-canary = ["azos_mm/as-stale-ref-canary"]
@@ -854,4 +859,4 @@ overflow-checks = true
 # for; a handful of driver/ipc modules it pulls in declare cfg's (qemu, starfive,
 # kani, loom) that this crate's Cargo.toml does not also declare features
 # for. Declared rather than silenced, so the condition stays visible.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("ktest"))', 'cfg(feature, values("starfive"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))', 'cfg(feature, values("native-fork-copy-canary", "native-fork-no-inherit-canary", "foreign-fork-template-tamper-canary", "foreign-fork-template-noseal-canary"))', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("ktest"))', 'cfg(feature, values("starfive"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))', 'cfg(feature, values("native-fork-copy-canary", "native-fork-no-inherit-canary", "foreign-fork-template-tamper-canary", "row-template-noseal-canary"))', 'cfg(fuzzing)'] }

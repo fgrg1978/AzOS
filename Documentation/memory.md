@@ -724,7 +724,11 @@ it with the mapping's exact permissions.
   `memobj_shots_owed` for a page of an object. An exit and an exec clear the
   leaves of the space's shared file mappings with their bookings, one mapping in
   each hold of the object table: the cache may drop a page nothing books, and the
-  exit still runs on that root. The leaves of
+  exit still runs on that root. On a `ktest-bench` boot, exit with one aligned,
+  shared `MM_MEMOBJ_MAX_PAGES` file mapping still booked. The `[MM] exit`
+  line gives the number of full windows, pages per window, longest object-table
+  hold in ticks and tick frequency. The peak covers the exit scan, including
+  pipe ends, and excludes time spent acquiring the table or between holds. The leaves of
   a shared memory object stay until the space ends, past the booking and the
   frame. Nothing reaches a frame through them: the last thread is the one that
   ends the process or changes its image, and it runs no user code on that root
@@ -846,12 +850,18 @@ the first four chunks from the object's first through pointers in the object,
 the rest of a window of 512 chunks (1 GiB of address space, half below, half
 above) through one directory page. Chunks and the directory are allocated on the
 first touch of a page they hold and charged to the Domain as a first touch's page tables are, past its frame and
-kernel-memory limits when it has no room: **a fault never refuses on quota**. A `munmap` that leaves none of a chunk's
+kernel-memory limits when it has no room: **a fault never refuses on quota**. With no walk holding a pin, a `munmap` that leaves none of a chunk's
 pages mapped frees it, so the overshoot is at most one chunk per 2 MiB of the Domain's mapped pages and two per mapping
 record, with a directory page per object, and while the ledger is past its limit it refuses every plain charge. A
 mapping that would leave the window gets an object of its own. The lookup is a
 binary search over the space's mapping records and one or two loads into the
 object.
+
+Fork and unmap pin each anonymous object they use after releasing the space
+lock. Cuts of a running group serialize on its layout lock. If a walk still
+holds a pin, the object's slot chunks stay charged until a later cut can
+release them or the last reference drops. Split records in a fork reuse the
+first child mapping's object by looking up its address in the child's records.
 
 **Fork** clones the objects (flat copy-on-write, no shadow chains):
 `pager::fork_clone` gives each parent object one child object and copies its
@@ -1259,8 +1269,9 @@ With Kconfig `EXEC_IMAGE_CACHE_KB` nonzero (64 KiB embedded, 512 KiB edge,
 4 MiB fleet; `0` = off) a spawn also keeps the image's frames under the same
 stamp (`image_frames::capture`, run before the new task's first
 instruction). An executable page, never writable, is kept by reference
-(`cow_table`); every other page is copied into a kernel-owned template frame.
-The next spawn of the same stamp (`image_frames::map_into`) maps the
+(`cow_table`). With `USER_ASLR`, each native spawn maps those executable frames at its own
+addresses and reloads and relocates its private data. With fixed placement, every other
+page is copied into a kernel-owned template frame. The next fixed-placement spawn of the same stamp (`image_frames::map_into`) maps the
 executable frames again read-execute, with one more reference each, and gives
 every other page a fresh frame filled from its template, so it neither reads
 nor hashes the file. Nothing it maps is both shared and writable: nothing adds

@@ -11,6 +11,11 @@
 //!
 //! Every test names the canary that turns it red.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 #[path = "../../../../userspace/services/audiod/src/budget.rs"]
 pub mod budget;
 
@@ -1214,7 +1219,8 @@ mod row {
         assert_eq!(t.admission_check(), Ok(()), "the topology, with the row, is admitted");
         let row = t.tasks().iter().find(|r| r.name.as_bytes() == TASK_AUDIOD_IMAGE);
         assert_eq!(row.is_some(), AUDIOD_ROW, "a row exactly when Kconfig AUDIOD");
-        let Some(row) = row else { return };
+        host_needs!(AUDIOD_ROW, "CONFIG_AUDIOD=y");
+        let row = row.expect("the row of an image this configuration ships");
         let caps = t.caps_of(row);
         assert_eq!(caps.len(), 3);
         assert_eq!((caps[0].kind, caps[0].perms, caps[0].transfer), (CapKind::Endpoint, CapPerms::READ, false));

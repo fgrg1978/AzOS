@@ -410,7 +410,7 @@ fn munmap_cannot_reach_the_kernels_own_page_table_through_the_shared_tables() {
     let _g = serial();
 
     // `vmm::init` identity-maps a RAM range. One page is enough to set `KERNEL_PT`.
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     let kpt = azos_mm::vmm::kernel_pagetable();
 
     for mmio in [CLINT, PLIC, UART] {
@@ -1017,7 +1017,7 @@ fn munmap_cannot_write_over_an_empty_slot_of_a_shared_kernel_table() {
 
 /// VPN[2]=0 merged in, the arrangement `exec` and `fork` produce. MMIO sizes match the qemu arm.
 fn a_task_sharing_the_kernels_mmio_tables() -> (usize, usize) {
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     let kpt = azos_mm::vmm::kernel_pagetable();
     azos_mm::vmm::map_mmio_region(CLINT, 0x1_0000).unwrap();
     azos_mm::vmm::map_mmio_region(PLIC, 0x40_0000).unwrap();
@@ -1279,7 +1279,7 @@ fn device_windows_replay_device_mapping() {
     use azos_arch_api::{MemType, Mmu};
     let _g = serial();
     azos_arch::mmu::svpbmt_select(true, true);
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     let kpt = azos_mm::vmm::kernel_pagetable();
     azos_mm::vmm::map_mmio_region(UART, PAGE_SIZE).unwrap();
     let mem = |w: Option<u64>| w.map(|w| azos_arch::ARCH.pte_perms(w).mem);
@@ -1297,7 +1297,7 @@ fn device_windows_replay_device_mapping() {
 fn a_device_window_over_another_frame_is_refused_whole() {
     use azos_common::error::KernelError;
     let _g = serial();
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     let kpt = azos_mm::vmm::kernel_pagetable();
     let ram = a_page();
     azos_mm::vmm::map(kpt, UART + PAGE_SIZE, ram, PagePerms::KERNEL_RW).unwrap();
@@ -1320,7 +1320,7 @@ fn a_device_window_over_a_cacheable_leaf_is_refused() {
     use azos_common::error::KernelError;
     let _g = serial();
     azos_arch::mmu::svpbmt_select(true, true);
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     azos_mm::vmm::map(azos_mm::vmm::kernel_pagetable(), UART, UART, PagePerms::KERNEL_RW).unwrap();
     let r = azos_mm::vmm::map_mmio_region(UART, PAGE_SIZE);
     azos_arch::mmu::svpbmt_select(false, false);
@@ -1333,7 +1333,7 @@ fn a_device_window_past_the_reach_is_refused() {
     use azos_common::error::KernelError;
     const REACH: usize = <azos_arch::ArchImpl as azos_arch::ArchPlatform>::DEVICE_REACH;
     let _g = serial();
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     let kpt = azos_mm::vmm::kernel_pagetable();
     azos_mm::vmm::map_mmio_region(REACH - PAGE_SIZE, PAGE_SIZE).unwrap();
     for (base, len) in [(REACH - PAGE_SIZE, 2 * PAGE_SIZE), (REACH, PAGE_SIZE), (2 * REACH + UART, PAGE_SIZE), (usize::MAX - 10, PAGE_SIZE)] {
@@ -1498,7 +1498,7 @@ mod rewrite_race {
 #[test]
 fn window_spares_live_stacks() {
     let _g = serial();
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).unwrap();
     let (block, end) = (USER_VA_TOP - 8 * MEGA, USER_VA_TOP - 7 * MEGA);
     let root = azos_mm::vmm::create_pagetable().unwrap();
     azos_mm::vmm::note_stack(root, end - PAGE_SIZE, end);

@@ -62,17 +62,24 @@ pub struct Keep<const KEYS: usize> {
 }
 
 impl<const KEYS: usize> Keep<KEYS> {
+    pub(crate) const EMPTY: Self = Self {
+        all: false,
+        per_period: 0,
+        used: 0,
+        held: 0,
+        telemetry_per_period: 0,
+        buckets: [FREE; KEYS],
+        unplaced: 0,
+    };
+
     /// Every rule (`all`) or the refusals and denials, at most `per_sec` a second over periods of `period_ms` (at least one a period).
     /// Telemetry: `telemetry_per_sec` of each kind and source a second (at least one a period, none when 0).
     pub const fn new(all: bool, per_sec: u64, telemetry_per_sec: u64, period_ms: u64) -> Keep<KEYS> {
         Keep {
             all,
             per_period: per_period(per_sec, period_ms),
-            used: 0,
-            held: 0,
             telemetry_per_period: if telemetry_per_sec == 0 { 0 } else { per_period(telemetry_per_sec, period_ms) },
-            buckets: [FREE; KEYS],
-            unplaced: 0,
+            ..Self::EMPTY
         }
     }
 

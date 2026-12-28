@@ -9,15 +9,10 @@ use azos_sync::SpinLock;
 use super::{fleet, Fleet, Ids};
 use crate::kprintln;
 
-/// What the unit gave a requester for one vector.
-#[derive(Clone, Copy)]
-struct Route {
-    rid: u32,
-    dest: u32,
-    msi: IntrMsi,
-}
+mod routes;
+use routes::{find, Route};
 
-/// By vector: one IDT, so a vector names one entry.
+/// Each requester owns its mapping, including the native index returned by its unit.
 static ROUTES: SpinLock<[Option<Route>; 256]> = SpinLock::new([const { None }; 256]);
 
 /// One machine has units of one maker.
@@ -30,13 +25,14 @@ fn entry(f: &Fleet<Ids>, msi: IntrMsi) -> RemapMsg {
     RemapMsg { address: msi.address, data: msi.data, index, format }
 }
 
-/// The entry of `vector` for `rid` delivering to `dest`: the one it has, else a new one (the old one of another
-/// requester or destination is given back first).
+/// Reuse the requester's entry or replace it when its destination changes.
 fn router_route(rid: u32, vector: u8, dest: u32) -> Option<RemapMsg> {
     let unit = fleet()?;
     let made: Result<RemapMsg, (&str, IommuError)> = {
-        let mut routes = ROUTES.lock();
-        let slot = &mut routes[vector as usize];
+        let mut routes = ROUTES.lock_irqsave();
+        let i = find(&*routes, Some(rid), vector)
+            .or_else(|| routes.iter().position(Option::is_none))?;
+        let slot = &mut routes[i];
         let held = *slot;
         match held {
             Some(r) if r.rid == rid && r.dest == dest => Ok(entry(&unit, r.msi)),
@@ -45,7 +41,7 @@ fn router_route(rid: u32, vector: u8, dest: u32) -> Option<RemapMsg> {
                 Ok(()) => {
                     *slot = None;
                     unit.intr_route(rid, vector, dest).map_err(|e| ("no table entry", e)).map(|msi| {
-                        *slot = Some(Route { rid, dest, msi });
+                        *slot = Some(Route { rid, vector, dest, msi });
                         entry(&unit, msi)
                     })
                 }
@@ -61,26 +57,34 @@ fn router_route(rid: u32, vector: u8, dest: u32) -> Option<RemapMsg> {
     }
 }
 
-/// Give back the entry of `vector`; it stays recorded if the unit did not take it back.
+/// The ring-3 identity stays reserved when its unit cannot retire the entry.
+pub(crate) fn unroute_requester(rid: u32, vector: u8) -> bool {
+    retire(Some(rid), vector)
+}
+
+/// Kernel pins and device routes hold globally allocated vectors.
 fn router_unroute(vector: u8) {
-    let Some(unit) = fleet() else { return };
-    let failed = {
-        let mut routes = ROUTES.lock();
-        let slot = &mut routes[vector as usize];
-        match slot.take() {
-            Some(r) => match unit.intr_unroute(r.rid, r.msi) {
-                Ok(()) => None,
-                Err(e) => {
-                    *slot = Some(r);
-                    Some((r.rid, e))
-                }
-            },
-            None => None,
+    retire(None, vector);
+}
+
+fn retire(rid: Option<u32>, vector: u8) -> bool {
+    let unit = fleet();
+    let (rid, error) = {
+        let mut routes = ROUTES.lock_irqsave();
+        let Some(i) = find(&*routes, rid, vector) else { return true };
+        let slot = &mut routes[i];
+        let Some(r) = *slot else { return true };
+        let Some(unit) = unit else { return false };
+        match unit.intr_unroute(r.rid, r.msi) {
+            Ok(()) => {
+                *slot = None;
+                return true;
+            }
+            Err(error) => (r.rid, error),
         }
     };
-    if let Some((rid, e)) = failed {
-        azos_records::kwarn!("[IR] entry of {:#06x} vector {} not released: {:?}", rid, vector, e);
-    }
+    azos_records::kwarn!("[IR] entry of {:#06x} vector {} not released: {:?}", rid, vector, error);
+    false
 }
 
 /// Enable remapping in every unit that has it, route every IOAPIC pin through its unit's table, then refuse

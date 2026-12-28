@@ -26,6 +26,43 @@ static ROW_SINCE: [AtomicU64; ROW_SLOTS] = [const { AtomicU64::new(0) }; ROW_SLO
 #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
 static ROW_CAP: [AtomicU16; ROW_SLOTS] = [const { AtomicU16::new(0) }; ROW_SLOTS];
 
+#[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
+pub mod copies {
+    use super::{AtomicU16, Ordering, ROW_SLOTS};
+
+    static CHILDREN: [AtomicU16; ROW_SLOTS] = [const { AtomicU16::new(0) }; ROW_SLOTS];
+    static CHILD_ROW: [AtomicU16; ROW_SLOTS] = [const { AtomicU16::new(0) }; ROW_SLOTS];
+
+    /// A COW reservation until either setup fails or the held child takes it.
+    pub struct Claim(u16);
+
+    impl Claim {
+        pub fn take(row: u16, limit: Option<u16>) -> Option<Self> {
+            let Some(limit) = limit else { return Some(Self(0)) };
+            let count = CHILDREN.get(usize::from(row.checked_sub(1)?))?;
+            count.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n < limit).then(|| n + 1)).ok()?;
+            Some(Self(row))
+        }
+
+        pub fn install(mut self, slot: usize) {
+            CHILD_ROW[slot].store(core::mem::take(&mut self.0), Ordering::Release);
+        }
+    }
+
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                CHILDREN[usize::from(self.0 - 1)].fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// The child exited or committed an exec into another row.
+    pub fn release(slot: usize) {
+        drop(Claim(CHILD_ROW[slot].swap(0, Ordering::AcqRel)));
+    }
+}
+
 /// Take one instance of `row` (index + 1) under `cap`. `true` for row 0. `false` when `cap` are already live.
 pub fn row_claim(row: u16, cap: u16) -> bool {
     let i = row as usize;

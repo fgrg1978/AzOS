@@ -485,6 +485,14 @@ config CANARY_RUNTIME
       On: one device-tree walk at boot (KERNEL_CMDLINE_MAX bytes on the
       boot stack) and ceil(CANARY_RUNTIME_MAX / 64) * 8 bytes of .bss.
 
+config PRESSURE_FREEZE_TEST
+    bool "Gate test: freeze the pressure service while MEMPRESS holds its limit"
+    depends on BUILD_TYPE_DEV && BOARD_QEMU && !SECURE_BOOT_ENFORCED && USERSPACE_PRESSD && USERSPACE_MEMPRESS && MM_RECLAIM_COMPRESS
+    default n
+    help
+      Park PRESSD after it starts and keep MEMPRESS at its frame limit
+      so the boot row can exercise the kernel's last-resort deadline.
+
 config COMPMGR_POLL_CANARY
     bool "Canary: poll the component manager's event port every 20 ms"
     depends on BUILD_TYPE_DEV && !SECURE_BOOT_ENFORCED

@@ -6,13 +6,13 @@ use crate::*;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "fw-device-tree")]
-pub(super) fn install_dt_seed(blob: &mut [u8]) {
+pub(super) fn install_dt_seed(value: &mut [u8]) {
     if azos_limits::ENTROPY_DT_SEED_OFF {
-        azos_dtb::dtb_take_rng_seed(blob, &mut []);
+        azos_dtb::take_seed(value, &mut []);
         return;
     }
     let mut seed = [0u8; 64];
-    let n = azos_dtb::dtb_take_rng_seed(blob, &mut seed);
+    let n = azos_dtb::take_seed(value, &mut seed);
     if n != 0 {
         let credited = if azos_limits::ENTROPY_DT_SEED_CREDIT { n } else { 0 };
         super::entropy_pool::pool_mix(&seed[..n], credited);
@@ -106,7 +106,7 @@ fn mix_cpu() -> (azos_arch_api::entropy::CpuSeed, usize) {
 /// A CPU with no such instruction, or one its extension choice leaves at `n`, reads nothing.
 /// Canary `entropy-cpu-skip`: the CPU source is not drawn. `entropy-cpu-late`: it first answers in the wait of [`finish_entropy_boot`].
 /// Kconfig `TPM`. A TPM 2.0 found by `boot/tpm.rs` is asked for 48 random bytes (`ENTROPY_TPM_SOURCE`, the same three policies as the CPU's; credit only from an on-die TPM or `TPM_BUS_TRUSTED`, `tpm::credit`). The same step starts it, extends the kernel image into its PCR and brings up the stop state's and the security log's NV indexes; the floors' wait for [`install_floors`].
-pub(crate) fn install_entropy(dtb_ptr: usize) {
+pub(crate) fn install_entropy() {
     azos_caps::cap_store::set_isa_code(super::isa::ISA_CODE);
     use azos_arch_api::entropy::CpuCredit;
     use azos_drv_virtio::virtio::rng::{read_seed, SeedRead};
@@ -145,7 +145,7 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
     }
     #[cfg(feature = "tpm")]
     {
-        let up = crate::boot::tpm::init(dtb_ptr);
+        let up = crate::boot::tpm::init();
         let credit = crate::boot::tpm::credit();
         if up && credit != CpuCredit::Off {
             let tpm = &mut seed[..];
@@ -167,8 +167,6 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
         }
         crate::boot::tpm::install_nv(up);
     }
-    #[cfg(not(feature = "tpm"))]
-    let _ = dtb_ptr;
     crate::boot::measure::kernel();
     if (matches!(virtio, SeedRead::NotPresent) || !azos_limits::ENTROPY_OUTSIDE_CREDIT) && !azos_crypto::entropy::seeded() {
         azos_records::kwarn!("[ENTROPY] pool unseeded: no entropy device or boot source seeded it");

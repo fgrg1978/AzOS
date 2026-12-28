@@ -145,9 +145,7 @@ fn with_root(f: impl FnOnce(&crate::cap::CapTable, u32, CapHandle)) {
 
 #[test]
 fn root_derives_serve_class() {
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     with_root(|t, owner, root| {
         let copy = t.mint_badged_caveated(owner, root, 5, CapPerms::RW, 0, &named(SERVE | 0b11)).expect("the creator's root names the class");
         assert!(t.serves_until(EP).is_some());
@@ -158,9 +156,7 @@ fn root_derives_serve_class() {
 
 #[test]
 fn copy_cannot_open_serve() {
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     with_root(|t, owner, root| {
         let plain = t.mint_badged_caveated(owner, root, 5, CapPerms::RW.union(CapPerms::DUP), 0, &Caveats::NONE).expect("a plain copy");
         assert_eq!(t.mint_badged_caveated(owner, plain, 6, CapPerms::RW, 0, &named(SERVE)), Err(CapError::MissingPerms));
@@ -169,9 +165,7 @@ fn copy_cannot_open_serve() {
 
 #[test]
 fn root_without_read_refused() {
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let t = table();
     let root = root_cap(&t, CapPerms::WRITE);
     assert_eq!(t.mint_badged_caveated(77, root, 5, CapPerms::WRITE, 0, &named(SERVE)), Err(CapError::MissingPerms));
@@ -179,9 +173,7 @@ fn root_without_read_refused() {
 
 #[test]
 fn root_opens_no_other_class() {
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let t = table();
     let root = root_cap(&t, CapPerms::RW);
     for class in [10u32, 12, 15] {

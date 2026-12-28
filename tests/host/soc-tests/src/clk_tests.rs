@@ -4,7 +4,6 @@ use crate::support::*;
 use azos_soc::clk::{ClockOps, ClockTree, Parent};
 use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_CLOCK};
-use azos_soc::fdt::Fdt;
 use azos_soc::fixed::FixedClock;
 use azos_drvkit::Mmio;
 use azos_soc::{Error, Result};
@@ -85,7 +84,7 @@ fn tree_dt() -> Vec<u8> {
 macro_rules! rig {
     ($blob:ident, $fdt:ident, $log:ident, $bus:ident, $fx:ident, $tree:ident, $dev:ident) => {
         let $blob = tree_dt();
-        let $fdt = Fdt::parse(&$blob).unwrap();
+        let $fdt = azos_dtb::check(&$blob).unwrap().fdt();
         let $log = Log::new();
         let $bus = TraceBus::new(&$log);
         let mut $fx = Sink::new(&$log);
@@ -290,7 +289,7 @@ fn lookup_errors() {
     b.begin("ctl").cells("#clock-cells", &[0]).ph(2).end();
     b.begin("dev").cells("clocks", &[2]).end();
     let blob2 = b.finish();
-    let fdt2 = Fdt::parse(&blob2).unwrap();
+    let fdt2 = azos_dtb::check(&blob2).unwrap().fdt();
     assert_eq!(tree.get(&fdt2, by_path(&fdt2, "/dev").unwrap(), Sel::Index(0)).unwrap_err(), Error::NoProvider);
     // A clock number past the controller's table.
     assert_eq!(tree.get(&fdt, dev, Sel::Index(6)).unwrap_err(), Error::BadSpec);
@@ -299,14 +298,14 @@ fn lookup_errors() {
 #[test]
 fn the_fixed_clock_comes_from_its_node() {
     let blob = tree_dt();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     assert_eq!(FixedClock::from_dt(&fdt, by_path(&fdt, "/ext").unwrap()), Some(FixedClock::new(50_000_000)));
     assert_eq!(FixedClock::from_dt(&fdt, by_path(&fdt, "/mock").unwrap()), None);
     // A disabled node is not a provider.
     let mut b = Builder::new();
     b.begin("osc").str("compatible", "fixed-clock").cells("clock-frequency", &[1]).str("status", "disabled").end();
     let blob2 = b.finish();
-    let f2 = Fdt::parse(&blob2).unwrap();
+    let f2 = azos_dtb::check(&blob2).unwrap().fdt();
     assert_eq!(FixedClock::from_dt(&f2, by_path(&f2, "/osc").unwrap()), None);
 }
 

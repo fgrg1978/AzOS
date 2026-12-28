@@ -30,6 +30,11 @@
 //! Linux does (a probe reading `ID_AA64PFR0_EL1` via `mrs` from this host
 //! process takes SIGILL, checked), so such a call would crash the
 //! test binary, not fail an assertion.
+
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
 #[expect(dead_code, reason = "the host tests use the encoding subset of the real MMU module")]
 #[path = "../../../../arch/aarch64/src/mmu/mod.rs"]
 mod aarch64_mmu;
@@ -170,6 +175,11 @@ mod lazy_fp;
 // System suspend on aarch64 (PSCI SYSTEM_SUSPEND): when the kernel may call it.
 #[cfg(test)]
 mod suspend;
+
+#[cfg(test)]
+mod boot_table;
+#[cfg(test)]
+mod control_writers;
 
 #[test]
 fn native_spawn_seed_registers() {
@@ -1415,20 +1425,14 @@ mod aarch64_psci_tests {
     }
 }
 
-/// Host tests for `psci::select_conduit_from_fdt` — the second, independent
-/// FDT walker a DTB audit spot-checked (bounds-checked
-/// arithmetic, a depth cap, a size cap) but did not audit. Safe to call
-/// directly on the host, unlike `cpu_on`/`psci_call`/`system_off`: it
-/// executes no `hvc`/`smc`/`mrs` — only `[u8]::get`, arithmetic, and (on a
-/// match) `set_conduit`'s plain atomic store — so nothing here can SIGILL
-/// under macOS EL0 the way the sibling module's header comment warns about.
-///
-/// Every test builds its own minimal, spec-shaped FDT byte-for-byte (no
-/// borrowed golden blob) so the exact adversarial knob each test turns is
-/// visible in the test itself.
+/// PSCI conduit selection from a checked firmware tree.
 #[cfg(test)]
 mod aarch64_psci_fdt_tests {
-    use crate::aarch64_firmware::{conduit, select_conduit_from_fdt, set_conduit, Conduit};
+    use crate::aarch64_firmware::{conduit, select_psci_method, set_conduit, Conduit};
+
+    fn apply_tree(blob: &[u8]) -> bool {
+        azos_dtb::check(blob).ok().and_then(azos_dtb::dtb_psci_method).is_some_and(select_psci_method)
+    }
 
     /// `CONDUIT` is one process-wide atomic; `cargo test` runs tests on
     /// multiple threads by default and every test here reads or writes it.
@@ -1446,10 +1450,6 @@ mod aarch64_psci_fdt_tests {
     const FDT_END: u32 = 9;
     const HEADER_LEN: u32 = 40;
 
-    /// Minimal FDT builder. Produces a spec-shaped blob (header + struct
-    /// block + strings block) so tests exercise the exact layout
-    /// `select_conduit_from_fdt` expects, rather than a hand-typed byte
-    /// dump nobody could audit by eye.
     /// A blob in `u32` storage: the parser wants a 4-byte-aligned pointer and
     /// a `Vec<u8>` does not promise one.
     struct Blob(Vec<u32>, usize);
@@ -1508,7 +1508,7 @@ mod aarch64_psci_fdt_tests {
             // test — the parser's own underflow guard is. A plain `-=`
             // would panic in the TEST HARNESS itself (this crate's dev/test
             // profile checks overflow too) before the fixture ever reaches
-            // `select_conduit_from_fdt`.
+            // the tree validator.
             self.open_nodes = self.open_nodes.wrapping_sub(1);
             self
         }
@@ -1549,7 +1549,7 @@ mod aarch64_psci_fdt_tests {
             size_dt_struct_override: Option<u32>,
             trailer: &[u8],
         ) -> Blob {
-            let off_dt_struct = HEADER_LEN;
+            let off_dt_struct = HEADER_LEN + 16;
             let true_size_dt_struct = self.struct_block.len() as u32;
             let off_dt_strings = off_dt_struct + true_size_dt_struct;
             let size_dt_strings = size_dt_strings_override.unwrap_or(self.strings.len() as u32);
@@ -1560,7 +1560,7 @@ mod aarch64_psci_fdt_tests {
             blob.extend_from_slice(&0u32.to_be_bytes()); // totalsize, patched below
             blob.extend_from_slice(&off_dt_struct.to_be_bytes());
             blob.extend_from_slice(&off_dt_strings.to_be_bytes());
-            blob.extend_from_slice(&0u32.to_be_bytes()); // off_mem_rsvmap, unused by this parser
+            blob.extend_from_slice(&HEADER_LEN.to_be_bytes()); // off_mem_rsvmap
             blob.extend_from_slice(&17u32.to_be_bytes()); // version, unused
             blob.extend_from_slice(&16u32.to_be_bytes()); // last_comp_version, unused
             blob.extend_from_slice(&0u32.to_be_bytes()); // boot_cpuid_phys, unused
@@ -1568,6 +1568,7 @@ mod aarch64_psci_fdt_tests {
             blob.extend_from_slice(&size_dt_struct.to_be_bytes());
             assert_eq!(blob.len(), HEADER_LEN as usize, "header layout drifted");
 
+            blob.extend_from_slice(&[0; 16]);
             blob.extend_from_slice(&self.struct_block);
             blob.extend_from_slice(&self.strings);
             blob.extend_from_slice(trailer);
@@ -1603,7 +1604,7 @@ mod aarch64_psci_fdt_tests {
         set_conduit(Conduit::Smc); // start from the opposite value
         let blob = Fdt::well_formed_psci(b"hvc\0");
         assert_eq!(blob.as_ptr() as usize % 4, 0, "test blob must be 4-byte aligned");
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(ok, "a well-formed /psci@0 {{ method = \"hvc\" }} must be found");
         assert_eq!(conduit(), Conduit::Hvc);
     }
@@ -1614,7 +1615,7 @@ mod aarch64_psci_fdt_tests {
     /// Canary: treat the tree's end as "nothing found" (`false`) and the boot
     /// picks SMC from the entry EL, and the first PSCI call hangs at EL3.
     #[test]
-    fn a_tree_without_psci_selects_no_conduit() {
+    fn missing_psci_disables_conduit() {
         let _g = serial();
         set_conduit(Conduit::Hvc);
         let mut f = Fdt::new();
@@ -1625,11 +1626,11 @@ mod aarch64_psci_fdt_tests {
         f.end_node();
         f.struct_block.extend_from_slice(&FDT_END.to_be_bytes());
         let blob = f.finish(None, None, &[]);
-        assert!(unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) });
+        assert!(apply_tree(&blob));
         assert_eq!(conduit(), Conduit::None);
         set_conduit(Conduit::Smc);
         let blob = Fdt::well_formed_psci(b"psci-jtag-fake\0");
-        assert!(!unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) });
+        assert!(!apply_tree(&blob));
         assert_eq!(conduit(), Conduit::Smc, "unchanged: the entry-EL fallback decides");
     }
 
@@ -1638,7 +1639,7 @@ mod aarch64_psci_fdt_tests {
         let _g = serial();
         set_conduit(Conduit::Hvc); // start from the opposite value
         let blob = Fdt::well_formed_psci(b"smc\0");
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(ok, "a well-formed /psci@0 {{ method = \"smc\" }} must be found");
         assert_eq!(conduit(), Conduit::Smc);
     }
@@ -1669,7 +1670,7 @@ mod aarch64_psci_fdt_tests {
         f.struct_block.extend_from_slice(&FDT_END.to_be_bytes());
         let blob = f.finish(Some(0), None, b"method\0");
 
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(
             !ok,
             "a nameoff outside the declared strings block must not resolve to \"method\" \
@@ -1704,7 +1705,7 @@ mod aarch64_psci_fdt_tests {
         f.struct_block.extend_from_slice(&FDT_END.to_be_bytes());
         let blob = f.finish(None, Some(truncated_at), &[]);
 
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(!ok, "a psci node past the declared size_dt_struct must not be found");
         assert_eq!(conduit(), Conduit::Hvc);
     }
@@ -1717,25 +1718,22 @@ mod aarch64_psci_fdt_tests {
         set_conduit(Conduit::Smc);
         let mut blob = Fdt::well_formed_psci(b"hvc\0");
         blob[0] = 0; // corrupt the magic
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(!ok);
         assert_eq!(conduit(), Conduit::Smc, "conduit must be untouched by a rejected blob");
     }
 
-    /// `fdt_ptr == 0` and a misaligned pointer are both refused before any
-    /// memory is read — no `Fdt` builder involved, since neither of these
-    /// inputs is a blob at all.
+    /// An empty tree and a misaligned one are both refused before a byte is read.
     #[test]
-    fn a_null_or_misaligned_pointer_is_refused() {
+    fn an_empty_or_misaligned_tree_is_refused() {
         let _g = serial();
-        assert!(!unsafe { select_conduit_from_fdt(0) });
+        assert!(!apply_tree(&[]));
         let blob = Fdt::well_formed_psci(b"hvc\0");
-        let misaligned = blob.as_ptr() as u64 | 1;
-        assert!(!unsafe { select_conduit_from_fdt(misaligned) });
+        assert!(!apply_tree(&blob[1..]));
     }
 
     /// **Depth cap, exercised for real.** 30 nested `BEGIN_NODE`s — past
-    /// `MAX_DEPTH` (24) — with the deepest named `psci@0` and holding a
+    /// `MAX_DEPTH` (16) — with the deepest named `psci@0` and holding a
     /// `method` property. A walker without the cap either indexes
     /// `psci_depth` out of bounds (a panic on the real kernel: no unwinding,
     /// `panic = "abort"`) or, if it tracked depth in something unbounded,
@@ -1747,7 +1745,7 @@ mod aarch64_psci_fdt_tests {
         set_conduit(Conduit::Hvc);
         let mut f = Fdt::new();
         for i in 0..30 {
-            let name: &[u8] = if i == 29 { b"psci@0" } else { b"wrapper" };
+            let name: &[u8] = if i == 0 { b"" } else if i == 29 { b"psci@0" } else { b"wrapper" };
             f.begin_node(name);
         }
         f.prop(b"method", b"smc\0");
@@ -1755,8 +1753,8 @@ mod aarch64_psci_fdt_tests {
         f.struct_block.extend_from_slice(&FDT_END.to_be_bytes());
         let blob = f.finish(None, None, &[]);
 
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
-        assert!(!ok, "30 levels of nesting exceeds MAX_DEPTH (24) and must be refused");
+        let ok = apply_tree(&blob);
+        assert!(!ok, "30 levels of nesting exceeds MAX_DEPTH (16) and must be refused");
         assert_eq!(conduit(), Conduit::Hvc);
     }
 
@@ -1776,7 +1774,7 @@ mod aarch64_psci_fdt_tests {
         f.struct_block.extend_from_slice(&FDT_END.to_be_bytes());
         let blob = f.finish(None, None, &[]);
 
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(!ok, "an END_NODE with no matching BEGIN_NODE must be refused");
         assert_eq!(conduit(), Conduit::Hvc);
     }
@@ -1803,7 +1801,7 @@ mod aarch64_psci_fdt_tests {
         f.struct_block.extend_from_slice(&FDT_END.to_be_bytes());
         let blob = f.finish(None, None, &[]);
 
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(!ok, "a property length past the end of the blob must be refused");
         assert_eq!(conduit(), Conduit::Hvc);
     }
@@ -1815,7 +1813,7 @@ mod aarch64_psci_fdt_tests {
         let _g = serial();
         set_conduit(Conduit::Hvc);
         let blob = Fdt::well_formed_psci(b"psci-jtag-fake\0");
-        let ok = unsafe { select_conduit_from_fdt(blob.as_ptr() as u64) };
+        let ok = apply_tree(&blob);
         assert!(!ok);
         assert_eq!(conduit(), Conduit::Hvc);
     }
@@ -1951,6 +1949,29 @@ mod lat_tests {
         }
         lat::reset();
         g
+    }
+
+    mod hooks {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        static TICKS: AtomicU64 = AtomicU64::new(0);
+        fn hart() -> usize { 1 }
+        fn now() -> u64 { TICKS.fetch_add(25, Relaxed) }
+        azos_arch_api::lat_irq_hooks!(hart, now);
+    }
+
+    #[test]
+    fn irq_hooks_record_the_window() {
+        use std::panic::Location;
+
+        let _g = fresh();
+        let start = Location::caller();
+        let end = Location::caller();
+        hooks::irq_off(start);
+        hooks::irq_on(end);
+        let s = lat::summary(Kind::Irq, 1);
+        assert_eq!((s.windows, s.max, s.max_start, s.max_end), (1, 25, lat::site(start), lat::site(end)));
+        assert_eq!(lat::summary(Kind::Preempt, 1).windows, 0);
     }
 
     /// Canary: `close` taking `max` from the first window only (`if
@@ -2389,10 +2410,7 @@ mod tlb_space_mask_tests {
         let h = (HARTS - 1).min(1);
         assert!(note_ran(0, h), "key 0 keeps no record and needs none");
         assert!(note_ran(0x7_7701, h));
-        if !SPACE_MASK {
-            eprintln!("SKIP note_ran_answers_whether_the_hart_is_recorded (mask half): the space mask is off in this build");
-            return;
-        }
+        host_needs!(SPACE_MASK, "CONFIG_TLB_RETAIN=y+CONFIG_TLB_SPACE_MASK=y");
         assert_eq!(SPACES.lookup(0x7_7701, SPACE_PROBE).map(|m| m.test(h)), Some(true));
         CANARY_SPACE_MASK_DROP.store(true, Ordering::Relaxed);
         let dropped = note_ran(0x7_7702, h);
@@ -2666,10 +2684,7 @@ mod tlb_space_mask_tests {
             UNTRACKED,
         };
         use core::sync::atomic::Ordering;
-        if !azos_arch_api::tlb_gen::SPACE_RECORD {
-            eprintln!("SKIP exec_leaves_the_hart_tracked_in_the_spaces_generation: TLB_RETAIN=n, nothing is tracked");
-            return;
-        }
+        host_needs!(azos_arch_api::tlb_gen::SPACE_RECORD, "CONFIG_TLB_RETAIN=y");
         let h = HARTS - 1;
         let g = 0x5eed_u32;
         let gen_of = |x: usize| if x == h { HART_TLB_GEN[h].load(Ordering::Acquire) } else { g };

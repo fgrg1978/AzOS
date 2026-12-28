@@ -251,10 +251,19 @@ host_job mutant_row "dtb: structure size ignored canary" dtb-struct-size-ignored
 host_job mutant_row "dtb: name prefix taken canary" dtb-name-prefix-matches
 host_job host_group_row "dtb: checked tree" dtb-tests checked_tree::
 # dtb-check-skip-canary: the check does not read the structure block.
-host_job host_canary_row "dtb: checked tree tokens canary" dtb-tests dtb-check-skip-canary hostile_trees_are_refused_each_for_its_reason
+host_job host_canary_row "dtb: checked tree tokens canary" dtb-tests dtb-check-skip-canary hostile_tokens_are_refused
 host_job mutant_row "dtb: checked tree overlap canary" dtb-check-overlap-ignored
 host_job mutant_row "dtb: checked tree depth canary" dtb-check-depth-unbounded
-host_job mutant_row "dtb: tree by pointer unchecked canary" dtb-at-unchecked
+host_job mutant_row "dtb: unchecked seed canary" dtb-seed-damage-ignored
+host_job mutant_row "dtb: empty strings hide overlap canary" dtb-empty-strings-mask-overlap
+host_job mutant_row "dtb: short relocated extent canary" dtb-relocated-size-short
+host_job mutant_row "dtb: version 16 padding canary" dtb-v16-padding-as-size
+host_job mutant_row "dtb: KASLR seed retained canary" dtb-kaslr-seed-retained
+host_job mutant_row "dtb: firmware window ignored canary" dtb-window-ignored
+host_job mutant_row "dtb: lost boot validation canary" dtb-handoff-lost
+host_job mutant_row "dtb: trailing structure accepted canary" dtb-after-end-accepted
+host_job mutant_row "dtb: absent PSCI selects conduit canary" dtb-psci-absence-ignored
+host_job mutant_row "dtb: supplied damage ignored canary" dtb-damage-as-absent
 } # gate rows
 
 # gate-slot: ktest_row 45

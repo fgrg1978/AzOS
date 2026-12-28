@@ -3,14 +3,16 @@
 //! Slots past `SLOTS_INLINE` live in chunk pages the Domain is charged for, past its limit when it has no room.
 //! The space lock is the object's lock. `munmap` of slots no mapping names, and a fork of the child's object, write without it. The object never frees a frame.
 
+use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use azos_arch::PAGE_SIZE;
 use azos_common::error::{KResult, KernelError};
 
 use crate::addr::{virt_to_phys, PhysAddr};
-use crate::aspace::{MmHeld, Space};
-use crate::cache::{Boxed, Cache, Keeps};
+use crate::aspace::{LastAnon, Live, Space};
+use crate::cache::Cache;
 use crate::slot;
 use crate::vmm::{self, TableCharge};
 use crate::pmm::{self, PageCell, WordPage};
@@ -28,21 +30,20 @@ const BELOW: usize = PER_CHUNK / 2;
 
 #[repr(C)]
 pub struct AnonObj {
+    root: usize,
+    /// One reference for the mapping set and one for each walk outside its lock.
+    refs: AtomicUsize,
     /// The first page of the inline slots.
     ibase: usize,
-    /// The chunk the near pointers and the directory's window are counted from.
-    cbase: usize,
     /// The directory page.
     dir: PageCell<PageCell<AtomicU64>>,
-    /// The child's object while a fork copies the space (`pager::fork_clone`,
-    /// under the group's layout lock): the mappings of one object in the parent
-    /// map one object in the child.
+    /// Exclusive end of the first child mapping of this object during a fork.
     twin: AtomicUsize,
     near: [PageCell<AtomicU64>; NEAR],
     inline: [AtomicU64; SLOTS_INLINE],
 }
 
-static OBJS: Cache<AnonObj> = Cache::new();
+pub(crate) static OBJS: Cache<AnonObj> = Cache::new();
 
 /// Where page `i`'s slot lives.
 #[derive(Clone, Copy)]
@@ -54,63 +55,35 @@ enum Place {
     Dir(usize, usize),
 }
 
-/// The object a mapping names: `h` read from a record of a space whose lock `held` is, or of the caller's space under
-/// its group's `mm_lock`.
-///
-/// # Safety
-/// `h` is the object's name in a record that `held` keeps, or the twin of one while its fork runs.
-#[inline(always)]
-pub(crate) unsafe fn get<'a>(held: &'a impl Keeps<AnonObj>, h: usize) -> &'a AnonObj {
-    // SAFETY: forwarded.
-    unsafe { OBJS.named(held, h) }
+impl Live<'_> {
+    pub(crate) fn pin(self) -> Option<Owned> {
+        self.get().refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        Some(Owned(self.address(), PhantomData))
+    }
 }
 
-/// An object no mapping names: its holder's alone, to map ([`Self::hand_over`]) or to free ([`Self::destroy`]).
-#[must_use = "an object dropped here is never freed"]
-pub struct Owned(Boxed<AnonObj>);
+/// One reference to an anonymous object. Its final holder returns its slot pages to their payer.
+#[repr(transparent)]
+pub struct Owned(NonZeroUsize, PhantomData<*mut ()>);
 
 impl Owned {
-    fn new(ibase: usize, cbase: usize) -> Option<Self> {
-        let mut o = OBJS.boxed_zeroed()?;
-        o.ibase = ibase;
-        o.cbase = cbase;
-        Some(Self(o))
+    pub(crate) fn reclaim(last: LastAnon) -> Self {
+        Self(last.into_id(), PhantomData)
     }
 
-    /// The object of a handle the records of `_space`, whose lock its exclusive borrow is, no longer name.
-    ///
-    /// # Safety
-    /// `h` was the handle in a record of that space, taken out under this hold of its lock, and this is asked once for it.
-    pub(crate) unsafe fn adopt(_space: &mut Space, h: usize) -> Option<Self> {
-        // SAFETY: only the records of one space name an object, and a reference to it borrows them or the group's `mm_lock`.
-        unsafe { OBJS.adopt(h) }.map(Self)
+    pub(crate) fn name(&self) -> NonZeroUsize {
+        self.0
     }
 
-    /// The handle a mapping names the object by.
     pub fn id(&self) -> usize {
-        self.0.id()
+        self.0.get()
     }
 
-    /// A mapping names the object now.
-    pub fn hand_over(self) -> usize {
-        self.0.hand_over()
-    }
-
-    /// Free the object and its slot pages, returning their charge to `root`. What its slots name is not touched (module doc: the leaf sweep frees frames,
-    /// the pool's entries go with the space's key).
-    pub fn destroy(self, root: usize) {
-        let far = self.dir.get().into_iter().flatten();
-        for chunk in self.near.iter().chain(far).filter_map(PageCell::unhook) {
-            free_chunk(root, chunk);
-        }
-        if let Some(dir) = self.dir.unhook() {
-            free_chunk(root, dir);
-        }
-        self.free();
-    }
-
-    fn free(self) {
-        self.0.free();
+    /// The mapping set takes this reference.
+    pub(crate) fn hand_over(self) -> usize {
+        let id = self.id();
+        core::mem::forget(self);
+        id
     }
 }
 
@@ -118,37 +91,73 @@ impl core::ops::Deref for Owned {
     type Target = AnonObj;
 
     fn deref(&self) -> &AnonObj {
-        &self.0
+        Live::held(self).get()
     }
 }
 
-/// A new object whose pages `first..first + pages` (page numbers: module doc)
-/// a first mapping maps, every slot `Empty`. `None` when the cache has no memory.
-pub fn create(first: usize, pages: usize) -> Option<Owned> {
-    let o = Owned::new(first, first / PER_CHUNK)?;
-    if !o.holds(first, first + pages) {
-        o.free();
+/// Only the final reference can return an entry to the cache.
+pub(crate) struct LastRef(NonZeroUsize);
+
+impl LastRef {
+    pub(crate) fn address(self) -> NonZeroUsize {
+        self.0
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if self.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let far = self.dir.get().into_iter().flatten();
+        for chunk in self.near.iter().chain(far).filter_map(PageCell::unhook) {
+            free_chunk(self.root, chunk);
+        }
+        if let Some(dir) = self.dir.unhook() {
+            free_chunk(self.root, dir);
+        }
+        LastRef(self.0).free();
+    }
+}
+
+impl AnonObj {
+    pub(crate) fn initialize(&mut self, root: usize, first: usize) {
+        self.root = root;
+        *self.refs.get_mut() = 1;
+        self.ibase = first;
+    }
+}
+
+/// A zero-filled object for this space's page numbers, refused if they do not fit.
+pub fn create(root: usize, first: usize, pages: usize) -> Option<Owned> {
+    let end = first.checked_add(pages)?;
+    let o = Owned(crate::cache::alloc_anon(root, first)?, PhantomData);
+    o.holds(first, end).then_some(o)
+}
+
+pub(crate) enum Twin {
+    New { first: usize },
+    /// A byte in the first mapping already copied to the child.
+    MappedAt(usize),
+}
+
+/// The locked set and this exclusive pin must hold the only references before a chunk can be detached.
+pub fn take_chunk(space: &mut Space, pin: &mut Owned, c: usize) -> Option<WordPage> {
+    if pin.refs.load(Ordering::Acquire) != 2 {
         return None;
     }
-    Some(o)
-}
-
-/// An empty object whose slots are placed as `o`'s: a fork's child's copy,
-/// which holds every page `o` holds.
-pub fn create_twin(o: &AnonObj) -> Option<Owned> {
-    Owned::new(o.ibase, o.cbase)
-}
-
-/// Unhook the chunk of page numbers `c * PER_CHUNK ..` of the object the record at `at` names (the slots of a range no mapping of the
-/// object covers any more: all empty), for the caller to free once the space's lock is dropped ([`free_chunk`]).
-/// `space` is borrowed whole, so no slot read under this hold of its lock is still lent. A reader without that lock has the group's
-/// `mm_lock`, and `_mm` says the caller is the one who has it. The examples at the head of syscall-tests hold both.
-pub fn take_chunk(_mm: &MmHeld<'_>, space: &mut Space, at: usize, c: usize) -> Option<WordPage> {
-    let (_, o) = space.anon_at(at)?;
-    let r = c.wrapping_sub(o.cbase);
-    let chunk = match o.near.get(r) {
+    let obj = pin.id();
+    let mut records = space.set.as_slice().iter().filter(|m| m.anon_obj() == Some(obj)).peekable();
+    records.peek()?;
+    let span = PER_CHUNK * PAGE_SIZE;
+    let lo = c.checked_mul(span)?;
+    if records.any(|m| m.end > lo && m.start / span <= c) {
+        return None;
+    }
+    let r = c.wrapping_sub(pin.ibase / PER_CHUNK);
+    let chunk = match pin.near.get(r) {
         Some(near) => near,
-        None => o.dir.get()?.get(r.wrapping_add(BELOW))?,
+        None => pin.dir.get()?.get(r.wrapping_add(BELOW))?,
     };
     chunk.unhook()
 }
@@ -249,7 +258,7 @@ impl AnonObj {
             return Some(Place::Inline(j));
         }
         let (c, k) = (i / PER_CHUNK, i % PER_CHUNK);
-        let r = c.wrapping_sub(self.cbase);
+        let r = c.wrapping_sub(self.ibase / PER_CHUNK);
         if r < NEAR {
             return Some(Place::Near(r, k));
         }
@@ -344,12 +353,18 @@ impl AnonObj {
         }
     }
 
-    /// The twin a fork gave the object, 0 when none (`pager::fork_clone`).
-    pub fn twin(&self) -> usize {
-        self.twin.load(Ordering::Relaxed)
+    pub(crate) fn plan_twin(&self, end: usize) -> Twin {
+        match self.twin.load(Ordering::Relaxed).checked_sub(1) {
+            Some(va) => Twin::MappedAt(va),
+            None => {
+                self.set_twin(end);
+                Twin::New { first: self.ibase }
+            }
+        }
     }
 
-    pub fn set_twin(&self, h: usize) {
-        self.twin.store(h, Ordering::Relaxed);
+    /// The exclusive end of the first child's record, or zero when the fork ends.
+    pub(crate) fn set_twin(&self, end: usize) {
+        self.twin.store(end, Ordering::Relaxed);
     }
 }

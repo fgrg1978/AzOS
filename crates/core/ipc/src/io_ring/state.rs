@@ -227,6 +227,7 @@ pub(super) fn vacate_resources(state: &mut IoRingState) -> Drain {
     let i = state.ring_id as usize;
     BLOCK_PARKED[i].store(false, Ordering::SeqCst);
     left::set_owner_slot(i, None);
+    rt_writer::clear(i);
     if !cfg!(feature = "ioring-vacate-keeps-handoff-canary") {
         #[cfg(test)]
         VACATE_GAP.run(true);
@@ -907,6 +908,7 @@ pub fn __io_ring_reset_for_tests() {
         rings.next_gen[i] = 1;
         rings.epoch[i] = 0;
         left::set_owner_slot(i, None);
+        rt_writer::clear(i);
         unrestricted(i);
         let (parked, regs) = sets_for_tests(i);
         *parked = ParkedSet::EMPTY;

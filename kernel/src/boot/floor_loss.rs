@@ -112,7 +112,7 @@ fn restart_with_seed() {
 }
 
 /// End the start where this build does so for a floor it does not know. Before the network and the first task, so a reset is safe.
-pub(crate) fn stop_without_floor(dtb_ptr: usize) {
+pub(crate) fn stop_without_floor() {
     if !floor::ends_boot(in_recovery()) {
         return;
     }
@@ -132,9 +132,7 @@ pub(crate) fn stop_without_floor(dtb_ptr: usize) {
         return;
     }
     #[cfg(feature = "fb-generic")]
-    super::fb::init(dtb_ptr);
-    #[cfg(not(feature = "fb-generic"))]
-    let _ = dtb_ptr;
+    super::fb::init();
     let ended = if no_seed { WAITS_FOR_SEED } else { ENDED };
     trusted_screen::notice(&ended.map(str::as_bytes), true);
     if no_seed {

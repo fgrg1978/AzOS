@@ -4,20 +4,20 @@
 
 use super::*;
 
-/// A lease carries no deadline, quota or receipt check, so a capability bound by one is not mapped through: the check runs once, at the map.
+/// A mapping cannot discharge a quota or a receipt on each access.
 fn bounded(w: &Warrant) -> bool {
     !cfg!(feature = "file-lease-bounded-cap-canary")
-        && (w.expiry_ns != 0 || w.caveats.as_slice().iter().any(|c| matches!(c.kind, caveat::EXPIRY | caveat::QUOTA | caveat::RECEIPT)))
+        && w.caveats.as_slice().iter().any(|c| matches!(c.kind, caveat::QUOTA | caveat::RECEIPT))
 }
 
 impl CapTable {
     /// Mint, in this table, the kernel's lease for a shared mapping made from the file
     /// capability `handle`: a child of it in the warrant tree, rights none, no
-    /// caveat, no deadline, never granted to ring 3. `resource` names the mapping group.
+    /// caveat, never granted to ring 3. The second result is the first deadline (zero for none). `resource` names the mapping group.
     /// `WrongKind` for anything but a descriptor `Cap<File>`, `Revoked` for a source
     /// already void, `NoSpace` for a full table, `TooDeep` for a chain at its limit.
     /// Caller holds the table's lock.
-    pub fn derive_lease(&self, owner_key: u32, handle: CapHandle, resource: u32) -> Result<CapHandle, CapError> {
+    pub fn derive_lease(&self, owner_key: u32, handle: CapHandle, resource: u32) -> Result<(CapHandle, u64), CapError> {
         let (kind, _, src_resource) = self.peek_raw(handle).ok_or(CapError::Stale)?;
         if kind != ty::FILE || crate::file_cap::is_tree_resource(src_resource) {
             return Err(CapError::WrongKind);
@@ -32,12 +32,17 @@ impl CapTable {
         if bounded(&sw) {
             return Err(CapError::MissingPerms);
         }
+        let expiry = sw.caveats.as_slice().iter().filter(|c| c.kind == caveat::EXPIRY).map(|c| c.arg)
+            .chain((sw.expiry_ns != 0).then_some(sw.expiry_ns)).min();
+        if expiry.is_some_and(|end| now_ns() >= end) {
+            return Err(CapError::Revoked);
+        }
         let src_ref = azos_decision::warrant_ref(owner_key, u16::try_from(handle.slot()).expect("receipt slot fits"), u16::try_from(handle.generation()).expect("receipt generation fits"));
         let parent = if cfg!(feature = "file-lease-parent-lost-canary") { 0 } else { src_ref };
-        let w = Warrant { parent, depth: sw.depth + 1, expiry_ns: 0, flags: sw.flags, caveats: Caveats::NONE };
+        let w = Warrant { parent, depth: sw.depth + 1, expiry_ns: expiry.unwrap_or(0), flags: sw.flags, caveats: Caveats::NONE };
         let h = self.grant_warranted(ty::FILE_MAP, CapPerms::NONE, resource, CapExt::NONE, w).ok_or(CapError::NoSpace)?;
         self.warrant(handle.slot() as usize).meta.fetch_or(META_LOCAL, core::sync::atomic::Ordering::Relaxed);
-        Ok(h)
+        Ok((h, w.expiry_ns))
     }
 
     /// The handle and warrant of the lease this table holds for the group `group`.

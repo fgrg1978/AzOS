@@ -143,8 +143,18 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
 /// The arguments meet the contract of syscall `nr`: pointers are valid for what the call reads and writes.
 #[inline(always)]
 pub unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> crate::checked::Reply {
+    let (ret, [r1, r2, r3, r4, _, _]) = unsafe { syscall_registers(nr, a) };
+    (ret, [r1, r2, r3, r4])
+}
+
+/// A call's signed result and the six reply words in ABI order.
+///
+/// # Safety
+/// The arguments meet the contract of syscall `nr`: pointers are valid for what the call reads and writes.
+#[inline(always)]
+pub unsafe fn syscall_registers(nr: u64, a: [u64; 6]) -> (isize, [u64; 6]) {
     let ret: isize;
-    let (r1, r2, r3, r4): (u64, u64, u64, u64);
+    let (r1, r2, r3, r4, r5, r6): (u64, u64, u64, u64, u64, u64);
     unsafe {
         #[cfg(target_arch = "riscv64")]
         azos_abi::syscall_asm!(riscv;
@@ -156,8 +166,8 @@ pub unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> crate::checked::Reply {
             inlateout("a2") a[2] => r2,
             inlateout("a3") a[3] => r3,
             inlateout("a4") a[4] => r4,
-            inlateout("a5") a[5] => _,
-            lateout("a6") _,
+            inlateout("a5") a[5] => r5,
+            lateout("a6") r6,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             out("ra") _,
@@ -172,8 +182,8 @@ pub unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> crate::checked::Reply {
             inlateout("x2") a[2] => r2,
             inlateout("x3") a[3] => r3,
             inlateout("x4") a[4] => r4,
-            inlateout("x5") a[5] => _,
-            lateout("x6") _,
+            inlateout("x5") a[5] => r5,
+            lateout("x6") r6,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
@@ -190,15 +200,15 @@ pub unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> crate::checked::Reply {
             inlateout("rdi") a[0] => r3,
             inlateout("rsi") a[1] => r2,
             inlateout("rdx") a[2] => r1,
-            inlateout("r10") a[3] => _,
+            inlateout("r10") a[3] => r6,
             inlateout("r8") a[4] => r4,
-            inlateout("r9") a[5] => _,
+            inlateout("r9") a[5] => r5,
             lateout("rcx") _,
             lateout("r11") _,
             out("r12") _,
         );
     }
-    (ret, [r1, r2, r3, r4])
+    (ret, [r1, r2, r3, r4, r5, r6])
 }
 
 /// Invoke `op` on `handle` in the register form: words in `a2..a5`, the value back in `a0` and four reply words in `a1..a4` (the words passed in when the op replies none). The kernel reads, writes, protects or makes executable what the words name.

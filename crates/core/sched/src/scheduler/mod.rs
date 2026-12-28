@@ -92,14 +92,14 @@ static RESIDENT_HIST: resident_histogram::ResidentHistogram =
 #[cfg(feature = "sched-o1-placement")]
 static HIST_KEY: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 
-/// `cpu_affinity` when pinned, else `context.tp`: the queue every wake keeps it on, not where it runs now.
+/// `cpu_affinity` when pinned, else `last_cpu`: the queue every wake keeps it on, not where it runs now.
 #[cfg(feature = "sched-o1-placement")]
 #[inline]
 fn resident_home(task: &Task) -> usize {
     if let Some(p) = task.pinned() {
         p.min(ncpu() - 1)
     } else {
-        (task.context.tp as usize).min(ncpu() - 1)
+        task.last_cpu().min(ncpu() - 1)
     }
 }
 
@@ -122,7 +122,7 @@ fn hist_key_of(idx: usize) -> u32 {
     )
 }
 
-/// Delta from the last accounted key, after a write to `state_word`, `priority`, `cpu_affinity`, `context.tp` or `TASK_VALID`. A concurrent write stays stale until the next re-account.
+/// Delta from the last accounted key, after a write to `state_word`, `priority`, `cpu_affinity`, `last_cpu` or `TASK_VALID`. A concurrent write stays stale until the next re-account.
 /// A compare-exchange in the recorded word would close that window. It measured +42/+62 instructions on ipc-roundtrip (aarch64/riscv64) and did not change the drift audit's count, so it is not applied.
 #[cfg(feature = "sched-o1-placement")]
 #[inline]
@@ -474,6 +474,8 @@ unsafe fn set_current_task(cpu: usize, next_idx: usize, prev_gone: bool) {
     if crate::fp::SWITCH_STATE && next_idx < MAX_TASKS {
         crate::fp::switch(cpu, !prev_gone, next_idx, TASKS[next_idx].tid());
     }
+    #[cfg(feature = "wcet")]
+    rt::stop_switch(if prev_gone { usize::MAX } else { prev }, next_idx);
     classes::on_switch(cpu, prev, next_idx);
     fairq::on_switch(cpu, prev, next_idx);
     psi_switched(cpu, next_idx);
@@ -766,7 +768,7 @@ fn core_smt(cpu: usize) -> topo::Mask {
 }
 
 /// Idle claims nothing. Reservation lookup requires the attached RT area of `cpu`.
-unsafe fn core_claim_of(cpu: usize, idx: usize) -> Claim {
+fn core_claim_of(cpu: usize, idx: usize) -> Claim {
     let t = task_ref(idx);
     let prio = t.priority.load(Ordering::Relaxed);
     if prio == crate::task::IDLE_PRIORITY {
@@ -787,12 +789,12 @@ const CORE_PATIENCE: u64 =
 
 /// On a core-scheduled hart, only when `cur` and `ti` hold the same claim. The hand-off skips the pick that admits a claim.
 #[inline(always)]
-unsafe fn core_direct_ok(cpu: usize, cur: usize, ti: usize) -> bool {
+fn core_direct_ok(cpu: usize, cur: usize, ti: usize) -> bool {
     core_smt(cpu).is_empty() || core_claim_of(cpu, cur) == core_claim_of(cpu, ti)
 }
 
 /// `start` records the first task's claim. Nothing can be refused yet, so it is not asked.
-unsafe fn core_started(cpu: usize, idx: usize) {
+fn core_started(cpu: usize, idx: usize) {
     let smt = core_smt(cpu);
     if !smt.is_empty() {
         topo::CORE.force(smt, cpu, core_claim_of(cpu, idx));
@@ -1282,7 +1284,7 @@ unsafe fn task_mut(idx: usize) -> &'static mut Task {
     all(feature = "sched-o1-placement", not(feature = "ipc-census")),
     allow(dead_code, reason = "read only by the ipc-census cross-check")
 )]
-unsafe fn find_best_cpu_scan(prio: u32, exclude: usize, num_online: usize) -> [CpuLoad; MAX_CPUS] {
+fn find_best_cpu_scan(prio: u32, exclude: usize, num_online: usize) -> [CpuLoad; MAX_CPUS] {
     let bucket = prio_bucket(prio);
     let mut loads = [CpuLoad { rt_blocking: 0, blocking: 0, total: 0 }; MAX_CPUS];
     for i in 0..MAX_TASKS {
@@ -1297,7 +1299,7 @@ unsafe fn find_best_cpu_scan(prio: u32, exclude: usize, num_online: usize) -> [C
         let home = if let Some(p) = t.pinned() {
             p.min(ncpu() - 1)
         } else {
-            (t.context.tp as usize).min(ncpu() - 1)
+            t.last_cpu().min(ncpu() - 1)
         };
         if home >= num_online {
             continue;
@@ -1348,7 +1350,7 @@ pub fn ktest_rt_pick_between(a: usize, b: usize) -> usize {
 /// Ktest: where placement sends a task of priority `prio` now, on real loads.
 #[cfg(feature = "ktest")]
 pub fn ktest_place_now(prio: u32) -> usize {
-    unsafe { find_best_cpu(prio, usize::MAX) }
+    find_best_cpu(prio, usize::MAX)
 }
 
 /// The CPU placement picks from `loads`: where CPUs differ in capacity, the
@@ -1371,7 +1373,7 @@ fn pick_for(loads: &[CpuLoad]) -> usize {
 }
 
 #[cfg(not(feature = "sched-o1-placement"))]
-unsafe fn find_best_cpu(prio: u32, exclude: usize) -> usize {
+fn find_best_cpu(prio: u32, exclude: usize) -> usize {
     let num_online = NUM_ONLINE_CPUS.load(Ordering::Acquire).min(MAX_CPUS);
     if num_online <= 1 {
         return 0;
@@ -1387,7 +1389,7 @@ pub mod hist_check;
 
 /// Subtract the excluded task from its recorded bucket.
 #[cfg(feature = "sched-o1-placement")]
-unsafe fn find_best_cpu(prio: u32, exclude: usize) -> usize {
+fn find_best_cpu(prio: u32, exclude: usize) -> usize {
     let num_online = NUM_ONLINE_CPUS.load(Ordering::Acquire).min(MAX_CPUS);
     if num_online <= 1 {
         return 0;
@@ -1453,7 +1455,7 @@ unsafe fn find_best_cpu(prio: u32, exclude: usize) -> usize {
 }
 
 /// `affinity >= 0` is that hart. Otherwise where `prio` will actually run.
-unsafe fn pick_target_cpu(affinity: i8, prio: u32, exclude: usize) -> usize {
+fn pick_target_cpu(affinity: i8, prio: u32, exclude: usize) -> usize {
     if affinity >= 0 {
         // An out-of-range affinity must not index `CPU_LOCKS` or `PER_CPU`. `panic = "abort"` resets the board.
         (affinity as usize).min(ncpu() - 1)
@@ -1758,8 +1760,7 @@ unsafe fn do_schedule(why: SwitchReason) {
     wakelat::measure(next_idx);
     next.set_state(TaskState::Running);
     set_current_task(cpu, next_idx, old_slot_freed);
-    // Home CPU for wake and balance. A store while the previous hart was still saving is overwritten by `sd tp, CTX_TP`. The gate has seen that save finish. No switch loads this into the hart's `tp`.
-    next.context.tp = cpu as CtxReg;
+    next.set_last_cpu(cpu);
     if old_zombie {
         next.reap_on_resume = old_idx + 1;
     }
@@ -1897,6 +1898,9 @@ pub fn set_current_sched_params(priority: u32, class_raw: u8) -> u32 {
             changed = idx;
             let task = task_mut(idx);
             before = task.base_priority.load(Ordering::Relaxed);
+            if !crate::class::SchedClass::raw_is_realtime(class_raw) && !crate::task::is_rt_priority(priority) {
+                rt::leaving_realtime(idx, task);
+            }
             task.sched_class_raw = class_raw;
             classes::on_row_class(idx, class_raw);
             task.base_priority.store(priority, Ordering::Relaxed);
@@ -2046,7 +2050,7 @@ fn finish_child(idx: usize, tid: u32, start: ChildStart, prepare: impl FnOnce(&m
         let cpu = pick_target_cpu(t.affinity(), t.priority.load(Ordering::Relaxed), idx);
         {
             let _q = CpuLockGuard::acquire(cpu);
-            task_mut(idx).context.tp = cpu as CtxReg;
+            task_mut(idx).set_last_cpu(cpu);
             if !cpu_enqueue(cpu, idx) {
                 return false;
             }

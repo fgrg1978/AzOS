@@ -120,3 +120,15 @@ fn readonly_means_no_write_right() {
 fn the_limit_is_the_kernels() {
     assert_eq!(PATH_MAX, azos_abi::syscall_nr::PATH_MAX_BYTES);
 }
+
+#[path = "../../../../userspace/tests/sdktest/src/image_stat.rs"]
+mod image_stat;
+
+#[test]
+fn held_image_matches_path() {
+    let image = std::env::current_exe().unwrap();
+    let file = std::fs::File::open(&image).unwrap();
+    assert_eq!(image_stat::check(&file, &image), Ok(()));
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    assert_eq!(image_stat::check(&file, &manifest), Err("image metadata differs"));
+}

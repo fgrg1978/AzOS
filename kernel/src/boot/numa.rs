@@ -27,11 +27,11 @@ impl Found {
 }
 
 /// `None` when the tree has no memory node naming a node, or some do not (`NumaScan::complete`), or the tree is damaged.
-pub(crate) fn from_device_tree(blob: &[u8]) -> Option<Found> {
+pub(crate) fn from_device_tree(tree: azos_dtb::Dtb<'_>) -> Option<Found> {
     let mut map = NodeMap::new();
     let (mut lo, mut hi, mut dropped) = (u64::MAX, 0u64, 0usize);
     let mut cpus = CpuDomains::new();
-    let scan = azos_dtb::numa_scan(blob, &mut |item| match item {
+    let scan = azos_dtb::numa_scan(tree, &mut |item| match item {
         azos_dtb::NumaItem::Memory { base, len, domain } => {
             if !map.add_region(domain, base, len) {
                 dropped += 1;
@@ -45,7 +45,7 @@ pub(crate) fn from_device_tree(blob: &[u8]) -> Option<Found> {
     if !scan.complete() || lo >= hi {
         return None;
     }
-    azos_dtb::numa_scan(blob, &mut |item| {
+    azos_dtb::numa_scan(tree, &mut |item| {
         if let azos_dtb::NumaItem::Distance { from, to, distance } = item {
             map.set_domain_distance(from, to, distance.min(255) as u8);
         }

@@ -29,6 +29,7 @@ fn libsys_traps_through_rt_core() {
     assert!(code(LIBSYS).any(|l| l.contains("use azos_rt_core::{syscall0, ")));
     assert!(code(LIBSYS).any(|l| l.contains("syscall_replies};")));
     assert!(code(LIBSYS).any(|l| l.contains("pub use azos_rt_core::invoke;")));
+    assert!(traps(LIBSYS).is_empty());
 }
 
 /// **Canary.** The check discriminates: a copied `syscall6` or `invoke` is noticed.
@@ -39,15 +40,14 @@ fn a_copied_trap_is_noticed() {
     assert!(!defines_trap("pub fn invoke_values(handle: u32) {"));
 }
 
-/// Every program that traps through its own `asm!`, with the runtime core and libsys's typed IPC calls.
+/// Sources with their own vDSO entry assembly.
 const STUBS: &[(&str, &str)] = &[
     ("rt-core", TRAP),
-    ("libsys", LIBSYS),
     ("lxrt", include_str!("../../../../userspace/services/lxrt/src/main.rs")),
     ("hello", include_str!("../../../../userspace/tests/hello/src/main.rs")),
     ("syscall_test", include_str!("../../../../userspace/tests/syscall_test/src/main.rs")),
     ("ipctest", include_str!("../../../../userspace/tests/ipctest/src/main.rs")),
-    ("abichild fork", include_str!("../../../../userspace/tests/abichild/src/fork.rs")),
+    ("abichild fork", include_str!("../../../../userspace/tests/abichild/src/linux_fork_probe.rs")),
     ("abitest fpu", include_str!("../../../../userspace/tests/abitest/src/fpu.rs")),
     ("abitest process", include_str!("../../../../userspace/tests/abitest/src/process.rs")),
 ];
@@ -94,6 +94,29 @@ fn stubs_load_every_argument_register() {
             assert!(unloaded(b).is_empty(), "{name}: {:?} not loaded in {b}", unloaded(b));
         }
     }
+}
+
+#[test]
+fn ipc_keeps_reply_register_order() {
+    let blocks = traps(TRAP);
+    for regs in [
+        ["a1", "a2", "a3", "a4", "a5", "a6"],
+        ["x1", "x2", "x3", "x4", "x5", "x6"],
+        ["rdx", "rsi", "rdi", "r8", "r9", "r10"],
+    ] {
+        let block = blocks.iter().find(|b| b.contains("=>r1,") && b.contains(&format!("(\"{}\")", regs[5])))
+            .expect("replying trap");
+        for (i, reg) in regs.iter().enumerate() {
+            let at = block.find(&format!("(\"{reg}\")")).expect("reply register");
+            let operand = block[at..].split(',').next().unwrap();
+            let word = format!("r{}", i + 1);
+            assert!(operand.ends_with(word.as_str()), "{operand} should carry {word}");
+        }
+    }
+    assert!(LIBSYS.contains("syscall_replies(SYS_IPC_CALL, [endpoint as u64, 0, w0, w1, w2, w3])"));
+    assert!(LIBSYS.contains("syscall_registers(SYS_IPC_ACCEPT, [0; 6])"));
+    assert!(LIBSYS.contains("syscall_registers(SYS_IPC_REPLY_ACCEPT, [handle, 0, w0, w1, w2, w3])"));
+    assert_eq!(LIBSYS.matches("let (ret, [endpoint, w0, w1, w2, w3, moved])").count(), 2);
 }
 
 /// The stubs that trap with no vDSO entry of their own, beside [`STUBS`].

@@ -42,21 +42,15 @@ fn waiter(_: usize) {
     WAITER_DONE.store(true, Ordering::SeqCst);
 }
 
-/// This test's findings only. Other tasks also get reports it did not stage,
-/// a task a canary left blocked among them.
-fn own_records(from: u64, mine: impl Fn(u32, [u64; 3]) -> bool) -> u32 {
-    let mut n = 0;
-    hang_records(from, |subject, _, f| n += mine(subject, f) as u32);
-    n
-}
+#[path = "hung_records.rs"]
+mod hung_records;
+use hung_records::Findings;
 
-/// `Rule::Hang` records since journal position `from`: subject, verdict, `n`.
-fn hang_records(from: u64, mut each: impl FnMut(u32, u8, [u64; 3])) {
-    for seq in from + 1..=azos_decision::total() {
-        if let Some(r) = azos_decision::get(seq).filter(|r| r.rule == Rule::Hang as u8) {
-            each(r.subject, r.verdict, r.n);
-        }
-    }
+fn observe(findings: &mut Findings, mut own: impl FnMut(u32, u8, [u64; 3]) -> Option<bool>) {
+    findings.read(azos_decision::total(), |seq| {
+        let r = azos_decision::get(seq).filter(|r| r.rule == Rule::Hang as u8)?;
+        own(r.subject, r.verdict, r.n)
+    });
 }
 
 fn now() -> u64 {
@@ -77,31 +71,24 @@ azos_ktest::ktest_late! {
         azos_sched::task_create_affinity("hung-owner", owner, 0, 2, -1);
         crate::ktest::wait("the owner never took the mutex", || OWNER_HOLDS.load(Ordering::SeqCst))?;
         azos_sched::task_create_affinity("hung-waiter", waiter, 0, 2, -1);
-        let from = azos_decision::total();
-        let waiter_mine = |subject: u32, _: [u64; 3]| {
-            let tid = WAITER_TID.load(Ordering::SeqCst);
-            tid != 0 && subject == tid
+        let mut findings = Findings::after(azos_decision::total());
+        let check = |findings: &mut Findings| {
+            let waiter = WAITER_TID.load(Ordering::SeqCst);
+            let owner = OWNER_TID.load(Ordering::SeqCst);
+            observe(findings, |subject, verdict, n| (waiter != 0 && subject == waiter).then_some(
+                verdict == Verdict::Admit as u8 && n[1] >> 32 == Kind::Owner as u64
+                    && n[1] as u32 == owner && n[2] >> 32 == HungAction::None as u64
+            ));
         };
+        let pass = || hung_pass(&MUTEX_HUNG, now(), TIMEOUT_MS, TIMEOUT_MS, HungAction::None);
         let seen = crate::ktest::until_for(REPORT_WAIT_MS, || {
-            hung_pass(&MUTEX_HUNG, now(), TIMEOUT_MS, TIMEOUT_MS, HungAction::None);
-            own_records(from, waiter_mine) > 0
+            pass();
+            check(&mut findings);
+            findings.count != 0
         });
-        // Past a second timeout the same hang is not reported again.
-        crate::ktest::until_for(3 * TIMEOUT_MS, || false);
-        hung_pass(&MUTEX_HUNG, now(), TIMEOUT_MS, TIMEOUT_MS, HungAction::None);
-        let (waiter_tid, owner_tid) = (WAITER_TID.load(Ordering::SeqCst), OWNER_TID.load(Ordering::SeqCst));
-        let mut records = 0;
-        let mut ok = true;
-        hang_records(from, |subject, verdict, n| {
-            if subject != waiter_tid {
-                return;
-            }
-            records += 1;
-            ok &= verdict == Verdict::Admit as u8
-                && n[1] >> 32 == Kind::Owner as u64
-                && n[1] as u32 == owner_tid
-                && n[2] >> 32 == HungAction::None as u64;
-        });
+        crate::ktest::until_for(3 * TIMEOUT_MS, || { check(&mut findings); false });
+        pass();
+        check(&mut findings);
         OWNER_RELEASE.store(true, Ordering::SeqCst);
         OWNER_Q.wake_all();
         crate::ktest::wait("the owner never finished", || OWNER_DONE.load(Ordering::SeqCst))?;
@@ -109,14 +96,15 @@ azos_ktest::ktest_late! {
         if !seen {
             return Err("a task blocked on a mutex past the timeout was not reported");
         }
-        if records != 1 {
+        if findings.count != 1 {
             return Err("one hang was reported more than once, or something else was reported");
         }
-        if !ok {
+        if !findings.valid {
             return Err("the record does not name the waiter, its owner and the kind");
         }
-        hung_pass(&MUTEX_HUNG, now(), TIMEOUT_MS, TIMEOUT_MS, HungAction::None);
-        if own_records(from, waiter_mine) != 1 {
+        pass();
+        check(&mut findings);
+        if findings.count != 1 {
             return Err("a task that ran again was reported");
         }
         // The watchdog task's own pass makes this scan too (it runs every 500 ms).
@@ -180,24 +168,20 @@ azos_ktest::ktest_late! {
             azos_sched::task_create_affinity("hung-spin", spinner, 0, 2, third as i8);
             crate::ktest::wait("the spinner task never ran", || SPIN_STARTED.load(Ordering::SeqCst))?;
         }
-        let from = azos_decision::total();
-        let cpu_mine = |_: u32, n: [u64; 3]| n[1] >> 32 == Kind::Cpu as u64;
+        let mut findings = Findings::after(azos_decision::total());
+        let check = |findings: &mut Findings| {
+            let held_on = HOLD_CPU.load(Ordering::SeqCst);
+            observe(findings, |subject, verdict, n| (n[1] >> 32 == Kind::Cpu as u64)
+                .then_some(subject == held_on && verdict == Verdict::Admit as u8));
+        };
         let seen = crate::ktest::until_for(REPORT_WAIT_MS, || {
             hung_pass(&CPU_HUNG, now(), TIMEOUT_MS, TIMEOUT_MS, HungAction::None);
-            own_records(from, cpu_mine) > 0
+            check(&mut findings);
+            findings.count != 0
         });
-        crate::ktest::until_for(3 * TIMEOUT_MS, || false);
+        crate::ktest::until_for(3 * TIMEOUT_MS, || { check(&mut findings); false });
         hung_pass(&CPU_HUNG, now(), TIMEOUT_MS, TIMEOUT_MS, HungAction::None);
-        let held_on = HOLD_CPU.load(Ordering::SeqCst);
-        let mut records = 0;
-        let mut ok = true;
-        hang_records(from, |subject, verdict, n| {
-            if !cpu_mine(subject, n) {
-                return;
-            }
-            records += 1;
-            ok &= subject == held_on && verdict == Verdict::Admit as u8;
-        });
+        check(&mut findings);
         HOLD_RELEASE.store(true, Ordering::SeqCst);
         crate::ktest::wait("the holder task never finished", || HOLD_DONE.load(Ordering::SeqCst))?;
         if third.is_some() {
@@ -206,10 +190,10 @@ azos_ktest::ktest_late! {
         if !seen {
             return Err("a CPU held in the kernel past the timeout was not reported");
         }
-        if records != 1 {
+        if findings.count != 1 {
             return Err("one stuck CPU was reported more than once, or another CPU was reported");
         }
-        if !ok {
+        if !findings.valid {
             return Err("the record does not name the held CPU and the kind");
         }
         Ok(())

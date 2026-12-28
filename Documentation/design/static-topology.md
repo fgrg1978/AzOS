@@ -326,6 +326,7 @@ rows.
 | `mem_pages` | 1 | integer (`u32`) | Frame budget in 4 KiB units. 0, as an absent key, is not "no limit": the row gets the default budget of the build, Kconfig `RING3_MEM_PAGES_DEFAULT`. |
 | `mem` | 1 | string | `"ceiling"` (default) or `"locked"`. |
 | `mem_huge_mib` | 1 | integer | MiB of a locked row mapped with 2 MiB leaves: even, 2 to 256. |
+| `fork_children` | 1.38 | integer | Maximum live fork children across the row, including nested forks. Zero refuses forks. Children still count toward `instances`. |
 | `instances` | 1 | integer | Live processes of the row allowed, 1 to `MAX_TASKS`. Default 1. A fork child counts, so a row that forks declares as many as it needs. |
 | `sqpoll_idle_ms` | 1 | integer (`u32`) | Idle time of an io_ring submission-queue poller the row may start. 0 means it may not start one. |
 | `start` | 1 | boolean | The kernel starts this image at boot. Default `false`: a row alone starts nothing. |
@@ -1050,9 +1051,9 @@ it can refuse a feasible one.
 At boot the kernel runs the test again with the real hart count, checks the
 real-time band's share of each CPU (`RT_BAND_CAP_PCT`), and checks memory
 admission: the frames the ring-3 rows may hold (a locked row once, a ceiling
-row twice if its image may fork, each times `instances`), plus the kernel's
+row by `instances`, plus one copy per allowed fork child if its image may fork), plus the kernel's
 reserve, must fit in the free pages. A `mem_pages` unit is 4 KiB on every ISA
-and page size. A forking row's second copy per instance and a fork child's own count of `instances` both stand for the same children, so such a row is counted twice; admission is conservative there.
+and page size. Omitting `fork_children` keeps the legacy reservation of one COW copy per instance.
 
 Source: `crates/core/topology/src/deadline.rs` (`admit`, `SchedProfile`),
 `crates/core/topology/src/types.rs` (`Topology::deadline_admission`),

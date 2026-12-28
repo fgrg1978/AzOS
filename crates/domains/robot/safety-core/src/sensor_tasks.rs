@@ -36,6 +36,7 @@ fn imu_task(_: usize) {
     let mut pending: Option<u32> = None;
     let mut tx = ImuStreams::take();
     loop {
+        azos_sched::rt::stop_turn();
         if azos_limits::IMU_SAMPLE_QUEUED {
             imu_queued_tick(&mut pending, &mut tx);
         } else if let Some((d, acq)) = azos_imu::imu_read_scaled_stamped() {

@@ -124,7 +124,7 @@ struct Controller {
 pub(crate) struct Controllers([Option<Controller>; Chip::COUNT]);
 
 impl Controllers {
-    pub(crate) fn find(blob: &[u8]) -> Controllers {
+    pub(crate) fn find(tree: Dtb<'_>) -> Controllers {
         #[derive(Clone, Copy, Default)]
         struct Open {
             chip: Option<Chip>,
@@ -135,7 +135,7 @@ impl Controllers {
             cells: u32,
         }
         let mut out = Controllers([None; Chip::COUNT]);
-        let Some(mut c) = TokCursor::open(blob) else { return out };
+        let mut c = tree.cursor();
         let mut open = [Open::default(); IRQ_SCAN_DEPTH];
         let mut depth = 0usize;
         loop {

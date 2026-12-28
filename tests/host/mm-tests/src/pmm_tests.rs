@@ -591,25 +591,38 @@ fn free_frames_are_not_touched() {
     }
 }
 
-/// Shared memory is cut only from a run whose every frame is in use, from the run's first byte.
+/// A holder of `len` bytes of frames from `first`.
+struct Held {
+    first: usize,
+    len: usize,
+}
+
+impl pmm::FrameRun for Held {
+    fn first_frame(&self, bytes: usize) -> Option<usize> {
+        (bytes <= self.len).then_some(self.first)
+    }
+}
+
+/// Shared memory is cut only from a run whose every frame is in use, from the run's first byte, and no longer than its holder's.
 ///
-/// Mutant `shared-run-unchecked`.
+/// Mutants `shared-run-unchecked`, `shared-run-asks-one-page`.
 #[test]
 fn shared_run_frames_in_use() {
     let _g = serial();
     init(4);
-    let held = ();
     let run = pmm::alloc_contiguous(2).expect("a run").as_usize();
-    let map = pmm::shared_run(&held, run, 2 * PAGE_SIZE).expect("two frames in use");
+    let held = Held { first: run, len: 2 * PAGE_SIZE };
+    let map = pmm::shared_run(&held, 2 * PAGE_SIZE).expect("two frames in use");
     assert_eq!((map.base(), map.len()), (super::addr::phys_to_virt(run), 2 * PAGE_SIZE));
+    assert!(pmm::shared_run(&Held { first: run, len: PAGE_SIZE }, 2 * PAGE_SIZE).is_none(), "past what its holder holds");
     let [gone, cached] = [(); 2].map(|()| pmm::alloc_page().expect("a page"));
     pmm::free_page(gone);
     pmm::shim_spoil(cached.as_usize());
     for (phys, bytes) in [(gone.as_usize(), 64), (cached.as_usize(), 64), (HOSTILE, 64), (run + 64, 64), (run, 2 * PAGE_SIZE + 1)] {
-        assert!(pmm::shared_run(&held, phys, bytes).is_none(), "{phys:#x} {bytes}");
+        assert!(pmm::shared_run(&Held { first: phys, len: usize::MAX }, bytes).is_none(), "{phys:#x} {bytes}");
     }
     pmm::free_run(PhysAddr::new(run), 2);
-    assert!(pmm::shared_run(&held, run, PAGE_SIZE).is_none(), "a run given back");
+    assert!(pmm::shared_run(&Held { first: run, len: PAGE_SIZE }, PAGE_SIZE).is_none(), "a run given back");
 }
 
 /// The bytes a holder keeps are the frames' own, and they go back whole.

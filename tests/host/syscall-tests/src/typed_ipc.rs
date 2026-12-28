@@ -84,7 +84,7 @@ impl Drop for Scene {
 
 /// `tid` as a ring-3 caller at `slot`: an empty capability table and a fresh
 /// page table with `BUF` mapped user-RW. Returns the page-table root.
-fn ring3(tid: u32, slot: usize) -> usize {
+pub(super) fn ring3(tid: u32, slot: usize) -> usize {
     ipc_task_pool::shim_bind(tid, slot);
     azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
@@ -96,7 +96,7 @@ fn ring3(tid: u32, slot: usize) -> usize {
     pt
 }
 
-fn become_task(tid: u32, pt: usize) {
+pub(super) fn become_task(tid: u32, pt: usize) {
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(tid);
 }
@@ -727,7 +727,7 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     assert_eq!(irq_ack_op(wo_irq), errno(Status::CapPerms), "a line without READ, ACK");
     assert_eq!(irq_bind_op(irq, forged_port, 1, any), errno(Status::CapStale), "a forged port");
     assert_eq!(irq_bind_op(irq, port ^ 1 << 40, 1, any), errno(Status::CapStale), "a port handle with a stray bit");
-    assert_eq!(irq_bind_op(irq ^ 1 << 40, port, 1, any), errno(Status::Invalid), "a line handle with a stray bit");
+    assert_eq!(irq_bind_op(irq ^ 1 << 40, port, 1, any), errno(Status::CapStale), "a line handle with a stray bit");
     assert_eq!(irq_bind_op(irq, ro_port, 1, any), errno(Status::CapPerms), "a READ-only port");
     assert_eq!(irq_bind_op(irq, irq, 1, any), errno(Status::Invalid), "a line as the port");
     assert_eq!(irq_bind_op(port, port, 1, any), errno(Status::CapKind), "a port as the line");
@@ -859,7 +859,7 @@ fn msi_slot_does_not_bind() {
     ring3(a, SLOT_A);
     let port = handle(sys_port_create_typed());
     let slot = held::<Irq>(a, CapPerms::READ, MSI_LINE | 5);
-    set_msi_ops(MsiOps { supported: || true, alloc, free, enable, message });
+    set_msi_ops(MsiOps { supported: || true, alloc, free, unroute: |_, _| true, enable, message });
     ipc_sched_shim::rt::set_reservation_cpu(2);
     let mut out = crate::dispatch::SyscallOut::new();
     let rc = crate::invoke::sys_invoke(
@@ -868,7 +868,7 @@ fn msi_slot_does_not_bind() {
         azos_abi::syscall_nr::PORT_SRC_IRQ, slot, 0x51, 2, &mut out,
     );
     ipc_sched_shim::rt::set_reservation_cpu(0);
-    set_msi_ops(MsiOps { supported: || false, alloc: || None, free, enable, message });
+    set_msi_ops(MsiOps { supported: || false, alloc: || None, free, unroute: |_, _| true, enable, message });
     assert_eq!(rc, errno(Status::Unsupported));
     assert!(!out.written, "a reply word names the message: {:?}", out.regs);
     assert_eq!(TAKEN.load(Ordering::Relaxed), 0, "a vector was taken");
@@ -1159,6 +1159,7 @@ fn a_domain_bind_reports_the_domains_end_once_and_follows_its_handle() {
     assert_eq!(bind(write_only, 1), errno(Status::CapPerms), "WRITE is not READ");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_DOMAIN, dom, 1, 4), errno(Status::Invalid), "an offset is a doorbell's");
 
+    assert_eq!(bind(dom, 0xCF), 0);
     assert_eq!(bind(dom, 0xD0), 0);
     assert_eq!(port_poll_ref(r), Err(azos_ipc::port::PortCapError::Empty), "it lives");
     assert!(domain::join(cd));
@@ -1234,14 +1235,14 @@ fn a_typed_wait_returns_an_event_queued_before_or_while_it_blocks() {
     let r = resource_of::<Port>(a, port);
 
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x11)), Ok(()));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT);
     assert_eq!(key_at_buf(), 0x11);
     assert!(azos_sched::shim_take_blocks().is_empty(), "a queued event needs no block");
 
     azos_sched::shim_set_block_hook(Some(Box::new(move |_| {
         let _ = azos_ipc::port::port_queue_event_ref(r, event(0x22));
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT);
     assert_eq!(key_at_buf(), 0x22);
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Port(r)]);
     assert_ne!(r, PORT.idx(r), "precondition: the reference is not the bare index");
@@ -1264,7 +1265,7 @@ fn a_typed_wait_ends_on_a_destroy() {
     azos_sched::shim_set_block_hook(Some(Box::new(move |_| {
         let _ = azos_ipc::port::port_destroy_ref(r);
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), errno(Status::CapStale));
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), errno(Status::CapStale));
     assert_eq!(azos_sched::shim_take_blocks().len(), 1, "a destroyed port is not waited on again");
     azos_sched::shim_set_block_hook(None);
 }
@@ -1285,27 +1286,27 @@ fn a_typed_wait_checks_capability_and_out_pointer_before_it_dequeues() {
     let wo_port = held::<Port>(a, CapPerms::WRITE, r);
     let chan = held::<Irq>(a, CapPerms::RW, IRQ);
 
-    assert_eq!(sys_port_wait(port, 0, u64::MAX), errno(Status::Invalid), "a null out pointer");
-    assert_eq!(sys_port_wait(0, BUF as u64, u64::MAX), errno(Status::CapStale), "a forged handle");
-    assert_eq!(sys_port_wait(chan, BUF as u64, u64::MAX), errno(Status::CapKind), "a handle of another kind");
-    assert_eq!(sys_port_wait(wo_port, BUF as u64, u64::MAX), errno(Status::CapPerms), "no READ");
+    assert_eq!(sys_port_wait(port, 0, u64::MAX, 0), errno(Status::Invalid), "a null out pointer");
+    assert_eq!(sys_port_wait(0, BUF as u64, u64::MAX, 0), errno(Status::CapStale), "a forged handle");
+    assert_eq!(sys_port_wait(chan, BUF as u64, u64::MAX, 0), errno(Status::CapKind), "a handle of another kind");
+    assert_eq!(sys_port_wait(wo_port, BUF as u64, u64::MAX, 0), errno(Status::CapPerms), "no READ");
     assert!(azos_sched::shim_take_blocks().is_empty(), "no refusal blocked");
 
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x33)), Ok(()));
-    assert_eq!(sys_port_wait(port, UNMAPPED, u64::MAX), errno(Status::Fault));
+    assert_eq!(sys_port_wait(port, UNMAPPED, u64::MAX, 0), errno(Status::Fault));
     assert_eq!(sys_port_poll_typed(port, BUF as u64), EVENT, "the refused wait left the event queued");
     assert_eq!(key_at_buf(), 0x33);
 
     azos_caps::cap::degraded_set(true);
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x44)), Ok(()));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT, "a wait while contained");
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT, "a wait while contained");
     assert_eq!(key_at_buf(), 0x44);
     azos_caps::cap::degraded_set(false);
 
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x55)), Ok(()));
     azos_sched::set_current_user_pt(0);
     let mut out = [0u8; 24];
-    assert_eq!(sys_port_wait(port, out.as_mut_ptr() as u64, u64::MAX), EVENT, "a kernel caller");
+    assert_eq!(sys_port_wait(port, out.as_mut_ptr() as u64, u64::MAX, 0), EVENT, "a kernel caller");
     assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 0x55);
     become_task(a, pt);
 }
@@ -1357,28 +1358,28 @@ fn the_deadline_wait_blocks_until_the_earlier_of_its_deadline_and_a_timer() {
         })
     };
 
-    assert_eq!(sys_port_wait(port, BUF as u64, 0), 0, "a passed deadline polls");
+    assert_eq!(sys_port_wait(port, BUF as u64, 0, 0), 0, "a passed deadline polls");
     assert!(azos_sched::shim_take_blocks().is_empty(), "without blocking");
 
     azos_sched::shim_set_block_hook(Some(to_deadline()));
-    assert_eq!(sys_port_wait(port, BUF as u64, 3_000_000), 0, "timed out");
+    assert_eq!(sys_port_wait(port, BUF as u64, 3_000_000, 0), 0, "timed out");
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(3_000_000))]);
 
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_TIMER, 4_000_000, 0x7, 0), 0, "a timer at 4 ms");
-    assert_eq!(sys_port_wait(port, BUF as u64, 9_000_000), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, 9_000_000, 0), EVENT);
     assert_eq!(event_at_buf(), (0x7, 4, 0));
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(4_000_000))], "woke at the timer");
 
     azos_sched::shim_set_block_hook(Some(Box::new(move |_| {
         let _ = azos_ipc::port::port_queue_event_ref(r, event(0x99));
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT);
     assert_eq!(key_at_buf(), 0x99);
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Port(r)], "no deadline: Port");
 
     azos_sched::shim_set_block_hook(None);
     azos_sched::shim_arm_block_outcome(azos_sched::BlockOutcome::Refused);
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), errno(Status::Busy));
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), errno(Status::Busy));
     assert_eq!(azos_sched::shim_take_blocks().len(), 1, "one refused block, no spin");
     azos_sched::shim_disarm_block_outcome();
 }
@@ -1401,7 +1402,7 @@ fn a_typed_wait_wakes_for_an_armed_timer() {
         WaitReason::Timer(t) => azos_drv_irqchip::clint::set_time(t),
         other => panic!("577 with an armed timer blocked on {other:?}, which no timer ends"),
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT);
     assert_eq!(event_at_buf(), (0x42, 4, 0));
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(2_000_000))]);
 }
@@ -1881,9 +1882,9 @@ fn an_op_mask_gates_each_port_op_by_its_class() {
     // SYS_PORT_WAIT: WAIT.
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x61)), Ok(()));
     for h in [rd, ctl, wr] {
-        assert_eq!(sys_port_wait(h, BUF as u64, u64::MAX), denied);
+        assert_eq!(sys_port_wait(h, BUF as u64, u64::MAX, 0), denied);
     }
-    assert_eq!(sys_port_wait(wait, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(sys_port_wait(wait, BUF as u64, u64::MAX, 0), EVENT);
     assert_eq!(key_at_buf(), 0x61, "the refused waits left the event queued");
     // PORT_DESTROY: CTL.
     for h in [rd, wait, wr] {
@@ -3853,9 +3854,9 @@ fn stray_bit_names_no_handle() {
     let r = resource_of::<Port>(a, port);
     let ep = handle(sys_endpoint_create_typed());
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x33)), Ok(()));
-    assert_eq!(sys_port_wait(port ^ 1 << 40, BUF as u64, u64::MAX), errno(Status::CapStale), "the wait");
+    assert_eq!(sys_port_wait(port ^ 1 << 40, BUF as u64, u64::MAX, 0), errno(Status::CapStale), "the wait");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep ^ 1 << 40, 1, 0), errno(Status::CapStale), "a bind's source");
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT, "the wait");
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT, "the wait");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep, 1, 0), 0, "the bind");
 }
 
@@ -3905,7 +3906,7 @@ fn rows() -> Vec<Row> {
         row("close", ty::FILE, file, sys_close_typed, false),
         row("socket fd", ty::SOCKET, socket, |w| flat(socket_fd_for(w, CapPerms::READ, azos_abi::invoke::NODE_RECV)), false),
         row("port poll", ty::PORT, port, |w| sys_port_poll_typed(w, BUF as u64), true),
-        row("port wait", ty::PORT, port, |w| sys_port_wait(w, BUF as u64, 0), false),
+        row("port wait", ty::PORT, port, |w| sys_port_wait(w, BUF as u64, 0, 0), false),
         row("port destroy", ty::PORT, port, sys_port_destroy_typed, false),
         row("port bind", ty::PORT, port, |w| sys_port_bind_typed(w, PORT_SRC_STOP, 0, 1, 0), false),
         row("shm acquire", ty::SHM, shm, |w| sys_shm_acquire_typed(w, BUF as u64), false),
@@ -4067,9 +4068,9 @@ fn a_typed_periodic_timer_rearms() {
         WaitReason::Timer(t) => azos_drv_irqchip::clint::set_time(t),
         other => panic!("blocked on {other:?}"),
     })));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT);
     assert_eq!((event_at_buf().0, code_at_buf()), (0x31, 1));
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX, 0), EVENT);
     assert_eq!(azos_sched::shim_take_blocks(), vec![WaitReason::Timer(ticks(period)), WaitReason::Timer(ticks(2 * period))], "the second deadline is first + period");
     assert_eq!((event_at_buf().0, code_at_buf()), (0x31, 1));
     azos_sched::shim_set_block_hook(None);
@@ -4090,9 +4091,9 @@ fn wall_step_cancels_port_timer() {
     let port = handle(sys_port_create_typed());
     let word = PORT_SRC_TIMER | (u64::from(ClockId::KIND_REAL) << PORT_TIMER_CLOCK_SHIFT) | PORT_TIMER_F_CANCEL_ON_STEP;
     assert_eq!(sys_port_bind_typed(port, word, u64::MAX - 1, 0x51, 0), 0);
-    assert_eq!(sys_port_wait(port, BUF as u64, 0), 0, "nothing before the step");
+    assert_eq!(sys_port_wait(port, BUF as u64, 0, 0), 0, "nothing before the step");
     assert!(crate::clock::seed_wall(1_789_257_600));
-    assert_eq!(sys_port_wait(port, BUF as u64, 0), EVENT);
+    assert_eq!(sys_port_wait(port, BUF as u64, 0, 0), EVENT);
     assert_eq!(event_at_buf(), (0x51, PORT_EVENT_TIMER_CANCELLED, 0));
-    assert_eq!(sys_port_wait(port, BUF as u64, 0), 0, "one event, and the timer is gone");
+    assert_eq!(sys_port_wait(port, BUF as u64, 0, 0), 0, "one event, and the timer is gone");
 }

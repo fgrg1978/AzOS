@@ -410,9 +410,7 @@ fn undone_copy_returns_its_uses() {
 fn a_badged_mint_takes_the_sources_quota() {
     use crate::cap::targets::Endpoint;
     let _g = wguard();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let t = Box::new(crate::cap::CapTable::empty());
     let h = t
         .grant_warranted(

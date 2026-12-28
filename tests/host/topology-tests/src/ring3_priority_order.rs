@@ -161,9 +161,8 @@ fn the_ina219_driver_holds_an_admitted_reservation() {
     assert_eq!(INADRV_RT.deadline_us, proxy_server_deadline_us(INADRV_RT.period_us, wait_ms));
     assert!((INADRV_RT.deadline_us as u64) * 1_000 < wait_ms * 1_000_000);
     assert!(INADRV_RT.runtime_us <= INADRV_RT.deadline_us);
-    if !INADRV_ROW {
-        return; // placed in the kernel (DRVPLACE): no ring-3 row
-    }
+    // Placed in the kernel (DRVPLACE) the driver has no ring-3 row.
+    host_needs!(INADRV_ROW, "CONFIG_USERSPACE_INADRV=y");
     let t = default_minimal();
     let ti = t.tasks().iter().position(|r| r.name.as_bytes() == TASK_INADRV_IMAGE).expect("INADRV.ELF row");
     let row = &t.tasks()[ti];

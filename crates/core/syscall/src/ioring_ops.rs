@@ -710,17 +710,31 @@ const fn token_of(idx: usize, gen: u16) -> u32 {
     (gen as u32) << 16 | idx as u32
 }
 
-/// A real-time owner, or a real-time thread running its process's entry, never reaches the block layer: the worker that would run the entry is fair. Refused with `RtProxy` and recorded as the block layer records a real-time task's own request.
-fn block_gate(owner_tid: u32, write: bool, sector: u64) -> Result<(), i32> {
-    let me = crate::denial_record::running_tid();
-    let submitter = (runs_as(owner_tid) && me != owner_tid).then_some(me);
-    for tid in [Some(owner_tid), submitter].into_iter().flatten() {
-        if azos_sched::thread_is_realtime(tid) && !cfg!(feature = "ioring-block-rt-allowed-canary") {
-            let prio = azos_sched::scheduler::task_base_priority(tid).unwrap_or(0);
-            let op = if write { blkdev::RT_OP_WRITE } else { blkdev::RT_OP_READ };
-            record(Rule::RtBlockIo, Verdict::Deny, tid, [prio as u64, op as u64, sector]);
-            return Err(errno(Status::RtProxy));
+/// A shared SQ entry has no authenticated writer. A departing RT writer's identity survives until the queue drains.
+fn block_gate(owner_tid: u32, write: bool, sector: u64, previous: &dyn Fn() -> Option<(u32, u32)>) -> Result<(), i32> {
+    if cfg!(feature = "ioring-block-rt-allowed-canary") {
+        return Ok(());
+    }
+    let deny = |tid: u32, prio: u32| {
+        let op = if write { blkdev::RT_OP_WRITE } else { blkdev::RT_OP_READ };
+        record(Rule::RtBlockIo, Verdict::Deny, tid, [prio as u64, op as u64, sector]);
+    };
+    let refuse = |tid| {
+        if !azos_sched::thread_is_realtime(tid) {
+            return false;
         }
+        deny(tid, azos_sched::scheduler::task_base_priority(tid).unwrap_or(0));
+        true
+    };
+    let me = crate::denial_record::running_tid();
+    let live = (me != owner_tid && runs_as(owner_tid) && refuse(me))
+        || azos_sched::group::any_member(owner_tid, refuse);
+    if live {
+        return Err(errno(Status::RtProxy));
+    }
+    if let Some((tid, priority)) = previous() {
+        deny(tid, priority);
+        return Err(errno(Status::RtProxy));
     }
     Ok(())
 }

@@ -643,7 +643,7 @@ azos_common::ro_hook! {
 }
 
 /// Did the device tree's `/psci` node name the conduit
-/// ([`select_conduit_from_fdt`])?
+/// ([`select_psci_method`])?
 static PSCI_NAMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Install the reset handler of a board without PSCI. Once, at boot.
@@ -695,156 +695,20 @@ pub fn system_reset() -> ! {
 
 // Conduit from the FDT `method`, else from the entry EL. HVC from EL1 with a real EL2 and no hypervisor stub traps to boot.S's early trap, which reports it and parks the CPU.
 
-/// A `nameoff` past the strings block fails closed even when it still sits inside `totalsize`. No `/psci` node selects [`Conduit::None`].
-///
-/// # Safety
-///
-/// `fdt_ptr`, if nonzero, must be a physical address readable as
-/// ordinary memory for at least 40 bytes (enough to find
-/// `totalsize`), with the MMU off or identity-mapped over that range.
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn select_conduit_from_fdt(fdt_ptr: u64) -> bool {
-    const FDT_MAGIC: u32 = 0xd00d_feed;
-    const MAX_TOTAL_LEN: u32 = 4 * 1024 * 1024; // sanity cap; real DTBs are KBs
-    const FDT_BEGIN_NODE: u32 = 1;
-    const FDT_END_NODE: u32 = 2;
-    const FDT_END: u32 = 9;
-    const FDT_PROP: u32 = 3;
-    const FDT_NOP: u32 = 4;
-    const MAX_DEPTH: usize = 24;
-    const MAX_NAME_LEN: usize = 64;
-
-    #[inline]
-    fn be32(d: &[u8], off: usize) -> Option<u32> {
-        let b = d.get(off..off.checked_add(4)?)?;
-        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+/// Apply the method named by the checked tree, or disable PSCI when it has no node.
+#[cfg(any(test, target_arch = "aarch64"))]
+pub fn select_psci_method(method: Option<&[u8]>) -> bool {
+    let conduit = match method {
+        Some(b"hvc") => Conduit::Hvc,
+        Some(b"smc") => Conduit::Smc,
+        None => Conduit::None,
+        Some(_) => return false,
+    };
+    set_conduit(conduit);
+    if method.is_some() {
+        PSCI_NAMED.store(true, core::sync::atomic::Ordering::Release);
     }
-
-    fn cstr(d: &[u8], max_len: usize) -> Option<&[u8]> {
-        let window = d.get(..max_len.min(d.len()))?;
-        let end = window.iter().position(|&b| b == 0)?;
-        Some(&window[..end])
-    }
-
-    // `Some(None)`: no `/psci` node. `None`: a bad walk, or a `method` this does not know.
-    fn find_method(data: &[u8], strings: &[u8], off_dt_struct: usize) -> Option<Option<Conduit>> {
-        let mut off = off_dt_struct;
-        let mut psci_depth = [false; MAX_DEPTH];
-        let mut depth: usize = 0;
-        let mut psci_seen = false;
-
-        loop {
-            let tok = be32(data, off)?;
-            off = off.checked_add(4)?;
-            if tok == FDT_BEGIN_NODE {
-                let name = cstr(data.get(off..)?, MAX_NAME_LEN)?;
-                let is_psci = name.starts_with(b"psci") && matches!(name.get(4), None | Some(b'@'));
-                psci_seen |= is_psci;
-                off = off.checked_add(name.len())?.checked_add(1)?; // + NUL
-                off = off.checked_add(3)? & !3; // 4-byte pad, per FDT spec
-                if depth >= MAX_DEPTH {
-                    return None; // pathologically deep — bail, don't panic
-                }
-                psci_depth[depth] = is_psci;
-                depth += 1;
-            } else if tok == FDT_END_NODE {
-                depth = depth.checked_sub(1)?; // END_NODE with no matching BEGIN
-            } else if tok == FDT_PROP {
-                let len = be32(data, off)? as usize;
-                let nameoff = be32(data, off.checked_add(4)?)? as usize;
-                let data_start = off.checked_add(8)?;
-                let prop_data = data.get(data_start..data_start.checked_add(len)?)?;
-                off = data_start.checked_add(len)?;
-                off = off.checked_add(3)? & !3;
-
-                let in_psci = depth > 0 && psci_depth[depth - 1];
-                if in_psci {
-                    let pname = cstr(strings.get(nameoff..)?, MAX_NAME_LEN)?;
-                    if pname == b"method" {
-                        return match cstr(prop_data, prop_data.len())? {
-                            b"hvc" => Some(Some(Conduit::Hvc)),
-                            b"smc" => Some(Some(Conduit::Smc)),
-                            _ => None, // unrecognised conduit name
-                        };
-                    }
-                }
-            } else if tok == FDT_NOP {
-                // no-op token, nothing to advance beyond the tag itself
-            } else if tok == FDT_END && depth == 0 && !psci_seen {
-                // The whole tree, and no /psci node in it.
-                return Some(None);
-            } else {
-                // Any unknown token, or a /psci node without a usable method
-                return None;
-            }
-        }
-    }
-
-    if fdt_ptr == 0 || fdt_ptr & 0x3 != 0 {
-        return false; // null, or misaligned for a spec-valid FDT
-    }
-
-    // Only the fixed 40-byte header is trusted ahead of a validated
-    // `total_len`; every access after this point goes through
-    // `find_method`'s bounds-checked `.get(..)` calls.
-    let head = unsafe { core::slice::from_raw_parts(fdt_ptr as *const u8, 40) };
-    if be32(head, 0) != Some(FDT_MAGIC) {
-        return false;
-    }
-    let total_len = match be32(head, 4) {
-        Some(n) if (40..=MAX_TOTAL_LEN).contains(&n) => n as usize,
-        _ => return false,
-    };
-    let off_dt_struct = match be32(head, 8) {
-        Some(n) => n as usize,
-        None => return false,
-    };
-    let off_dt_strings = match be32(head, 12) {
-        Some(n) => n as usize,
-        None => return false,
-    };
-    // Header words 8 and 9. Without them a `nameoff` past the strings block still inside `totalsize` would read the bytes that follow.
-    let size_dt_strings = match be32(head, 32) {
-        Some(n) => n as usize,
-        None => return false,
-    };
-    let size_dt_struct = match be32(head, 36) {
-        Some(n) => n as usize,
-        None => return false,
-    };
-    let strings_end = match off_dt_strings.checked_add(size_dt_strings) {
-        Some(e) if e <= total_len => e,
-        _ => return false,
-    };
-    let struct_end = match off_dt_struct.checked_add(size_dt_struct) {
-        Some(e) if e <= total_len => e,
-        _ => return false,
-    };
-
-    let data = unsafe { core::slice::from_raw_parts(fdt_ptr as *const u8, total_len) };
-    let strings = match data.get(off_dt_strings..strings_end) {
-        Some(s) => s,
-        None => return false,
-    };
-    // `find_method` offsets are from the start of `data`. Only the end is tightened.
-    let struct_block = match data.get(..struct_end) {
-        Some(s) => s,
-        None => return false,
-    };
-
-    match find_method(struct_block, strings, off_dt_struct) {
-        Some(Some(c)) => {
-            set_conduit(c);
-            PSCI_NAMED.store(true, core::sync::atomic::Ordering::Release);
-            true
-        }
-        // A tree that describes no PSCI firmware: there is none to call.
-        Some(None) => {
-            set_conduit(Conduit::None);
-            true
-        }
-        None => false,
-    }
+    true
 }
 
 /// No EL2: QEMU intercepts `HVC`. EL2 present: `HVC` traps into this kernel, and QEMU answers `SMC`.

@@ -59,6 +59,17 @@ fn put(r: &Region, ring: usize, ts: u64, kind: u16, body: &[u8]) -> u64 {
     w.publish(&h, |p| p.bytes(0, body))
 }
 
+#[test]
+fn empty_merge_reads_nothing() {
+    let mut reader = Merge::<32>::EMPTY;
+    let mut env = Envelope { seq: 5, ..Envelope::default() };
+    let mut buf = [9; 32];
+    assert_eq!(reader.region().rings(), 0);
+    assert_eq!(reader.cursor(0), 0);
+    assert_eq!(reader.next(&mut env, &mut buf), Step::Empty);
+    assert_eq!((env.seq, buf), (5, [9; 32]));
+}
+
 /// **Canary** `canary-record-cpu-byte`: CPU 0x1234 reads as 0x34.
 #[test]
 fn envelope_keeps_every_field_whole() {
@@ -295,10 +306,10 @@ fn a_later_minor_of_the_region_opens_and_every_ring_reads() {
     let (mut m, _) = region(&specs);
     let bytes = region_bytes(&specs);
     let base = m.as_mut_ptr() as *mut u8;
-    assert_eq!(VERSION, 2, "the layout's word is 2.0");
+    assert_eq!(VERSION, 2 | 1 << 16, "the layout's word is 2.1");
     // SAFETY: inside the test's region.
     let r = unsafe {
-        core::ptr::write(base.add(4) as *mut u32, VERSION | 3 << 16);
+        core::ptr::write(base.add(4) as *mut u32, (VERSION & 0xFFFF) | 3 << 16);
         for at in 24..64 {
             *base.add(at) = 0xA5;
         }
@@ -335,7 +346,7 @@ fn a_region_of_a_later_major_is_refused_by_name() {
     let want = FormatError { surface: "records", reader: VERSION_OF, record: Version::new(3, 5) };
     assert_eq!(got, Err(OpenError::Format(want)));
     assert!(want.newer());
-    assert_eq!(want.to_string(), "records format 3.5 is newer than this reader's 2.0");
+    assert_eq!(want.to_string(), "records format 3.5 is newer than this reader's 2.1");
     // SAFETY: as above.
     unsafe {
         core::ptr::write(base.add(4) as *mut u32, 0);

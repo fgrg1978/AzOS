@@ -1244,6 +1244,10 @@ unsafe fn poll_one_as(poller: u32, ring: *mut IoRing, r: u32, e: SqEntry) -> CqE
     let tail = (*ring).sq_tail.load(Ordering::Acquire);
     (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = e;
     (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+    poll_published(poller, ring, r)
+}
+
+unsafe fn poll_published(poller: u32, ring: *mut IoRing, r: u32) -> CqEntry {
     let cq = (*ring).cq_tail.load(Ordering::Acquire);
     let owner = azos_sched::current_task_tid();
     azos_sched::set_current_task_tid(poller);
@@ -1253,11 +1257,7 @@ unsafe fn poll_one_as(poller: u32, ring: *mut IoRing, r: u32, e: SqEntry) -> CqE
         azos_ipc::io_ring::io_ring_worker_pass();
     }
     azos_sched::set_current_task_tid(owner);
-    if azos_limits::IORING_ASYNC {
-        assert!(matches!(p, azos_ipc::io_ring::SqpollPass::Done { .. }), "{p:?}");
-    } else {
-        assert!(matches!(p, azos_ipc::io_ring::SqpollPass::Done { ran: 1, .. }), "{p:?}");
-    }
+    assert!(matches!(p, azos_ipc::io_ring::SqpollPass::Done { ran, .. } if azos_limits::IORING_ASYNC || ran == 1), "{p:?}");
     let c = (*ring).cq_entries[cq as usize % RING_CQ_SIZE];
     (*ring).cq_head.store((*ring).cq_tail.load(Ordering::Acquire), Ordering::Release);
     c

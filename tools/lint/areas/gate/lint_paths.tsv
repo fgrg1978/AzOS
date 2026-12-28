@@ -18,4 +18,7 @@ core tier rows	tools/gate/** tools/build/gen_defconfigs.py tools/build/defconfig
 robot rows decided	tools/gate/** tools/lib/azos_tools.py kernel/Cargo.toml tests/host/gate-tools-tests/test_close_rows.py @gaterows
 fast repeat	tools/gate/** tests/host/gate-tools-tests/test_fast_repeat.py kernel/Cargo.toml kernel/src/boot/early.rs crates/core/syscall/src/image_by_name.rs tools/lint/areas/caps-syscall/compile_time_hooks.tsv @kconfig
 gate texts	tools/lint/gate_text_lint.py tools/lint/gate_text_lint.tsv tools/gate/** kernel/** crates/** arch/** userspace/** micro/** sdk/** config/** mk/** tools/build/** tools/image/** tools/dev/farm/** tools/lint/user_stacks.py
+host silent return lint	tools/lint/host_silent_return_lint.py tools/test/host_skips.py tools/lib/codestrip.py tests/host/** kernel/** crates/** arch/** userspace/** micro/** sdk/**
 gate shared outputs	tools/lint/gate_shared_lint.py tools/gate/rows/** tools/gate/ci/** tools/gate/cell_programs.py tests/host/gate-tools-tests/test_cell_programs.py tools/build/gen_userspace_kconfig.py userspace/*/*/Cargo.toml userspace/*/*/azos.toml @kconfig @defconfigs @gaterows
+gate row variables	tools/** @maint tests/host/decisions-tests/src/record_numbers.tsv tests/host/gate-tools-tests/test_row_vars_lint.py third_party/known_cves.tsv third_party/models/MODELS.tsv
+mutant row coverage	tools/** @maint tests/host/decisions-tests/src/record_numbers.tsv tests/host/gate-tools-tests/test_mutant_rows_lint.py third_party/known_cves.tsv third_party/models/MODELS.tsv

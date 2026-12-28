@@ -583,6 +583,8 @@ fn ring3_quiesce(dev: u32) -> bool {
 pub(crate) use hw::{fault_task, iommu_blocks, iommu_init, iommu_settle, iommu_up};
 #[cfg(feature = "iommu-riscv")]
 pub(crate) use hw::{msi_message, msi_unroute, msi_window};
+#[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub(crate) use hw::ir::unroute_requester;
 
 #[cfg(any(
     feature = "iommu-riscv",
@@ -749,8 +751,8 @@ mod hw {
                 None => Err(IommuError::Unsupported("no unit")),
             }
         }
-        fn msi_unroute(&self, id: u32) -> Result<(), IommuError> {
-            self.0.lock().as_mut().map_or(Ok(()), |u| u.msi_unroute(id))
+        fn msi_unroute(&self, rid: u32, id: u32) -> Result<(), IommuError> {
+            self.0.lock().as_mut().map_or(Ok(()), |u| u.msi_unroute(rid, id))
         }
     }
 
@@ -767,13 +769,13 @@ mod hw {
 
     #[cfg(feature = "iommu-virtio")]
     fn bring_up_virtio<C: azos_pci::ConfigSpace>(
-        cfg: &mut C, funcs: &[Option<azos_pci::FunctionInfo>], window: &mut azos_pci::BarWindow, dtb: usize,
+        cfg: &mut C, funcs: &[Option<azos_pci::FunctionInfo>], window: &mut azos_pci::BarWindow,
     ) -> Listed {
         let Some(info) = crate::boot::hwbus::function_for("virtio-iommu", funcs) else { return Listed::NONE };
         match azos_drv_virtio::virtio::iommu::UnitQueues::start(cfg, info, window) {
             Ok((queues, limits)) => {
                 let unit = azos_iommu::virtio::VirtioIommu::new(queues, limits);
-                let ids = crate::boot::pci::iommu_ids(dtb, None, funcs);
+                let ids = crate::boot::pci::iommu_ids(None, funcs);
                 Listed::only(Ok(found(&VIRTIO, unit, ids, 0, Some(info.bdf.requester_id()))))
             }
             Err(why) => {
@@ -994,10 +996,10 @@ mod hw {
         }
     }
 
-    /// No function raises `id` through a unit any more. `false`: one still may, and `id` is not to be given again.
+    /// Function `rid` no longer raises `id` through its unit. `false`: one still may, and `id` is not to be given again.
     #[cfg(feature = "iommu-riscv")]
-    pub(crate) fn msi_unroute(id: u32) -> bool {
-        fleet().is_none_or(|f| f.msi_unroute(id).is_ok())
+    pub(crate) fn msi_unroute(rid: u32, id: u32) -> bool {
+        fleet().is_none_or(|f| f.of(rid).is_none() || f.msi_unroute(rid, id).is_ok())
     }
 
     /// The translating domain of PCI function `rid` for its ring-3 driver: its own, if it has one, else a free one of the pool,
@@ -1186,7 +1188,6 @@ mod hw {
         cfg: &mut C,
         funcs: &[Option<azos_pci::FunctionInfo>],
         window: &mut azos_pci::BarWindow,
-        dtb: usize,
     ) -> Listed {
         let Some(info) = crate::boot::hwbus::function_for("riscv-iommu", funcs) else {
             kprintln!("[IOMMU] no riscv-iommu PCI function: PCI DMA is not confined");
@@ -1206,7 +1207,7 @@ mod hw {
         }
         match azos_iommu::riscv::RiscvIommu::new(registers(base), &MEM) {
             Ok(u) => {
-                Listed::only(Ok(found(&RISCV, u, crate::boot::pci::iommu_ids(dtb, None, funcs), base, Some(info.bdf.requester_id()))))
+                Listed::only(Ok(found(&RISCV, u, crate::boot::pci::iommu_ids(None, funcs), base, Some(info.bdf.requester_id()))))
             }
             Err(e) => {
                 kprintln!("[IOMMU] riscv-iommu at {:#x} not used: {:?}", base, e);
@@ -1222,7 +1223,6 @@ mod hw {
         _cfg: &mut C,
         funcs: &[Option<azos_pci::FunctionInfo>],
         _window: &mut azos_pci::BarWindow,
-        dtb: usize,
     ) -> Listed {
         let Some((base, size)) = crate::boot::hwbus::window_for("smmuv3") else {
             kprintln!("[IOMMU] no arm,smmu-v3 node in the device tree: PCI DMA is not confined");
@@ -1234,7 +1234,7 @@ mod hw {
             kprintln!("[IOMMU] smmuv3 at {:#x}: window {:#x} not usable", base, size);
             return Listed::only(Err(Down::Registers));
         }
-        let ids = crate::boot::pci::iommu_ids(dtb, Some(base as u64), funcs);
+        let ids = crate::boot::pci::iommu_ids(Some(base as u64), funcs);
         // The highest stream id the table must hold.
         let max_dev = ids.max_id(funcs.iter().flatten().map(|f| f.bdf.requester_id()));
         #[cfg(not(feature = "hyp-monitor"))]
@@ -1258,7 +1258,6 @@ mod hw {
         cfg: &mut C,
         funcs: &[Option<azos_pci::FunctionInfo>],
         _window: &mut azos_pci::BarWindow,
-        _dtb: usize,
     ) -> Listed {
         let mut units = Listed::NONE;
         let mut listed = 0;
@@ -1340,12 +1339,11 @@ mod hw {
         cfg: &mut C,
         funcs: &[Option<azos_pci::FunctionInfo>],
         window: &mut azos_pci::BarWindow,
-        dtb: usize,
         _: &crate::boot::pci::FirmwareQuiet,
     ) {
-        let listed = bring_up(cfg, funcs, window, dtb);
+        let listed = bring_up(cfg, funcs, window);
         #[cfg(feature = "iommu-virtio")]
-        let listed = if listed.units.is_empty() && listed.down == 0 { bring_up_virtio(cfg, funcs, window, dtb) } else { listed };
+        let listed = if listed.units.is_empty() && listed.down == 0 { bring_up_virtio(cfg, funcs, window) } else { listed };
         let fleet = Fleet::new(listed.units.leak(), listed.down);
         if !fleet.present() {
             return;
@@ -1485,7 +1483,7 @@ mod hw {
 
     /// Interrupt remapping (x86_64 only, like the features): the units' tables behind the arch's router seam.
     #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
-    mod ir;
+    pub(crate) mod ir;
 
     #[cfg(feature = "ktest")]
     mod cost;

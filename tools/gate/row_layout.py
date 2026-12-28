@@ -18,6 +18,8 @@ MAIN = azos_tools.GATE_MAIN
 ROWS = "tools/gate/rows"
 NAME = r"gate_rows_[a-z0-9_]+"
 CALL = re.compile(r'^\s*(' + NAME + r') "\$@"\n$')
+WORDS = re.compile(r"[a-z][a-z0-9_]*=[\"'(]")
+ROW = re.compile(r"\s*(?:[A-Z_]+=\S* )*(?:par|par_row|host_job)\s")
 DEF = re.compile(r'^(' + NAME + r')\(\) \{\n$')
 END = "} # gate rows\n"
 # Engine helpers named like a row runner that record a verdict, not run a row.
@@ -61,6 +63,13 @@ def sections(root, sources):
         while i < len(lines):
             if not lines[i].strip() or lines[i].startswith("#"):
                 i += 1
+                continue
+            if WORDS.match(lines[i]):
+                # Words several sections type, up to the next blank line.
+                while i < len(lines) and lines[i].strip():
+                    if ROW.match(lines[i]):
+                        raise ValueError(f"{rel}:{i + 1}: a row outside its section")
+                    i += 1
                 continue
             match = DEF.fullmatch(lines[i])
             if not match:

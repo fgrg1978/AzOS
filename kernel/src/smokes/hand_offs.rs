@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What a hart's hand-offs beside a reservation say of the direct switch. No kernel state: the host suite includes this file.
 
+/// Prefer an idle hart for the exchange, and a secondary hart when equally busy.
+pub fn exchange_cpu(online: impl Iterator<Item = (usize, bool)>) -> usize {
+    online.min_by_key(|&(cpu, idle)| (!idle, cpu == 0)).map_or(0, |(cpu, _)| cpu)
+}
+
 /// Hand-offs of one hart, by what the scheduler did with them.
 #[derive(Clone, Copy, Debug)]
 pub struct HandOffs {

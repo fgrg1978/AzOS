@@ -184,84 +184,28 @@ impl<T> Cache<T> {
     pub fn held_pages(&self) -> usize { self.blocks.load(Ordering::Relaxed) * Self::PAGES }
 }
 
-impl<T: 'static> Cache<T> {
-    /// A zeroed object only its holder reaches; `None` when [`Self::alloc`] has none.
-    pub fn boxed_zeroed(&'static self) -> Option<Boxed<T>> {
-        NonNull::new(self.alloc_zeroed()).map(|p| Boxed { p, from: self })
-    }
+pub(crate) fn alloc_anon(root: usize, first: usize) -> Option<core::num::NonZeroUsize> {
+    let mut p = NonNull::new(crate::anon_obj::OBJS.alloc_zeroed())?;
+    // SAFETY: this entry is private until initialized; every field admits zero.
+    unsafe { p.as_mut() }.initialize(root, first);
+    core::num::NonZeroUsize::new(p.as_ptr() as usize)
+}
 
-    /// The object a record names by its [`Boxed::hand_over`] name, for as long as `held` is borrowed.
-    ///
-    /// # Safety
-    /// `h` is the name in a record that `held` keeps.
-    #[inline(always)]
-    pub unsafe fn named<'a>(&self, _held: &'a impl Keeps<T>, h: usize) -> &'a T {
-        debug_assert!(self.tagged(h), "kmem cache: {h:#x} is no object of this cache");
-        // SAFETY: per the contract a live object of this cache, kept alive while `held` is borrowed (`Keeps`).
-        unsafe { &*(h as *const T) }
-    }
-
-    /// The object of a name no record holds any more, back in one holder's hands.
-    ///
-    /// # Safety
-    /// `h` is the [`Boxed::hand_over`] name of an object of this cache. No record names it, nobody has a reference to it, and this
-    /// is asked once per hand-over.
-    pub unsafe fn adopt(&'static self, h: usize) -> Option<Boxed<T>> {
-        let p = NonNull::new(h as *mut T)?;
-        debug_assert!(self.tagged(h), "kmem cache: {h:#x} is no object of this cache");
-        Some(Boxed { p, from: self })
-    }
-
-    fn tagged(&self, h: usize) -> bool {
-        // SAFETY: a name lies in a block of some cache.
-        h != 0 && unsafe { self.owns(h) }
+impl<'s> crate::aspace::Live<'s> {
+    pub(crate) fn get(self) -> &'s crate::anon_obj::AnonObj {
+        let h = self.address().get();
+        // SAFETY: the record or counted owner keeps the initialized entry for the borrow.
+        unsafe {
+            debug_assert!(crate::anon_obj::OBJS.owns(h));
+            &*(h as *const crate::anon_obj::AnonObj)
+        }
     }
 }
 
-/// What keeps the objects of `T` that records name alive for as long as it is borrowed: a space's records under the space's
-/// lock, or a group's `mm_lock` ([`crate::aspace::MmHeld`]).
-///
-/// # Safety
-/// While a value of the type is borrowed, no object named by a record it stands for is freed.
-pub unsafe trait Keeps<T> {}
-
-/// An object of a cache that only its holder reaches: it maps it ([`Self::hand_over`]) or frees it ([`Self::free`]).
-#[must_use = "an object dropped here is never freed"]
-pub struct Boxed<T: 'static> {
-    p: NonNull<T>,
-    from: &'static Cache<T>,
-}
-
-impl<T: 'static> Boxed<T> {
-    /// The name a record holds the object by.
-    pub fn id(&self) -> usize {
-        self.p.as_ptr() as usize
-    }
-
-    /// A record names the object now; [`Cache::named`] reaches it and [`Cache::adopt`] takes it back.
-    pub fn hand_over(self) -> usize {
-        self.id()
-    }
-
-    pub fn free(self) {
-        // SAFETY: an object of `from` that nobody else has (the type).
-        unsafe { self.from.free(self.p.as_ptr()) }
-    }
-}
-
-impl<T: 'static> core::ops::Deref for Boxed<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        // SAFETY: a live object of the cache until `free` takes `self`.
-        unsafe { self.p.as_ref() }
-    }
-}
-
-impl<T: 'static> core::ops::DerefMut for Boxed<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: as `deref`, and the holder's alone.
-        unsafe { self.p.as_mut() }
+impl crate::anon_obj::LastRef {
+    pub(crate) fn free(self) {
+        // SAFETY: the final reference released the entry and its slot pages.
+        unsafe { crate::anon_obj::OBJS.free(self.address().get() as *mut crate::anon_obj::AnonObj) }
     }
 }
 

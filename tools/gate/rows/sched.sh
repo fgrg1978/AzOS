@@ -1344,6 +1344,8 @@ host_job mutant_row "doorbell: every deferred push rings canary" doorbell-every-
 host_job mutant_row "doorbell: no deferred push rings canary" doorbell-defer-elided
 host_job mutant_row "sched: empty task read allocates canary" sched-empty-read-allocates
 host_job mutant_row "sched: slot bound removed canary" sched-slot-unbounded
+host_job mutant_row "fork: one child past the limit canary" fork-children-overbook
+host_job mutant_row "fork: declared child limit skipped canary" fork-child-no-reservation
 host_job mutant_row "fork: published twice canary" sched-fork-stays-published
 host_job mutant_row "exec: published twice canary" sched-exec-stays-published
 host_job mutant_row "sched: fork entry symbol missing canary" sched-entry-symbol-missing
@@ -1377,6 +1379,7 @@ host_job host_canary_row "sched: group entry unchecked canary (host)" sched-wake
 # gate-slot: noext_host_row 610
 gate_rows_sched_state_word_generation_canary_claim_host() {
 host_job host_feature_row "sched: ring claim audit limits (host)" sched-policy-tests "" audit_full_bitmap_at_limit
+host_job host_feature_row "sched: decision ring carries the count (host)" sched-policy-tests decision-dev the_ring_shows_the_count_on_the_record_that_carries_it
 host_job host_canary_row "sched: ring claim audit limit canary (host)" sched-policy-tests ring-claim-audit-overflow-canary audit_full_bitmap_at_limit
 host_job host_feature_row "sched: ring claim audit walk limits (host)" sched-wake-tests "" audit_walk_at_word_limits
 # `state-gen-canary`: a commit to `Blocked` does not move the word's
@@ -1579,8 +1582,6 @@ gate_rows_mem_huge_row_option_off() {
 # gate-slot: suspend_ktest_row 10
 gate_rows_suspend_ktest_row() {
     # The sleep, and before it the suspend a program that does not stop refuses.
-    SUSPEND_KTEST_RE='^\[KTEST\] suspend: [2-9] CPU\(s\) online through [1-9]
-^\[KTEST\] suspend: undone after [1-9][0-9]* ms, a program did not stop'
     suspend_ktest_row() { # <label> <rv|arm> <extra features> <expected not-ok> [ERE]
         local KTEST_FEATS="qemu,ktest" cfg
         mkdir -p "$CI_LOG_DIR"
@@ -1661,8 +1662,6 @@ gate_rows_ktest_wake_ipi_row() {
     # built with SCHED_CLASS_DL=n and with SCHED_CLASS_RT=n.
     ktest_row_dloff() { KCFG_TAG=dloff KCFG_LINE="CONFIG_SCHED_CLASS_DL=n" KCFG_GREP="# CONFIG_SCHED_CLASS_DL is not set" ktest_row_cfgline "$@"; }
     ktest_row_rtoff() { KCFG_TAG=rtoff KCFG_LINE="CONFIG_SCHED_CLASS_RT=n" KCFG_GREP="# CONFIG_SCHED_CLASS_RT is not set" ktest_row_cfgline "$@"; }
-    # Fair wakes wait for the slice end or the tick: the fair hogs still trade by the slice, and every wake rings.
-    KTEST_FWOFF_RE=$'^ok [0-9]+ - fair_wake_takes_the_cpu # SKIP the fair wake rule is off$\n^ok [0-9]+ - fair_slice_ends_by_timer$'
     ktest_row_fwoff() { KCFG_TAG=fwoff KCFG_LINE="CONFIG_SCHED_FAIR_WAKE_PREEMPT=n" KCFG_GREP="# CONFIG_SCHED_FAIR_WAKE_PREEMPT is not set" ktest_row_cfgline "$@"; }
     x86_ktest_row_fwoff() { KCFG_TAG=fwoff KCFG_LINE="CONFIG_SCHED_FAIR_WAKE_PREEMPT=n" x86_ktest_row_cfgline "$@"; }
     x86_ktest_row_dloff() { KCFG_TAG=dloff KCFG_LINE="CONFIG_SCHED_CLASS_DL=n" x86_ktest_row_cfgline "$@"; }
@@ -1690,7 +1689,7 @@ gate_rows_pi_heap_hold_row() {
 # gate-slot: pi_heap_hold_row 40
 gate_rows_ktest_icount_row() {
     ktest_icount_row() { KTEST_SMP=1 KTEST_QEMU_EXTRA="-icount shift=0,sleep=off" ktest_row "$@"; }
-    # A storm of sleepers on one instant and one CPU (`irqoff_timer_storm`): one tick wakes
+    # A storm of sleepers at staggered instants on one CPU (`irqoff_timer_storm`): one tick wakes
     # SCHED_TIMER_WAKES_PER_IRQ, each placed in O(1) against the fair tree's sums.
     par "ktest timer wake bound canary, -icount (rv)" ktest_icount_row "ktest timer wake bound canary, -icount (rv)" rv ",timer-wake-unbounded-canary" \
         "irqoff_timer_storm"
@@ -1785,7 +1784,7 @@ gate_rows_ktest_17_cpus_canary_x86() {
     # they are not required: `# rcu: grace period held by CPU` names the CPU that held the grace period and its progress word.
     par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" \
         "+timer_record_on_the_last_cpu fair_slice_ends_by_timer schedctl_moves_a_fair_caller_into_rt schedctl_moves_a_fair_caller_into_dl" "canary=timer-record-16"
-    par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
+    X86_TCG="unverified: the ticks are counted against a clock that the host can hold back" par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
 # gate-slot: ktest_leak_note_rv 50

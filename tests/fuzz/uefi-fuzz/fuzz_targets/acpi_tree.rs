@@ -57,15 +57,13 @@ fn translate(m: &[u8], ram: &[u8]) {
 fn read_back(m: &[u8], tree: &[u8]) {
     hand_over(tree);
     let banks = Banks::read(m, STRIDE).expect("the tree has them");
-    // SAFETY: `tree` is whole.
-    unsafe {
-        azos_dtb::dtb_parse(tree.as_ptr()).expect("a tree");
-        azos_dtb::dtb_devices(tree.as_ptr(), &mut |d| {
-            let ram = d.compatible.is_empty() || banks.get().iter().any(|&(lo, hi)| lo < d.base + d.size && d.base < hi);
-            assert!(!ram, "a device over RAM");
-        })
-        .expect("well formed");
-    }
+    let tree = azos_dtb::check(tree).expect("generated tree");
+    azos_dtb::dtb_parse(tree).expect("a tree");
+    azos_dtb::dtb_devices(tree, &mut |d| {
+        let ram = d.compatible.is_empty() || banks.get().iter().any(|&(lo, hi)| lo < d.base + d.size && d.base < hi);
+        assert!(!ram, "a device over RAM");
+    })
+    .expect("well formed");
 }
 
 /// A tree the application takes and adds to is still one the kernel reads, wherever the bytes came from.
@@ -75,8 +73,8 @@ fn hand_over(tree: &[u8]) {
     let disk = BootPath { partition: [3; 16], named: true, ..BootPath::default() };
     let Some(n) = fdt::with_handoff(tree, &[7; 32], Some(&disk), true, Some(&screen), &mut out) else { return };
     fdt::fill_seeds(&mut out[..n], &[9; 40]).expect("the tree just written");
-    // SAFETY: `out` holds the whole tree.
-    let chosen = |name: &[u8]| unsafe { azos_dtb::dtb_root_child_prop(out.as_ptr(), b"chosen", name) };
+    let handed = azos_dtb::check(&out[..n]).expect("handoff tree");
+    let chosen = |name: &[u8]| azos_dtb::dtb_root_child_prop(handed, b"chosen", name);
     assert_eq!(chosen(b"azos,image-sha256"), Some(&[7u8; 32][..]));
     assert_eq!(chosen(b"azos,boot-disk"), Some(&disk.handed()[..]));
 }
@@ -105,8 +103,7 @@ fn describe_map(m: &[u8]) {
     let mut handed = vec![0; n + fdt::room(k)];
     let len = fdt::with_reservations(&out[..n], &kept[..k], &mut handed).expect("a tree of ours");
     let mut ram = azos_dtb::BootMemMap::EMPTY;
-    // SAFETY: `handed` holds the whole tree.
-    unsafe { azos_dtb::dtb_mem_map(handed[..len].as_ptr(), 4096, &mut ram) }.expect("the kernel reads it");
+    azos_dtb::dtb_mem_map(azos_dtb::check(&handed[..len]).expect("a whole tree"), 4096, &mut ram).expect("the kernel reads it");
     assert!(!ram.ram().is_empty());
 }
 

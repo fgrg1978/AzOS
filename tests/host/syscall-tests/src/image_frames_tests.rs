@@ -87,6 +87,29 @@ fn a_kept_image_shares_code_and_copies_the_rest() {
     assert_ne!(bytes(d2)[0], bytes(f[3])[0], "a store to the copy is the copy's own");
 }
 
+#[test]
+fn text_follows_each_bias() {
+    let _g = start();
+    let (pt, frames) = loaded();
+    let addresses = |delta| [CODE_VA + delta, CODE2_VA + delta].into_iter();
+    assert!(image_frames::capture_text(pt, [DATA_VA].into_iter(), 64).is_none());
+    let pages = image_frames::capture_text(pt, addresses(0), 64).expect("kept text");
+    assert!(pages.text_only());
+    for bias in [PAGE_SIZE * 8, PAGE_SIZE * 31] {
+        let other = root();
+        assert_eq!(image_frames::map_text_into(&pages, other, addresses(bias)), Some(2));
+        for (va, frame) in addresses(bias).zip(frames) {
+            assert_eq!(azos_mm::vmm::translate_user(other, va, false), Some(frame));
+            assert_eq!(azos_mm::vmm::translate_user(other, va, true), None);
+        }
+        assert_eq!(azos_mm::vmm::translate(other, CODE_VA), None);
+        assert_eq!(azos_mm::vmm::translate(other, DATA_VA + bias), None);
+        azos_mm::vmm::destroy_user_pagetable(other);
+    }
+    image_frames::release(pages);
+    azos_mm::vmm::destroy_user_pagetable(pt);
+}
+
 /// **No frame a kept image shares is writable in any space that maps
 /// it, and none can be made so.** Every writable page of the second space
 /// is its own frame (count 0); a code page refuses a kernel write for the
@@ -194,27 +217,60 @@ fn kept_frames_follow_the_write_epoch() {
     assert_eq!(azos_mm::shim_pages_in_use(), before);
 }
 
-/// **An image started from kept frames is sealed over the range its first load sealed.** The range goes in with
-/// the frames and comes back with them; the pages of a space built from them stay read-only once sealed over it. An
-/// empty range there starts the same image with nothing sealed and no record.
-///
-/// Mutant `image-keep-forgets-relro`.
+/// A cached start seals RELRO and system-image call addresses in its own space.
 #[test]
 fn kept_frames_keep_their_seal() {
-    host_needs!(image_cache::FRAME_BUDGET > 0, "CONFIG_EXEC_IMAGE_CACHE_KB=512");
+    host_needs!(image_cache::FRAME_BUDGET >= 6, "CONFIG_EXEC_IMAGE_CACHE_KB=512");
+    use azos_image::elf_bounds::{ElfHeader, Slide, PT_GNU_RELRO, PT_LOAD};
+    use crate::image_start_harness::{image_seals, load_elf_cached, seal_relro, LoadError};
+
     let _g = start();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).expect("a kernel root");
     let (pt, _) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
-    let range = [(DATA_VA, END_VA), (0, 0)];
-    image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage { relro: range, ..KeptImage::default() });
+    let calls = (END_VA, END_VA + PAGE_SIZE);
+    azos_mm::vmm::map(pt, calls.0, filled(5), rw()).unwrap();
+
+    let mut elf = [0u8; 112];
+    for (ph, kind) in elf.chunks_exact_mut(56).zip([PT_LOAD, PT_GNU_RELRO]) {
+        ph[..4].copy_from_slice(&kind.to_le_bytes());
+        ph[4..8].copy_from_slice(&6u32.to_le_bytes());
+        ph[16..24].copy_from_slice(&(DATA_VA as u64).to_le_bytes());
+        ph[40..48].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+    }
+    let hdr = ElfHeader { e_type: 2, e_flags: 0, entry: CODE_VA as u64, phoff: 0, phentsize: 56, phnum: 2 };
+    let relro = image_seals(&elf, hdr, true, Slide::default(), calls).unwrap();
+    assert_eq!(relro, [(DATA_VA, END_VA), calls]);
+
+    let pages = image_frames::capture(pt, CODE_VA, calls.1, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
+    image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage {
+        entry: CODE_VA as u64, brk: calls.1 as u64, stack: PAGE_SIZE, relro, ..KeptImage::default()
+    });
     let pin = image_cache::frames_for(&stamp(5, 3)).expect("the same bytes");
-    assert_eq!(pin.kept.relro, range, "the sealed range is kept with the frames");
-    let pt2 = root();
-    assert_eq!(image_frames::map_into(&pin.pages, pt2), Some(4));
-    assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, DATA_VA).is_some(), "writable before the seal");
-    assert!(azos_mm::pager::seal_ranges(azos_sched::shim_space(pt2), &pin.kept.relro));
-    assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, DATA_VA).is_none(), "read-only after it");
-    assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, CODE_VA).is_none());
+    assert_eq!(pin.kept.relro, relro);
+    let vdso = azos_abi::vdso::VDSO_USER_BASE;
+    for (range, result) in [
+        (pin.kept.relro, Ok(())),
+        ([(0, 0); 2], Ok(())),
+        ([(calls.1, calls.1 + PAGE_SIZE), (0, 0)], Err(LoadError::Image)),
+    ] {
+        let ctx = load_elf_cached(&pin.pages, &KeptImage { relro: range, ..pin.kept }).expect("cached image");
+        let pt2 = ctx.user_pt as usize;
+        let space = azos_mm::aspace::create(pt2).expect("address space");
+        for va in [DATA_VA, calls.0] {
+            assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, va).is_some());
+        }
+        assert_eq!(seal_relro(space, &ctx, vdso), result);
+        if result.is_ok() {
+            for va in [DATA_VA, calls.0] {
+                assert_eq!(azos_mm::vmm::translate_user_writable_nofault(pt2, va).is_none(), range == relro);
+                assert_eq!(azos_mm::pager::sealed_overlaps(space, va, va + PAGE_SIZE), range == relro);
+            }
+        }
+        assert!(azos_mm::aspace::destroy(space).is_empty());
+    }
+    drop(pin);
+    image_cache::drop_frames();
+    azos_mm::vmm::destroy_user_pagetable(pt);
 }
 
 /// **The table is bounded: past its slots the least recently used image

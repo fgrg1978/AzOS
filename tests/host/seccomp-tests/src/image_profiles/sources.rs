@@ -561,7 +561,11 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     // The std port tested from inside (`userspace/tests/sdktest`): the allocator,
     // threads, locks, the clock, sockets. Autorun on its own volume
     // (`disk-<isa>-sdktest.img`), never part of a shipped system.
-    ("SDKTEST.ELF", Lang::RustStd, &[src!("userspace/tests/sdktest/src/main.rs")]),
+    ("SDKDIR.ELF", Lang::RustStd, &[src!("userspace/tests/sdktest/src/sdkdir.rs")]),
+    ("SDKTEST.ELF", Lang::RustStd, &[
+        src!("userspace/tests/sdktest/src/main.rs"),
+        src!("userspace/tests/sdktest/src/image_stat.rs"),
+    ]),
     ("SYSTEST.ELF", Lang::Asm, &[src!("userspace/tests/syscall_test/test.S")]),
     ("GPIODRV.ELF", Lang::Rust, &[src!("userspace/drivers/gpio_drv/src/main.rs")]),
     ("MLSRV.ELF", Lang::Rust, &[
@@ -578,8 +582,9 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ("EPSRV.ELF", Lang::Rust, &[src!("userspace/tests/epsrv/src/main.rs")]),
     ("ABICHILD.ELF", Lang::Rust, &[
         src!("userspace/tests/abichild/src/main.rs"),
-        src!("userspace/tests/abichild/src/fork.rs"),
+        src!("userspace/tests/abichild/src/linux_fork_probe.rs"),
         src!("userspace/tests/abichild/src/shared.rs"),
+        src!("userspace/tests/abichild/src/linux_fork_notes.rs"),
         src!("userspace/tests/abichild/src/notes.rs"),
     ]),
     ("VSSRV.ELF", Lang::Rust, &[
@@ -641,6 +646,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         // Pulled in with `#[path]` from `abichild`: the process-tree
         // helpers and the child spawner.
         src!("userspace/tests/abichild/src/shared.rs"),
+        src!("userspace/tests/abichild/src/linux_fork_notes.rs"),
         src!("userspace/tests/abichild/src/notes.rs"),
     ]),
     ("NTEST.ELF", Lang::Rust, &[
@@ -692,6 +698,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     // `$(VSBENCH_ELF)`), so `abi_linux.rs` is not part of it.
     ("VSBENCH.ELF", Lang::Rust, &[
         src!("userspace/bench/vsbench/src/main.rs"),
+        src!("userspace/bench/vsbench/src/fault_cost.rs"),
         src!("userspace/bench/vsbench/src/abi_azos.rs"),
         src!("userspace/bench/vsbench/src/bench_core.rs"),
         src!("userspace/bench/vsbench/src/domains.rs"),
@@ -1005,6 +1012,7 @@ pub(super) const AUDITED_OPS: &[(&str, u16, &str)] = &[
     ("FD.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a read-only tool"),
     ("CAT.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a read-only tool"),
     ("UUTILS.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a read-only tool"),
+    ("SDKDIR.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a child that only reads its lent directory"),
     ("PWD.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a tool that opens nothing"),
     ("PWD.ELF", azos_abi::invoke::NODE_OPENAT, "the std file layer's open, withheld from a tool that opens nothing"),
 ];

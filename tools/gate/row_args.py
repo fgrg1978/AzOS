@@ -32,10 +32,11 @@ SPREADS = re.compile(r'"\$\{\w+\[@\](?:[^"]*)\}"|\$\{\w+\[[@*]\]')
 
 
 class Lexer:
-    """The simple commands of a shell text, `(offset, words)`, and its uses of the positional parameters."""
+    """The simple commands of a shell text, `(offset, words)`, its uses of the positional parameters, and the spans no
+    expansion happens in (`cut`: single-quoted text, comments, the bodies of quoted heredocs)."""
 
     def __init__(self, text):
-        self.text, self.commands, self.params = text, [], []
+        self.text, self.commands, self.params, self.cut = text, [], [], []
         self.run(0, False)
         self.commands.sort(key=lambda c: c[0])
         self.params.sort()
@@ -79,6 +80,7 @@ class Lexer:
                 j = i + 2
                 while j < len(t) and t[j] != "'":
                     j += 2 if t[j] == "\\" else 1
+                self.cut.append((i, j + 1))
                 return j + 1
             return self.dollar(i)
         if c == "`":
@@ -86,10 +88,13 @@ class Lexer:
             inner = Lexer(t[i + 1:end])
             self.commands += [(i + 1 + at, words) for at, words in inner.commands]
             self.params += [(i + 1 + p[0],) + p[1:] for p in inner.params]
+            self.cut += [(i + 1 + a, i + 1 + b) for a, b in inner.cut]
             return end + 1
         if c == "'" and not double:
             end = t.find("'", i + 1)
-            return len(t) if end < 0 else end + 1
+            end = len(t) if end < 0 else end + 1
+            self.cut.append((i, end))
+            return end
         if c == '"' and not double:
             j = i + 1
             while j < len(t) and t[j] != '"':
@@ -106,7 +111,9 @@ class Lexer:
                 line, start, i = t[i:end], i, end + 1
                 if line.strip() == name:
                     break
-                if not quote:
+                if quote:
+                    self.cut.append((start, end))
+                else:
                     j = start
                     while j < end:
                         j = self.dollar(j) if t[j] == "$" else j + 1 + (t[j] == "\\")
@@ -157,7 +164,9 @@ class Lexer:
                 pending = []
             elif c == "#" and start is None:
                 end = t.find("\n", i)
-                i = len(t) if end < 0 else end
+                end = len(t) if end < 0 else end
+                self.cut.append((i, end))
+                i = end
             elif c in ";|" or c == "&" and not t.startswith("&>", i):
                 command(i)
                 i += 1

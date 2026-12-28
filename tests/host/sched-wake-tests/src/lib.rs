@@ -32,12 +32,18 @@
 //! TID path. They do **not** prove the SMP interleaving itself — that needs
 //! the ring-3 scenario described at the bottom of this file.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 // The real task definitions — no stubs, no copies.
 //
 // `task.rs` re-exports the syscall filter and the creation-time `TaskInit`
 // from `filter.rs` (they are pure policy types with no TCB dependency, kept
 // separate so `tests/host/seccomp-tests` can reach them), so that module has to
 // be pulled in alongside it.
+
 #[expect(dead_code, reason = "The scheduler harness uses the filter types without the syscall entry path")]
 #[path = "../../../../crates/core/sched/src/filter.rs"]
 pub mod filter;
@@ -1735,6 +1741,9 @@ pub mod ready_list;
 #[path = "../../../../crates/core/sched/src/stop_loops.rs"]
 pub mod stop_loops;
 #[cfg(test)]
+#[path = "../../../../crates/core/sched/src/stop_timing.rs"]
+mod stop_timing;
+#[cfg(test)]
 mod stop_loops_tests;
 
 // The fast-IPC same-hart direct switch's eligibility rule
@@ -1745,6 +1754,9 @@ mod stop_loops_tests;
 pub mod ipc_direct;
 #[cfg(test)]
 mod hand_offs_tests;
+#[cfg(test)]
+#[path = "../../../../kernel/src/smokes/hung_records.rs"]
+mod hung_records;
 
 // The slot lock and the one priority write (`donation.rs`). Pure; its `#[cfg(test)]` module runs here.
 #[path = "../../../../crates/core/sched/src/donation.rs"]

@@ -279,9 +279,41 @@ fn map_with(pt_phys: usize, vaddr: usize, paddr: usize, leaf: impl FnOnce() -> R
 
 /// A level-1 leaf ("megapage"): 2 MiB at a 4 KiB base page, 32 MiB at an aarch64 16 KiB granule, 512 MiB at 64 KiB.
 pub const MEGA_SIZE: usize = 1 << L1_SHIFT;
-/// A level-2 leaf. `init` does not create these, but `for_each_leaf_outside_image` handles them so a later one cannot silently skip a gigabyte.
+/// Bytes mapped by one level-2 leaf.
 pub const GIGA_SIZE: usize = 1 << L2_SHIFT;
 const _: () = assert!(PAGE_SHIFT != 12 || (MEGA_SIZE == 2 * 1024 * 1024 && GIGA_SIZE == 512 * MEGA_SIZE));
+
+/// Boot CPU, while building the direct map. Keep the parent accessible during a later split.
+pub(super) fn map_direct_giga(root: usize, pa: usize) -> KResult<bool> {
+    let va = crate::addr::phys_to_virt(pa);
+    let (parent, _) = l2_table_alloc(root, va)?;
+    if (pa..pa + GIGA_SIZE).contains(&parent) { return Ok(false); }
+    let word = ARCH.pte_make_leaf(pa, PagePerms::KERNEL_RW, 2).map_err(mmu_error_to_kernel_error)?;
+    crate::pte_install::install(pt_word(parent, ARCH.vpn(va, 2)), ARCH.pte_empty(), word | kernel_global_bit(root, va))
+        .map_err(|_| KernelError::AlreadyMapped)?;
+    Ok(true)
+}
+
+/// Boot CPU, before a user root borrows the kernel's entries. The image and the parent lie outside this block.
+pub(super) fn split_direct_giga(root: usize, slot: PtSlot, leaf: u64) -> KResult<usize> {
+    let table = table_page(root, 1)?.as_usize();
+    let base = ARCH.pte_phys(leaf);
+    let flags = ARCH.pte_perms(leaf);
+    for i in 0..entries_per_table() {
+        let word = ARCH.pte_make_leaf(base + i * MEGA_SIZE, flags, 1).expect("a direct-map block is representable");
+        pt_put(word_at(table, i), word | keep_global(leaf));
+    }
+    use azos_arch_api::Interrupts;
+    let irq = ARCH.disable_all();
+    if ARCH.block_change_needs_bbm() {
+        pt_put(slot, ARCH.pte_empty());
+        ARCH.flush_tlb_all();
+    }
+    pt_put(slot, ARCH.pte_make_table(table));
+    ARCH.flush_tlb_all();
+    ARCH.restore(irq);
+    Ok(table)
+}
 
 /// Map one level-1 leaf. Both addresses must be [`MEGA_SIZE`]-aligned.
 pub fn map_mega(pt_phys: usize, vaddr: usize, paddr: usize, flags: PagePerms) -> KResult<()> {
@@ -410,10 +442,16 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, left: usize, how: Flush) -> usize {
     if no_l2(l2t) { return PAGE_SIZE; }
     let vpn2 = ARCH.vpn(vaddr, 2);
     let l2_pte = pt_read(l2t, vpn2);
-    if !ARCH.pte_is_valid(l2_pte) || ARCH.pte_is_leaf(l2_pte, 2) {
-        return PAGE_SIZE;
-    }
-    let l1_pt = ARCH.pte_phys(l2_pte);
+    if !ARCH.pte_is_valid(l2_pte) { return PAGE_SIZE; }
+    let l1_pt = if ARCH.pte_is_leaf(l2_pte, 2) {
+        if pt_phys != KERNEL_ROOT.load(Ordering::Relaxed) { return PAGE_SIZE; }
+        let slot = word_at(l2t, vpn2);
+        if vaddr % GIGA_SIZE == 0 && left >= GIGA_SIZE {
+            pt_put(slot, ARCH.pte_empty());
+            return GIGA_SIZE;
+        }
+        split_direct_giga(pt_phys, slot, l2_pte).expect("unmapping part of a direct-map block needs a table")
+    } else { ARCH.pte_phys(l2_pte) };
     let vpn1 = ARCH.vpn(vaddr, 1);
     let l1_pte_ptr = word_at(l1_pt, vpn1);
     let l1_pte = l1_read(l1_pte_ptr);

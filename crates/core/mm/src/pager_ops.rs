@@ -72,12 +72,11 @@ fn shoot_owed(root: usize, a: usize, b: usize) {
 fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::WrittenSpan]) -> Result<usize, MapError> {
     let root = r.root();
     let mut pieces = [(0usize, 0usize, false, Backing::Anon { obj: 0 }, 0usize); MAX_PIECES];
+    let mut pins: [Option<anon_obj::Owned>; MAX_PIECES] = [const { None }; MAX_PIECES];
     let mut np = 0;
-    // The objects no mapping names after the cut.
-    let mut dead: [Option<anon_obj::Owned>; MAX_PIECES] = [const { None }; MAX_PIECES];
     {
         let Some(mut sp) = r.lock().filter(|sp| sp.recorded) else { return Ok(0) };
-        let cut = sp.cut(s, e, &mut dead, |a, b, m| {
+        let cut = sp.cut(s, e, &mut pins, |a, b, m| {
             pieces[np] = (a, b, m.charged(), m.backing, m.page_index(a));
             np += 1;
         })?;
@@ -87,8 +86,6 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
     }
     // The cut breaks every reservation it touches: the fault path needs the block whole.
     break_range(root, s, e);
-    // SAFETY: every cut of a space that runs is made under its group's `mm_lock`; the others are of a space no task runs.
-    let held = unsafe { MmHeld::assume() };
     // Outside the lock, and a piece is up to 64 MiB, so interrupts stay on. `paid` is reserved pages the task paid for; committed ones are the sweep's.
     let mut paid = 0usize;
     let mut committed = 0usize;
@@ -99,8 +96,7 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
             Backing::Anon { obj } => {
                 // The pages of the pool in the piece are gone with it.
                 zpool_discard(r.key(), a, b);
-                // SAFETY: destroyed below, or still named by a mapping that `held` keeps from being cut. No mapping names these pages, so nothing else reaches their slots.
-                let o = unsafe { anon_obj::get(&held, obj) };
+                let o = pins.iter().flatten().find(|o| o.id() == obj).expect("anonymous cut holds its object");
                 let (mut here, mut out) = (0usize, 0usize);
                 let lifted = committed;
                 o.for_each(off, off + n, |_, slot| match slot::decode(slot.swap(slot::EMPTY, Ordering::AcqRel)) {
@@ -157,22 +153,18 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
     if let Some(mut sp) = r.lock().filter(|sp| sp.recorded) {
         sp.committed = sp.committed.saturating_sub(committed);
         if !cfg!(feature = "slot-chunk-kept-canary") {
-            for &(a, b, _, backing, _) in &pieces[..np] {
-                let Backing::Anon { obj } = backing else { continue };
-                // None: it is dead.
-                let Some(at) = sp.set.as_slice().iter().find(|m| m.anon_obj() == Some(obj)).map(|m| m.start) else { continue };
-                let span = anon_obj::PER_CHUNK * PAGE_SIZE;
-                let mut c = a / span;
-                while c * span < b && nc < CHUNKS_FREED {
-                    let (lo, hi) = (c * span, (c + 1) * span);
-                    let covered = sp.set.as_slice().iter().any(|m| m.anon_obj() == Some(obj) && m.start < hi && lo < m.end);
-                    if !covered {
-                        if let Some(chunk) = anon_obj::take_chunk(&held, &mut sp, at, c) {
+            let span = anon_obj::PER_CHUNK * PAGE_SIZE;
+            for pin in pins.iter_mut().flatten() {
+                let backing = Backing::Anon { obj: pin.id() };
+                for &(a, b, _, _, _) in pieces[..np].iter().filter(|p| p.3 == backing) {
+                    let mut c = a / span;
+                    while c * span < b && nc < CHUNKS_FREED {
+                        if let Some(chunk) = anon_obj::take_chunk(&mut sp, pin, c) {
                             chunks[nc] = Some(chunk);
                             nc += 1;
                         }
+                        c += 1;
                     }
-                    c += 1;
                 }
             }
         }
@@ -183,9 +175,7 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
     for chunk in chunks[..nc].iter_mut().filter_map(Option::take) {
         anon_obj::free_chunk(root, chunk);
     }
-    for o in dead.into_iter().flatten() {
-        o.destroy(root);
-    }
+    drop(pins);
     // The file mappings are gone: their users in the page cache with them.
     for &(_, _, _, backing, _) in &pieces[..np] {
         if let Backing::File { obj, .. } = backing {
@@ -221,14 +211,14 @@ pub(crate) enum Swap {
 }
 
 /// Not while a fork holds the space: a sibling may still store through a writable translation of the old frame. The break waits and the store faults again.
-/// Canary `cow-break-during-fork-canary`: it goes through.
+/// Canary `cow-break-during-clone-canary`: it goes through.
 /// Canary `cow-slot-canary`: the slot stays on the old frame.
 /// `leaf` is where the break found `old`: under the lock it must still be the page's entry, or its table was promoted away and freed.
 pub(crate) fn cow_swap(root: usize, va: usize, leaf: vmm::PtSlot, old: u64, new: u64) -> Swap {
     let seq = MARKER_SEQ.load(Ordering::Acquire);
     before_install();
     let guard = crate::aspace::with_root(root).and_then(|r| r.lock());
-    if guard.as_ref().is_some_and(|sp| sp.forking != 0) && !cfg!(feature = "cow-break-during-fork-canary") {
+    if guard.as_ref().is_some_and(|sp| sp.forking != 0) && !cfg!(feature = "cow-break-during-clone-canary") {
         drop(guard);
         held_hook();
         return Swap::Held(seq);
@@ -338,9 +328,8 @@ pub(super) fn held_hook() {}
 
 /// One read of each parent slot, so a sibling's commit is shared or a zero page of the child's own. Returns the child's uncommitted reserved pages.
 /// The caller holds `mm_lock`. The child's tables are charged by `take_current_pt_build`, not built under the running task's root.
-pub fn fork_clone(mm: &impl MmLock, parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
-    let held = MmHeld::of(mm);
-    let r = fork_clone_twinned(&held, parent, child);
+pub fn fork_clone(_mm: &impl MmLock, parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
+    let r = fork_clone_twinned(parent, child);
     if r.is_ok() {
         inherit_seals(parent, child);
     }
@@ -361,8 +350,8 @@ pub fn fork_clone(mm: &impl MmLock, parent: SpaceRef, child: SpaceRef) -> Result
     r
 }
 
-fn fork_clone_twinned(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
-    // Batches move under one space's lock at a time, so no path holds two. `held`: the parent's objects live.
+fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
+    // Batches move under one space's lock at a time.
     let mut buf = [Mapping::anon(0, 0, false, 0, 0); FORK_BATCH];
     let mut reserved = 0;
     let mut copied_any = false;
@@ -388,42 +377,46 @@ fn fork_clone_twinned(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef) -> R
                 cm.lease = crate::mapping::NO_LEASE;
             }
             let mut made = None;
-            if let Backing::Anon { obj } = m.backing {
-                // SAFETY: the name in a record of the parent, whose group's `mm_lock` `held` stands for.
-                let o = unsafe { anon_obj::get(held, obj) };
-                if o.twin() == 0 {
-                    let Some(t) = anon_obj::create_twin(o) else {
-                        drop_records(child);
-                        return Err(MapError::Full);
-                    };
-                    o.set_twin(t.id());
-                    made = Some(t);
-                }
-                cm.backing = Backing::Anon { obj: o.twin() };
-            }
-            let res = match child.lock() {
-                Some(mut c) => {
-                    if !copied_any {
-                        c.open();
-                        c.committed = 0;
-                        copied_any = true;
+            let mut twin_at = None;
+            if let Some(obj) = m.anon_obj() {
+                let plan = parent.lock().and_then(|sp| {
+                    let (pm, o) = sp.anon_at(m.start)?;
+                    (pm.anon_obj() == Some(obj)).then(|| o.plan_twin(cm.end))
+                });
+                let Some(plan) = plan else {
+                    drop_records(child);
+                    return Err(MapError::Invalid);
+                };
+                match plan {
+                    anon_obj::Twin::New { first } => {
+                        let Some(t) = anon_obj::create(child.root(), first, 1) else {
+                            drop_records(child);
+                            return Err(MapError::Full);
+                        };
+                        cm.backing = Backing::Anon { obj: t.id() };
+                        made = Some(t);
                     }
-                    // In order and never joining: the parent's set is already folded.
-                    c.set.insert(cm)
+                    anon_obj::Twin::MappedAt(va) => twin_at = Some(va),
                 }
-                None => Err(MapError::Full),
-            };
+            }
+            let res = child.lock().ok_or(MapError::Full).and_then(|mut c| {
+                if !copied_any {
+                    c.open();
+                    c.committed = 0;
+                    copied_any = true;
+                }
+                if let Some(va) = twin_at {
+                    let obj = c.set.find(va).and_then(Mapping::anon_obj).ok_or(MapError::Invalid)?;
+                    cm.backing = Backing::Anon { obj };
+                }
+                c.set.insert(cm)?;
+                let _ = made.take().map(anon_obj::Owned::hand_over);
+                Ok(())
+            });
             if let Err(e) = res {
-                // Named by no mapping. `fork_clone` clears the parent's twins.
-                if let Some(t) = made {
-                    t.destroy(child.root());
-                }
-                // No page-cache count was taken for the child's records yet.
                 drop_records(child);
                 return Err(e);
             }
-            // The child's record names it now.
-            let _ = made.map(anon_obj::Owned::hand_over);
             // Leaves after the record, so a refusal's `drop_records` clears what was copied.
             if matches!(m.backing, Backing::Phys { .. }) {
                 if let Err(e) = crate::cow::fork_share_range(parent.root(), child.root(), m.start, m.pages(), false) {
@@ -447,7 +440,7 @@ fn fork_clone_twinned(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef) -> R
         return Err(MapError::Full);
     }
     let mut c = Cloned { frames: 0, marked: 0, downgraded: false };
-    let r = clone_objects(held, parent, child, &mut buf, &mut c);
+    let r = clone_objects(parent, child, &mut buf, &mut c);
     // No hart may keep a writable translation of a frame the child now shares, including a clone that is about to be refused.
     if c.downgraded {
         vmm::user_shootdown(parent.root(), 0, azos_arch_api::TLB_ALL);
@@ -532,7 +525,7 @@ struct Cloned {
 }
 
 /// Charged mappings into the child's twins. Anonymous slots via [`clone_slots`]. Private file pages are leaves the walk already shared.
-fn clone_objects(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BATCH], c: &mut Cloned) -> Result<(), MapError> {
+fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BATCH], c: &mut Cloned) -> Result<(), MapError> {
     let mut at = 0;
     loop {
         let n = mappings_from(parent, at, buf);
@@ -542,13 +535,9 @@ fn clone_objects(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef, buf: &mut
         for m in buf[..n].iter().filter(|m| m.charged()) {
             match m.backing {
                 Backing::Anon { obj } => {
-                    // SAFETY: the name in a record of the parent, whose group's `mm_lock` `held` stands for, and its twin, which
-                    // a record of the child names and the child has not run.
-                    let (po, co) = unsafe {
-                        let po = anon_obj::get(held, obj);
-                        (po, anon_obj::get(held, po.twin()))
-                    };
-                    clone_slots(parent, child, m, po, co, c)?;
+                    let po = parent.pin_anon(m.start).filter(|o| o.id() == obj).ok_or(MapError::Invalid)?;
+                    let co = child.pin_anon(m.start).ok_or(MapError::Invalid)?;
+                    clone_slots(parent, child, m, &po, &co, c)?;
                 }
                 Backing::File { .. } => {
                     vmm::for_each_leaf_in(child.root(), m.start, m.end, |_, _| c.frames += 1);
@@ -918,7 +907,7 @@ pub fn lease_groups(r: SpaceRef, mut f: impl FnMut(u32) -> bool) -> bool {
         if n == 0 {
             return true;
         }
-        if !buf[..n].iter().filter(|m| m.lease != NO_LEASE).all(|m| f(m.lease)) {
+        if !buf[..n].iter().filter(|m| !m.maps_shared_frames() && m.lease != NO_LEASE).all(|m| f(m.lease)) {
             return false;
         }
         at += n;
@@ -962,11 +951,7 @@ fn close_records(r: SpaceRef, files_counted: bool) {
             taken
         };
         match m.backing {
-            Backing::Anon { .. } => {
-                if let Some(o) = orphan {
-                    o.destroy(r.root());
-                }
-            }
+            Backing::Anon { .. } => drop(orphan),
             // Shared leaves go before the sweep can free the frames they name.
             Backing::File { obj, shared } => {
                 if shared {
@@ -974,7 +959,9 @@ fn close_records(r: SpaceRef, files_counted: bool) {
                 }
                 if files_counted {
                     memobj::memobj_paged_region_drop_ref(obj);
-                    lease_hold(m.lease, LeaseOp::Drop);
+                    if !shared {
+                        lease_hold(m.lease, LeaseOp::Drop);
+                    }
                 }
             }
             Backing::Obj { .. } | Backing::Phys { .. } => {
@@ -1044,4 +1031,9 @@ pub fn shim_mappings(r: SpaceRef) -> usize {
 #[cfg(not(target_os = "none"))]
 pub fn shim_object_at(r: SpaceRef, va: usize) -> Option<usize> {
     r.lock().filter(|sp| sp.recorded).and_then(|sp| sp.set.find(va).and_then(|m| m.anon_obj()))
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn shim_pin_anon(r: SpaceRef, va: usize) -> Option<anon_obj::Owned> {
+    r.pin_anon(va)
 }

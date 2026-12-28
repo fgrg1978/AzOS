@@ -858,6 +858,40 @@ fn bind_spends_one_source_use() {
 }
 
 #[test]
+fn batch_stops_at_reuse() {
+    let _g = setup();
+    fresh_tables();
+    let r = port_create_ref(A as usize).unwrap();
+    port_queue_event_ref(r, evt(1)).unwrap();
+    let n = port_wait_batch(r, A, 0, 2, || 0, |_| panic!("unexpected block"), |_, e| {
+        assert_eq!(e.key, 1);
+        port_destroy_ref(r).unwrap();
+        __port_set_next_gen_for_tests(LAYOUT.idx(r) as usize, LAYOUT.gen_max() + 1);
+        assert_eq!(port_create_ref(C as usize), Some(r));
+        port_queue_event_ref(r, evt(2)).unwrap();
+        true
+    });
+    assert_eq!(n, Ok(Some(1)));
+    assert_eq!(port_poll_ref(r).unwrap().key, 2);
+    port_destroy_ref(r).unwrap();
+}
+
+#[test]
+fn batch_keeps_faulted_event() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).unwrap();
+    port_queue_event_ref(r, evt(1)).unwrap();
+    port_queue_event_ref(r, evt(2)).unwrap();
+    let n = port_wait_batch(r, A, u64::MAX, 2, || 0, |_| panic!("unexpected block"), |i, e| {
+        assert_eq!(e.key, (i + 1) as u64);
+        i == 0
+    });
+    assert_eq!(n, Ok(Some(1)));
+    assert_eq!(port_poll_ref(r).unwrap().key, 2);
+    port_destroy_ref(r).unwrap();
+}
+
+#[test]
 fn copy_fault_keeps_the_event() {
     let _g = setup();
     for wait in [false, true] {

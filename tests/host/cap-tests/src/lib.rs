@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `cap.rs` is `#[path]` because `azos_ipc` is RV64-only. `cap_store`'s `SpinLock` and scheduler are the host shims.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 #[path = "../../../../crates/core/caps/src/cap.rs"]
 pub mod cap;
 
@@ -549,9 +554,7 @@ mod cap_store_tests {
     #[test]
     fn revoking_a_capability_revokes_what_was_derived_from_it_and_keeps_it() {
         let _g = guard();
-        if !crate::cap::SLOT_EXT {
-            return;
-        }
+        host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
         let srv = fresh_task();
         let cli = fresh_task();
         let ep: Cap<Endpoint> = cap_store::grant(srv.tid, CapPerms::RW_DELEGATE, 3).unwrap();
@@ -576,9 +579,7 @@ mod cap_store_tests {
     #[test]
     fn sticky_badge_survives_every_copy() {
         let _g = guard();
-        if !crate::cap::SLOT_EXT {
-            return;
-        }
+        host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
         const STICKY: u32 = 1 << 30;
         let srv = fresh_task();
         let ep: Cap<Endpoint> = cap_store::grant_badged_sticky(srv.tid, CapPerms::RW_DELEGATE, 3, STICKY).unwrap();
@@ -595,9 +596,7 @@ mod cap_store_tests {
     #[test]
     fn a_derived_copy_carries_the_earlier_of_the_two_deadlines() {
         let _g = guard();
-        if !crate::cap::SLOT_EXT {
-            return;
-        }
+        host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
         let srv = fresh_task();
         let ep: Cap<Endpoint> = cap_store::grant(srv.tid, CapPerms::RW_DELEGATE, 3).unwrap();
         let h = cap_store::mint_badged_until(srv.tid, ep.raw(), 0xA, CapPerms::WRITE, 5_000).unwrap();
@@ -649,9 +648,7 @@ mod cap_store_tests {
     #[test]
     fn a_fork_install_never_inherits_a_stale_badge() {
         let _g = guard();
-        if !crate::cap::SLOT_EXT {
-            return;
-        }
+        host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
         let badge_after_reuse = || {
             let t = crate::cap::CapTable::empty();
             let ep = t.grant_raw(crate::cap::ty::ENDPOINT, CapPerms::RW_DELEGATE, 3).unwrap();
@@ -1881,7 +1878,7 @@ mod cap_store_tests {
     }
 
     /// A fork reserves the parent's slot numbers in the child: a reserved slot resolves nothing, counts as no sender, is
-    /// never granted, and a restart of parked slots passes it by. Canary `fork-reserve-live-canary`: a live copy stands in.
+    /// never granted, and a restart of parked slots passes it by. Canary `reservation-is-live-canary`: a live copy stands in.
     #[test]
     fn reserved_slot_is_no_sender() {
         let _g = wguard();
@@ -1991,9 +1988,7 @@ mod cap_store_tests {
         use azos_abi::cap::DirRights;
         use crate::cap::targets::File;
         let _g = wguard();
-        if !crate::cap::SLOT_EXT {
-            return;
-        }
+        host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
         let (a, b) = (wtask(44), wtask(45));
         let rights = DirRights::LIST | DirRights::READ | DirRights::CREATE;
         let d = crate::file_cap::file_tree_grant_cap(a.tid, "/fat", rights).expect("granted").raw();
@@ -2423,11 +2418,11 @@ mod nospec_tests {
     fn outside_table_slot_is_stale() {
         use crate::cap::{targets::Socket, Cap, CapError, CapTable, MAX_CAPS_PER_TASK};
         use azos_abi::cap::{CapHandle, CapPerms, ty};
+        // The 9-bit field reaches 511: a 512-slot table leaves no slot past its end.
+        host_needs!(MAX_CAPS_PER_TASK < 512, "CONFIG_MAX_CAPS_PER_TASK=256");
         let t = CapTable::empty();
         let h = t.grant_raw(ty::SOCKET, CapPerms::READ, 7).unwrap();
-        // The 9-bit field reaches 511. The table holds `MAX_CAPS_PER_TASK`.
-        let past = CapHandle::pack_checked(ty::SOCKET, h.generation(), ((MAX_CAPS_PER_TASK as u16).min(511)) as u32).expect("handle fields fit");
-        if (past.slot() as usize) < MAX_CAPS_PER_TASK { return; } // a 512-slot table
+        let past = CapHandle::pack_checked(ty::SOCKET, h.generation(), MAX_CAPS_PER_TASK as u32).expect("handle fields fit");
         let cap: Cap<Socket> = Cap::from_raw(past);
         assert_eq!(t.get(cap, CapPerms::READ), Err(CapError::Stale));
         assert!(t.peek_raw(past).is_none());

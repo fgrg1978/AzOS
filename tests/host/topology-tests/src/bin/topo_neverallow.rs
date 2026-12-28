@@ -27,6 +27,9 @@
 //! prints the rule, the row and the grant when one is; exits 2 and prints the
 //! row and the key when a file does not parse.
 
+#[path = "../../../../../kernel/build/folders.rs"]
+mod folders;
+
 use std::process::exit;
 
 use azos_topology::neverallow::{self, Env};
@@ -64,6 +67,10 @@ fn main() {
             eprintln!("usage: topo_neverallow [[--parse] <CAPS.TOM> <SCHED.TOM>]");
             exit(2);
         }
+    }
+    if let Err(why) = folders::check(&topo) {
+        eprintln!("topo_neverallow: {why}");
+        exit(2);
     }
     if parse_only {
         println!("topo_neverallow: parsed ({} rows, {} grants)", topo.tasks_len(), topo.caps_pool_len());

@@ -7,7 +7,7 @@
 //! A native image is `ET_DYN` or `ET_EXEC`, and no image, native or foreign, has `PT_INTERP`.
 //! `ET_DYN` carries only its machine's `R_*_RELATIVE` (RISC-V 3, AArch64
 //! 1027, x86_64 8), as an `Elf64_Rela` or a `DT_RELR` entry, each on a word of a writable segment. The loader may
-//! place it anywhere below `USER_LOW_MAX` ([`elf_bounds::aslr_steps`]) and relocates it
+//! place it in either native image band ([`elf_bounds::aslr_steps_above`]) and relocates it
 //! itself ([`elf_bounds::apply_relocs`]). An image that names a system image is moved in two blocks: its own, and the one
 //! that goes with the system image ([`elf_bounds::Slide`]).
 //! `ET_EXEC` loads where it was linked, is never relocated, and

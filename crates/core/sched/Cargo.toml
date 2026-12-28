@@ -6,6 +6,7 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+wcet = []
 # The CPU pressure cells (psi.rs): every ready task opens and closes its own interval, so two tasks ready together count twice (sched-policy-tests `two_ready_tasks_one_stall` must FAIL). Never in a build.
 psi-some-double-count-canary = []
 # Keep old grants for the entire boot. The spaced-crash test must fail.

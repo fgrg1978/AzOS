@@ -106,7 +106,7 @@ fn file_copy_has_its_descriptor() {
     let read = u64::from(CapPerms::READ.bits());
     let copy = |h: i64, rights| crate::caps::sys_cap_derive(h as u64, rights, 0, 0, 0);
     let fat = grant(PARENT, "/fat", DirRights::ALL);
-    let f = open(page, fat, b"X.TXT\0");
+    let f = open_as(page, fat, OpenFlags::READ_WRITE);
     let (a, b) = (copy(f, read), copy(f, read | u64::from(CapPerms::DUP.bits())));
     assert!(a > 0 && b > 0 && fd_of(a) != fd_of(f) && fd_of(b) != fd_of(a));
     assert_eq!((reads(a), copy(a, read)), (4, ecapperms()), "no DUP");
@@ -120,6 +120,7 @@ fn file_copy_has_its_descriptor() {
     assert!(CLOSED.lock().unwrap().contains(&gone));
     assert_eq!(crate::handlers::sys_close_typed(f as u64), 0);
     assert_eq!((reads(f), reads(a), reads(again)), (stale(), 4, 4), "closed on its own");
+    assert_eq!(crate::handlers::sys_file_write_at(a as u64, SCRATCH as u64, 4, 0), ecapperms());
     let lent = sub(page, fat, b"A\0", DirRights::VIEW) as u64;
     let kept = open(page, lent, b"X.TXT\0");
     let before = OPENS.load(std::sync::atomic::Ordering::SeqCst);

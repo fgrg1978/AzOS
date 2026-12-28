@@ -56,7 +56,8 @@ fn a_launch_row_parses_and_mints_exec_on_an_image_name_only() {
 #[test]
 fn the_shell_row_holds_no_hardware_authority() {
     let topo = default_minimal();
-    let Some(sh) = crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH) else { return };
+    host_needs!(crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
+    let sh = crate::shipped_row(&topo, b"SH.ELF");
     for c in topo.caps_of(sh) {
         assert!(matches!(c.kind, CapKind::Node | CapKind::Domain),
                 "SH.ELF holds {:?}: no endpoint, the name server lends it one", c.kind);
@@ -65,7 +66,8 @@ fn the_shell_row_holds_no_hardware_authority() {
             assert_eq!(c.dir_rights(), Some(DirRights::VIEW | DirRights::LEND), "the root is looked at and read");
         }
     }
-    let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
+    host_needs!(crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX).is_some(), "CONFIG_USERSPACE_TOOLBOX=y");
+    let tb = crate::shipped_row(&topo, b"TOOLBOX.ELF");
     for c in topo.caps_of(tb) {
         // The task view, and the read-only introspection regions.
         match c.kind {
@@ -137,7 +139,8 @@ fn the_shell_row_holds_no_hardware_authority() {
 #[test]
 fn toolbox_holds_no_write_tree() {
     let topo = default_minimal();
-    let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
+    host_needs!(crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX).is_some(), "CONFIG_USERSPACE_TOOLBOX=y");
+    let tb = crate::shipped_row(&topo, b"TOOLBOX.ELF");
     for c in topo.caps_of(tb) {
         assert!(!c.dir_rights().is_some_and(|r| r.changes()),
                 "TOOLBOX.ELF holds a write tree: {:?}", c.target.as_str());
@@ -232,9 +235,7 @@ fn package_source_is_installers_alone() {
     let service = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../userspace/lib/packages/src/service.rs")).unwrap();
     assert!(service.contains("pub const SOURCE: &[u8] = b\"/fat/PKG/SOURCE.CFG\";"), "the source file has moved");
     let topo = default_minimal();
-    if crate::optional_row(&topo, b"PKGD.ELF", PKGD_ROW).is_none() {
-        return;
-    }
+    host_needs!(crate::optional_row(&topo, b"PKGD.ELF", PKGD_ROW).is_some(), "CONFIG_HWCLASS_EMBEDDED=n+CONFIG_BOOT_SLOTS=y");
     let writers = |path: &[u8]| -> Vec<&str> {
         topo.tasks().iter()
             .filter(|r| trees_of(&topo, r).iter().any(|&(root, changes)| {
@@ -255,7 +256,8 @@ fn package_source_is_installers_alone() {
 #[test]
 fn coreutil_holds_files_and_nothing_else() {
     let topo = default_minimal();
-    let Some(cu) = crate::optional_row(&topo, b"COREUTIL.ELF", azos_limits::USERSPACE_COREUTIL) else { return };
+    host_needs!(crate::optional_row(&topo, b"COREUTIL.ELF", azos_limits::USERSPACE_COREUTIL).is_some(), "CONFIG_USERSPACE_COREUTIL=y");
+    let cu = crate::shipped_row(&topo, b"COREUTIL.ELF");
     for c in topo.caps_of(cu) {
         assert_eq!(c.kind, CapKind::Node, "COREUTIL.ELF holds {:?} {:?}: files only", c.kind, c.target.as_str());
         assert!(!c.transfer && !c.perms.contains(CapPerms::EXEC));
@@ -381,7 +383,8 @@ fn the_monitors_control_endpoint_has_one_server_and_the_tool_reaches_it_through_
             }
         }
     }
-    let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
+    host_needs!(crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX).is_some(), "CONFIG_USERSPACE_TOOLBOX=y");
+    let tb = crate::shipped_row(&topo, b"TOOLBOX.ELF");
     let imports: Vec<_> = topo.imports_of(tb).iter().map(|n| n.as_bytes()).collect();
     if azos_topology::builder::VMMD_ROW {
         assert_eq!(servers, ["VMMD.ELF"], "one server, the monitor");
@@ -614,7 +617,8 @@ fn the_editor_receives_the_terminal_and_holds_no_right_on_it() {
         assert!(topo.imports_of(t).is_empty(), "the editor would reach the terminal past its job's badge");
         assert_eq!(topo.admission_check(), Ok(()));
     }
-    let Some(sh) = crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH) else { return };
+    host_needs!(crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
+    let sh = crate::shipped_row(&topo, b"SH.ELF");
     assert_eq!(
         topo.caps_of(sh).iter().any(|c| c.perms == CapPerms::EXEC && c.target.as_bytes() == TASK_KIBI_IMAGE),
         azos_limits::USERSPACE_KIBI && !azos_limits::CONSOLE_LOCKDOWN,
@@ -698,7 +702,8 @@ fn the_tool_image_holds_the_introspection_regions_after_the_task_view() {
 fn the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it() {
     use azos_abi::cap::CapPerms;
     let topo = default_minimal();
-    let Some(pw) = crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER) else { return };
+    host_needs!(crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER).is_some(), "CONFIG_USERSPACE_POWER=y");
+    let pw = crate::shipped_row(&topo, b"POWER.ELF");
     assert_eq!((pw.start, pw.instance_count()), if azos_limits::POWER_SERVICE_START { (true, 2) } else { (false, 1) });
     let caps = topo.caps_of(pw);
     // `power`, `energypolicy`, `sensor.9`, and the `DevicePower` endpoint of each device
@@ -711,7 +716,8 @@ fn the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it() {
     }
     // The battery model's input: observe only.
     assert_eq!((caps[2].kind, caps[2].perms, caps[2].target), (CapKind::Endpoint, CapPerms::READ, MaybeStr::from_bytes(b"sensor.9")));
-    let Some(sh) = crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH) else { return };
+    host_needs!(crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
+    let sh = crate::shipped_row(&topo, b"SH.ELF");
     let launches_power = topo.caps_of(sh).iter()
         .any(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(b"POWER.ELF"));
     assert_eq!(launches_power, !azos_limits::CONSOLE_LOCKDOWN || azos_limits::CONSOLE_LOGIN,
@@ -722,7 +728,8 @@ fn the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it() {
 #[test]
 fn locked_console_only_resolves() {
     let topo = default_minimal();
-    let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
+    host_needs!(crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX).is_some(), "CONFIG_USERSPACE_TOOLBOX=y");
+    let tb = crate::shipped_row(&topo, b"TOOLBOX.ELF");
     let net: Vec<_> = topo.caps_of(tb).iter().filter(|c| c.target == MaybeStr::from_bytes(b"net")).collect();
     let want = if azos_limits::CONSOLE_LOCKDOWN { azos_topology::builder::NET_RESOLVE_OPS } else { 0 };
     assert_eq!(net.iter().map(|c| c.ops).collect::<Vec<_>>(), [want]);
@@ -745,7 +752,8 @@ fn locked_console_only_resolves() {
 fn the_family_tool_rows_hold_their_family_right_and_the_shell_may_launch_them() {
     use azos_abi::cap::CapPerms;
     let topo = default_minimal();
-    let Some(sh) = crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH) else { return };
+    host_needs!(crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
+    let sh = crate::shipped_row(&topo, b"SH.ELF");
     use azos_topology::builder::{BEHAVIOR_ROW, FLIGHT_ROW};
     for (img, present) in [
         (&b"FLIGHT.ELF"[..], FLIGHT_ROW),
@@ -855,7 +863,8 @@ fn the_shell_launches_only_the_images_the_volume_carries() {
         "the shell's launch list and this test name other images",
     );
     let topo = default_minimal();
-    let Some(sh) = crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH) else { return };
+    host_needs!(crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
+    let sh = crate::shipped_row(&topo, b"SH.ELF");
     for (img, on) in options {
         let grant = topo.caps_of(sh).iter()
             .any(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target == MaybeStr::from_bytes(img));

@@ -41,10 +41,10 @@ linux: hosted fork canary foreign-fork-template-tamper-canary (rv)	abi	sealed fo
 linux: hosted fork canary foreign-fork-template-tamper-canary (arm)	abi	sealed foreign fork template of the Linux runtime; no native analogue
 linux: hosted fork canary native-fork-no-inherit-canary (rv)	native	fork: stale parent handles canary (rv)
 linux: hosted fork canary handle-mask-not-inherited-canary (rv)	abi	handle words a hosted fork child finds in the memory it copied; a native program has no fork
-linux: hosted fork canary foreign-fork-template-noseal-canary (rv)	abi	sealed foreign fork template of the Linux runtime; no native analogue
+linux: hosted fork canary row-template-noseal-canary (rv)	abi	sealed foreign fork template of the Linux runtime; no native analogue
 linux: hosted fork canary native-fork-no-inherit-canary (arm)	native	fork: stale parent handles canary (arm)
 linux: hosted fork canary handle-mask-not-inherited-canary (arm)	abi	handle words a hosted fork child finds in the memory it copied; a native program has no fork
-linux: hosted fork canary foreign-fork-template-noseal-canary (arm)	abi	sealed foreign fork template of the Linux runtime; no native analogue
+linux: hosted fork canary row-template-noseal-canary (arm)	abi	sealed foreign fork template of the Linux runtime; no native analogue
 linux: runtime gap canary lseek answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
 linux: runtime gap canary mprotect answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
 linux: runtime gap canary futex answers ENOSYS (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow

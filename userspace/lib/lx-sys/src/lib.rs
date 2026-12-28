@@ -36,12 +36,12 @@ pub fn null_call() -> i64 {
     foreign_getpid()
 }
 
-/// Name the word the calling thread's end clears and wakes (`DOMAIN_SET_CLEAR_TID`; 0: none), as `thread::create_with_tls`'s `ctid` does for a new thread. `Unsupported` without a foreign entry.
+/// Name the word the calling thread's end clears and wakes (`DOMAIN_CLEAR_THREAD_ON_EXIT`; 0: none), as `thread::create_with_tls`'s `ctid` does for a new thread. `Unsupported` without a foreign entry.
 /// # Safety
 /// `addr` is 0 or a 32-bit word the kernel may zero when the thread ends: it stays this process's, for that, until then.
 pub unsafe fn foreign_set_clear_tid(addr: u64) -> isize {
     // SAFETY: the caller's contract.
-    unsafe { invoke(azos_abi::invoke::DOMAIN_SELF.to_word(), azos_abi::invoke::DOMAIN_SET_CLEAR_TID, [addr, 0, 0, 0]) }.0
+    unsafe { invoke(azos_abi::invoke::DOMAIN_SELF.to_word(), azos_abi::invoke::DOMAIN_CLEAR_THREAD_ON_EXIT, [addr, 0, 0, 0]) }.0
 }
 
 /// The answer of a copy, `r` back. The child (0) is another process: the id its runtime kept is the parent's no more.

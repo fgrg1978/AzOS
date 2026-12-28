@@ -11,7 +11,7 @@ op	Domain DEBUG 4	DEBUG_READ_REGS	caps-syscall
 op	Domain CTL 5	DOMAIN_CREATE_ENDPOINT	caps-syscall
 op	Domain DEBUG 5	DEBUG_READ_MEM	caps-syscall
 op	Domain DEBUG 6	DEBUG_DETACH	caps-syscall
-op	Domain ADMIN 7	DOMAIN_SUBREAPER	caps-syscall
+op	Domain ADMIN 7	DOMAIN_ADOPT_ORPHANS	caps-syscall
 op	Domain ADMIN 8	DOMAIN_SET_FILTER	caps-syscall
 op	Domain ADMIN 9	DOMAIN_PLEDGE	caps-syscall
 op	Domain READ 13	retired	caps-syscall
@@ -40,7 +40,7 @@ op	Domain DRIVER 46	retired	caps-syscall
 op	Domain DRIVER 47	retired	caps-syscall
 op	Domain DRIVER 48	retired	caps-syscall
 op	Domain CTL 49	DOMAIN_MPROTECT	caps-syscall
-op	Domain CTL 50	DOMAIN_SET_CLEAR_TID	caps-syscall
+op	Domain CTL 50	DOMAIN_CLEAR_THREAD_ON_EXIT	caps-syscall
 op	Domain ADMIN 51	DOMAIN_SUP_GIVE_UP	caps-syscall
 op	Domain CTL 51	retired	caps-syscall
 op	Domain READ 52	DOMAIN_INFO	caps-syscall

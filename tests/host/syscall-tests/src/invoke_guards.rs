@@ -22,10 +22,10 @@ use azos_abi::cap::{CapHandle, CapKind, CapPerms, CapType};
 use azos_caps::cap::targets;
 use azos_abi::error::Status;
 use azos_abi::invoke::{
-    op, DOMAIN_SELF, DOMAIN_SUBREAPER, INVOKE_REGS, LOG_CONSOLE_WAIT, LOG_CONSOLE_WRITE, CLASS_ADMIN, CLASS_READ,
+    op, DOMAIN_SELF, DOMAIN_ADOPT_ORPHANS, INVOKE_REGS, LOG_CONSOLE_WAIT, LOG_CONSOLE_WRITE, CLASS_ADMIN, CLASS_READ,
 };
 use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
-use azos_abi::syscall_nr::SUBREAPER_GET;
+use azos_abi::syscall_nr::ADOPT_ORPHANS_GET;
 use azos_arch_api::PagePerms;
 use azos_sched::filter::SyscallFilter;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -39,10 +39,10 @@ const UNMAPPED: usize = 0x0076_0000;
 
 /// The calling domain's self handle, as the call receives it.
 const SELF: u64 = DOMAIN_SELF.to_wire();
-/// `DOMAIN_SUBREAPER` in the register form, reading the mark: a deterministic
+/// `DOMAIN_ADOPT_ORPHANS` in the register form, reading the mark: a deterministic
 /// op with no side effect, the positive control of every refusal below. It is
 /// served to a [`host`] alone.
-const SUBREAPER_REGS: u64 = INVOKE_REGS | DOMAIN_SUBREAPER as u64;
+const SUBREAPER_REGS: u64 = INVOKE_REGS | DOMAIN_ADOPT_ORPHANS as u64;
 
 /// A ring-3 task: its own capability table, a user page table with [`SCRATCH`]
 /// mapped (the page as the host reaches it is returned), no filter.
@@ -73,13 +73,13 @@ fn native_has_no_subreaper_mark() {
     let _g = serial();
     ring3();
     let unsupported = Status::Unsupported.to_syscall_ret();
-    for op in [SUBREAPER_GET, azos_abi::syscall_nr::SUBREAPER_SET, azos_abi::syscall_nr::SUBREAPER_CLEAR] {
+    for op in [ADOPT_ORPHANS_GET, azos_abi::syscall_nr::ADOPT_ORPHANS_SET, azos_abi::syscall_nr::ADOPT_ORPHANS_CLEAR] {
         assert_eq!(invoke(SELF, SUBREAPER_REGS, op, 0, 0, 0), unsupported);
     }
     host();
-    assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "a refused set left no mark");
-    assert_eq!(invoke(SELF, SUBREAPER_REGS, azos_abi::syscall_nr::SUBREAPER_SET, 0, 0, 0), 1);
-    assert_eq!(invoke(SELF, SUBREAPER_REGS, azos_abi::syscall_nr::SUBREAPER_CLEAR, 0, 0, 0), 0);
+    assert_eq!(invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0), 0, "a refused set left no mark");
+    assert_eq!(invoke(SELF, SUBREAPER_REGS, azos_abi::syscall_nr::ADOPT_ORPHANS_SET, 0, 0, 0), 1);
+    assert_eq!(invoke(SELF, SUBREAPER_REGS, azos_abi::syscall_nr::ADOPT_ORPHANS_CLEAR, 0, 0, 0), 0);
 }
 
 fn invoke(handle: u64, opw: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
@@ -96,7 +96,7 @@ pub(super) fn put_desc(page: *mut u8, d: &MsgDesc) {
 
 fn desc(n_words: u8, n_caps: u8) -> MsgDesc {
     let mut d = MsgDesc { version: MSG_VERSION, n_words, n_caps, ..MsgDesc::default() };
-    d.words[0] = SUBREAPER_GET;
+    d.words[0] = ADOPT_ORPHANS_GET;
     d
 }
 
@@ -137,10 +137,10 @@ fn stray_op_handle_bit_refused() {
     let _g = serial();
     host();
     let einval = Status::Invalid.to_syscall_ret();
-    assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "the control call");
-    assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 17), SUBREAPER_GET, 0, 0, 0), einval, "bit 17 of the op word");
-    assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 40), SUBREAPER_GET, 0, 0, 0), einval, "bit 40 of the op word");
-    assert_eq!(invoke(SELF ^ (1 << 40), SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), Status::CapStale.to_syscall_ret(), "a bit no handle has");
+    assert_eq!(invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0), 0, "the control call");
+    assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 17), ADOPT_ORPHANS_GET, 0, 0, 0), einval, "bit 17 of the op word");
+    assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 40), ADOPT_ORPHANS_GET, 0, 0, 0), einval, "bit 40 of the op word");
+    assert_eq!(invoke(SELF ^ (1 << 40), SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0), Status::CapStale.to_syscall_ret(), "a bit no handle has");
 }
 
 /// A word the op does not name refuses the op, in both forms. Canary `unused-words-ignored-canary`: it runs.
@@ -150,14 +150,14 @@ fn unnamed_word_refuses_the_op() {
     let (_, page) = host();
     let einval = Status::Invalid.to_syscall_ret();
     for (a3, a4, a5) in [(1, 0, 0), (0, 1, 0), (0, 0, 1 << 63)] {
-        assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, a3, a4, a5), einval, "w1..w3 = {a3} {a4} {a5:#x}");
+        assert_eq!(invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, a3, a4, a5), einval, "w1..w3 = {a3} {a4} {a5:#x}");
     }
     let mut d = desc(8, 0);
     put_desc(page, &d);
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, SCRATCH as u64, 0, 0, 0), 0, "the control call");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, SCRATCH as u64, 0, 0, 0), 0, "the control call");
     d.words[7] = 1;
     put_desc(page, &d);
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, SCRATCH as u64, 0, 0, 0), einval, "a word past the register form");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, SCRATCH as u64, 0, 0, 0), einval, "a word past the register form");
 }
 
 /// `DOMAIN_TASKINFO` names `w2` for its snapshot bit alone: the bit answers as the plain call does, any other bit refuses.
@@ -185,7 +185,7 @@ fn unlisted_op_takes_no_word() {
     let spare = op(CapKind::Domain, CLASS_READ, 250);
     assert_eq!(listed_op(spare, &[0; 8]), spare);
     assert_ne!(listed_op(spare, &[0, 0, 0, 0, 0, 0, 0, 1]), spare);
-    assert_eq!(listed_op(DOMAIN_SUBREAPER, &[1; 8]), DOMAIN_SUBREAPER);
+    assert_eq!(listed_op(DOMAIN_ADOPT_ORPHANS, &[1; 8]), DOMAIN_ADOPT_ORPHANS);
     for o in [spare, listed_op(spare, &[1; 8])] {
         assert_eq!(invoke(SELF, INVOKE_REGS | u64::from(o), 1, 0, 0, 0), Status::Unsupported.to_syscall_ret(), "op {o:#06x}");
     }
@@ -217,10 +217,10 @@ fn the_descriptor_form_takes_no_words_in_a3_to_a5() {
     put_desc(page, &desc(1, 0));
     let einval = Status::Invalid.to_syscall_ret();
     let a2 = SCRATCH as u64;
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 1, 0, 0), einval, "a3");
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 1, 0), einval, "a4");
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 1), einval, "a5");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), 0, "the control call");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 1, 0, 0), einval, "a3");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 1, 0), einval, "a4");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 1), einval, "a5");
 }
 
 /// **A descriptor must be readable, well formed and carry no capability**: an
@@ -237,28 +237,28 @@ fn a_descriptor_must_be_readable_well_formed_and_carry_no_capability() {
     let einval = Status::Invalid.to_syscall_ret();
     let a2 = SCRATCH as u64;
     put_desc(page, &desc(1, 0));
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), 0, "the control call");
     put_desc(page, &desc(1, 1));
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "n_caps = 1");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "n_caps = 1");
     put_desc(page, &MsgDesc { reply_caps: 1, ..desc(1, 0) });
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "reply_caps = 1");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "reply_caps = 1");
     use azos_abi::ipc_msg::{MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE};
     use azos_abi::version::Header;
     let with = |h: Header| MsgDesc { version: h, ..desc(1, 0) };
     put_desc(page, &with(Header::new(MSG_MAJOR + 1, MSG_MINOR, MSG_MIN_SIZE)));
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "another major");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "another major");
     put_desc(page, &with(Header::new(MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE - 8)));
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "a short descriptor");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "a short descriptor");
     put_desc(page, &MsgDesc { _pad: 1, ..desc(1, 0) });
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "the reserved half-word");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "the reserved half-word");
     put_desc(page, &with(Header::new(MSG_MAJOR, MSG_MINOR + 1, MSG_MIN_SIZE + 8)));
     // SAFETY: the 8 bytes past the descriptor, in the host's own page frame.
     unsafe { core::ptr::write_bytes(page.add(MSG_MIN_SIZE), 0, 16) };
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "a newer minor is read");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), 0, "a newer minor is read");
     put_desc(page, &desc(255, 0));
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "more words than the ABI has");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "more words than the ABI has");
     assert_eq!(
-        invoke(SELF, DOMAIN_SUBREAPER as u64, UNMAPPED as u64, 0, 0, 0),
+        invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, UNMAPPED as u64, 0, 0, 0),
         Status::Fault.to_syscall_ret(),
         "an unmapped descriptor",
     );
@@ -279,7 +279,7 @@ fn short_descriptor_reads_no_further() {
     let at = SCRATCH + 4096 - 8;
     // SAFETY: the last 8 bytes of the host's own page frame; `Header` is plain data.
     unsafe { core::ptr::copy_nonoverlapping(&head as *const Header as *const u8, page.add(4096 - 8), 8) };
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, at as u64, 0, 0, 0), Status::Invalid.to_syscall_ret());
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, at as u64, 0, 0, 0), Status::Invalid.to_syscall_ret());
 }
 
 /// **An accept takes `n_caps` and nothing else from its descriptor**: any other field set, the payload and a
@@ -344,7 +344,7 @@ fn later_minor_field_is_refused() {
     let put = |at: usize, size: usize| put_desc(
         // SAFETY: a descriptor at `at` ends inside the host's own page frame.
         unsafe { page.add(at) }, &MsgDesc { version: Header::new(MSG_MAJOR, MSG_MINOR + 1, size), ..desc(1, 0) });
-    let call = |at: usize| invoke(SELF, DOMAIN_SUBREAPER as u64, (SCRATCH + at) as u64, 0, 0, 0);
+    let call = |at: usize| invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, (SCRATCH + at) as u64, 0, 0, 0);
     // SAFETY: the page is the host's own arena frame.
     unsafe { core::ptr::write_bytes(page, 0, 4096) };
     put(0, own + 72);
@@ -376,7 +376,7 @@ fn a_descriptor_sets_none_of_the_fields_an_op_does_not_read() {
     let einval = Status::Invalid.to_syscall_ret();
     let a2 = SCRATCH as u64;
     put_desc(page, &desc(1, 0));
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), 0, "the control call");
     let set: [(&str, fn(&mut MsgDesc)); 5] = [
         ("flags", |d| d.flags = azos_abi::ipc_msg::MSG_KEEP),
         ("badge", |d| d.badge = 1),
@@ -388,7 +388,7 @@ fn a_descriptor_sets_none_of_the_fields_an_op_does_not_read() {
         let mut d = desc(1, 0);
         f(&mut d);
         put_desc(page, &d);
-        assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "{what}");
+        assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "{what}");
     }
 }
 
@@ -427,8 +427,8 @@ fn a_domain_op_on_a_handle_that_is_not_self_is_ecapkind() {
     host();
     let forged = CapHandle::pack_checked(CapType::new(CapKind::Domain, 1), 1, 3).expect("handle fields fit").user_word(azos_sched::current_task_tid());
     assert_ne!(forged, SELF);
-    assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "the control call");
-    assert_eq!(invoke(forged, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), Status::CapKind.to_syscall_ret());
+    assert_eq!(invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0), 0, "the control call");
+    assert_eq!(invoke(forged, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0), Status::CapKind.to_syscall_ret());
 }
 
 /// **An op class the image's profile does not list kills the task** (exit
@@ -443,16 +443,16 @@ fn a_denied_op_class_kills_the_task_and_a_listed_one_runs() {
     host();
     // Unlisted: the subreaper op is class ADMIN of the domain.
     azos_sched::scheduler::set_current_syscall_filter(enforcing(&[CLASS_READ], false));
-    let rc = killed(|| invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0));
-    assert_eq!(rc, Some(crate::handlers::breach_exit(azos_abi::exit_note::BreachKind::Op, u64::from(azos_abi::invoke::DOMAIN_SUBREAPER))), "an op class outside the profile");
+    let rc = killed(|| invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0));
+    assert_eq!(rc, Some(crate::handlers::breach_exit(azos_abi::exit_note::BreachKind::Op, u64::from(azos_abi::invoke::DOMAIN_ADOPT_ORPHANS))), "an op class outside the profile");
     // Listed.
     azos_sched::scheduler::set_current_syscall_filter(enforcing(&[CLASS_ADMIN], false));
-    assert_eq!(killed(|| invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0)), None);
-    assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "a listed class runs");
+    assert_eq!(killed(|| invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0)), None);
+    assert_eq!(invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0), 0, "a listed class runs");
     // Audit mode: nothing listed, the call goes through.
     azos_sched::scheduler::set_current_syscall_filter(enforcing(&[], true));
-    assert_eq!(killed(|| invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0)), None);
-    assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "audit mode lets it through");
+    assert_eq!(killed(|| invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0)), None);
+    assert_eq!(invoke(SELF, SUBREAPER_REGS, ADOPT_ORPHANS_GET, 0, 0, 0), 0, "audit mode lets it through");
 }
 
 /// A console handle with `perms`, as the task's table holds it.
@@ -960,6 +960,8 @@ fn the_port_op_answers_enodev_without_a_port_space() {
     let forged = CapHandle::pack_checked(azos_abi::cap::ty::IOPORT, 3, 7).expect("handle fields fit").user_word(azos_sched::current_task_tid());
     assert_eq!(invoke(forged, INVOKE_REGS | DEVICE_IOPORT_ENABLE as u64, 0, 0, 0, 0),
                Status::NoDevice.to_syscall_ret());
+    assert_eq!(invoke(forged ^ (1 << 40), INVOKE_REGS | DEVICE_IOPORT_ENABLE as u64, 0, 0, 0, 0),
+               Status::NoDevice.to_syscall_ret());
     let unknown = op(CapKind::Device, CLASS_DRIVER, 250) as u64;
     assert_eq!(invoke(forged, INVOKE_REGS | unknown, 0, 0, 0, 0), Status::Unsupported.to_syscall_ret());
 }
@@ -1249,18 +1251,18 @@ fn a_descriptor_tail_is_refused_until_it_has_a_meaning() {
     let einval = Status::Invalid.to_syscall_ret();
     let a2 = SCRATCH as u64;
     put_desc(page, &desc(1, 0));
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), 0, "the control call");
     assert!(crate::ipc_handlers::sent_desc_kernel_words_clear(&desc(1, 0)));
     let mut d = desc(1, 0);
     d.request = 1;
     put_desc(page, &d);
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "an op has no request");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "an op has no request");
     let set: [(&str, fn(&mut MsgDesc)); 2] = [("origin", |d| d.origin = 1), ("label_wide", |d| d.label_wide = 1)];
     for (what, f) in set {
         let mut d = desc(1, 0);
         f(&mut d);
         put_desc(page, &d);
-        assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "{what} on an invoke");
+        assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), einval, "{what} on an invoke");
         assert!(!crate::ipc_handlers::sent_desc_kernel_words_clear(&d), "{what} on a send");
     }
 }
@@ -1277,9 +1279,9 @@ fn invoke_reads_only_its_words() {
     d.words = [u64::MAX; MSG_WORDS_MAX];
     d.caps = [CapDesc { handle: u64::MAX, mode: 0xFF, _pad: 0xFF, rights: u16::MAX, _pad2: u32::MAX, expiry_ns: u64::MAX }; MSG_CAPS_MAX];
     put_desc(page, &d);
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the op was read as SUBREAPER_GET");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), 0, "the op was read as ADOPT_ORPHANS_GET");
     put_desc(page, &MsgDesc { n_words: 1, ..d });
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), Status::Invalid.to_syscall_ret(), "a word the count names is read");
+    assert_eq!(invoke(SELF, DOMAIN_ADOPT_ORPHANS as u64, a2, 0, 0, 0), Status::Invalid.to_syscall_ret(), "a word the count names is read");
 }
 
 /// **The reserved `DOMAIN_HANDOVER` is `Unsupported` on a Domain handle**,

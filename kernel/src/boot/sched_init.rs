@@ -4,7 +4,7 @@
 use crate::*;
 
 #[inline(always)]
-pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
+pub(crate) fn init_scheduler(num_cpus: usize) {
     kprintln!("========================================");
     kprintln!(" Phase 5: SMP Scheduler ({} CPUs)", num_cpus);
     kprintln!("========================================");
@@ -16,12 +16,12 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     boot::hwbus::settle(&[]);
 
     // Before the rows: real-time budgets are admitted against these core classes.
-    boot::smp::install_topology(num_cpus, dtb_ptr);
+    boot::smp::install_topology(num_cpus);
 
-    boot::qos::discover(dtb_ptr);
+    boot::qos::discover();
 
     // Before the scheduler, so a spawn can take its caps and class from the rows.
-    let installed = install_topology(num_cpus, dtb_ptr);
+    let installed = install_topology(num_cpus);
     azos_syscall::clock::topology_installed(installed.0);
     install_safety_authority(installed);
     #[cfg(feature = "sysimage")]
@@ -57,9 +57,9 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
         "dev"
     });
     // `init=` is read before anything ring 3 starts.
-    crate::console_mode::read_cmdline(dtb_ptr);
+    crate::console_mode::read_cmdline();
     #[cfg(feature = "fb-generic")]
-    boot::fb::init(dtb_ptr);
+    boot::fb::init();
     boot::show_no_volume(false);
     boot::identity::show_code();
     boot::klog_region::install();
@@ -69,9 +69,9 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     #[cfg(any(feature = "virtio-input", feature = "ps2", feature = "usb-hid", feature = "fb-console"))]
     boot::term_regions::install();
     #[cfg(feature = "energy")]
-    install_energy(num_cpus, dtb_ptr);
+    install_energy(num_cpus);
     #[cfg(any(feature = "energy", feature = "thermal"))]
-    boot::thermal::install(dtb_ptr);
+    boot::thermal::install();
 
     azos_sched::init();
 

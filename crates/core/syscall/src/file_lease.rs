@@ -5,7 +5,10 @@
 //! A group is `Live` until the sweep that frees its lease slot runs the hook, then `Dead`; an id carries the slot's generation, so a stale id finds nothing.
 //! Lock order: `LEASES` is a leaf. Taken under a space's lock (the fault's install check), under `mm_lock`, and never above either; the capability table lock is taken only after `LEASES` is released.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use azos_abi::cap::CapHandle;
+use azos_common::slot_ref::{take_slot_gen, Layout, SlotGen};
 use azos_sync::SpinLock;
 
 use crate::caps::{close_lease, derive_lease};
@@ -26,8 +29,7 @@ const RESERVE: usize = MAX_GROUPS * azos_limits::FILE_LEASE_RESERVE_PCT / 100;
 const ORPHAN: u32 = u32::MAX;
 
 /// An id stays below `NO_LEASE`, which a mapping uses for "no lease": 31 bits, and what the index does not need is generation.
-const INDEX_BITS: u32 = usize::BITS - (MAX_GROUPS - 1).leading_zeros();
-const GEN_BITS: u32 = 31 - INDEX_BITS;
+const IDS: Layout = Layout::for_slots(MAX_GROUPS).within(31);
 
 /// A shared mapping: the cache object, and where the process has it.
 pub(crate) type Listed = (u32, usize);
@@ -42,27 +44,25 @@ struct Lease {
     dom: u32,
     file: azos_abi::cap::HandleWord,
     lease: azos_abi::cap::HandleWord,
+    deadline: u64,
     n: usize,
     objs: [Listed; GROUP_OBJS],
     /// Private mappings that copy from the cache under the lease.
     privates: usize,
 }
 
-const NONE: Lease = Lease { used: false, dead: false, gen: 0, proc: 0, dom: 0, file: 0, lease: 0, n: 0, objs: [(0, 0); GROUP_OBJS], privates: 0 };
+const NONE: Lease = Lease { used: false, dead: false, gen: 1, proc: 0, dom: 0, file: 0, lease: 0, deadline: 0, n: 0, objs: [(0, 0); GROUP_OBJS], privates: 0 };
 
+static NEXT_END: AtomicU64 = AtomicU64::new(0);
 static LEASES: SpinLock<[Lease; MAX_GROUPS]> = SpinLock::new([NONE; MAX_GROUPS]);
 
-fn id_of(i: usize, gen: u32) -> u32 {
-    (gen & ((1 << GEN_BITS) - 1)) << INDEX_BITS | i as u32
+fn available(e: &Lease) -> bool {
+    !e.used && matches!(take_slot_gen(e.gen, IDS), SlotGen::Gen(_))
 }
 
-fn slot_of(id: u32) -> (usize, u32) {
-    ((id & ((1 << INDEX_BITS) - 1)) as usize, id >> INDEX_BITS)
-}
-
-fn named<'a>(l: &'a mut [Lease], id: u32) -> Option<&'a mut Lease> {
-    let (i, gen) = slot_of(id);
-    l.get_mut(i).filter(|e| e.used && e.gen & ((1 << GEN_BITS) - 1) == gen)
+fn named(l: &mut [Lease], id: u32) -> Option<&mut Lease> {
+    if !IDS.holds(id) { return None; }
+    l.get_mut(IDS.idx(id) as usize).filter(|e| e.used && e.gen == IDS.gen(id))
 }
 
 fn live<'a>(l: &'a mut [Lease], id: u32) -> Option<&'a mut Lease> {
@@ -82,15 +82,16 @@ fn unlist(e: &mut Lease, objs: &[Listed]) {
 
 fn may_open(l: &[Lease], dom: u32) -> bool {
     let mine = l.iter().filter(|e| e.used && e.dom == dom).count();
-    mine < GROUPS_PER_DOMAIN && (mine < RESERVE_SHARE || l.iter().filter(|e| !e.used).count() > RESERVE)
+    mine < GROUPS_PER_DOMAIN && (mine < RESERVE_SHARE || l.iter().filter(|e| available(e)).count() > RESERVE)
 }
 
 fn unreferenced(e: &Lease) -> bool {
     e.n == 0 && (e.privates == 0 || cfg!(feature = "file-lease-scrub-ignores-privates-canary"))
 }
 
+/// Past the last generation the slot stays parked until boot clears all references.
 fn free(e: &mut Lease) {
-    *e = Lease { gen: e.gen.wrapping_add(1), ..NONE };
+    *e = Lease { gen: e.gen + 1, ..NONE };
 }
 
 /// The mapper's group for `file`, made if there is none, with `objs` listed in it (a private mapping lists none and counts its pieces in `privates`) and its lease derived. The lease exists before any holder is booked, so a revoke that lands later finds the holders. `-errno` as the capability refusal names it.
@@ -106,8 +107,9 @@ pub(crate) fn enter(proc: u32, dom: u32, file: azos_abi::cap::HandleWord, objs: 
         }
         let found = l.iter().position(|e| e.used && !e.dead && e.proc == proc && e.file == file);
         let (i, fresh) = match found {
+            Some(i) if l[i].lease == 0 => return Err(azos_abi::error::Status::Busy.to_syscall_ret()),
             Some(i) => (i, false),
-            None => match l.iter().position(|e| !e.used).or(cfg!(feature = "file-lease-full-steals-canary").then_some(0)) {
+            None => match l.iter().position(available).or(cfg!(feature = "file-lease-full-steals-canary").then_some(0)) {
                 Some(i) if may_open(&l[..], dom) => (i, true),
                 _ => return Err(azos_abi::error::Status::NoMemory.to_syscall_ret()),
             },
@@ -122,17 +124,24 @@ pub(crate) fn enter(proc: u32, dom: u32, file: azos_abi::cap::HandleWord, objs: 
             }
             return Err(azos_abi::error::Status::NoMemory.to_syscall_ret());
         }
-        (id_of(i, e.gen), fresh)
+        debug_assert_eq!(take_slot_gen(e.gen, IDS), SlotGen::Gen(e.gen));
+        (IDS.pack(i as u32, e.gen), fresh)
     };
     if fresh {
         match derive_lease(proc, CapHandle::from_word(file).unwrap_or(azos_abi::cap::CAP_NULL), id) {
-            Ok(h) => {
-                let kept = {
+            Ok((h, deadline)) => {
+                let earlier = {
                     let mut l = LEASES.lock_irqsave();
-                    live(&mut *l, id).map(|e| e.lease = h.to_word()).is_some()
+                    live(&mut *l, id).map(|e| {
+                        e.lease = h.to_word();
+                        e.deadline = deadline;
+                        deadline != 0 && watch(deadline)
+                    })
                 };
-                if !kept {
-                    close_lease(proc, h);
+                match earlier {
+                    Some(true) => azos_caps::cap_store::wake_sweeper(),
+                    Some(false) => {}
+                    None => close_lease(proc, h),
                 }
             }
             Err(e) => {
@@ -150,6 +159,14 @@ pub(crate) fn enter(proc: u32, dom: u32, file: azos_abi::cap::HandleWord, objs: 
         }
         return Err(azos_abi::error::Status::CapStale.to_syscall_ret());
     };
+    if privates != 0 && e.deadline != 0 {
+        let closing = empty_to_free(e);
+        drop(l);
+        if let Some(closing) = closing {
+            close_entry(closing);
+        }
+        return Err(azos_abi::error::Status::CapPerms.to_syscall_ret());
+    }
     // Room was seen before the lease was derived, with the group's list unlocked since.
     if e.n + objs.len() > GROUP_OBJS {
         let closing = empty_to_free(e);
@@ -167,7 +184,45 @@ pub(crate) fn enter(proc: u32, dom: u32, file: azos_abi::cap::HandleWord, objs: 
 
 /// `false` once the sweep has run the hook for the group: whatever was booked after that is the caller's to take back. A private mapping's fault asks the same.
 pub fn alive(id: u32) -> bool {
-    live(&mut *LEASES.lock_irqsave(), id).is_some()
+    live(&mut *LEASES.lock_irqsave(), id).is_some_and(|e| e.deadline == 0 || azos_caps::cap::clock_ns() < e.deadline)
+}
+
+fn watch(end: u64) -> bool {
+    NEXT_END.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        (old == 0 || end < old).then_some(end)
+    }).is_ok()
+}
+
+/// Earliest file deadline watched by the sweeping task, in monotonic nanoseconds.
+pub fn next_end() -> Option<u64> {
+    Some(NEXT_END.load(Ordering::Acquire)).filter(|&end| end != 0)
+}
+
+/// Remove the expired groups' shared mappings, including resident leaves.
+pub fn end_due() {
+    let now = azos_caps::cap::clock_ns();
+    if !next_end().is_some_and(|end| end <= now) {
+        return;
+    }
+    NEXT_END.swap(0, Ordering::AcqRel);
+    for i in 0..MAX_GROUPS {
+        let (id, owner, lease) = {
+            let mut l = LEASES.lock_irqsave();
+            let e = &mut l[i];
+            if !e.used || e.dead || e.deadline == 0 {
+                continue;
+            }
+            if e.deadline > now {
+                watch(e.deadline);
+                continue;
+            }
+            (IDS.pack(i as u32, e.gen), e.dom, core::mem::take(&mut e.lease))
+        };
+        lease_swept(id, owner);
+        if let Some(h) = CapHandle::from_word(lease) {
+            azos_caps::cap_store::close_expired_lease(owner, h, id);
+        }
+    }
 }
 
 /// `proc` no longer maps `obj` at `va`. The lease slot goes with the group's last mapping.
@@ -297,6 +352,7 @@ pub fn lease_swept(id: u32, owner: u32) {
 #[cfg(test)]
 pub fn __reset_for_tests() {
     LEASES.lock_irqsave().iter_mut().for_each(|e| *e = NONE);
+    NEXT_END.store(0, Ordering::Release);
     __set_after_enter(None);
     __set_after_sweep(None);
 }
@@ -309,7 +365,7 @@ pub fn __group_limits_for_tests() -> (usize, usize, usize, usize) {
 /// `n` groups owned by `dom`, with no lease slot behind them.
 #[cfg(test)]
 pub fn __fill_for_tests(dom: u32, n: usize) {
-    for e in LEASES.lock_irqsave().iter_mut().filter(|e| !e.used).take(n) {
+    for e in LEASES.lock_irqsave().iter_mut().filter(|e| available(e)).take(n) {
         *e = Lease { used: true, gen: e.gen, proc: ORPHAN, dom, ..NONE };
     }
 }
@@ -355,4 +411,27 @@ pub(crate) fn __run(hook: &'static SpinLock<Option<fn()>>) {
     if let Some(f) = f {
         f();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exhausted_lease_stays_parked() {
+    let first = IDS.gen_max().saturating_sub((1 << 21) - 1).max(1);
+    let stale = IDS.pack(0, first);
+    let mut group = [Lease { gen: first, ..NONE }];
+    for gen in first..IDS.gen_max() {
+        assert!(available(&group[0]));
+        group[0].used = true;
+        assert!(live(&mut group, IDS.pack(0, gen)).is_some());
+        if gen != first { assert!(live(&mut group, stale).is_none()); }
+        free(&mut group[0]);
+    }
+    group[0].used = true;
+    let last = IDS.pack(0, IDS.gen_max());
+    assert!(live(&mut group, last).is_some());
+    assert!(live(&mut group, IDS.pack(0, 1)).is_none());
+    assert!(live(&mut group, last | (1 << 31)).is_none());
+    free(&mut group[0]);
+    assert!(group.iter().position(available).is_none());
+    assert!(named(&mut group, last).is_none());
 }

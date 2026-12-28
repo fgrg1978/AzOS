@@ -185,7 +185,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 24 | `SYS_IPC_REPLY_DELEGATE` | IPC | B | Move the reply warrant of an accepted call to another thread of the same process, named by its `Cap<Thread>`. |
 | 25 | `SYS_RING_SETUP` | IPC | A | Allocate an io_ring of `a2` submission entries (0: 32; `a1` is 0) and mint a `Cap<IoRing>`; its address is written to `*a0`. |
 | 26 | `SYS_RING_ENTER` | IPC | B | Process the pending submission entries of an io_ring. |
-| 27 | `SYS_PORT_WAIT` | IPC | B | Wait on an event port with an absolute deadline; writes a 24-byte event. |
+| 27 | `SYS_PORT_WAIT` | IPC | B | Wait on an event port with an absolute deadline; writes up to the requested number of 24-byte events. |
 | 28 | `SYS_FUTEX_WAIT` | futex | B | Block while a 32-bit word holds an expected value, for at most a relative timeout (0 does not wait, `WAIT_FOREVER` has no limit); take a priority-inheriting word whose owner name the kernel looks up in the caller's process, or wait on a condition word to wake owning one ([ipc.md](ipc.md#priority-inheriting-words)). |
 | 29 | `SYS_FUTEX_WAKE` | futex | B | Wake at most `n` waiters on a word; move the rest to another word; let a priority-inheriting word go, signal a condition word onto one, or name the calling thread for foreign PI words. |
 | 30 | `SYS_FOREIGN_FORK` | foreign ABI | A | Copy-on-write copy of the calling process for a ring-3 runtime hosting a foreign program's `fork`. Refused with `Refused` unless a foreign entry is registered. |
@@ -475,7 +475,7 @@ where the source states them.
 |---|---|---|---|
 | `DOMAIN_CREATE_PORT` | 0x5304 | CTL | Make an event port; returns its handle. `w0` its mobility class, `w1` its flags: `PORT_CREATE_F_ACK_ON_WAIT` (a thread's next wait on the port acknowledges the interrupt lines it took from it), any other bit `Invalid`. |
 | `DOMAIN_CREATE_ENDPOINT` | 0x5305 | CTL | Make an endpoint the caller serves; returns its handle. |
-| `DOMAIN_SUBREAPER` | 0x5407 | ADMIN | Child-subreaper mark: `SUBREAPER_GET`, `_SET`, `_CLEAR`. Of the foreign family: `Unsupported` to a thread that registered no foreign entry. |
+| `DOMAIN_ADOPT_ORPHANS` | 0x5407 | ADMIN | Child-subreaper mark: `ADOPT_ORPHANS_GET`, `_SET`, `_CLEAR`. Of the foreign family: `Unsupported` to a thread that registered no foreign entry. |
 | `DOMAIN_SET_FILTER` | 0x5408 | ADMIN | Confine the caller to a role profile, one way. |
 | `DOMAIN_PLEDGE` | 0x5409 | ADMIN | Narrow the pledge mask of the caller's Domain (cases and op classes the trap prologue and the io_ring still admit); it never widens. |
 | `DOMAIN_TASKINFO` | 0x5011 | READ | Task facts into a buffer of at least `TASKINFO_BYTES` (48); returns the bytes written. `w2` bit `TASKINFO_PMM_SNAPSHOT` also prints the allocator counters on a `PMM_COUNTERS` kernel; any other bit is `Invalid`. |
@@ -489,7 +489,7 @@ where the source states them.
 | `DOMAIN_MODULE_STARTED` | 0x5724 | MODULE | The native module made executable at `w0` started: its rollback floor rises. 0 kept; 1 not kept and the posture lets it run; `Refused` not kept and it must be unloaded; `Invalid` when none waits. |
 | `DOMAIN_SUP_GIVE_UP` | 0x5433 | ADMIN | The component manager will not restart the row whose task ran in the Domain `w0` names (its spawn's `Cap<Domain>`, `WRITE`, valid after the child ended): the kernel releases the endpoints it held for it and records the give-up; `NotFound` when that Domain's task is not a held child of the caller. |
 | `DOMAIN_MPROTECT` | 0x5331 | CTL | Change the protection of the caller's own anonymous pages (`w0` address, `w1` length, `w2` a `Prot`). `Prot::NONE` gives the pages back: what they held is gone, and a later change to readable finds zeros. `Prot` has no execute bit, and a word with a bit it does not name is `Invalid`, as is a range that holds a mapping of a file or an object (those keep the permission of their map). `Denied` for making executable pages, a page of the kernel or a range the loader sealed (an image's RELRO) writable; `NoMemory` for a range outside the caller's area or past its limit. |
-| `DOMAIN_SET_CLEAR_TID` | 0x5332 | CTL | Name the 32-bit word (`w0`, 4-aligned, 0: none) the calling thread's end clears and futex-wakes, as `SYS_THREAD_CREATE`'s `ctid` does for a new thread. `Unsupported` to a thread that registered no foreign entry. |
+| `DOMAIN_CLEAR_THREAD_ON_EXIT` | 0x5332 | CTL | Name the 32-bit word (`w0`, 4-aligned, 0: none) the calling thread's end clears and futex-wakes, as `SYS_THREAD_CREATE`'s `ctid` does for a new thread. `Unsupported` to a thread that registered no foreign entry. |
 | `DOMAIN_LABEL` | 0x5039 | READ | The number that names a Domain in a log or a file name, in the first reply word: on a child's handle (`READ`), alive or ended, while the handle is held; on `DOMAIN_SELF` the caller's, the word its per-task page carries. It is the launch id, which records and `MsgDesc::origin` carry too: 64 opaque bits, compared for equality only, never given to another Domain, nor after a restart while the device keeps count of its boots (24 bits of the count are in it; they are drawn at random when it keeps none, so one can come again after a restart, sooner on a machine without a random source). The kernel reads it in one place, `azos_sched::domain::launch_id`. No call takes it. |
 | `DOMAIN_SET_THREAD_POINTER` | 0x5338 | CTL | Set the calling thread's thread pointer to `w0`, as `SYS_THREAD_CREATE`'s thread pointer does for a new thread. x86_64 (the FS base): `Invalid` past 47 bits. `Unsupported` on riscv64 and aarch64, whose user mode writes `tp` and `TPIDR_EL0` itself. |
 | `DOMAIN_INFO` | 0x5034 | READ | Describe a child Domain held as `ty::DOMAIN`: members and depth, pages used and limit, flags (`DOMAIN_INFO_F_SECURITY_BOUNDARY`) and partition, user root. Needs `READ`; `CapStale` once the Domain ended; `Unsupported` without Kconfig `DOMAIN_CAP`. On `DOMAIN_SELF`, in every build, the caller's own members, pages used and limit; the other fields are 0. |
@@ -731,7 +731,8 @@ is an IPC call (a mutex or PI-futex edge boosts the owner's priority
 instead), and gets a `PORT_EVENT_CALL_NOTICE` when that budget
 runs out (`TimedOut`), when the call used up the server's own budget per call (`Quota`) or when the
 caller withdraws (`Canceled`). A register-form call carries no deadline of its
-own; made while its caller serves a call that has one, it is held to that one.
+own. With `IPC_DEADLINE_CHAIN` enabled, a call it makes while serving a timed
+request is held to the chain's ceiling.
 
 **Capability caveats.** A derive preserves its source’s caveats and appends
 at most four, including an issued declassification warrant. The descriptor
@@ -1050,7 +1051,7 @@ offsets both sides read; a field moved in one fails the build of the other.
 | 64 | u64 | `counter_mult` | `VDSO_COUNTER_MULT_OFFSET`, 32.32 fixed point; 0: ask the kernel |
 | 72 | u64 | `hwcap2` | `VDSO_HWCAP2_OFFSET`, overflow word; no bit defined |
 | 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.4 as its word, major in bits 0..16, minor in 16..32) |
-| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.8, as its word) |
+| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.9, as its word) |
 | 88 | 32 B | `clock` | `ClockWords`: generation u32, pad u32, `real`, `tai`, `boot` (u64 each) |
 | 120 | u64 | `rng_gen` | Kernel generator generation. A reseed or VM clone notice advances it. |
 | 128 | u32 | `rng_flags` | Bit 0 (`VDSO_RNG_READY`) indicates a seeded pool. Reserved bits read zero. |
@@ -1355,9 +1356,9 @@ accept grows only by a flag of `a1`, never by a field of the descriptor.
 
 `ABI` (`crates/core/abi/src/lib.rs`) is the version of the native ABI: the
 syscall table, the `SYS_INVOKE` ops, the handle format and the shared
-definitions without a version of their own. It is a `version::Version`, 1.7,
-and `ABI_VERSION` is its word (major in bits 0..16, minor in 16..32: 0x30001
-for 1.3). The statuses have their own `STATUS_VERSION`, and each of the four
+definitions without a version of their own. The current version is 1.9.
+`ABI_VERSION` encodes it as 0x90001, with the major in bits 0..16 and the
+minor in bits 16..32. The statuses have their own `STATUS_VERSION`, and each of the four
 structs its header. A program and a kernel compare it at two places, by one
 rule (`Version::serves`): the kernel serves a program of its own major and a
 minor no newer than its own.
@@ -1460,9 +1461,9 @@ major.
 <!-- abi-gen-slots: freeze -->
 | Surface | Version | Where |
 |---|---|---|
-| syscall table, `SYS_INVOKE` ops | `ABI` 1.8, provisional | `abi::syscall_nr`, `abi::invoke` |
-| shared types | `ABI` 1.8, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
-| `cap` (register-wide handle word, non-negative return) | `ABI` 1.8, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
+| syscall table, `SYS_INVOKE` ops | `ABI` 1.9, provisional | `abi::syscall_nr`, `abi::invoke` |
+| shared types | `ABI` 1.9, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
+| `cap` (register-wide handle word, non-negative return) | `ABI` 1.9, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
 | errors | `STATUS_VERSION` 1.9, frozen | `abi::error`, `abi::exit_note` |
 | `SpawnReq`, `StartupBlock` | 3.2, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
@@ -1476,18 +1477,18 @@ major.
 | vDSO page, per-task page | `VDSO_LAYOUT` 1.4, `VDSO_TASK` 1.6, provisional | `abi::vdso` |
 | ELF note | type 2, the `ABI` word | `abi` |
 | IDL interfaces | each its `level` (the minor of its methods) | `#[azos_interface]` |
-| record region | 2.0, frozen | `azos_rings::region::record` (which rings an image has, and their sizes, are its configuration: a reader takes them from the region's header) |
+| record region | 2.1, frozen | `azos_rings::region::record` (which rings an image has, and their sizes, are its configuration: a reader takes them from the region's header) |
 | security log | 1.0 (the `v1` line tag and the hash-chain tag carry it) | `azos_seclog` |
 | decision records, full and compact | 1.1, 1.1 | `azos_decision::prov` |
 | node RPC frame | 2.3, provisional | `userspace/lib/rpc` |
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
-| package syscall and invoke ceiling | `ABI` 1.8, provisional | `abi::package` |
+| package syscall and invoke ceiling | `ABI` 1.9, provisional | `abi::package` |
 | package metadata canonical grammar | 1.5 | `azos_pkg::meta` |
 | package container, index, index body | 1.1, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |
-| `CAPS.TOML` | 1.37 (`format = "major.minor"`) | `azos_topology::parser` |
+| `CAPS.TOML` | 1.38 (`format = "major.minor"`) | `azos_topology::parser` |
 | `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
-| extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
+| extension contract | `API_LEVEL` 1, `API_MINOR` 1 | `azos_ext_api` |
 | monitor ABI | 1.0 | `azos_hyp_api` |
 | audit contract | 1.0 | `userspace/lib/audit` |
 

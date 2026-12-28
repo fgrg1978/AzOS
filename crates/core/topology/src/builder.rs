@@ -1101,7 +1101,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         (TASK_EPSRV_IMAGE, azos_limits::USERSPACE_EPSRV),
         (TASK_VSSRV_IMAGE, VSSRV_ROW),
         (TASK_NTEST_IMAGE, azos_limits::USERSPACE_NTEST),
-        (b"SDKTEST.ELF", azos_limits::USERSPACE_SDKTEST && azos_limits::FS_SUBDIR_CAPS),
+        (b"SDKDIR.ELF", azos_limits::USERSPACE_SDKTEST && azos_limits::FS_SUBDIR_CAPS),
         (TASK_IPCTEST_IMAGE, azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row")),
         (TASK_NTFILES_IMAGE, azos_limits::USERSPACE_NTFILES),
     ];

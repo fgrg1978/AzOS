@@ -113,6 +113,14 @@ fn two_senders(t: &mut Tap) {
             return;
         }
     };
+    let (reader, closed, send) = match sys::caps::narrow(s.as_ref(), sys::CapPerms::READ, 0, 0) {
+        Ok(copy) => {
+            let closed = sys::caps::close(s).is_ok();
+            let send = sys::net::send(&copy, b"x").map_or_else(|e| e.word(), |n| n as isize);
+            (copy, closed, send)
+        }
+        Err(e) => (s, false, e.word()),
+    };
     STREAM.store(c.raw(), Ordering::Release);
     let started = u32::from(start(0)) + u32::from(start(1));
     t.check(b"tcp: two sender threads start", started == 2, started as isize);
@@ -122,7 +130,7 @@ fn two_senders(t: &mut Tap) {
     // One look more after both senders ended: a byte too many is there then.
     loop {
         let last = ENDED.load(Ordering::Acquire) == started;
-        match sys::net::recv(&s, &mut buf) {
+        match sys::net::recv(&reader, &mut buf) {
             Ok(0) if last || d.expired() => break,
             Ok(0) => sys::yield_now(),
             Ok(n) => {
@@ -150,6 +158,8 @@ fn two_senders(t: &mut Tap) {
         b"tcp: two senders: stop a, stop b, stop recv, waited a, b, recv ",
         &[stop_a, stop_b, recv_stop, waited_a, waited_b, i64::from(recv_waited)],
     );
+    t.check(b"tcp: read-only stream copy",
+        closed && send == ntest::st(sys::Status::CapPerms) && got.iter().any(|&n| n > 0), send);
     t.check(b"tcp: both senders' bytes were taken", whole == 2, whole as isize);
     t.check(b"tcp: the peer gets both payloads whole and in order", got == [PAIR_BYTES; 2] && wrong == 0, wrong);
 }

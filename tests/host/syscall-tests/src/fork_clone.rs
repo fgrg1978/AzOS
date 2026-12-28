@@ -24,7 +24,7 @@
 // * `a_copy_on_write_break_waits_for_the_fork_to_end`: a sibling's break of a
 //   page the clone shared waits while the fork holds the space, so a store
 //   through a writable translation the shootdown has not reached yet stays in
-//   the parent's frame. Canary `cow-break-during-fork-canary`: it breaks at once.
+//   the parent's frame. Canary `cow-break-during-clone-canary`: it breaks at once.
 // * `image_break_waits_for_fork`, `anon_reuse_skips_fork_hold`: the last holder of
 //   a page takes it back in place. The fork's walk counts an image page without the
 //   space's lock, so that break waits for the fork's end, also in a space with no
@@ -39,7 +39,7 @@
 // * `grown_parent_still_forks`: the child starts from the
 //   row's base limit, and the tables and slot chunks of its clone ride the
 //   reservation's request, which may grow it. Canary
-//   `fork-chunks-within-base-canary`: they must fit the base, and the fork is
+//   `clone-chunks-within-base-canary`: they must fit the base, and the fork is
 //   refused.
 // * `fork_keeps_held_frame`: a ring holds the frame of a memory object by
 //   address; after a fork the parent's store still lands in that frame. Canary
@@ -180,16 +180,34 @@ fn second_fork_gets_fresh_twin() {
     exit(first);
     let second = fork(pt);
     let twin = pager::shim_object_at(azos_sched::shim_space(second), base).expect("the second child's object");
-    let fresh = anon_obj::create(1, 1).expect("object");
+    let fresh = anon_obj::create(pt, 1, 1).expect("object");
     assert_ne!(fresh.id(), twin, "the second child names an object the first one's exit freed");
     assert_eq!(read(second, base), 0x5A, "the second child reads the parent's page");
-    fresh.destroy(pt);
+    drop(fresh);
     exit(second);
     done(pt);
 }
 
-/// A cut that takes two records of one object frees the object once.
-/// Mutant `cut-frees-twice`.
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn split_child_shares_one_twin() {
+    use azos_mm::pager;
+    let _g = serial();
+    let pt = space();
+    let base = map(4);
+    let r = azos_sched::shim_space(pt);
+    let mid = base + 2 * PAGE_SIZE;
+    pager::protect_range(r, base, mid, false).unwrap();
+    let child = fork(pt);
+    let cr = azos_sched::shim_space(child);
+    let left = pager::shim_object_at(cr, base).expect("first child record");
+    assert_eq!(pager::shim_object_at(cr, mid), Some(left));
+    assert_ne!(pager::shim_object_at(r, base), Some(left));
+    exit(child);
+    done(pt);
+}
+
+/// A cut across two records returns the set's reference once. A walk can still hold another.
 #[test]
 fn split_object_freed_once() {
     use azos_mm::{anon_obj, pager};
@@ -199,11 +217,64 @@ fn split_object_freed_once() {
     let r = azos_sched::shim_space(pt);
     pager::protect_range(r, base, base + 2 * PAGE_SIZE, false).expect("two records");
     assert_eq!(pager::shim_mappings(r), 2);
+    let pin = pager::shim_pin_anon(r, base).expect("walk");
+    let id = pin.id();
     pager::release_range(r, base, base + 4 * PAGE_SIZE).expect("one pass");
-    let (a, b) = (anon_obj::create(1, 1).expect("object"), anon_obj::create(1, 1).expect("object"));
+    assert!(pager::shim_pin_anon(r, base).is_none());
+    let a = anon_obj::create(pt, 1, 1).expect("object");
+    assert_ne!(a.id(), id, "the set dropped a walk's reference");
+    drop(pin);
+    let b = anon_obj::create(pt, 1, 1).expect("object");
+    assert_eq!(b.id(), id, "the shim cache reuses the last object returned");
     assert_ne!(a.id(), b.id(), "one object was handed out twice");
-    a.destroy(pt);
-    b.destroy(pt);
+    done(pt);
+}
+
+#[test]
+fn pinned_chunk_survives_cut() {
+    use azos_mm::{anon_obj, pager};
+    let _g = serial();
+    let pt = space();
+    let chunk = anon_obj::PER_CHUNK * PAGE_SIZE;
+    let base = map(3 * anon_obj::PER_CHUNK);
+    let cut = (base / chunk + 1) * chunk;
+    let va = cut + chunk - PAGE_SIZE;
+    write(pt, va, 0x5a);
+    let r = azos_sched::shim_space(pt);
+    let pin = pager::shim_pin_anon(r, va).expect("walk");
+    assert_eq!(sys_munmap(cut as u64, chunk as u64), 0);
+    assert!(pin.slot(va / PAGE_SIZE).is_some(), "a walk still holds the slot page");
+    assert!(pager::shim_object_at(r, base).is_some());
+    pager::forget(r);
+    let pages = azos_mm::shim_pages_in_use();
+    drop(pin);
+    assert!(azos_mm::shim_pages_in_use() < pages, "the final walk releases the slot page");
+    done(pt);
+}
+
+#[test]
+fn partial_chunk_keeps_slots() {
+    use azos_mm::{anon_obj, pager, slot};
+    let _g = serial();
+    let pt = space();
+    let chunk = anon_obj::PER_CHUNK * PAGE_SIZE;
+    let base = map(3 * anon_obj::PER_CHUNK);
+    let kept = (base / chunk + 2) * chunk - PAGE_SIZE;
+    let frame = write(pt, kept, 0x62);
+    assert_eq!(sys_munmap((kept - PAGE_SIZE) as u64, PAGE_SIZE as u64), 0);
+    let r = azos_sched::shim_space(pt);
+    let pin = pager::shim_pin_anon(r, kept).expect("remaining record");
+    let word = pin.slot(kept / PAGE_SIZE).expect("remaining slot").load(core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(slot::frame_of(word), Some(frame));
+    drop(pin);
+    done(pt);
+}
+
+#[test]
+fn wrapped_object_is_refused() {
+    let _g = serial();
+    let pt = space();
+    assert!(azos_mm::anon_obj::create(pt, usize::MAX - 1, 2).is_none());
     done(pt);
 }
 
@@ -215,7 +286,7 @@ fn a_slot_run_reaching_the_inline_window_from_below_is_refused() {
     let pt = space();
     let first = PER_CHUNK + 8;
     let after = first + SLOTS_INLINE;
-    let o = anon_obj::create(first, SLOTS_INLINE).expect("object");
+    let o = anon_obj::create(pt, first, SLOTS_INLINE).expect("object");
     let mut spare = Spare::take(pt, o.missing(after + 4)).expect("a chunk");
     assert!(o.slot_fill(after + 4, &mut spare).is_some(), "the chunk past the window is there");
     drop(spare);
@@ -224,7 +295,7 @@ fn a_slot_run_reaching_the_inline_window_from_below_is_refused() {
     assert!(o.run(after, 8).is_some(), "a run wholly past the window is the chunk's");
     let inside = o.run(first, SLOTS_INLINE).expect("a run wholly inside the window");
     assert!(core::ptr::eq(&inside[0], o.slot(first).unwrap()), "and it is the inline slots");
-    o.destroy(pt);
+    drop(o);
     done(pt);
 }
 

@@ -31,9 +31,8 @@ fn meets(a: (u64, u64), b: (u64, u64)) -> bool {
 
 /// Fill `map` from the tree, or halt: a tree that cannot say which RAM the firmware keeps cannot be booted on.
 /// `fallback` is the RAM `(base, size)` assumed when the tree names none.
-pub(super) fn read(fw_table: usize, map: &mut BootMemMap, fallback: Option<Span>) {
-    // SAFETY: the tree `early_main` parsed, through the boot's own mapping; every read is bounded by its header.
-    if let Err(why) = unsafe { azos_dtb::dtb_mem_map(fw_table as *const u8, PAGE_SIZE as u64, map) } {
+pub(super) fn read(tree: azos_dtb::Dtb<'_>, map: &mut BootMemMap, fallback: Option<Span>) {
+    if let Err(why) = azos_dtb::dtb_mem_map(tree, PAGE_SIZE as u64, map) {
         azos_records::kerr!("[MM] FAILED: refused the device tree's memory map: {:?}", why);
         halt();
     }

@@ -187,6 +187,36 @@ fn refused_ack_waits_next_pass() {
     for h in [c, s, l] { h.abort(); }
 }
 
+/// The NIC refuses a held window update when its timer sends it. It is held again and leaves at the next delayed-ACK deadline, not with
+/// the keep-alive tens of seconds later.
+/// **Canary** `tcp-ack-refused-canary`; mutant `tcp-held-ack-refused-lost` (tools/test/mutants.tsv): the flush drops the refused ACK.
+#[test]
+fn held_ack_refused_is_kept() {
+    use crate::tcp_window_sites::{established_with_full_buffer, HELD_READ_MAX, SMSS};
+    host_needs!(azos_limits::TCP_DELACK_MS != 0, "CONFIG_TCP_DELACK_MS=40");
+    host_needs!(HELD_READ_MAX > SMSS, "CONFIG_TCP_BUF_SIZE=131072+CONFIG_TCP_WINDOW_UPDATE_SHIFT=2");
+    let _g = begin();
+    let (idx, _ours, theirs) = established_with_full_buffer(7335, 46535);
+    let mut buf = [0u8; 4096];
+    let n = 4096.min(HELD_READ_MAX);
+    assert_eq!(tcp::recv(idx, &mut buf[..n]), n as i32);
+    assert_eq!(crate::wire::sent_count(), 0, "precondition: the window update is held");
+    let d = tcp::next_deadline().expect("a held ACK has a deadline");
+    crate::raw::REFUSE.store(1, Ordering::SeqCst);
+    azos_drv_irqchip::clint::set_test_time(d);
+    tcp::tcp_tick();
+    assert_eq!(crate::raw::REFUSE.load(Ordering::SeqCst), 0, "precondition: the timer sent the held ACK and the NIC refused it");
+    assert_eq!(crate::wire::sent_count(), 0);
+    let delack = azos_limits::TCP_DELACK_MS as u64 * (azos_time::TIMER_FREQ / 1000);
+    let again = tcp::next_deadline().expect("the refused ACK is still owed");
+    assert!(again <= d + delack, "the refused ACK waits until {again}, past the delayed-ACK deadline {}", d + delack);
+    azos_drv_irqchip::clint::set_test_time(again);
+    tcp::tcp_tick();
+    let out = outbound();
+    assert_eq!(out.len(), 1, "the refused ACK left at its new deadline");
+    assert_eq!((out[0].flags & 0x17, out[0].ack, out[0].payload_len), (0x10, theirs, 0), "a pure ACK of every byte received");
+}
+
 /// Two threads send on one stream at once while every seventh packet inside the node is lost, ACKs included. Each sender's bytes arrive
 /// whole and in its order, within a bounded number of timer passes.
 /// **Canary** `tcp-rto-off` (tools/test/mutants.tsv): a lost segment no ACK resends is never sent again.

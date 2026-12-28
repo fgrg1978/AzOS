@@ -117,7 +117,11 @@ impl azos_devif::Block for BlockServer {
             Ok(len) => Out::ok(len),
             Err(Miss::Badge) => Out::err(outcome::BAD_ARGUMENT),
             // Not published, or taken out since.
-            Err(_) => Out::err(outcome::NOT_READY),
+            Err(_) => Out::err(if cfg!(feature = "block-sectors-unopened-canary") {
+                outcome::BAD_ARGUMENT
+            } else {
+                outcome::NOT_READY
+            }),
         }
     }
 

@@ -268,9 +268,16 @@ pub(crate) fn with_frame_read<R>(phys: usize, f: impl FnOnce(&[u8]) -> R) -> Opt
     Some(f(unsafe { core::slice::from_raw_parts(crate::addr::phys_to_virt(phys) as *const u8, PAGE_SIZE) }))
 }
 
-/// The first `bytes` of the run of frames from `first`, as memory another side shares, for as long as `held` is borrowed:
-/// the caller's proof that the run stays allocated. `None` when a frame of the run is not a whole frame in use ([`whole_frame`]).
-pub(crate) fn shared_run<'m, H: ?Sized>(_held: &'m H, first: usize, bytes: usize) -> Option<azos_bytepipe::SharedMap<'m>> {
+/// Who holds a run of frames: they stay allocated while it is borrowed.
+pub(crate) trait FrameRun {
+    /// The first frame of the holder's first `bytes`, when they are one piece of physical memory.
+    fn first_frame(&self, bytes: usize) -> Option<usize>;
+}
+
+/// The first `bytes` of `held`'s run, as memory another side shares, for as long as `held` is borrowed.
+/// `None` when the holder has no such run or a frame of it is not a whole frame in use ([`whole_frame`]).
+pub(crate) fn shared_run<'m, H: FrameRun + ?Sized>(held: &'m H, bytes: usize) -> Option<azos_bytepipe::SharedMap<'m>> {
+    let first = held.first_frame(bytes)?;
     let in_use = |k: usize| first.checked_add(k.checked_mul(PAGE_SIZE)?).map(|p| whole_frame(PhysAddr::new(p)));
     if !(0..bytes.div_ceil(PAGE_SIZE).max(1)).all(|k| in_use(k) == Some(true)) {
         return None;

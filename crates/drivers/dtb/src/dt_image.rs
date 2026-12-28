@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A device tree the signed image carries, with the few facts only the firmware knows: which RAM the machine has and what of it
 //! is kept, which CPUs are there, the MAC of a device the image names, a seed, that its ACPI tables name a TPM, and the disk the
-//! loader was read from ([`boot_disk`], which the kernel takes beside the joined tree). Nothing else of the firmware's tree is read,
+//! loader was read from (which the kernel takes beside the joined tree). Nothing else of the firmware's tree is read,
 //! so it can add no device, line, voltage or command line. A fact out of its bound refuses the tree; it is never trimmed to fit.
 
 use super::*;
@@ -128,16 +128,16 @@ impl Out<'_> {
     }
 }
 
-/// What the loader wrote of the disk it was read from, as it stands in the firmware's tree: the reader bounds it.
-pub fn boot_disk(firmware: &[u8]) -> Option<&[u8]> {
-    root_child_prop(firmware, b"chosen", b"azos,boot-disk")
+/// The disk named by the loader, before the firmware tree is merged.
+pub fn boot_disk(tree: Dtb<'_>) -> Option<&[u8]> {
+    dtb_root_child_prop(tree, b"chosen", b"azos,boot-disk")
 }
 
-/// `reg` of every enabled CPU of `blob`.
-fn cpus_of(blob: &[u8]) -> Option<([u64; MAX_CPU_REG], usize)> {
-    let mut w = Walker::new(TokCursor::open(blob)?);
+/// `reg` of every enabled CPU in the tree.
+fn cpus_of(tree: Dtb<'_>) -> ([u64; MAX_CPU_REG], usize) {
+    let mut w = Walker::new(tree.cursor());
     w.walk();
-    Some((w.cpu_reg, w.cpu_reg_count))
+    (w.cpu_reg, w.cpu_reg_count)
 }
 
 /// The six bytes of a device's own address: not all zero, and not a group's.
@@ -155,33 +155,33 @@ fn unicast(mac: &[u8]) -> bool {
 ///   and the value is a unicast address.
 /// * Seed: up to 64 bytes of `/chosen/rng-seed`.
 /// * TPM: the name `tpm` of `/chosen/azos,missing`, and no other name there.
-pub fn merge(image: &[u8], firmware: &mut [u8], page: u64, out: &mut [u8]) -> Result<Merged, MergeFault> {
-    let mut c = TokCursor::open(image).ok_or(MergeFault::Image)?;
+pub fn merge(image: Dtb<'_>, firmware: &mut DtbMut<'_>, page: u64, out: &mut [u8]) -> Result<Merged, MergeFault> {
+    let mut c = image.cursor();
     let mut window = BootMemMap::EMPTY;
-    dt_memory::mem_map(image, page, &mut window).map_err(|_| MergeFault::Image)?;
+    dtb_mem_map(image, page, &mut window).map_err(|_| MergeFault::Image)?;
     let mut ram = BootMemMap::EMPTY;
-    dt_memory::mem_map(firmware, page, &mut ram).map_err(|_| MergeFault::Firmware)?;
+    dtb_mem_map(firmware.tree(), page, &mut ram).map_err(|_| MergeFault::Firmware)?;
     if ram.ram().is_empty() || ram.dropped_ram() != 0 || !ram.ram().iter().all(|b| window.bank_of(b.0, b.1).is_some()) {
         return Err(MergeFault::Ram);
     }
-    let (there, n_there) = cpus_of(firmware).ok_or(MergeFault::Firmware)?;
-    let (named, n_named) = cpus_of(image).ok_or(MergeFault::Image)?;
+    let (there, n_there) = cpus_of(firmware.tree());
+    let (named, n_named) = cpus_of(image);
     let (there, named) = (&there[..n_there], &named[..n_named]);
     let twice = there.iter().enumerate().any(|(i, r)| there[..i].contains(r));
     if twice || !named.iter().any(|r| there.contains(r)) {
         return Err(MergeFault::Cpus);
     }
     let mut seed = [0u8; SEED_BYTES];
-    let seed_len = dtb_take_rng_seed(&mut *firmware, &mut seed);
-    let firmware = &*firmware;
-    let tpm_named = root_child_prop(firmware, b"chosen", b"azos,missing").is_some_and(|names| cursor::lists(names, b"tpm"));
+    let seed_len = firmware.take_rng_seed(&mut seed);
+    let firmware = firmware.tree();
+    let tpm_named = dtb_root_child_prop(firmware, b"chosen", b"azos,missing").is_some_and(|names| cursor::lists(names, b"tpm"));
 
     let mut done = Merged { unknown_cpus: there.iter().filter(|r| !named.contains(r)).count() as u32, ..Merged::default() };
     let mut o = Out { b: out, at: FDT_HEADER_SIZE, names: c.strings().len() as u32 };
     // The image's own reservation block, its zero entry included.
-    let mut entry = be32_at(image, 16).ok_or(MergeFault::Image)? as usize;
+    let mut entry = be32_at(image.blob(), 16).ok_or(MergeFault::Image)? as usize;
     loop {
-        let e = image.get(entry..entry + 16).ok_or(MergeFault::Image)?;
+        let e = image.blob().get(entry..entry + 16).ok_or(MergeFault::Image)?;
         o.put(e)?;
         entry += 16;
         if e.iter().all(|&b| b == 0) {
@@ -334,8 +334,8 @@ fn absent(c: &TokCursor<'_>, address_cells: u32, there: &[u64]) -> bool {
 }
 
 /// `local-mac-address` of the node of `blob` at the path `names`.
-fn same_node<'a>(blob: &'a [u8], names: &[&[u8]]) -> Option<&'a [u8]> {
-    let mut c = TokCursor::open(blob)?;
+fn same_node<'a>(tree: Dtb<'a>, names: &[&[u8]]) -> Option<&'a [u8]> {
+    let mut c = tree.cursor();
     let (mut depth, mut matched) = (0usize, 0usize);
     loop {
         match c.next()? {
@@ -360,8 +360,8 @@ fn same_node<'a>(blob: &'a [u8], names: &[&[u8]]) -> Option<&'a [u8]> {
 /// Hand `f`, piece by piece, what a tree says of the machine and not of this boot or this unit: every node and property but
 /// `/chosen`, the `/memory` nodes, `/reserved-memory`, and the properties `local-mac-address`, `mac-address` and `serial-number`.
 /// A digest over the pieces names the hardware description. `None`: the tree does not read to its end.
-pub fn identity(blob: &[u8], f: &mut dyn FnMut(&[u8])) -> Option<()> {
-    let mut c = TokCursor::open(blob)?;
+pub fn identity(tree: Dtb<'_>, f: &mut dyn FnMut(&[u8])) -> Option<()> {
+    let mut c = tree.cursor();
     let (mut depth, mut skip) = (0usize, 0usize);
     while let Some(tok) = c.next() {
         match tok {

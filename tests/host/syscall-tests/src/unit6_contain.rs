@@ -883,7 +883,7 @@ fn every_typed_call_records_one_denial_under_its_own_kind() {
             crate::handlers::endpoint_dest_recording(t, 0).map_or(-1, |v| v.owner as i64)
         }),
         // 604 (PORTWAIT).
-        ("port_wait", ty::PORT, || sys_port_wait(0, S, 0)),
+        ("port_wait", ty::PORT, || sys_port_wait(0, S, 0, 0)),
         // 637: the badged mint consumes the endpoint
         // capability it copies; its arm delegates the step to this.
         ("cap_mint_badged", ty::ENDPOINT, || {

@@ -43,9 +43,7 @@ mod tests {
 
     #[test]
     fn select_follows_the_probe_under_probe_policy() {
-        if !matches!(policy::WFXT, ExtPolicy::Probe) {
-            return;
-        }
+        host_needs!(matches!(policy::WFXT, ExtPolicy::Probe), "CONFIG_A64_WFXT_NEVER=n+CONFIG_A64_WFXT_REQUIRE=n");
         assert!(select(true) && wfxt_on());
         assert!(!select(false) && !wfxt_on());
     }

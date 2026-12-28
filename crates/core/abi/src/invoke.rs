@@ -185,10 +185,10 @@ pub const DOMAIN_CREATE_PORT: u16 = op(CapKind::Domain, CLASS_CTL, 4);
 /// in its grace period, until one is back or for about `RCU_STALL_TIMEOUT_MS`,
 /// then `TableFull`. Create endpoints before real-time work starts.
 pub const DOMAIN_CREATE_ENDPOINT: u16 = op(CapKind::Domain, CLASS_CTL, 5);
-/// The caller's child-subreaper mark: `w0` is `SUBREAPER_GET`, `SUBREAPER_SET`
-/// or `SUBREAPER_CLEAR`. Returns the mark. Of the foreign family: `Unsupported` to a thread that
+/// The caller's child-subreaper mark: `w0` is `ADOPT_ORPHANS_GET`, `ADOPT_ORPHANS_SET`
+/// or `ADOPT_ORPHANS_CLEAR`. Returns the mark. Of the foreign family: `Unsupported` to a thread that
 /// registered no foreign entry, since a native program waits for what it started by its handle and adopts nothing.
-pub const DOMAIN_SUBREAPER: u16 = op(CapKind::Domain, CLASS_ADMIN, 7);
+pub const DOMAIN_ADOPT_ORPHANS: u16 = op(CapKind::Domain, CLASS_ADMIN, 7);
 /// Confine the caller to a role profile, one way: `w0` the profile id
 /// ([`PROFILE_UNRESTRICTED`], [`PROFILE_MINIMAL`]). 0, or a negative code (already
 /// confined, unknown profile).
@@ -589,7 +589,7 @@ pub const DOMAIN_MPROTECT: u16 = op(CapKind::Domain, CLASS_CTL, 49);
 /// a thread at its creation, for the thread that is already running (the main
 /// thread of a program). `Invalid` for an unaligned address. Of the foreign family: `Unsupported` to a thread that
 /// registered no foreign entry, since a native thread's end is waited for by its handle.
-pub const DOMAIN_SET_CLEAR_TID: u16 = op(CapKind::Domain, CLASS_CTL, 50);
+pub const DOMAIN_CLEAR_THREAD_ON_EXIT: u16 = op(CapKind::Domain, CLASS_CTL, 50);
 /// Set the calling thread's thread pointer to `w0`: what `SYS_THREAD_CREATE`'s
 /// `tls` does for a new thread, for the one that is already running (the main
 /// thread of a program, which finds its TLS only once it runs). x86_64, where
@@ -1415,7 +1415,7 @@ pub const fn op_shape(op: u16) -> Option<&'static [Word]> {
         | MEMOBJ_DESCRIBE
         | NODE_FSYNC | NODE_ACCEPT | NODE_SWAP_ON | NODE_SWAP_OFF | DEVICE_IRQ_ACK | QUEUE_NICQ_KICK | QUEUE_NICQ_DETACH
         | ENDPOINT_JOIN | ENDPOINT_LEAVE | NET_GETIP | NET_ACCEPT => &[],
-        LOG_TRACE_SET_MASK | DOMAIN_SUBREAPER | DOMAIN_SET_FILTER | DOMAIN_PLEDGE | DOMAIN_MODULE_STARTED | DOMAIN_SUP_GIVE_UP
+        LOG_TRACE_SET_MASK | DOMAIN_ADOPT_ORPHANS | DOMAIN_SET_FILTER | DOMAIN_PLEDGE | DOMAIN_MODULE_STARTED | DOMAIN_SUP_GIVE_UP
         | DOMAIN_CHILD_CAP | MEMOBJ_END_DROP | NODE_MCAST_JOIN | NODE_MCAST_LEAVE | NODE_LISTEN | NODE_TRUNCATE
         | DEVICE_DMA_UNMAP | NET_MCAST_JOIN | NET_MCAST_LEAVE => &[Value],
         NODE_SEEK | QUEUE_NICQ_FILTER | DOMAIN_TRIM => &[Value, Value],
@@ -1441,7 +1441,7 @@ pub const fn op_shape(op: u16) -> Option<&'static [Word]> {
         NODE_OPENAT | NODE_SUBDIR | NODE_UNLINKAT | NODE_TRUNCATEAT => &[Name, Value],
         NODE_SETTIMESAT => &[Name, Value, Value],
         NODE_RENAMEAT => &[Name, Name, Value],
-        DOMAIN_SET_CLEAR_TID | DOMAIN_SET_THREAD_POINTER => &[Place],
+        DOMAIN_CLEAR_THREAD_ON_EXIT | DOMAIN_SET_THREAD_POINTER => &[Place],
         DOMAIN_MPROTECT => &[Place, Len, Value],
         DOMAIN_MODULE_MAP_X => &[Value, Place, Len],
         DEVICE_DMA_MAP => &[Place, Value],

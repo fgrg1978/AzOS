@@ -252,7 +252,7 @@ fn range_search_keeps_table() {
 
 /// A root on the roster of merged ones, with its own table for the low gigabyte.
 fn merged_root() -> usize {
-    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).expect("a kernel table");
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE, 0..0).expect("a kernel table");
     let root = azos_mm::vmm::create_pagetable().expect("a root");
     let text = azos_mm::pmm::alloc_page().expect("arena").as_usize();
     azos_mm::vmm::map(root, TEXT, text, PagePerms::USER_RX).expect("text");

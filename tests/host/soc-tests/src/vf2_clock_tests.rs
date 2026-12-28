@@ -166,7 +166,7 @@ fn rig<'p>(st: &'p mut Storage<Win>, fdt: &Fdt<'_>) -> Rig<'p> {
 #[test]
 fn the_plls_read_what_the_firmware_programmed() {
     let blob = vf2_tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let crg = fdt.by_phandle(SYSCRG).unwrap();
@@ -181,7 +181,7 @@ fn the_plls_read_what_the_firmware_programmed() {
 #[test]
 fn a_pll_in_fractional_mode_powered_down_or_unknown() {
     let blob = vf2_tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let crg = fdt.by_phandle(SYSCRG).unwrap();
@@ -209,7 +209,7 @@ fn a_pll_in_fractional_mode_powered_down_or_unknown() {
 #[test]
 fn the_vf2_i2c_node_resolves_a_rate_and_binds() {
     let blob = vf2_tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let i2c = by_path(&fdt, I2C0).unwrap();
@@ -278,7 +278,7 @@ fn timing(r: &mut Rig<'_>, fdt: &Fdt<'_>, n: azos_soc::NodeId) -> Timing {
 fn the_designware_driver_computes_its_counts_from_that_rate() {
     use crate::i2c_dw::{IC_SDA_HOLD, IC_SS_SCL_HCNT, IC_SS_SCL_LCNT};
     let blob = vf2_tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let i2c = by_path(&fdt, I2C0).unwrap();
@@ -300,7 +300,7 @@ fn the_designware_driver_computes_its_counts_from_that_rate() {
 /// Bind `path` on a fresh board. What it applied, the gates it opened (syscrg writes that set bit 31), and the last clock's rate.
 fn bind_on_board(path: &str) -> (Applied, Vec<(u64, u32)>, u64) {
     let blob = vf2_tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let n = by_path(&fdt, path).unwrap();
@@ -367,7 +367,7 @@ fn the_sd_controllers_bind_at_their_assigned_card_rate() {
 #[test]
 fn every_table_clock_resolves_within_the_depth_limit() {
     let blob = vf2_tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let prov = r.soc.clocks.get(&fdt, by_path(&fdt, I2C0).unwrap(), Sel::Index(0)).unwrap().prov;

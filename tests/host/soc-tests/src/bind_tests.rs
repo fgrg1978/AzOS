@@ -172,7 +172,7 @@ const UP_CLOCKS: [(u8, Op, u32); 3] = [(CLOCK, Op::Enable, 146), (CLOCK, Op::Ena
 #[test]
 fn bind_gives_the_domain_the_clocks_and_the_resets_in_that_order() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let node = by_path(&fdt, FULL).unwrap();
@@ -197,7 +197,7 @@ fn bind_gives_the_domain_the_clocks_and_the_resets_in_that_order() {
 #[test]
 fn bind_applies_the_default_pin_state_after_the_resets() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let a = rig.bind(&fdt, by_path(&fdt, FULL).unwrap()).unwrap();
@@ -215,7 +215,7 @@ fn bind_applies_the_default_pin_state_after_the_resets() {
 #[test]
 fn a_refused_reset_unwinds_the_clocks_and_the_domain() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH).refusing(|e| e.op == Op::Deassert && e.id == 75);
     let node = by_path(&fdt, FULL).unwrap();
@@ -248,7 +248,7 @@ fn a_refused_reset_unwinds_the_clocks_and_the_domain() {
 #[test]
 fn a_refused_clock_unwinds_the_earlier_ones_and_the_domain() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH).refusing(|e| e.op == Op::Enable && e.id == 145);
     let node = by_path(&fdt, FULL).unwrap();
@@ -264,7 +264,7 @@ fn a_refused_clock_unwinds_the_earlier_ones_and_the_domain() {
 #[test]
 fn a_refused_pin_state_unwinds_everything_before_it() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH).refusing(|e| e.op == Op::SetMux);
     let node = by_path(&fdt, FULL).unwrap();
@@ -289,7 +289,7 @@ fn a_refused_pin_state_unwinds_everything_before_it() {
 #[test]
 fn unbind_reverses_bind() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let node = by_path(&fdt, FULL).unwrap();
@@ -319,7 +319,7 @@ fn unbind_reverses_bind() {
 fn a_node_without_properties_binds_and_unbinds_to_nothing() {
     // QEMU virt's ns16550a intentionally has no clock, reset, or pin-state dependencies.
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let node = by_path(&fdt, PLAIN).unwrap();
@@ -332,7 +332,7 @@ fn a_node_without_properties_binds_and_unbinds_to_nothing() {
 #[test]
 fn an_entry_whose_provider_the_image_lacks_is_skipped_and_counted() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, GENERIC);
     let node = by_path(&fdt, FULL).unwrap();
@@ -363,7 +363,7 @@ fn a_specifier_out_of_range_fails_before_any_hardware_is_touched() {
     // The domain is fine, the clock number is past the controller's table.
     b.begin("dev@1000").cells("power-domains", &[PMU, 2]).cells("clocks", &[SYSCRG, 999]).end();
     let blob = b.finish();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     rig.log.clear();
@@ -374,7 +374,7 @@ fn a_specifier_out_of_range_fails_before_any_hardware_is_touched() {
 #[test]
 fn assigned_clock_rates_are_set_before_the_clocks_open_and_a_zero_rate_is_left_alone() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let node = by_path(&fdt, RATED).unwrap();
@@ -395,7 +395,7 @@ fn assigned_clock_rates_are_set_before_the_clocks_open_and_a_zero_rate_is_left_a
 #[test]
 fn a_rate_the_provider_cannot_make_fails_the_bind_and_powers_the_domain_off() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let node = by_path(&fdt, BAD_RATE).unwrap();
@@ -410,7 +410,7 @@ fn a_rate_the_provider_cannot_make_fails_the_bind_and_powers_the_domain_off() {
 #[test]
 fn lists_count_their_entries_placeholders_included() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let n = by_path(&fdt, RATED).unwrap();
     assert_eq!(consumer::count(&fdt, n, "clocks", "#clock-cells"), Ok(2));
     assert_eq!(consumer::count(&fdt, n, "assigned-clocks", "#clock-cells"), Ok(2));
@@ -475,7 +475,7 @@ fn dt_device(fdt: &Fdt<'_>, path: &str, compat: &[u8]) -> Device {
 #[test]
 fn the_bus_asks_for_the_resources_before_the_driver_and_gives_them_back_when_it_lets_go() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let mut bus = hw::Bus::new();
@@ -494,7 +494,7 @@ fn the_bus_asks_for_the_resources_before_the_driver_and_gives_them_back_when_it_
 #[test]
 fn a_driver_that_fails_to_probe_does_not_keep_the_resources() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let mut bus = hw::Bus::new();
@@ -509,7 +509,7 @@ fn a_driver_that_fails_to_probe_does_not_keep_the_resources() {
 #[test]
 fn resources_that_cannot_be_given_fail_the_bind_without_asking_the_driver() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH).refusing(|e| e.op == Op::Enable);
     let mut bus = hw::Bus::new();
@@ -524,7 +524,7 @@ fn resources_that_cannot_be_given_fail_the_bind_without_asking_the_driver() {
 #[test]
 fn unbound_node_is_untouched() {
     let blob = tree();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     rig.log.clear();

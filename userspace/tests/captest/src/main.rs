@@ -503,6 +503,9 @@ fn install_on_a_blank_disk(ep: azos_abi::cap::HandleWord) {
         sys::exit(1);
     };
     let ask = || BlockClient::new(Ep(ep));
+    // covers: Block.sectors refused
+    report(b"sectors refuses an unopened install disk",
+           sys::dev::value(BlockClient::new(Ep(ep)).sectors()) == Err(sys::dev::outcome::NOT_READY), 0);
     // Until somebody answered, or the kernel took the question off the screen.
     let answer = || {
         let mut state = ASKED_WAITING;

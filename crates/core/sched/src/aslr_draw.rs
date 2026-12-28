@@ -57,7 +57,10 @@ pub(crate) fn delta_for(elf: &[u8], hdr: ElfHeader, params: &ImageParams) -> usi
     if STEP_BYTES == 0 {
         return 0;
     }
-    let shape = elf_bounds::aslr_steps(elf, hdr, params, STEP_BYTES);
+    let top = crate::process::IMAGE_TOP;
+    let above = params.limits.low_max + BLOCK;
+    let start = azos_mm::vmm::device_free_tail(above, top);
+    let shape = elf_bounds::aslr_steps_above(elf, hdr, params, STEP_BYTES, (start, top));
     let spawn = if shape.is_some() { SPAWNS.fetch_add(1, Ordering::Relaxed) } else { 0 };
     let draw = if shape.is_some() { word(b"azos-aslr-1", spawn) } else { None };
     match place(shape, spawn, draw) {

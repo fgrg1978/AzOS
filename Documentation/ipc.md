@@ -270,11 +270,12 @@ Errors of `SYS_IPC_CALL`:
 | `PeerDied`, `Revoked` | the call completed without an answer |
 | `MsgForm` | the server took the call with a register-form accept and the call carried more than it names, or the call moves more capabilities than the server's accept declared; the server sees nothing and every capability the call carried is back in the caller's table |
 | `Invalid` | a descriptor the kernel refuses: unknown version, counts above its limits, a mode other than MOVE/DUP, flag bits other than `MSG_KEEP`, a reserved label bit, or a `clock_id` other than `ClockId::MONO` |
-| `Deadline` | the descriptor's deadline is at or before now, or, for a call a server makes while it works on a call with a deadline, the deadline of that call is; refused before queueing, nothing moved. Also a timed wait that reached its deadline before an answer: the call is withdrawn, and the capabilities it carried are back in the caller's table if it was still queued |
-| `Admission` | the server's scheduling context cannot meet the deadline, or a server asked a deadline later than the call it works on; the descriptor read back holds a receipt and a counter-offer ([Deadline chains](#deadline-chains)). Refused before queueing, nothing moved |
+| `Deadline` | the descriptor's deadline or an enforced chain ceiling is at or before now; refused before queueing, nothing moved. Also a timed wait that reached its deadline before an answer: the call is withdrawn, and the capabilities it carried are back in the caller's table if it was still queued |
+| `Admission` | the server's scheduling context cannot meet the deadline, or the requested deadline exceeds an enforced chain ceiling; the descriptor read back holds a receipt and a counter-offer ([Deadline chains](#deadline-chains)). Refused before queueing, nothing moved |
 | `RtProxy` | the caller is a real-time task and the endpoint is a proxy |
 | `Fault` | the descriptor is unreadable, or the answer could not be written back into it: the call has run, whatever kept the page out, and is not to be repeated |
-| `-1` | the capability or a transfer is refused (one code on purpose, so the refusal does not reveal which); also when a call with no deadline was given up after `IPC_CALL_WAKE_RETRIES` wakes with no answer |
+| `CapStale`, `CapPerms`, `TableFull` | a capability entry is stale, lacks the required rights, or cannot fit in the receiving table |
+| `-1` | the endpoint capability is refused or a call with no deadline was given up after `IPC_CALL_WAKE_RETRIES` wakes with no answer |
 
 A capability that comes back after a failed call comes back under a new handle: the
 word it was sent as stays stale, as after any move. The kernel writes the new handle
@@ -293,8 +294,8 @@ reply warrant. To a register-form call only the first four words travel and no
 capability may (`Invalid`). It returns `NotOwner` when the caller holds no
 warrant of an unanswered call, `Over` when the call ended between that check and the
 answer (the moved capabilities come back under new handles, written over their
-entries), `Fault` when the descriptor cannot be written then, and `-1` for a refused
-transfer.
+entries), and `Fault` when the descriptor cannot be written then. Capability
+entries can fail with `CapStale`, `CapPerms` or `TableFull`, as in a call.
 `SYS_IPC_REPLY_DELEGATE` moves the warrant so that only the thread the handle
 names may answer; it returns `Over` when the call is over, `NotOwner` when the
 caller does not hold the warrant, and `CapStale` when `a1` is no live Thread
@@ -391,7 +392,8 @@ deadline against this wait on each kernel-proxy or reserved-caller edge.
 | 2 | a budget the caller must lend, microseconds |
 | 3 | the ceiling of the call the caller is working on, absolute nanoseconds |
 
-**One deadline for the whole chain.** A task that accepts a call with a deadline
+**One deadline for the whole chain (`IPC_DEADLINE_CHAIN`).** With this option
+enabled, a task that accepts a call with a deadline
 (with the descriptor form of the accept; the register form refuses such a call)
 works under that call's reply warrant until it answers, and the kernel keeps a
 *ceiling* for the warrant: the deadline of the call. A call the task makes
@@ -567,9 +569,10 @@ charged, transferred or shared. It is named by a `Cap<Shm>`.
 | `Contig` | 2 | physically contiguous zeroed run, one bus address for a device | ring 3 (`SYS_MO_CREATE`) or the kernel | yes |
 | `Paged` | 3 | file pages, filled on demand: a file's page cache | the kernel only | no (system memory) |
 
-A region has at most `MM_MEMOBJ_MAX_PAGES` (Kconfig) pages and at most
-`MAX_MEMOBJ_HOLDERS` (Kconfig, 8) tasks may hold a reference to it at once; a further
-holder is refused at the acquire. Frames of `Anon` and `Contig` objects are
+A region has at most `MM_MEMOBJ_MAX_PAGES` pages. Its holder table has one row
+per Domain that references or maps it, up to `MAX_MEMOBJ_HOLDERS` (default 8
+on Embedded and 16 elsewhere). An acquire needing a new row when the table
+is full is refused. Frames of `Anon` and `Contig` objects are
 charged to the Domain that made the region and given
 back when the last reference goes. A Domain that uses another's region counts it in its account of borrowed memory
 ([memory.md](memory.md#memobj-and-budget-limits-contract)).
@@ -1151,8 +1154,8 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | `OP_NOTIFY_WAIT` | 17 | complete when a futex word in a `Cap<Shm>` region changes (1 if it already differs) |
 | `OP_SQPOLL_START` | 18 | (Kconfig `IORING_SQPOLL`, else `Unsupported`) start a kernel poller that consumes the queue without a syscall; allowed only when the owner's topology row declares `sqpoll_idle_ms`, else `Refused`. The poller runs at the owner's base priority in the fair range and follows it; a real-time owner gets none (`NoMemory`, recorded as a refused class, site `SITE_SQPOLL_RT_OWNER`) and keeps submitting |
 | `OP_FSYNC` | 19 | make the writes queued before it durable; completes with `CQE_F_DURABLE` after the flush, never by waiting in the submit |
-| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer (or a registered buffer, `SQE_F_FIXED`); `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512, the first sector 64 bits (`addr`, `reg`, `param3`, low to high; ring minor 2). Queued on the block request layer and parked; the bytes land in the window when the completion is posted. A run the device failed completes `Io`, `Medium`, `DataCheck`, `TimedOut` (the device's budget), `Deadline` (with `CQE_F_REFUSED`: the pass's `DEADLINE` word went by before the request started, so it never does), `NoDevice` or `Unsupported`, and the window is untouched. A real-time owner's entry, and one a real-time thread runs for its process, is refused `RtProxy` at the submit with an `rt-block-io` record, in every build: the worker is fair |
-| `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied when a pass takes the entry, which may be the worker's, after the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable), or a failure as `OP_BLOCK_READ`. Refused for a real-time owner as `OP_BLOCK_READ` is |
+| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer (or a registered buffer, `SQE_F_FIXED`); `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512, the first sector 64 bits (`addr`, `reg`, `param3`, low to high; ring minor 2). Queued on the block request layer and parked; the bytes land in the window when the completion is posted. A run the device failed completes `Io`, `Medium`, `DataCheck`, `TimedOut` (the device's budget), `Deadline` (with `CQE_F_REFUSED`: the pass's `DEADLINE` word went by before the request started, so it never does), `NoDevice` or `Unsupported`, and the window is untouched. Every pass checks the threads of the owner's process before issuing raw block I/O. A live RT thread or one that left real-time service with pending entries causes the shared entry to complete with `RtProxy` and an `rt-block-io` record naming that thread |
+| `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied when a pass takes the entry, which may be the worker's, after the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable), or a failure as `OP_BLOCK_READ`. Uses the same RT check as `OP_BLOCK_READ` |
 | `OP_NET_CONNECT` | 22 | start the handshake of a socket handle (`WRITE`) to the peer of an `azos_abi::net::ConnectReq` at `param1` in the data buffer (`param2` its length); completes when it ends: 0 connected, `TimedOut` at the request's deadline, `-1` refused or reset. A datagram socket only fixes its peer and completes at once |
 | `OP_NET_ACCEPT` | 23 | take one connection from a listening socket handle (`READ`, `param0`); completes when one is there, with `CQE_F_HANDLE` and the new `Cap<Socket>` (`READ \| WRITE \| DELEGATE`, the ring owner's) in `result`; `TableFull` with `CQE_F_REFUSED` when the table is full, the connection then closed |
 | `OP_CANCEL` | 24 | withdraw the parked timers, notify waits, accepts and waits for a child whose `user_data` is the 64-bit tag in `param0` (low) and `param1` (high): each completes `Canceled` with `CQE_F_REFUSED`, this entry with how many it withdrew (0 when none is parked under the tag; `Busy` when the tag names only a flush, a block request or a started connect, which keep running). Needs no authority. |
@@ -1290,8 +1293,9 @@ bytes, an offset) is still the page's to say. `libsys::ring::restrict` and
 `restrict_to` make the call; after the second the entry builders queue a
 handle's index by themselves.
 
-**Data entries are queued (Kconfig `IORING_ASYNC`, default on).** A submit does
-no file system or device work. A block entry becomes a request of the block
+**Data entries are queued (`IORING_ASYNC`, on by default with `IORING_WORKER`).** With this
+option off, a submit allowed to block can run disk work synchronously. With
+it on, a queueable block entry becomes a request of the block
 request layer (`crates/drivers/block/src/queue.rs`) and parks on the ring like a
 timer or an fsync, counting against `IORING_MAX_PARKED` (one slot more than that is a
 block entry's alone, so waits that never end do not keep a ring from its disk); a file entry is run, in

@@ -16,7 +16,8 @@ use azos_topology::default_minimal;
 fn the_sink_row_reads_the_ring_and_writes_its_tree() {
     let t = default_minimal();
     assert_eq!(t.admission_check(), Ok(()));
-    let Some(row) = crate::optional_row(&t, azos_topology::builder::TASK_LOGD_IMAGE, azos_limits::USERSPACE_LOGD) else { return };
+    host_needs!(crate::optional_row(&t, azos_topology::builder::TASK_LOGD_IMAGE, azos_limits::USERSPACE_LOGD).is_some(), "CONFIG_USERSPACE_LOGD=y");
+    let row = crate::shipped_row(&t, azos_topology::builder::TASK_LOGD_IMAGE);
     let caps = t.caps_of(row);
     // With the sealed security log, its page comes after the ring.
     let page = usize::from(azos_limits::SEC_LOG);

@@ -234,7 +234,19 @@ pub(crate) fn write_ttbr0_el1(root_phys: usize, asid: u16) {
 /// Local `tlbi` only. Other PEs may keep the ASID until the next generation.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub fn install_ttbr0_flush_local(root_phys: usize) {
+pub(crate) fn install_ttbr0_flush_local(root_phys: usize) {
+    // SAFETY: only this crate calls it, with a word it built for the mappings that are live.
+    unsafe { load_ttbr0_flush_local(root_phys) }
+}
+
+/// The write itself. Code of this crate goes through [`install_ttbr0_flush_local`].
+///
+/// # Safety
+/// `word` names a root whose every mapping the running code may use, with an ASID no other address space holds here.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn load_ttbr0_flush_local(word: usize) {
+    // SAFETY: the caller's contract.
     unsafe {
         core::arch::asm!(
             "msr TTBR0_EL1, {0}",
@@ -242,10 +254,17 @@ pub fn install_ttbr0_flush_local(root_phys: usize) {
             "tlbi vmalle1",
             "dsb ish",
             "isb",
-            in(reg) root_phys as u64,
+            in(reg) word as u64,
             options(nostack, preserves_flags),
         );
     }
+}
+
+/// Writes back the root and ASID `TTBR0_EL1` already holds, with the local flush: what an address-space switch costs.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn reload_ttbr0_flush_local() {
+    install_ttbr0_flush_local(read_ttbr0_el1() as usize);
 }
 
 /// The device-only install returns a page count, not the PA, so boot reads the register back.
@@ -301,7 +320,7 @@ pub fn tlbi_vaae1is(va: usize) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub fn write_mair_el1(val: u64) {
+pub(crate) fn write_mair_el1(val: u64) {
     unsafe {
         core::arch::asm!(
             "msr MAIR_EL1, {0}",
@@ -313,7 +332,20 @@ pub fn write_mair_el1(val: u64) {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub fn write_tcr_el1(val: u64) {
+pub(crate) fn write_tcr_el1(val: u64) {
+    // SAFETY: only this crate calls it, with a word it built for the mappings that are live.
+    unsafe { load_tcr_el1(val) }
+}
+
+/// The write itself. Code of this crate goes through [`write_tcr_el1`].
+///
+/// # Safety
+/// `val` keeps every walk the running code relies on: the same granules, sizes and shareability, or the TLB is flushed
+/// before a translation that changed is used.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn load_tcr_el1(val: u64) {
+    // SAFETY: the caller's contract.
     unsafe {
         core::arch::asm!(
             "msr TCR_EL1, {0}",
@@ -404,7 +436,19 @@ pub fn read_sctlr_el1() -> u64 {
 /// The `isb` makes the write visible to the next instruction.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub fn write_sctlr_el1(val: u64) {
+pub(crate) fn write_sctlr_el1(val: u64) {
+    // SAFETY: only this crate calls it, with a word it built for the mappings that are live.
+    unsafe { load_sctlr_el1(val) }
+}
+
+/// The write itself. Code of this crate goes through [`write_sctlr_el1`].
+///
+/// # Safety
+/// `val` keeps the MMU, the caches, alignment checks and the execute-never rules the running code relies on.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub unsafe fn load_sctlr_el1(val: u64) {
+    // SAFETY: the caller's contract.
     unsafe {
         core::arch::asm!(
             "msr SCTLR_EL1, {0}",

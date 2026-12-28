@@ -849,8 +849,8 @@ mod abi_version_tests {
     /// and the note's type tells an image built before the freeze apart.
     #[test]
     fn the_abi_is_v1() {
-        assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 8)));
-        assert_eq!(ABI_VERSION, 0x8_0001);
+        assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 9)));
+        assert_eq!(ABI_VERSION, 0x9_0001);
         assert_eq!((ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1), (2, 1));
         assert_eq!(azos_abi::error::STATUS_VERSION, Version::new(1, 9));
         assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (Version::new(1, 4), Version::new(1, 6)));

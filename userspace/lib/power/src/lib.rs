@@ -128,6 +128,7 @@ pub const fn hotplug_refusal_name(code: u32) -> &'static str {
         HOTPLUG_REFUSED_TIMEOUT => "timeout",
         HOTPLUG_REFUSED_FIRMWARE_REFUSED => "firmware-refused",
         HOTPLUG_REFUSED_NEVER_STOPPED => "never-stopped",
+        HOTPLUG_REFUSED_INTERRUPT_STAYS => "interrupt-stays",
         _ => "unknown",
     }
 }

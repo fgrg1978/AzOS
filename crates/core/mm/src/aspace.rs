@@ -10,7 +10,7 @@ use azos_sync::{IrqSaveGuard, SpinLock};
 
 use crate::addr::KERNEL_PHYS_TO_VIRT_OFFSET;
 use crate::cache::Cache;
-use crate::anon_obj::{self, AnonObj, Owned};
+use crate::anon_obj::{AnonObj, Owned};
 use crate::mapping::{MapError, MapSet, Mapping, SealSet};
 use crate::pager::MAPPINGS_PER_SPACE;
 use crate::space_bill::SpaceBill;
@@ -31,6 +31,33 @@ pub struct Space {
     pub(crate) seals: SealSet,
     /// Outlives the records: a space with none may still have addresses to hand out again.
     returned: Returned,
+}
+
+/// A cache entry lent by the locked record or the counted reference that names it.
+#[derive(Clone, Copy)]
+pub(crate) struct Live<'a>(NonZeroUsize, core::marker::PhantomData<&'a Owned>);
+
+impl<'a> Live<'a> {
+    fn record(m: &'a Mapping) -> Option<Self> {
+        Some(Self(NonZeroUsize::new(m.anon_obj()?)?, core::marker::PhantomData))
+    }
+
+    pub(crate) fn held(o: &'a Owned) -> Self {
+        Self(o.name(), core::marker::PhantomData)
+    }
+
+    pub(crate) fn address(self) -> NonZeroUsize {
+        self.0
+    }
+}
+
+/// A removed mapping's object, after its last name left the locked set.
+pub(crate) struct LastAnon(NonZeroUsize);
+
+impl LastAnon {
+    pub(crate) fn into_id(self) -> NonZeroUsize {
+        self.0
+    }
 }
 
 impl Space {
@@ -67,31 +94,44 @@ impl Space {
         Some((m, m.anon_obj().and_then(|obj| self.orphan(obj))))
     }
 
-    /// Takes `[s, e)` out of the set: `piece` sees each part, and `dead` gets the objects no record names any more, each once.
-    /// `Ok(0)`, nothing changed, when no record lies there. A refusal leaves the set untouched.
+    /// Cut the records and pin each distinct anonymous object until the caller finishes its sweep.
+    /// A refusal leaves the set untouched.
     pub(crate) fn cut<const N: usize>(
         &mut self,
         s: usize,
         e: usize,
-        dead: &mut [Option<Owned>; N],
+        pins: &mut [Option<Owned>; N],
         mut piece: impl FnMut(usize, usize, &Mapping),
     ) -> Result<usize, MapError> {
-        let mut named = [0usize; N];
         let (mut n, mut pieces) = (0, 0);
+        let mut refused = false;
         self.set.for_each_overlap(s, e, |a, b, m| {
+            if pieces == N {
+                refused = true;
+                return;
+            }
+            if let Some(obj) = m.anon_obj() {
+                if !pins[..n].iter().flatten().any(|o| o.id() == obj) {
+                    let Some(pin) = Live::record(m).and_then(Live::pin) else {
+                        refused = true;
+                        return;
+                    };
+                    pins[n] = Some(pin);
+                    n += 1;
+                }
+            }
             piece(a, b, m);
             pieces += 1;
-            if let Some(obj) = m.anon_obj().filter(|obj| !named[..n].contains(obj)) {
-                named[n] = obj;
-                n += 1;
-            }
         });
-        if pieces == 0 {
-            return Ok(0);
+        if refused {
+            return Err(MapError::Full);
         }
-        self.set.remove_range(s, e)?;
-        for (out, &obj) in dead.iter_mut().zip(&named[..n]) {
-            *out = self.orphan(obj);
+        if pieces != 0 {
+            self.set.remove_range(s, e)?;
+            for pin in pins[..n].iter().flatten() {
+                // A pin remains, so releasing the set's reference cannot free pages under this lock.
+                drop(self.orphan(pin.id()));
+            }
         }
         Ok(pieces)
     }
@@ -101,22 +141,15 @@ impl Space {
         if self.set.naming(obj) != 0 {
             return None;
         }
-        // SAFETY: the callers read `obj` from a record they took out under this hold, and ask once for it.
-        unsafe { Owned::adopt(self, obj) }
+        Some(Owned::reclaim(LastAnon(NonZeroUsize::new(obj)?)))
     }
 
     #[inline]
     pub fn anon_at(&self, va: usize) -> Option<(&Mapping, &AnonObj)> {
         let m = self.set.find(va)?;
-        let obj = m.anon_obj()?;
-        // SAFETY: the name in a record of this space.
-        Some((m, unsafe { anon_obj::get(self, obj) }))
+        Some((m, Live::record(m)?.get()))
     }
 }
-
-// SAFETY: only the records of one space name an object, and it is freed by who takes the last one out, under the lock whose guard
-// gives the borrow.
-unsafe impl crate::cache::Keeps<AnonObj> for Space {}
 
 /// A group's address-space lock (sched `group::mm_lock`): while its guard lives no other task of the group cuts, maps or
 /// forks the group's space.
@@ -124,25 +157,6 @@ unsafe impl crate::cache::Keeps<AnonObj> for Space {}
 /// # Safety
 /// The lock is held for as long as a value of the type lives, whatever other guards of it are dropped before.
 pub unsafe trait MmLock {}
-
-/// The caller's space's objects stay named for `'a`: [`MmHeld::of`] a guard of [`MmLock`].
-#[derive(Clone, Copy)]
-pub struct MmHeld<'a>(core::marker::PhantomData<&'a ()>);
-
-impl<'a> MmHeld<'a> {
-    pub fn of(_guard: &'a impl MmLock) -> Self {
-        MmHeld(core::marker::PhantomData)
-    }
-
-    /// # Safety
-    /// The caller holds its group's `mm_lock` for `'a`, or the space it works on runs in no task.
-    pub(crate) unsafe fn assume() -> Self {
-        MmHeld(core::marker::PhantomData)
-    }
-}
-
-// SAFETY: made from a guard of the lock that every cut of the space takes, for as long as that guard is borrowed, or by `assume`.
-unsafe impl crate::cache::Keeps<AnonObj> for MmHeld<'_> {}
 
 #[repr(C)]
 pub struct AddressSpace {
@@ -251,6 +265,11 @@ pub struct SpaceRef {
 }
 
 impl SpaceRef {
+    pub(crate) fn pin_anon(self, at: usize) -> Option<Owned> {
+        let sp = self.lock()?;
+        Live::record(sp.set.find(at)?)?.pin()
+    }
+
     #[inline(always)]
     pub fn root(self) -> usize {
         self.root.get()

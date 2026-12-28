@@ -9,7 +9,6 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use azos_limits::{MAX_FDS, MAX_SOCKETS};
 use azos_sync::spinlock::SpinLock;
 use azos_sync::waitqueue::WaitQueue;
-use azos_sync::waitstat::Site;
 
 use super::below::{self, What};
 use super::sweeper::wake_sweeper;
@@ -72,6 +71,13 @@ static STUCK: AtomicU32 = AtomicU32::new(0);
 
 /// Whoever waits for something to end.
 static ENDED: WaitQueue = WaitQueue::new();
+/// How often something ended: a waiter that read it before it looked sleeps only while it is the same.
+static OVERS: AtomicU32 = AtomicU32::new(0);
+
+fn tell_over() {
+    OVERS.fetch_add(1, Ordering::SeqCst);
+    ENDED.wake_all();
+}
 
 fn place(kind: CapType, resource: u32) -> Option<usize> {
     let i = objref::idx(kind, resource) as usize;
@@ -132,7 +138,7 @@ pub fn withdrawn_waits() -> bool {
 
 /// Something that acted is over: whoever waits looks again, and a file it had a step in can be closed now.
 pub(super) fn one_over() {
-    ENDED.wake_all();
+    tell_over();
     if withdrawn_waits() {
         wake_sweeper();
     }
@@ -168,7 +174,7 @@ fn done(i: usize, kind: CapType, resource: u32) {
         *p = Place { this: 0, stage: Stage::Free, then: p.then, rest: [0, p.rest[1]] };
         r.checked_sub(1).map(usize::from)
     });
-    ENDED.wake_all();
+    tell_over();
 }
 
 /// Take what the sweeps left, then close what has no step under way. The sweeping task, no lock held.
@@ -192,11 +198,16 @@ pub fn end_withdrawn() {
     }
 }
 
-/// Sleep while `busy`, a slice at most. Whoever finds every place of the queue taken naps.
-pub(super) fn wait(busy: impl Fn() -> bool) {
-    ENDED.wait_or_nap(Site::Claim, busy);
+/// What to read before looking at what acts, for [`wait_past`].
+pub(super) fn overs() -> u32 {
+    OVERS.load(Ordering::SeqCst)
+}
+
+/// Sleep until something ends after [`overs`] said `seen`, `ns` at most. Not a task: back at once.
+pub(super) fn wait_past(seen: u32, ns: u64) {
+    ENDED.wait_if_up_to(ns, || overs() == seen);
 }
 
 pub(super) fn wake() {
-    ENDED.wake_all();
+    tell_over();
 }

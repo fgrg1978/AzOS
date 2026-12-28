@@ -108,15 +108,12 @@ fn tree(nodes: &[&Node]) -> Vec<u8> {
 /// Enumerate enabled nodes in document order.
 fn enumerate(blob: &[u8], bus: &mut hw::Bus) -> Vec<Handle> {
     let mut hs = Vec::new();
-    // SAFETY: `blob` is a well-formed tree the builder made.
-    unsafe {
-        azos_dtb::dtb_devices(blob.as_ptr(), &mut |d: &azos_dtb::DtDevice<'_>| {
-            let name = std::str::from_utf8(d.name).unwrap();
-            let dev = Device::dt(name, d.compatible, d.base, d.size, d.irq).with_dt_node(d.dt_node);
-            hs.push(bus.add(dev, &mut Quiet).unwrap());
-        })
-        .unwrap();
-    }
+    azos_dtb::dtb_devices(azos_dtb::check(&blob).expect("a whole tree"), &mut |d: &azos_dtb::DtDevice<'_>| {
+        let name = std::str::from_utf8(d.name).unwrap();
+        let dev = Device::dt(name, d.compatible, d.base, d.size, d.irq).with_dt_node(d.dt_node);
+        hs.push(bus.add(dev, &mut Quiet).unwrap());
+    })
+    .unwrap();
     hs
 }
 
@@ -169,7 +166,7 @@ fn rules<'a>(native: &'a [NativeEntry], policy: Policy) -> hw::Rules<'a> {
 }
 
 fn with_registry<R>(blob: &[u8], f: impl FnOnce(&mut hw::Bus, &mut Registry<'_, '_, '_>, &[Handle]) -> R) -> R {
-    let fdt = Fdt::parse(blob).unwrap();
+    let fdt = azos_dtb::check(blob).unwrap().fdt();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     let mut bus = hw::Bus::new();

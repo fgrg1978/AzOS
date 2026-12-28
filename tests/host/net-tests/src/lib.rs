@@ -1374,7 +1374,7 @@ mod tcp_window_sites {
     /// Establish, then buffer `PAST_CLAMP_KIB` unread (more than 64 KiB at the
     /// 128 KiB ring) so the advertised window drops below `EMPTY_WINDOW`, the
     /// `window_clamp` ceiling there, and a constant becomes visible.
-    fn established_with_full_buffer(port: u16, peer_port: u16) -> (usize, u32, u32) {
+    pub(crate) fn established_with_full_buffer(port: u16, peer_port: u16) -> (usize, u32, u32) {
         let (idx, ours, mut theirs) = establish(port, peer_port, 0x8000_0000);
         let chunk = [0x5Au8; 1024];
         for _ in 0..PAST_CLAMP_KIB {
@@ -1392,22 +1392,13 @@ mod tcp_window_sites {
     /// The most a read may open the window by and still have its update held
     /// (`TCP_WINDOW_UPDATE_BYTES` in `tcp.rs`, private there: the ring >>
     /// `TCP_WINDOW_UPDATE_SHIFT`; a read reaching it sends at once). Over the
-    /// receiver SWS floor (one SMSS, 1460 here) at every ring the gate builds;
-    /// [`held_read_fits`] says so where it is not.
-    const HELD_READ_MAX: usize =
+    /// receiver SWS floor ([`SMSS`]) at every ring the gate builds.
+    pub(crate) const HELD_READ_MAX: usize =
         (azos_limits::TCP_BUF_SIZE >> azos_limits::TCP_WINDOW_UPDATE_SHIFT) - 1;
 
-    /// A held window update needs a read above the SWS floor and under
-    /// [`HELD_READ_MAX`]; a ring too small for both has no held update to
-    /// test: the test prints why it did not run and returns.
-    fn held_read_fits(test: &str) -> bool {
-        if HELD_READ_MAX > 1460 {
-            return true;
-        }
-        println!("[skip] tcp_window_sites::{test}: no read opens the window past one SMSS and \
-                  under ring >> TCP_WINDOW_UPDATE_SHIFT ({HELD_READ_MAX} B) at this ring");
-        false
-    }
+    /// The receiver's SWS floor, one SMSS. A held window update needs a read above it and under
+    /// [`HELD_READ_MAX`]: a ring too small for both has no held update to test.
+    pub(crate) const SMSS: usize = 1460;
 
     /// `send_data` — the ordinary transmit path. Data we send carries our own
     /// receive window, and it is the segment the peer sees most often.
@@ -1460,7 +1451,7 @@ mod tcp_window_sites {
     /// be below the ceiling.
     #[test]
     fn the_window_update_after_a_read_carries_the_new_free_space() {
-        if !held_read_fits("the_window_update_after_a_read_carries_the_new_free_space") { return; }
+        host_needs!(HELD_READ_MAX > SMSS, "CONFIG_TCP_BUF_SIZE=131072+CONFIG_TCP_WINDOW_UPDATE_SHIFT=2");
         let _g = begin();
         let (idx, _ours, _theirs) = established_with_full_buffer(7201, 42100);
         let t0 = azos_drv_irqchip::clint::get_time();
@@ -1565,7 +1556,7 @@ mod tcp_window_sites {
     #[test]
     fn a_held_ack_is_due_within_the_delack_delay() {
         host_needs!(azos_limits::TCP_DELACK_MS != 0, "CONFIG_TCP_DELACK_MS=40");
-        if !held_read_fits("a_held_ack_is_due_within_the_delack_delay") { return; }
+        host_needs!(HELD_READ_MAX > SMSS, "CONFIG_TCP_BUF_SIZE=131072+CONFIG_TCP_WINDOW_UPDATE_SHIFT=2");
         let _g = begin();
         let (idx, _ours, _theirs) = established_with_full_buffer(7204, 42400);
         let t0 = azos_drv_irqchip::clint::get_time();

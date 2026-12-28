@@ -36,6 +36,19 @@ host_job mutant_row "az: exit keeps a start canary" az-exit-keeps-start
 host_job mutant_row "config: lost read resets a number canary" config-lost-read-number
 host_job mutant_row "config: lost read resets a flag canary" config-lost-read-flag
 host_job mutant_row "build: board drone unasked canary" board-drone-builds
+host_job mutant_row "power: interrupt refusal unnamed canary" hotplug-stays-unnamed
+host_job mutant_row "power: hotplug reason unlisted canary" hotplug-reason-unlisted
+host_job mutant_row "power: hotplug ABI count short canary" hotplug-abi-count-short
+host_job mutant_row "power: hotplug reason lost canary" hotplug-reason-of-lossy
+host_job mutant_row "limits: build range check skipped canary" build-ignores-limit-range
+if ci_row_begin "ABI: service map canaries"; then
+    printf "  %-26s" "ABI: service map canaries..."
+    if abi_lint_out="$(python3 "${REPO_ROOT}/tools/lint/service_map_lint.py" --self-test 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$abi_lint_out" | sed 's/^/      /'
+    fi
+fi; ci_row_end
 } # gate rows
 
 # gate-slot: host_cfg_row 363
@@ -128,6 +141,20 @@ host_job mutant_row "idl: rehearsal attribute passed on canary" idl-dry-passed-o
 host_job mutant_row "errors: cross-volume rename reads as I/O canary" linux-abi-crossdevice-eio
 host_job mutant_row "port: budget notice as an errno canary" port-code-budget-errno
 host_job mutant_row "port: wait count ignored canary" port-wait-count-ignored
+host_job mutant_row "msi: reset removes a replacement binding canary" msi-reset-ends-successor
+host_job mutant_row "fork: missing child limit record canary" fork-limit-unrecorded
+host_job mutant_row "msi: wrong route owner canary" msi-unroute-wrong-owner
+host_job mutant_row "msi: failed retirement returns vector canary" msi-retire-reuses-failure
+host_job mutant_row "msi: stale move retargets successor canary" msi-move-stale-generation
+host_job mutant_row "msi: old ACK survives wrap canary" msi-wrap-keeps-handle
+host_job mutant_row "msi: retired generation still delivers canary" msi-final-ack-still-delivers
+host_job mutant_row "msi: final ACK keeps translation canary" msi-last-handle-kept
+host_job mutant_row "msi: refreshing ACK ends binding canary" msi-ack-refresh-retires
+host_job mutant_row "msi: table wipe leaves translation canary" msi-wipe-leaves-route
+host_job mutant_row "riscv: wrong MSI requester canary" riscv-msi-wrong-requester
+host_job mutant_row "its: unroute ignores device canary" its-unroute-any-device
+host_job mutant_row "vtd: vector alone selects entry canary" irte-matches-vector-alone
+host_job mutant_row "vtd: unroute clears neighbour canary" irte-unroute-neighbour
 host_job mutant_row "port: moved vector read as an interrupt canary" irq-move-as-interrupt
 host_job host_canary_row "abi: bind share flag canary" abi-tests port-bind-share-known-canary share_flag_is_not_known
 host_job host_canary_row "abi: ring multishot flag canary" abi-tests ring-multishot-flag-known-canary multishot_flag_is_not_known

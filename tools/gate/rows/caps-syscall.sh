@@ -74,6 +74,13 @@ host_job mutant_row "fs: a path copy outside the ledger canary" path-copy-unbill
 host_job mutant_row "fs: a refused path copy leaves a record canary" path-copy-refusal-recorded
 host_job mutant_row "mm: a kept bill paid by anyone canary" kept-bill-paid-always
 host_job mutant_row "mm: a kept bill paid one page short canary" kept-bill-paid-one-short
+host_job mutant_row "caps: a stranger holds a revoke past the confirm bound canary" confirm-wait-unbounded
+host_job mutant_row "caps: a stranger in the common record holds a revoke canary" kept-record-skipped
+host_job mutant_row "caps: a kept record nobody looks at canary" kept-record-unseen
+host_job mutant_row "caps: an heir counted with its place's old Domain canary" kept-shared-by-heir
+host_job mutant_row "caps: every crowded record answers for anyone canary" crowd-by-anyone
+host_job mutant_row "caps: a name crowded out answers for nobody canary" crowd-forgets-who
+host_job mutant_row "caps: a revoke spins while another ends canary" confirm-spins
 host_job host_canary_row "fs: a call leases a unit less than its paths canary" syscall-tests path-lease-one-canary names_whole_to_the_ceiling
 } # gate rows
 
@@ -342,6 +349,8 @@ host_job host_canary_row "invoke: debug class live canary" syscall-tests debug-c
 host_job host_canary_row "invoke: serve class live canary" syscall-tests debug-class-live-canary serve_info_and_spares_refused
 host_job mutant_row "endpoint derive: opens a class canary" endpoint-derive-opens-class
 host_job mutant_row "cap derive: class mask dropped canary" cap-derive-classes-dropped
+host_job mutant_row "ntest: read-only file copy writes canary" file-copy-grants-write
+host_job mutant_row "ntest: closing source ends stream canary" closed-copy-ends-the-socket
 host_job mutant_row "cap derive: copy of any kind canary" cap-derive-any-kind
 host_job mutant_row "display: frame read as a timer canary" display-frame-is-a-timer
 # The other selector spaces answer an unknown value `Unsupported` too: an unassigned
@@ -545,11 +554,24 @@ host_job mutant_row "caps: a window on a reservation the caller names canary" wi
 host_job host_canary_row "cap: swept hook hears no kept rights canary" cap-tests memobj-sweep-no-retain-canary \
     hook_hears_rights_still_held
 host_job host_canary_row "cap: fork placeholder behind a sweep canary" cap-tests install-at-swept-canary fork_placeholder_survives_wrap_sweep
-host_job host_canary_row "cap: fork reservation live canary" cap-tests fork-reserve-live-canary reserved_slot_is_no_sender
+host_job host_canary_row "cap: fork reservation live canary" cap-tests reservation-is-live-canary reserved_slot_is_no_sender
 host_job host_canary_row "cap: file lease not swept canary" cap-tests file-lease-not-swept-canary \
     revoke_runs_the_lease_hook
 host_job host_canary_row "cap: file lease parent lost canary" cap-tests file-lease-parent-lost-canary \
     ancestor_revoke_ends_copy_lease
+host_job mutant_row "Port wait drains one event canary" port-batch-single
+host_job mutant_row "Port wait passes the requested count canary" port-batch-past-capacity
+host_job mutant_row "Port wait checks only one record canary" port-batch-short-check
+host_job mutant_row "Port wait counts a failed copy canary" port-batch-counts-fault
+host_job mutant_row "Port wait drains a later incarnation canary" port-batch-crosses-epoch
+host_job mutant_row "Port wrapper counts bytes as records canary" libsys-batch-byte-count
+host_job mutant_row "File lease keeps the latest deadline canary" lease-last-deadline
+host_job mutant_row "Expired mapping stays resident canary" lease-expiry-unmapped-late
+host_job mutant_row "Sweeper skips file deadlines canary" lease-worker-skips-expiry
+host_job mutant_row "File deadline leaves sweeper asleep canary" lease-expiry-no-wake
+host_job mutant_row "File fault publishes past deadline canary" lease-publishes-after-deadline
+host_job mutant_row "Expired mapping keeps its slot canary" lease-expiry-slot-kept
+host_job mutant_row "Private mapping outlives deadline canary" lease-deadline-private
 host_job host_canary_row "cap: file lease bounded cap canary" cap-tests file-lease-bounded-cap-canary \
     bounded_cap_gets_no_lease
 host_job host_canary_row "cap: file lease no eager re-parent canary" cap-tests file-lease-reparent-eager-canary \
@@ -977,10 +999,10 @@ host_job host_canary_row "anon: failed store, leaf after slot canary" syscall-te
 # gate-slot: domain_host_row 220
 gate_rows_anon_fork_hold_no_store_canary() {
 # A fork holds its parent from its walk until the child's mappings are cloned
-# (pager::ForkHold): no store, no restore meanwhile. fork-hold-canary: the hold
+# (pager::ForkHold): no store, no restore meanwhile. clone-hold-canary: the hold
 # ends with the walk, the reclaimer stores a page the child then has a marker
 # for and no pool entry, and a sibling's restore leaves the child a zero page.
-host_job host_canary_row "anon: fork hold, no store canary" syscall-tests fork-hold-canary \
+host_job host_canary_row "anon: fork hold, no store canary" syscall-tests clone-hold-canary \
     the_reclaimer_takes_no_page_of_a_parent_until_its_fork_is_cloned
 } # gate rows
 
@@ -1281,11 +1303,11 @@ host_job host_canary_row "fork: exit gives the share back canary" syscall-tests 
 # fork-file-count-late-canary: the counts are taken as the clone reaches each
 # record, and the refusal's forget unpins the parent's file. A sibling's
 # copy-on-write break waits while a fork holds the space (pager::cow_swap);
-# cow-break-during-fork-canary: it breaks at once. A frame whose parent leaf is
+# cow-break-during-clone-canary: it breaks at once. A frame whose parent leaf is
 # missing refuses the clone; fork-leafless-frame-canary: it is shared.
 host_job host_canary_row "fork: refused clone file counts canary" syscall-tests fork-file-count-late-canary \
     a_refused_fork_leaves_the_parents_file_counts
-host_job host_canary_row "fork: COW break waits for the fork canary" syscall-tests cow-break-during-fork-canary \
+host_job host_canary_row "fork: COW break waits for the fork canary" syscall-tests cow-break-during-clone-canary \
     a_copy_on_write_break_waits_for_the_fork_to_end
 # The last holder of a page takes it back under the space's lock (pager::cow_reuse).
 # cow-reuse-unlocked-canary: a fork counts the page between the look and the write,
@@ -1296,9 +1318,9 @@ host_job host_canary_row "fork: leafless frame refused canary" syscall-tests for
     missing_parent_leaf_refuses_fork
 # A parent that grew past its base still forks (handlers::fork_regions_to_child
 # charges the clone's tables and chunks inside the reservation's request);
-# fork-chunks-within-base-canary: they must fit the base. A clone refused on an
+# clone-chunks-within-base-canary: they must fit the base. A clone refused on an
 # invariant is reported; clone-invariant-silent-canary: it is not.
-host_job host_canary_row "fork: grown parent forks canary" syscall-tests fork-chunks-within-base-canary \
+host_job host_canary_row "fork: grown parent forks canary" syscall-tests clone-chunks-within-base-canary \
     grown_parent_still_forks
 host_job host_canary_row "fork: invariant refusal reported canary" syscall-tests clone-invariant-silent-canary \
     missing_parent_leaf_refuses_fork
@@ -1498,6 +1520,8 @@ host_job host_canary_row "sock: window close canary" syscall-tests socket-gen-ig
 host_job host_canary_row "sock: window ring canary" syscall-tests socket-gen-ignored-canary ring_window_reaches_nothing
 host_job host_canary_row "rt: socket ops refused canary" syscall-tests rt-socket-open-canary rt_socket_ops_are_open
 host_job host_canary_row "rt: socket wait unrecorded canary" syscall-tests rt-socket-wait-unrecorded-canary guaranteed_socket_wait_recorded_once
+host_job mutant_row "ring: poller misses RT sibling" ring-rt-sibling-unseen
+host_job mutant_row "ring: departed RT writer forgotten" ring-forgets-departed-writer
 host_job host_canary_row "rt: ring net entries refused canary" syscall-tests rt-socket-open-canary rt_net_entries_open
 host_job host_canary_row "sock: move to full receiver canary" syscall-tests socket-move-quota-lands-canary \
     full_receiver_refuses_the_move
@@ -1713,6 +1737,10 @@ fi; ci_row_end
 
 # gate-slot: host_cfg_row 330
 gate_rows_handles_wide_word_canaries() {
+host_job opt_host_row "irq: forged line is stale" syscall-tests CONFIG_CAP_HANDLE_MASK=y an_irq_bind_refuses_in_its_documented_order
+host_job opt_host_row "ioport: no port space precedes lookup" syscall-tests CONFIG_CAP_HANDLE_MASK=y the_port_op_answers_enodev_without_a_port_space
+host_job mutant_row "irq: forged line is invalid canary" irq-forged-invalid
+host_job mutant_row "ioport: forged check before port space canary" ioport-absent-after-open
 host_job host_canary_row "handles: a wide word in every handler canary" syscall-tests cap-open-truncates-canary stray_bit_in_every_handler
 host_job host_canary_row "invoke: uptime in raw ticks canary" syscall-tests uptime-raw-ticks-canary uptime_counts_nanoseconds
 host_job host_canary_row "syscall: unknown selector invalid canary" syscall-tests selector-unknown-invalid-canary reserved_bind_words_are_refused
@@ -1746,6 +1774,10 @@ host_job host_canary_row "swap: busy answers refused canary" syscall-tests swap-
 host_job host_canary_row "swap: any row answers a handle canary" syscall-tests swap-any-row-canary cap_keeps_to_its_row
 host_job host_canary_row "swap: minted handle lendable canary" syscall-tests swap-grant-lendable-canary grant_cannot_be_lent
 host_job mutant_row "caps: spare extension bit minted canary" ext-spare-bit-minted
+host_job mutant_row "topology: invalid folder counted as root canary" folder-build-swallows-invalid
+host_job mutant_row "topology: last row folders unchecked canary" folder-build-skips-last
+host_job mutant_row "topology: full tree table starts row canary" tree-shortage-runs
+host_job mutant_row "topology: full tree table unrecorded canary" tree-shortage-unrecorded
 host_job mutant_row "launch grant: full table unsaid canary" launch-table-full-unsaid
 host_job mutant_row "launch grant: held row freed canary" launch-held-row-freed
 host_job mutant_row "launch grant: row never given back canary" launch-row-kept
@@ -1791,9 +1823,10 @@ host_job host_canary_row "file: server word widened canary" cap-tests files-righ
 host_job host_canary_row "file: reply count canary" cap-tests reply-count-unchecked-canary reply_file_fits_declared_count
 # Mutants: kept frames give back their sealed range, the server group answers by status, exec carries the thread's filter.
 host_job mutant_row "syscall: kept frames forget their sealed range canary" image-keep-forgets-relro
-host_job mutant_row "syscall: a spawn from kept frames leaves RELRO writable canary" kept-spawn-relro-dropped
+host_job opt_host_row "syscall: seals on cached starts" syscall-tests CONFIG_EXEC_IMAGE_CACHE_KB=512 kept_frames_keep_their_seal
+host_job mutant_row "syscall: kept start drops RELRO ranges canary" kept-start-relro-dropped
 host_job mutant_row "syscall: a streamed image runs unchecked canary" exec-stream-digest-unchecked
-host_job mutant_row "syscall: an exec from kept frames leaves RELRO writable canary" kept-exec-relro-dropped
+host_job mutant_row "syscall: kept start skips the seal canary" kept-start-seal-skipped
 host_job mutant_row "syscall: serve group answer serve-status-members-swapped canary" serve-status-members-swapped
 host_job mutant_row "syscall: serve group answer serve-count-dropped canary" serve-count-dropped
 host_job mutant_row "endpoint: creator derives no serve class canary" serve-creator-cannot-derive

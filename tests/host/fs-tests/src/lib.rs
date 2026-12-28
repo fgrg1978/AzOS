@@ -12,9 +12,12 @@
 //! is a board reset, not an error. The same class was found in `ip.rs`, where a crafted
 //! `total_length < ihl` produced a reversed range.
 
+#[cfg(test)] #[macro_use] #[path = "../../host_skip.rs"] mod host_skip;
+
 // The pulled `crates/fs` sources name the driver class crates directly
 // (`azos_drv_block::blkdev`, `azos_records::kprintln!`); both are the one
 // host shim.
+
 extern crate fs_test_drivers as azos_drv_block;
 extern crate fs_test_drivers as azos_records;
 extern crate fs_test_drivers as azos_time;
@@ -4750,7 +4753,7 @@ mod power_cut {
         /// red: the chain is already free while it is being discarded.
         #[test]
         fn a_released_chain_is_discarded_after_its_unlink_is_durable_and_before_it_is_freed() {
-            if !fs_test_drivers::blkdev::DISCARD { return; }
+            host_needs!(fs_test_drivers::blkdev::DISCARD, "CONFIG_BLK_DISCARD_OFF=n");
             let _g = serial();
             let n = name(b"REC", b"DAT");
             let old = pattern(OLD, 0x11);
@@ -4802,7 +4805,7 @@ mod power_cut {
         /// makes one call for each.
         #[test]
         fn batched_discards_the_chains_of_one_flush_together() {
-            if !fs_test_drivers::blkdev::DISCARD { return; }
+            host_needs!(fs_test_drivers::blkdev::DISCARD, "CONFIG_BLK_DISCARD_OFF=n");
             let _g = serial();
             let n = name(b"REC", b"DAT");
             let img = with_file(&n, &pattern(OLD, 0x11));
@@ -4837,7 +4840,7 @@ mod power_cut {
         /// until the next mount; the frees go on.
         #[test]
         fn a_refusal_switches_discard_off_until_the_next_mount() {
-            if !fs_test_drivers::blkdev::DISCARD { return; }
+            host_needs!(fs_test_drivers::blkdev::DISCARD, "CONFIG_BLK_DISCARD_OFF=n");
             let _g = serial();
             let n = name(b"REC", b"DAT");
             let img = with_file(&n, &pattern(OLD, 0x11));

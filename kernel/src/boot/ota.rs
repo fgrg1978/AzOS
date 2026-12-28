@@ -336,7 +336,7 @@ fn boot_hold() -> Option<azos_ota::BootHold<'static>> {
     .or_else(crate::console_mode::boot_hold);
     #[cfg(feature = "pkg-boot-apply")]
     let missing = missing.or_else(super::pkg_boot::boot_hold);
-    missing
+    missing.or_else(|| azos_actuation::providers::unhealthy().map(|(component, why)| azos_ota::BootHold { component, why }))
 }
 
 /// One ask of the boot-good mark. `true` once nothing more can change the answer.
@@ -347,10 +347,29 @@ fn ask_boot_good() -> bool {
     }
     let mark = azos_ota::ota_mark_boot_good(boot_hold());
     super::floors::on_boot_mark(mark.confirmed());
-    mark.settles(|| {
+    let settled = mark.settles(|| {
         super::accounts::erase_retired();
         super::safety_authority::confirm_operator_key();
-    })
+    });
+    // Woken after this ask let BOOTMETA go: the TPM is never waited for here, in `log-flush`.
+    if azos_ota::ota_floor_owed() {
+        FLOOR_ASKS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        FLOOR_WQ.wake_all();
+    }
+    settled
+}
+
+static FLOOR_ASKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FLOOR_WQ: azos_sync::waitqueue::WaitQueue = azos_sync::waitqueue::WaitQueue::new();
+
+/// `ota-floor`: the TPM's half of a confirmed boot (`azos_ota::ota_floor_pass`).
+fn floor_task(_: usize) {
+    use core::sync::atomic::Ordering::SeqCst;
+    loop {
+        let seen = FLOOR_ASKS.load(SeqCst);
+        let _ = azos_ota::ota_floor_pass();
+        FLOOR_WQ.wait_if(|| FLOOR_ASKS.load(SeqCst) == seen);
+    }
 }
 
 /// The watchdog cannot call `ota_mark_boot_good`; install the hook before the sys-wdt task.
@@ -361,6 +380,13 @@ pub(crate) fn install_ota_boot_good_hook() {
         azos_records::kwarn!("[SAFE-MODE] boot-good mark withheld: sys-wdt will not confirm this boot \
                    (BOOTMETA boot_count stays raised until an OTA install)");
         return;
+    }
+    // Without the task the mark writes the TPM itself, in `log-flush`: late records, never a floor left behind.
+    let floor_task_made =
+        azos_sched::task_create_if_room("ota-floor", floor_task, 0, azos_limits::LOG_FLUSHER_PRIORITY as u32, -1).is_some();
+    azos_ota::ota_floor_task(floor_task_made);
+    if !floor_task_made {
+        azos_records::kwarn!("[OTA] no room for the ota-floor task: the boot-good mark writes the TPM inside log-flush");
     }
     azos_actuation::sys_wdt::set_boot_good_hook(azos_ota::OTA_BOOT_GOOD_DELAY_S, ask_boot_good);
 }

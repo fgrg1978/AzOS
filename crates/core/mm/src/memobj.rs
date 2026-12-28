@@ -45,6 +45,11 @@ pub use word::*;
 #[path = "memobj/release.rs"]
 mod release;
 pub use release::*;
+#[cfg(any(test, feature = "ktest"))]
+#[path = "memobj/exit_holds.rs"]
+mod exit_holds;
+#[cfg(any(test, feature = "ktest"))]
+pub use exit_holds::memobj_exit_holds;
 #[path = "memobj/share.rs"]
 mod share;
 pub use share::*;

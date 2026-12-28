@@ -13,6 +13,8 @@ pub enum SeedOutcome {
     NoMinter,
     /// The kind has a minter and the minter said no.
     Refused,
+    /// A new directory root did not fit in the shared table.
+    TreeTableFull,
     /// A device row names a part this machine does not have: nothing was asked of a minter, so nothing was refused.
     Absent,
 }
@@ -37,7 +39,7 @@ fn device_absent(target: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Seeding {
     Outcome(SeedOutcome),
-    /// The mint was refused with the task's table full or a kernel-memory charge refused. The task would run with less than its topology declares, for a reason that is no decision of the topology.
+    /// The mint was refused by a full table or a kernel-memory charge. The task would run with less than its topology declares, for a reason that is no decision of the topology.
     NoRoom,
 }
 
@@ -58,6 +60,9 @@ pub fn seed_with_room_check(tid: u32, mint: impl FnOnce() -> SeedOutcome) -> See
     let key = crate::cap_store::domain_key_of(tid);
     let charges = crate::cap_store::kmem_refusals(key);
     let outcome = mint();
+    if outcome == SeedOutcome::TreeTableFull {
+        return Seeding::NoRoom;
+    }
     let no_room = outcome == SeedOutcome::Refused
         && !cfg!(feature = "seed-room-ignored-canary")
         && (crate::cap_store::kmem_refusals(key) != charges
@@ -117,9 +122,23 @@ pub fn seed_one_cap_ops(
         CapKind::Log => None,
         CapKind::Device => device_seed(tid, perms, target, classes),
         // A leading `/` is a directory tree. Anything else is an image name. Descriptors are minted by the opener, not here.
-        CapKind::Node if dir => dir_rights(perms, ops)
-            .and_then(|rights| crate::file_cap::file_tree_grant_cap(tid, target, rights))
-            .map(|c| c.raw()),
+        CapKind::Node if dir => {
+            let rights = match dir_rights(perms, ops) {
+                Some(rights) => rights,
+                None => return SeedOutcome::Refused,
+            };
+            match crate::file_cap::seed_tree(tid, target, rights) {
+                Ok(grant) => grant.map(|c| c.raw()),
+                Err(crate::file_cap::TreeError::Invalid) => None,
+                Err(crate::file_cap::TreeError::Full) => {
+                    azos_decision::record(
+                        azos_decision::Rule::CapDenial, azos_decision::Verdict::Refuse, tid,
+                        [kind.denial_code() as u64, azos_decision::numbers::DenialWhy::TreeTableFull.code(), 0],
+                    );
+                    return SeedOutcome::TreeTableFull;
+                }
+            }
+        }
         // `swap.NAME` is the right to swap the area of that `[swap.NAME]` row.
         CapKind::Node if target.starts_with(azos_abi::cap::swap_name::PREFIX) => {
             crate::swap_cap::swap_grant_cap(tid, target, perms).map(|c| c.raw())

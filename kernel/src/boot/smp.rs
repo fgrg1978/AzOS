@@ -171,12 +171,8 @@ pub(crate) fn cpu_of_dt_reg(reg: u64) -> Option<usize> {
 
 /// A node that is no CPU of this boot (disabled, or past `NR_CPUS`) labels nothing.
 #[cfg(not(target_arch = "x86_64"))]
-fn firmware_labels(n: usize, dtb_ptr: usize, raw: &mut [CpuRaw]) -> topo::Source {
-    if dtb_ptr == 0 {
-        return topo::Source::None;
-    }
-    // SAFETY: `dtb_ptr` is the firmware's blob, mapped and bounds-checked by the parser.
-    let Some(dt) = (unsafe { azos_dtb::dtb_cpu_topology(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }) else {
+fn firmware_labels(n: usize, raw: &mut [CpuRaw]) -> topo::Source {
+    let Some(dt) = super::dt_tree::tree().and_then(azos_dtb::dtb_cpu_topology) else {
         return topo::Source::None;
     };
     let mut stated = dt.has_cpu_map;
@@ -220,10 +216,10 @@ pub(crate) fn report_core_classes(cpus: usize, classes: u64) {
 const SHOWN_GROUPS: usize = 4;
 
 /// Before the scheduler starts.
-pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) {
+pub(crate) fn install_topology(num_cpus: usize) {
     let n = num_cpus.min(topo::MAX_CPUS);
     let mut raw = [CpuRaw::UNKNOWN; topo::MAX_CPUS];
-    let source = firmware_labels(n, dtb_ptr, &mut raw);
+    let source = firmware_labels(n, &mut raw);
     super::numa::place_cpus(n, |cpu, node| raw[cpu].node = node as u32);
     let built = topo::build(&raw[..n], source);
     topo::install(&built);

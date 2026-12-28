@@ -447,10 +447,18 @@ $(AUDREF_ELF): $(call cargo_elf_deps,$(AUDREF_DIR)) crates/drivers/console/src/k
 	cp $(AUDREF_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PRESSD_ELF): $(call cargo_elf_deps,$(PRESSD_DIR)) \
+$(OUT_BUILD)/pressure-test.features: $(RV_USER_KCONFIG)
+$(AARCH64_DIR)/pressure-test.features: $(AARCH64_USER_KCONFIG)
+$(X86_64_DIR)/pressure-test.features: $(X86_64_KCONFIG)
+$(OUT_BUILD)/pressure-test.features $(AARCH64_DIR)/pressure-test.features $(X86_64_DIR)/pressure-test.features: FORCE
+	@mkdir -p $(@D)
+	@flags="$$(sed -n 's/^CONFIG_PRESSURE_FREEZE_TEST=y$$/--features=pressure-freeze-test/p' "$(filter-out FORCE,$^)")"; \
+	    printf '%s\n' "$$flags" | cmp -s - $@ || printf '%s\n' "$$flags" >$@
+
+$(PRESSD_ELF): $(OUT_BUILD)/pressure-test.features $(call cargo_elf_deps,$(PRESSD_DIR)) \
     userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
-	cd $(PRESSD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
+	cd $(PRESSD_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $$(cat "$(OUT_BUILD)/pressure-test.features")
 	cp $(PRESSD_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -611,9 +619,9 @@ $(LATBENCH_ELF): $(call cargo_elf_deps,$(LATBENCH_DIR)) userspace/rustc_stable_m
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 $(ABITEST_ELF): $(call cargo_elf_deps,$(ABITEST_DIR)) $(ABICHILD_DIR)/src/shared.rs $(ABICHILD_DIR)/src/notes.rs crates/core/recovery/src/crashdump.rs \
-    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(RV_USER_KCONFIG)
 	@mkdir -p $(OUT_BUILD)
-	cd $(ABITEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
+	cd $(ABITEST_DIR) && export KCONFIG_CONFIG='$(abspath $(RV_USER_KCONFIG))' CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	cp $(ABITEST_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -635,9 +643,9 @@ $(IPCTEST_ELF): $(call cargo_elf_deps,$(IPCTEST_DIR)) userspace/rustc_stable_met
 	cp $(IPCTEST_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(MEMPRESS_ELF): $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
+$(MEMPRESS_ELF): $(OUT_BUILD)/pressure-test.features $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(OUT_BUILD)
-	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
+	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $$(cat "$(OUT_BUILD)/pressure-test.features")
 	cp $(MEMPRESS_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -1031,10 +1039,10 @@ $(AUDREF_ELF_AARCH64): $(call cargo_elf_deps,$(AUDREF_DIR)) crates/drivers/conso
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/audref $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(PRESSD_ELF_AARCH64): $(call cargo_elf_deps,$(PRESSD_DIR)) \
+$(PRESSD_ELF_AARCH64): $(AARCH64_DIR)/pressure-test.features $(call cargo_elf_deps,$(PRESSD_DIR)) \
     userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
-	cd $(PRESSD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
+	cd $(PRESSD_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $$(cat "$(AARCH64_DIR)/pressure-test.features")
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/pressd $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -1154,9 +1162,9 @@ $(LATBENCH_ELF_AARCH64): $(call cargo_elf_deps,$(LATBENCH_DIR)) userspace/rustc_
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 $(ABITEST_ELF_AARCH64): $(call cargo_elf_deps,$(ABITEST_DIR)) $(ABICHILD_DIR)/src/shared.rs $(ABICHILD_DIR)/src/notes.rs crates/core/recovery/src/crashdump.rs \
-    userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
+    userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(AARCH64_USER_KCONFIG)
 	@mkdir -p $(AARCH64_DIR)
-	cd $(ABITEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
+	cd $(ABITEST_DIR) && export KCONFIG_CONFIG='$(abspath $(AARCH64_USER_KCONFIG))' CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/abitest $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -1178,10 +1186,10 @@ $(IPCTEST_ELF_AARCH64): $(call cargo_elf_deps,$(IPCTEST_DIR)) userspace/rustc_st
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ipctest $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(MEMPRESS_ELF_AARCH64): $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py \
+$(MEMPRESS_ELF_AARCH64): $(AARCH64_DIR)/pressure-test.features $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py \
     $(SYSIMG_MODE)
 	@mkdir -p $(AARCH64_DIR)
-	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
+	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $$(cat "$(AARCH64_DIR)/pressure-test.features")
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/mempress $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -1241,7 +1249,7 @@ $(COMPCLI_ELF_X86_64): $(call cargo_elf_deps,$(COMPCLI_DIR)) userspace/rustc_sta
 $(ABITEST_ELF_X86_64): $(call cargo_elf_deps,$(ABITEST_DIR)) $(ABICHILD_DIR)/src/shared.rs $(ABICHILD_DIR)/src/notes.rs crates/core/recovery/src/crashdump.rs \
     userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
-	cd $(ABITEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
+	cd $(ABITEST_DIR) && export KCONFIG_CONFIG='$(abspath $(X86_64_KCONFIG))' CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/abitest $@
 
 $(IPCTEST_ELF_X86_64): $(call cargo_elf_deps,$(IPCTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
@@ -1260,10 +1268,10 @@ $(NTFILES_ELF_X86_64): $(call cargo_elf_deps,$(NTEST_DIR)) userspace/rustc_stabl
 	cd $(NTEST_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) --bin ntfiles
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/ntfiles $@
 
-$(MEMPRESS_ELF_X86_64): $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+$(MEMPRESS_ELF_X86_64): $(X86_64_DIR)/pressure-test.features $(call cargo_elf_deps,$(MEMPRESS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
     $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
-	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
+	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $$(cat "$(X86_64_DIR)/pressure-test.features")
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/mempress $@
 
 $(STRESS_ELF_X86_64): $(call cargo_elf_deps,$(STRESS_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
@@ -1534,9 +1542,9 @@ ports: $(PORTS_ELF_riscv64) $(PORTS_ELF_aarch64) $(PORTS_ELF_x86_64)
 # row grants it the entropy capability and the `net` op class (nothing ships it
 # yet).
 SDKTEST_DIR      := userspace/tests/sdktest
-SDK_TEST_ELFS_riscv64 = $(SDKTEST_ELF) $(TLSPROBE_ELF)
-SDK_TEST_ELFS_aarch64 = $(SDKTEST_ELF_AARCH64) $(TLSPROBE_ELF_AARCH64)
-SDK_TEST_ELFS_x86_64  = $(SDKTEST_ELF_X86_64) $(TLSPROBE_ELF_X86_64)
+SDK_TEST_ELFS_riscv64 = $(SDKTEST_ELF) $(SDKDIR_ELF) $(TLSPROBE_ELF)
+SDK_TEST_ELFS_aarch64 = $(SDKTEST_ELF_AARCH64) $(SDKDIR_ELF_AARCH64) $(TLSPROBE_ELF_AARCH64)
+SDK_TEST_ELFS_x86_64  = $(SDKTEST_ELF_X86_64) $(SDKDIR_ELF_X86_64) $(TLSPROBE_ELF_X86_64)
 SDK_TEST_ELFS         = $(if $(SDK_TEST_ON),$(SDK_TEST_ELFS_$(KCONFIG_ISA)))
 
 # The allocator benchmark is also a native std program, built with the SDK
@@ -1591,25 +1599,25 @@ sdk-check: $(RV_USER_KCONFIG) $(AARCH64_USER_KCONFIG) $(X86_64_KCONFIG)
 	cd tests/host/stdrt-tests && CARGO_TARGET_DIR="$(OUT_TGT)/tests/host/stdrt-tests" $(CARGO) test --release
 	cd crates/core/libsys-macros && CARGO_TARGET_DIR="$(OUT_TGT)/crates/core/libsys-macros" $(CARGO) test --offline
 
-$(SDKTEST_ELF): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+$(SDKTEST_ELF) $(SDKDIR_ELF): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
     $(RV_USER_KCONFIG) $(SDK_KEY_riscv64)
 	@mkdir -p $(OUT_BUILD)
-	$(SDK_BUILD_riscv64) --manifest-path $(SDKTEST_DIR)/Cargo.toml
-	$(call strip_image,$(SDK_OUT_riscv64)/sdktest)
+	$(SDK_BUILD_riscv64) --manifest-path $(SDKTEST_DIR)/Cargo.toml --bin $(@F:.elf=)
+	$(call strip_image,$(SDK_OUT_riscv64)/$(@F:.elf=))
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SDKTEST_ELF_AARCH64): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+$(SDKTEST_ELF_AARCH64) $(SDKDIR_ELF_AARCH64): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
     $(AARCH64_USER_KCONFIG) $(SDK_KEY_aarch64)
 	@mkdir -p $(dir $@)
-	$(SDK_BUILD_aarch64) --manifest-path $(SDKTEST_DIR)/Cargo.toml
-	$(call strip_image,$(SDK_OUT_aarch64)/sdktest)
+	$(SDK_BUILD_aarch64) --manifest-path $(SDKTEST_DIR)/Cargo.toml --bin $(@F:.elf=)
+	$(call strip_image,$(SDK_OUT_aarch64)/$(@F:.elf=))
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(SDKTEST_ELF_X86_64): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
+$(SDKTEST_ELF_X86_64) $(SDKDIR_ELF_X86_64): $(call cargo_elf_deps,$(SDKTEST_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
     $(X86_64_KCONFIG) $(SDK_KEY_x86_64)
 	@mkdir -p $(dir $@)
-	$(SDK_BUILD_x86_64) --manifest-path $(SDKTEST_DIR)/Cargo.toml
-	$(call strip_image,$(SDK_OUT_x86_64)/sdktest)
+	$(SDK_BUILD_x86_64) --manifest-path $(SDKTEST_DIR)/Cargo.toml --bin $(@F:.elf=)
+	$(call strip_image,$(SDK_OUT_x86_64)/$(@F:.elf=))
 	@echo "[SDK] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 $(PKGD_ELF_X86_64): $(call cargo_elf_deps,$(PKGD_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \
@@ -1677,10 +1685,10 @@ $(AUDREF_ELF_X86_64): $(call cargo_elf_deps,$(AUDREF_DIR)) crates/drivers/consol
 	cd $(AUDREF_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/audref $@
 
-$(PRESSD_ELF_X86_64): $(call cargo_elf_deps,$(PRESSD_DIR)) \
+$(PRESSD_ELF_X86_64): $(X86_64_DIR)/pressure-test.features $(call cargo_elf_deps,$(PRESSD_DIR)) \
     userspace/rustc_stable_metadata.py $(SYSIMG_MODE) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
-	cd $(PRESSD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
+	cd $(PRESSD_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $$(cat "$(X86_64_DIR)/pressure-test.features")
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/pressd $@
 
 $(LOGIND_ELF_X86_64): $(call cargo_elf_deps,$(LOGIND_DIR)) userspace/rustc_stable_metadata.py $(SYSIMG_MODE) \

@@ -35,7 +35,7 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
     };
     let own = handle == SELF;
     let opw = match at(1) % 5 {
-        0 => DOMAIN_SUBREAPER as u64,
+        0 => DOMAIN_ADOPT_ORPHANS as u64,
         1 => azos_abi::invoke::RETIRED_OPS[1] as u64,
         2 => DOMAIN_UPTIME as u64,
         3 => LOG_CONSOLE_WRITE as u64,
@@ -75,11 +75,11 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
             || d.request != 0
             || a3 | a4 | a5 != 0
             || d.words[..d.n_words as usize].iter().skip(azos_abi::invoke::op_words(opw as u16)).any(|&w| w != 0));
-    if own && !regs && opw & 0xFFFF == DOMAIN_SUBREAPER as u64 {
+    if own && !regs && opw & 0xFFFF == DOMAIN_ADOPT_ORPHANS as u64 {
         let einval = Status::Invalid.to_syscall_ret();
         if refused {
             assert_eq!(rc, einval, "a descriptor the entry must refuse was served");
-        } else if d.n_words == 0 || d.words[0] == SUBREAPER_GET {
+        } else if d.n_words == 0 || d.words[0] == ADOPT_ORPHANS_GET {
             assert_eq!(rc, 0, "a well-formed read of the subreaper mark failed");
         }
     }

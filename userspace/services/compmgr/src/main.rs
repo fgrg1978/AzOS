@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! First ring-3 component, and the only supervisor of the rows that start.
 //! The kernel starts and restarts the manager itself.
-//! A child's end is `domain::reap_any(0)`, which does not block. Successors
+//! A child's end is `domain::next_child_exit(0)`, which does not block. Successors
 //! start once, after the whole reap, because a session's tasks end together.
 
 #![no_std]
@@ -192,7 +192,12 @@ impl Kernel {
     fn start(&mut self, path: &[u8], image: &[u8]) -> Result<u32, i32> {
         let mut storage = [0; azos_abi::ushell::SPAWN_REQ_SIZE + core::mem::size_of::<azos_abi::ushell::Move>()];
         let req = request::child_request(&mut storage).ok_or(-(sys::Status::Invalid as i32))?;
-        let launch = sys::domain::launch_for(image).map_err(|e| -i32::from(e.code()))?;
+        let launch = sys::domain::launch_for(image).map_err(|e| {
+            if e == azos_abi::call_error::SpawnError::NoGrant {
+                note(image, b"no launch grant", None);
+            }
+            -i32::from(e.code())
+        })?;
         self.scratch.fresh(image).map_err(|e| -i32::from(e.code()))?;
         match sys::domain::spawn(launch, path, Some(req)) {
             Ok(child) => {
@@ -406,7 +411,7 @@ fn main() -> ! {
     let mut woke = None;
     let mut reported = false;
     loop {
-        while let Ok((task, note)) = sys::domain::reap_any(0) {
+        while let Ok((task, note)) = sys::domain::next_child_exit(0) {
             host.ended(task.raw());
             tree.on_exit(task.raw(), note.code(), host);
         }

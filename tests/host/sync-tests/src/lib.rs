@@ -74,6 +74,11 @@
 //! moved::<azos_sync_tests::claim::ClaimGuard<'static, u32>>();
 //! ```
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 // The real preemption modules — no stubs, no copies.
 /// The held-lock table (`held::PI_HELD`) is process-global: every test that
 /// takes a `kmutex::Mutex` holds this lock, so the tests that fill or read the
@@ -2687,9 +2692,7 @@ mod spin_tests {
     #[test]
     fn qspinlock_nodes_freed_after_contention() {
         let _g = crate::tests::guard();
-        if !crate::qspinlock::ON {
-            return;
-        }
+        host_needs!(crate::qspinlock::ON, "CONFIG_SPINLOCK_IMPL_MCS=y");
         static L: SpinLock<u64> = SpinLock::new(0);
         let ts: Vec<_> = (1..=4)
             .map(|h| std::thread::spawn(move || {

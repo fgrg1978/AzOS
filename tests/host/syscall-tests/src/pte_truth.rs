@@ -307,7 +307,7 @@ fn a_failed_store_after_the_range_was_mapped_again_puts_nothing_back() {
 /// the child's mappings are cloned, or the child would get a marker with no
 /// entry in its share of the pool (the pool was shared before the store) and
 /// die on its first touch. The fork's hold lasts until the clone.
-/// **Canary** `fork-hold-canary`: the hold ends with the walk.
+/// **Canary** `clone-hold-canary`: the hold ends with the walk.
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn the_reclaimer_takes_no_page_of_a_parent_until_its_fork_is_cloned() {
@@ -344,7 +344,7 @@ fn the_reclaimer_takes_no_page_of_a_parent_until_its_fork_is_cloned() {
 /// fork to end, so the child gets the parent's marker (and its share of the
 /// pool's copy) and reads the page, not a zero page. Needs the compressed pool
 /// (Kconfig MM_RECLAIM_COMPRESS).
-/// **Canary** `fork-hold-canary`: the sibling restores at once, the child's
+/// **Canary** `clone-hold-canary`: the sibling restores at once, the child's
 /// slot stays empty and it reads zeros.
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]

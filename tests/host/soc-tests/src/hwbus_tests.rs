@@ -5,7 +5,6 @@ use crate::support::*;
 use azos_hwbus::Device;
 use azos_soc::clk::ClockTree;
 use azos_soc::consumer::Sel;
-use azos_soc::fdt::Fdt;
 use azos_soc::fixed::FixedClock;
 use azos_soc::jh7110::Jh7110Clk;
 use azos_soc::{Error, NodeId};
@@ -13,7 +12,7 @@ use azos_soc::{Error, NodeId};
 #[test]
 fn a_device_carries_the_tree_node_its_resources_are_looked_up_from() {
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let node = uart(&fdt);
     let (base, size) = fdt.reg(node).unwrap();
     let dev = Device::dt("serial@10000000", b"snps,dw-apb-uart\0", base, size, 0).with_dt_node(node.0);
@@ -42,7 +41,7 @@ fn a_device_that_did_not_come_from_the_tree_has_no_node() {
     assert_eq!(Device::virtio_mmio(0x1000_1000, 0x1000, 1, 2).dt_node, None);
     // Nothing to look up from: the caller's error, not a silent default.
     let blob = board();
-    let fdt = Fdt::parse(&blob).unwrap();
+    let fdt = azos_dtb::check(&blob).unwrap().fdt();
     let tree = ClockTree::new();
     assert_eq!(tree.get(&fdt, NodeId(0), Sel::Index(0)).unwrap_err(), Error::NotFound);
 }

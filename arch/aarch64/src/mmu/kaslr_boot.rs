@@ -45,22 +45,8 @@ fn rndrrs() -> Option<u64> {
     }
 }
 
-/// `dtb_bytes` is how much of the tree the identity map covers. A tree whose `totalsize` overlaps `[img, img_end)` is not read.
-///
-/// # Safety
-/// `dtb` is readable and writable for `dtb_bytes` bytes when `dtb_bytes` is not 0.
-unsafe fn seed(dtb: u64, dtb_bytes: usize, img: u64, img_end: u64) -> (Option<u64>, u64) {
+fn seed(dt: Option<u64>) -> (Option<u64>, u64) {
     let hw = rndrrs();
-    // QEMU puts the Image inside the window the tree was given, so use the header's `totalsize`.
-    // SAFETY: the caller's contract.
-    let dt_len = if dtb_bytes != 0 { unsafe { shared::fdt_size(dtb as *const u8, dtb_bytes) } } else { None };
-    let dt = match dt_len {
-        Some(n) if !shared::overlaps(dtb, n as u64, img, img_end.wrapping_sub(img)) => {
-            // SAFETY: the caller's contract; the tree is `n` bytes, all inside the window.
-            unsafe { shared::take_dt_seed(dtb as *mut u8, n) }
-        }
-        _ => None,
-    };
     let sources = (hw.is_some() as u64) * SEED_HW | (dt.is_some() as u64) * SEED_DT;
     (shared::mix(hw, dt), sources)
 }
@@ -70,16 +56,14 @@ unsafe fn seed(dtb: u64, dtb_bytes: usize, img: u64, img_end: u64) -> (Option<u6
 /// # Safety
 /// Boot CPU, EL1, identity map live, before any relocation and before the upper-half jump.
 pub unsafe fn boot(
-    dtb: u64,
-    dtb_bytes: usize,
+    dt: Option<u64>,
     img: u64,
     img_end: u64,
     rela: u64,
     rela_end: u64,
     link_pa: u64,
 ) -> Result<(), Failure> {
-    // SAFETY: the caller's contract.
-    let (entropy, sources) = unsafe { seed(dtb, dtb_bytes, img, img_end) };
+    let (entropy, sources) = seed(dt);
     let bytes = img_end.wrapping_sub(img);
     let link_va = KERNEL_VA_OFFSET | link_pa;
     let (plan, delta) = run_plan(link_va, img, bytes, entropy);

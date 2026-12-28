@@ -36,6 +36,10 @@ host_job mutant_row "iommu: interrupt entry past the unit canary" iommu-intr-pas
 host_job mutant_row "iommu: order to another unit canary" fleet-first-unit
 host_job mutant_row "iommu: group across units canary" fleet-group-across
 host_job mutant_row "iommu: remapping assumed canary" fleet-remap-assumed
+host_job mutant_row "virtio-blk: staging open in the device canary" blk-staging-open-inflight
+host_job mutant_row "virtio-blk: staging open unclaimed canary" blk-staging-open-unclaimed
+host_job mutant_row "virtio-blk: staging read before done canary" blk-staging-read-early
+host_job mutant_row "virtio-blk: staging static mut canary" blk-staging-static-mut
 host_job mutant_row "iommu: kept region unmapped canary" kept-region-unmapped
 host_job mutant_row "iommu: kept memory unbounded canary" kept-memory-unbounded
 # A domain that comes to nothing gives its table back; one a unit may still walk does not.

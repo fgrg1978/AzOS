@@ -17,6 +17,10 @@ A scenario is a kernel selection, a command line and the checks that must go
 red with them; `pass` is the row with none. A canary row passes only when its
 checks are red and the program got as far as they matter, so a boot that died
 early does not read as a canary doing its job.
+
+The x86_64 RAM-floor canary sets the guest's RAM to the configured minimum
+before firmware reservations. It passes only if the boot is stopped on the
+resulting refusal during console polling.
 """
 import math
 import os
@@ -31,6 +35,7 @@ CHECKS = ("attach", "past-ram", "contents", "verdicts", "swap-out", "purge", "pr
 # name: (kernel selection, command line, checks that must be red)
 SCENARIOS = {
     "pass": ("", "", ()),
+    "ram-floor-canary": ("", "", ()),
     # Superpage reservations and a compaction budget: the program leaves one page in every free block, the
     # compactor makes a block whole, and the pages read back whole.
     "compact": ("CONFIG_MM_THP_RESV=y,CONFIG_MM_COMPACT_BUDGET_PAGES=512", "", ()),
@@ -63,8 +68,6 @@ SCENARIOS = {
     # canary changes what the medium gives back: the tag refuses it.
     "swap-volume": ("CONFIG_MM_SWAP_BACKEND_EXTENTS=y", "", ()),
     "swap-volume-canary": ("CONFIG_MM_SWAP_BACKEND_EXTENTS=y", "canary=swap-read-flip", ("contents",)),
-    # The pressure service of the topology never starts (its image is deferred to a package), so the kernel ends the
-    # listed Domain itself once it stays critical past the deadline, and nothing else.
     "last-resort": ("", "", ()),
     "last-resort-canary": ("", "canary=last-resort-skip", ("last-resort",)),
 }
@@ -75,16 +78,23 @@ SWAP_VOLUME_MIB = 32
 TOPOLOGY_ROWS = {
     "swap-volume": '\n[volume.swapvol]\npartition = "gpt:%s"\nmount = "/swap"\n\n[swap.swap1]\nvolume = "swapvol"\n' % SWAP_VOLUME_GUID,
     "last-resort": (
-        '\n[task.PRESSD.ELF]\nclass = "soft_rt"\npriority = 10\nperiod_us = 100000\nruntime_us = 2000\nmem_pages = 64\n'
-        'mem = "locked"\ninstall = "deferred"\ncaps = [\n    { kind = "domain", target = "victim.MEMPRESS.ELF", perm = "rw" },\n]\n'
+        '\n[task.PRESSD.ELF]\nclass = "soft_rt"\npriority = 16\nperiod_us = 100000\nruntime_us = 2000\nmem_pages = 64\n'
+        'mem = "locked"\nstart = true\nrestart = "no"\ncaps = [\n    { kind = "domain", target = "victim.MEMPRESS.ELF", perm = "rw" },\n]\n'
         '\n[pressure_service]\ntask = "PRESSD.ELF"\ntrim_wait_ms = 500\nterminates = ["MEMPRESS.ELF"]\n'
     ),
 }
 
 SEGMENT = 16 * 4096
 PROGRAM_ENDED = re.compile(r"\[compmgr\] exit MEMPRESS\.ELF")
+BOOT_REFUSED = re.compile(r"\[MM\] boot refused: [^\r\n]+(?=\r?\n)")
+RAM_BELOW_MIN = re.compile(r"\[MM\] boot refused: (\d+) MiB RAM below minimum (\d+) MiB \(BOOT_MIN_RAM_MIB\)")
 LAST_RESORT = re.compile(r"\[RECLAIM\] pressure service silent for \d+ ms while its list stayed critical: ended (\S+) \((\d+) tasks")
-LAST_RESORT_ENDED = re.compile(LAST_RESORT.pattern + r"|" + PROGRAM_ENDED.pattern)
+PRESSD_PARKED = "[pressd] parked for last-resort test"
+PRESSURE_HELD = "[MEMPRESS] holding critical pressure"
+PRESSURE_SURVIVED = "[MEMPRESS] survived critical pressure"
+SHELL_REPLY = "last-resort shell alive"
+LAST_RESORT_ENDED = re.compile(LAST_RESORT.pattern + r"|" + re.escape(PRESSURE_SURVIVED))
+BOOT_FAILURE = re.compile(r"KERNEL PANIC|\[FATAL\]|AARCH64-TRAP\] unhandled")
 
 
 def lines_of(console):
@@ -217,25 +227,36 @@ def judge_kill_order(console):
     return None
 
 
-def told(console):
-    """Did the program hear its pressure: the boot got as far as the last resort's rule."""
-    return any(line.startswith("[MEMPRESS] event level=") for line in lines_of(console))
-
-
-def judge_last_resort(console):
-    """Why the kernel's last resort did not end the listed Domain, and it alone, or None."""
+def judge_last_resort(console, canary=False):
+    """Require the same pressure and a live shell in the normal and mutated boots."""
     ls = lines_of(console)
-    if not told(console):
-        return "the program was never told its pressure: the boot did not get as far as the rule"
-    ended = [m.group(1) for m in (LAST_RESORT.search(line) for line in ls) if m]
-    if not ended:
-        return "no `[RECLAIM] pressure service silent ... ended` line"
-    if any(name != "MEMPRESS.ELF" for name in ended):
-        return "the last resort ended a Domain off the list: %s" % ", ".join(ended)
-    if not any(r == "last-resort" for r, *_ in decisions(ls)):
-        return "no `last-resort` decision record"
-    if has(ls, "[RECLAIM] OUT OF MEMORY"):
-        return "a Domain was ended for the machine's memory as well: %s" % next(line for line in ls if "[RECLAIM] OUT OF MEMORY" in line)
+    if BOOT_FAILURE.search(console) or first_kill(ls) is not None:
+        return "unexpected fault or memory kill"
+    if not has(ls, "[TOPO] source: signed /fat/CAPS.TOM"):
+        return "the signed pressure-service row was not installed"
+    parked, held = first(ls, PRESSD_PARKED), first(ls, PRESSURE_HELD)
+    critical = first(ls, "[MEMPRESS] event level=2")
+    if parked is None or held is None or critical is None or max(parked, critical) >= held:
+        return "PRESSD did not park or MEMPRESS did not hold critical pressure"
+    if any(re.match(r"\[compmgr\] (exit|stopped|restart) (PRESSD|SH)\.ELF ", line) for line in ls):
+        return "the pressure service or shell left its original instance"
+    ends = [(i, m.group(1), int(m.group(2))) for i, line in enumerate(ls) if (m := LAST_RESORT.search(line))]
+    records = [(v, n) for r, v, _, n in decisions(ls) if r == "last-resort"]
+    survived = first(ls, PRESSURE_SURVIVED)
+    if canary:
+        if ends or records or survived is None or survived <= held:
+            return "the canary did not keep MEMPRESS alive through the hold"
+        outcome = survived
+    else:
+        if len(ends) != 1 or ends[0][1:] != ("MEMPRESS.ELF", 1) or survived is not None:
+            return "the kernel did not end exactly the single listed task"
+        if len(records) != 1 or records[0][0] != "deny" or records[0][1][1:] != (0, 1):
+            return "no matching last-resort decision"
+        outcome = ends[0][0]
+        if outcome <= held:
+            return "the kernel stopped MEMPRESS before the pressure hold"
+    if not any(line.strip() == SHELL_REPLY for line in ls[outcome + 1:]):
+        return "the shell did not answer after the pressure test"
     return None
 
 
@@ -297,23 +318,44 @@ def compacted(console):
     return bool(m and int(m[1]) and int(m[2]))
 
 
-def boot(repo, env, selection, cmdline, accel, log, limit, ended=PROGRAM_ENDED, keep=False):
-    """`make qemu` until the console says `ended`, in a process group of its own. Its console. `keep`: boot the volume
-    already at QEMU_VOLUME instead of a fresh copy of the built one."""
+def boot(repo, env, selection, cmdline, accel, log, limit, ended=PROGRAM_ENDED, keep=False, ram_mib=None, shell_probe=False):
+    """Return the console and any boot refusal that stopped polling. `keep` reuses the guest's volume."""
     # `qemu` builds first: the same selection, or it boots another kernel.
     args = ["make", "-C", repo, "qemu", selection, "QEMU_ACCEL=%s" % accel] + (["QEMU_KEEP_VOLUME=1"] if keep else [])
     if cmdline:
         args.append("QEMU_CMDLINE=%s" % cmdline)
+    if ram_mib is not None:
+        args.append(f"QEMU_RAM={ram_mib}M")
     with open(log, "wb") as out:
-        p = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        p = subprocess.Popen(args, env=env, stdin=subprocess.PIPE if shell_probe else subprocess.DEVNULL,
+                             stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
     marker = os.path.join(os.environ.get("GATE_PGROUP_DIR", ""), str(p.pid)) if os.environ.get("GATE_PGROUP_DIR") else None
     if marker:
         open(marker, "w").close()
     end = time.monotonic() + limit
+    refusal = None
+    sent = False
     try:
         while time.monotonic() < end and p.poll() is None:
             with open(log, "rb") as f:
                 text = f.read().decode("utf-8", "replace")
+            denied = BOOT_REFUSED.search(text)
+            if denied:
+                refusal = denied[0]
+                break
+            if shell_probe:
+                if BOOT_FAILURE.search(text):
+                    break
+                if not sent and ended.search(text) and "azos$ " in text:
+                    try:
+                        p.stdin.write(("echo " + SHELL_REPLY + "\r").encode())
+                        p.stdin.flush()
+                    except BrokenPipeError:
+                        break
+                    sent = True
+                if not sent or SHELL_REPLY not in (line.strip() for line in lines_of(text)):
+                    time.sleep(0.5)
+                    continue
             if ended.search(text):
                 # The console task prints the ring every 50 ms: its last records.
                 time.sleep(1)
@@ -325,13 +367,19 @@ def boot(repo, env, selection, cmdline, accel, log, limit, ended=PROGRAM_ENDED, 
         except ProcessLookupError:
             pass
         p.wait()
+        if p.stdin is not None:
+            p.stdin.close()
         if marker:
             os.unlink(marker)
     with open(log, "rb") as f:
-        return f.read().decode("utf-8", "replace")
+        return f.read().decode("utf-8", "replace"), refusal
 
 
 def run(isa, scenario):
+    ram_canary = scenario == "ram-floor-canary"
+    if ram_canary and isa != "x86_64":
+        print("The RAM-floor canary requires x86_64")
+        return 2
     select, cmdline, want_red = SCENARIOS[scenario]
     repo = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
     out_root = os.environ["AZOS_OUT"]
@@ -344,14 +392,49 @@ def run(isa, scenario):
     defconfig = "generic-sbc-%s-dev+qemu+reclaim" % isa
     sel = {"riscv64": "RISCV64_SELECT", "aarch64": "AARCH64_SELECT", "x86_64": "X86_64_SELECT"}[isa]
     selection = "%s=%s" % (sel, select)
-    for goal in (["defconfig-" + defconfig], ["build", selection]):
-        with open(log + ".make", "wb") as out:
-            r = subprocess.run(["make", "-C", repo] + goal, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+    last_resort = scenario.startswith("last-resort")
+
+    def build(*goal):
+        with open(log + ".make", "ab") as out:
+            r = subprocess.run(["make", "-C", repo, *goal], env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         if r.returncode:
             print("make %s failed; log kept: %s.make" % (goal[0], log))
+        return r.returncode == 0
+
+    with open(log + ".make", "w"):
+        pass
+    if not build("defconfig-" + defconfig):
+        return 1
+    if last_resort:
+        with open(cfg, "r+") as f:
+            config = f.read()
+            config = re.sub(r"^CONFIG_TOPOLOGY_SOURCE_.*\n", "", config, flags=re.M)
+            for symbol in ("USERSPACE_PRESSD", "PRESSURE_FREEZE_TEST", "TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN"):
+                config = re.sub(rf"^(?:CONFIG_{symbol}=.*|# CONFIG_{symbol} is not set)\n", "", config, flags=re.M)
+                config += "CONFIG_%s=y\n" % symbol
+            f.seek(0)
+            f.write(config)
+            f.truncate()
+        if not build("olddefconfig"):
             return 1
+        with open(cfg) as f:
+            required = {"CONFIG_PRESSURE_FREEZE_TEST=y", "CONFIG_CONSOLE_PROGRAM_SH=y",
+                        "CONFIG_TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN=y", "CONFIG_CANARY_RUNTIME=y"}
+            if not required.issubset(f.read().splitlines()):
+                print("the reclaim cell lost the freeze, shell, signed topology or runtime canaries")
+                return 1
+    if not build("build", selection):
+        return 1
     with open(cfg) as f:
-        ram = int(re.search(r"^CONFIG_RAM_SIZE=(\d+)$", f.read(), re.M).group(1))
+        config = f.read()
+    ram = int(re.search(r"^CONFIG_RAM_SIZE=(\d+)$", config, re.M).group(1))
+    floor = None
+    if ram_canary:
+        value = re.search(r"^CONFIG_BOOT_MIN_RAM_MIB=([1-9]\d*)$", config, re.M)
+        if not value:
+            print("The RAM-floor canary requires a positive BOOT_MIN_RAM_MIB")
+            return 1
+        floor = int(value[1])
     accel = "tcg"
     if isa == "aarch64" and subprocess.run([os.path.join(repo, "tools/dev/qemu_hvf.sh")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
         accel = "hvf"
@@ -362,19 +445,28 @@ def run(isa, scenario):
         if why:
             print("%s; log kept: %s" % (why, log))
             return 1
-    ended = LAST_RESORT_ENDED if scenario.startswith("last-resort") else PROGRAM_ENDED
-    console = boot(repo, env, selection, cmdline, accel, log, int(os.environ.get("RECLAIM_ROW_LIMIT", "900" if accel != "tcg" or isa != "x86_64" else "1800")),
-                   ended, topo)
-    if scenario.startswith("last-resort"):
-        why = judge_last_resort(console)
-        if want_red and not told(console):
+    ended = LAST_RESORT_ENDED if last_resort else PROGRAM_ENDED
+    console, refusal = boot(repo, env, selection, cmdline, accel, log,
+                            int(os.environ.get("RECLAIM_ROW_LIMIT", "900" if accel != "tcg" or isa != "x86_64" else "1800")),
+                            ended, topo, ram_mib=floor, shell_probe=last_resort)
+    if ram_canary:
+        match = RAM_BELOW_MIN.fullmatch(refusal or "")
+        if match and int(match[1]) < int(match[2]) == floor:
+            print(f"ok: stopped on {refusal}")
+            return 0
+        print(f"Expected a prompt BOOT_MIN_RAM_MIB refusal; log kept: {log}")
+        return 1
+    denied = BOOT_REFUSED.search(console)
+    if denied:
+        print(f"{denied[0]}; log kept: {log}")
+        return 1
+    if last_resort:
+        why = judge_last_resort(console, canary=bool(want_red))
+        if why:
             print("%s; log kept: %s" % (why, log))
             return 1
-        if (why is None) == (not want_red):
-            print("ok: %s" % (why or "the listed Domain ended by the kernel, and no other"))
-            return 0
-        print("%s; log kept: %s" % (why or "a canary that should have gone red did not", log))
-        return 1
+        print("ok: " + ("canary left MEMPRESS alive" if want_red else "kernel ended only the listed Domain"))
+        return 0
     if scenario.startswith(("pinned-", "kill-order")):
         which = scenario.replace("-canary", "")
         why = judge_kill_order(console) if which == "kill-order" else judge_pinned(which, console)
@@ -475,20 +567,28 @@ def self_test():
     on_volume = GOOD.replace("[SWAP] file /fat/SWAP.AZS: 8 segment slots to start", "[SWAP] volume swapvol: 192 segment slots in fixed extents, encrypted")
     expect("swap on a volume", [], on_volume)
     expect("a volume with no slots", ["attach"], on_volume.replace("192 segment", "0 segment"))
-    ended = "[RECLAIM] pressure service silent for 3000 ms while its list stayed critical: ended MEMPRESS.ELF (1 tasks, stall 900 per mille)\n"
+    pressure = ("[TOPO] source: signed /fat/CAPS.TOM\n" + PRESSD_PARKED + "\n"
+                + "[MEMPRESS] event level=2 told=4\n" + PRESSURE_HELD + "\n")
+    ended = "[RECLAIM] pressure service silent for 2000 ms while its list stayed critical: ended MEMPRESS.ELF (1 tasks, stall 900 per mille)\n"
     rec = "[DECISION] last-resort deny subject=7 n=900,0,1\n"
-    if judge_last_resort(GOOD + ended + rec):
-        fails.append("the listed Domain ended by the last resort did not pass")
-    if not judge_last_resort(GOOD + rec):
-        fails.append("no end line passed")
-    if not judge_last_resort(GOOD + ended):
-        fails.append("no last-resort record passed")
-    if not judge_last_resort(GOOD + ended.replace("MEMPRESS.ELF", "COMPMGR.ELF") + rec):
-        fails.append("a Domain off the list ended passed")
-    if not judge_last_resort(ended + rec):
-        fails.append("a boot that never told the program passed")
-    if not judge_last_resort(GOOD + ended + rec + "[RECLAIM] OUT OF MEMORY: ended tid 9 (1 tasks)\n"):
-        fails.append("a second end for the machine's memory passed")
+    reply = SHELL_REPLY + "\n"
+    normal = pressure + ended + rec + reply
+    canary = pressure + PRESSURE_SURVIVED + "\n" + reply
+    if judge_last_resort(normal) or judge_last_resort(canary, canary=True):
+        fails.append("the two valid pressure outcomes did not pass")
+    for marker in (PRESSD_PARKED, "level=2", PRESSURE_HELD, ended, rec, reply, "source: signed"):
+        if not judge_last_resort(normal.replace(marker, "")):
+            fails.append("accepted a boot missing " + marker.strip())
+    if not judge_last_resort(normal.replace("MEMPRESS.ELF", "COMPMGR.ELF")):
+        fails.append("accepted a kill off the pressure list")
+    if not judge_last_resort(normal + ended):
+        fails.append("accepted a second kill")
+    if not judge_last_resort(normal + "[compmgr] exit PRESSD.ELF tid=9 code=1 attempt=1\n"):
+        fails.append("accepted a dead pressure service")
+    if not judge_last_resort(normal, canary=True) or not judge_last_resort(pressure + reply, canary=True):
+        fails.append("accepted a canary without a surviving victim")
+    if not judge_last_resort(normal.replace(reply, "azos$ echo " + reply)):
+        fails.append("accepted the shell's input echo")
     pin = "[MEMPRESS] contents of the partial fill PASS pages=9\n"
     if judge_pinned("pinned-storm", pin + "[DECISION] compress refuse subject=5 n=0,0,0\n"):
         fails.append("a refused storm did not pass")

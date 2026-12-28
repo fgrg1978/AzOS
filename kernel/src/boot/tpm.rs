@@ -256,7 +256,7 @@ type Probed = (Iface, &'static str, Option<(u64, u32)>);
 
 /// x86_64: the TIS window or the CRB the `TPM2` table names, mapped. `None` when there is no table, it names another interface, the control area names unusable buffers, or a window cannot be mapped.
 #[cfg(target_arch = "x86_64")]
-fn probe(_dtb_ptr: usize) -> Option<Probed> {
+fn probe() -> Option<Probed> {
     use azos_tpm::acpi::{Interface, Tpm2Table};
     let p = azos_arch::firmware::platform::platform();
     let (pa, len) = p.acpi.tpm2.filter(|_| !canary!("tpm-acpi-name-skip"))?;
@@ -323,24 +323,18 @@ fn probe(_dtb_ptr: usize) -> Option<Probed> {
 /// riscv64, aarch64: the device tree's first `tcg,tpm-tis-mmio` node (Kconfig `TPM_TIS_MMIO_DT`), else its `tcg,tpm_tis-spi` node.
 /// With neither, a TPM the firmware's ACPI tables name counts as found, not used.
 #[cfg(not(target_arch = "x86_64"))]
-fn probe(dtb_ptr: usize) -> Option<Probed> {
-    if dtb_ptr == 0 {
-        return None;
-    }
-    let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
+fn probe() -> Option<Probed> {
+    let blob = crate::boot::dt_tree::tree()?;
     if azos_limits::TPM_TIS_MMIO_DT && canary!("tpm-tis-mmio-skip") {
         kprintln!("[TPM] canary tpm-tis-mmio-skip: the device tree TIS node is passed over");
     } else if azos_limits::TPM_TIS_MMIO_DT {
         use azos_tpm::mmio::{dt_node, DtNode};
         let mut found = DtNode::Other;
-        // SAFETY: the pointer is the one the firmware handed the kernel; `dtb_devices` bounds every read by the blob's own header.
-        let _ = unsafe {
-            azos_dtb::dtb_devices(blob, &mut |d| {
-                if found == DtNode::Other {
-                    found = dt_node(d.compatible, d.base, d.size);
-                }
-            })
-        };
+        let _ = azos_dtb::dtb_devices(blob, &mut |d| {
+            if found == DtNode::Other {
+                found = dt_node(d.compatible, d.base, d.size);
+            }
+        });
         if found != DtNode::Other {
             FOUND.store(true, Ordering::Relaxed);
         }
@@ -358,8 +352,7 @@ fn probe(dtb_ptr: usize) -> Option<Probed> {
     if FOUND.load(Ordering::Relaxed) {
         return spi;
     }
-    // SAFETY: the tree this boot runs on, whose header bounds every read.
-    if unsafe { azos_dtb::dtb_leaves_out(blob, b"tpm") } {
+    if azos_dtb::dtb_leaves_out(blob, b"tpm") {
         FOUND.store(true, Ordering::Relaxed);
         azos_records::kwarn!("[TPM] the firmware's ACPI tables name a TPM, and only AML says where it answers: TPM not used");
     }
@@ -368,10 +361,9 @@ fn probe(dtb_ptr: usize) -> Option<Probed> {
 
 /// The device tree's `tcg,tpm_tis-spi` node, on `TPM_SPI_BUS`, if a device answers that chip select.
 #[cfg(not(target_arch = "x86_64"))]
-fn probe_spi(blob: *const u8) -> Option<Probed> {
+fn probe_spi(blob: azos_dtb::Dtb<'_>) -> Option<Probed> {
     use azos_devif::Spi as _;
-    // SAFETY: the pointer is the one the firmware handed the kernel; `dtb_spi_slave` bounds every read by the blob's own header.
-    let node = unsafe { azos_dtb::dtb_spi_slave(blob, b"tcg,tpm_tis-spi") }?;
+    let node = azos_dtb::dtb_spi_slave(blob, b"tcg,tpm_tis-spi")?;
     FOUND.store(true, Ordering::Relaxed);
     let (bus, cs) = (azos_limits::TPM_SPI_BUS as u8, node.cs as u8);
     let cs_exists = || node.cs <= u32::from(u8::MAX) && azos_drv_bus::spi::spi_detect(bus, cs);
@@ -437,8 +429,8 @@ fn clock_runs() -> bool {
 }
 
 /// Find the TPM, start it. `false`, boot unchanged, when there is no TPM or it does not work. Call once, at the entropy step: after the device windows are mapped, before anything draws from the pool.
-pub(crate) fn init(dtb_ptr: usize) -> bool {
-    let Some((iface, via, log)) = probe(dtb_ptr) else { return false };
+pub(crate) fn init() -> bool {
+    let Some((iface, via, log)) = probe() else { return false };
     if !clock_runs() {
         azos_records::kwarn!("[TPM] the timebase does not advance: TPM not used");
         return false;

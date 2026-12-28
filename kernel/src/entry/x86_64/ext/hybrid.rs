@@ -33,8 +33,7 @@ pub(crate) fn record_level_this_cpu(cpu: usize) {
             Some(azos_arch::cpu::rdmsr(msr))
         }
         fn wrmsr(&mut self, _: usize, msr: u32, v: u64) -> bool {
-            azos_arch::cpu::wrmsr(msr, v);
-            true
+            azos_arch::cpu::wrmsr_listed(msr, v)
         }
     }
 

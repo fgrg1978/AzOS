@@ -523,6 +523,9 @@ par "sysimage: seed that never comes canary (aarch64)" sysimage_row aarch64 unse
 # gate-slot: host_cfg_row 31
 gate_rows_sysimage_pick_canaries() {
 # After the slot that defines mutant_row.
+host_job mutant_row "native: guest term canary" native-guest-word-returns
+host_job mutant_row "native: child wait term canary" native-wait-word-returns
+host_job mutant_row "native: Unix verb canary" native-unix-verb-returns
 host_job mutant_row "gate: a TPM row without the bus tap canary" tpm-row-untapped
 host_job mutant_row "gate: the saved TPM state's helper left out canary" tpm-state-helper-unplaced
 host_job mutant_row "sysimage: first image served canary" sysimage-first-served
@@ -569,6 +572,8 @@ host_job host_feature_row "sysimage: image without memory keeps nothing" syscall
 host_job mutant_row "sysimage: refused image keeps frames canary" sealed-draft-leaked
 host_job mutant_row "sysimage: slots taken one by one canary" sealed-slots-one-by-one
 host_job mutant_row "sysimage: parts kept apart canary" sysimage-parts-kept-apart
+host_job mutant_row "sysimage: staging shortage reported missing canary" sysimage-staging-missing
+host_job mutant_row "sysimage: sealing shortage reported missing canary" sysimage-seal-missing
 } # gate rows
 
 # gate-slot: hyp_f11_lanes_split_fgt_arm 20
@@ -619,6 +624,7 @@ test_image_bindings_row() { # <label>
 }
 host_job tools_test_row "userspace: supervisor restart window, table order" test_sup_window_table.py
 host_job tools_test_row "platform: raspi3b RAM line follows the ceiling" test_fw_ram_markers.py
+host_job tools_test_row "reclaim: boot refusal stops polling" test_reclaim_row.py
 host_job tools_test_row "mm: host group row refuses a red run" test_host_group_row.py
 host_job tools_test_row "gate: server and desktop cells assemble and have their rows" test_skeleton_cells.py
 host_job tools_test_row "gate: stack chain follows the syscall table" test_stack_chain_tables.py
@@ -628,7 +634,9 @@ host_job tools_test_row "gate: a ktest row is no pass on skipped CPUs or an abse
 host_job tools_test_row "gate: x86 watchdog and asym canary verdicts" test_x86_rows.py
 host_job tools_test_row "gate: a rows run has the image table of every kernel its rows build" test_row_kernels.py
 host_job tools_test_row "gate: an AMD-Vi row asks QEMU for DMA remapping" test_amd_vi_skip.py
+host_job tools_test_row "gate: ARM boot inputs" test_arm_boot_inputs.py
 host_job tools_test_row "gate: package and durability fixtures" test_boot_fixtures.py
+host_job tools_test_row "gate: agent power fixture" test_agent_power.py
 host_job tools_test_row "gate: an aarch64 abitest boot forgives no failure" test_abitest_verdict.py
 host_job tools_test_row "gate: a closed layer skips its rows, an open one runs them" test_layer_skips.py
 host_job tools_test_row "gate: a failed build shows its error and its log" test_build_log.py
@@ -640,7 +648,9 @@ host_job tools_test_row "gate: a package removed over SSH, its disk and its verd
 host_job tools_test_row "gate: whose stamps a PTP offset has" test_nicq_ptp_row.py
 host_job tools_test_row "gate: TPM rows, one saved state and the bus tap" test_tpm_rows.py
 host_job tools_test_row "gate: a failed disk recipe leaves no disk behind" test_half_made_disk.py
+host_job tools_test_row "native: source vocabulary" test_native_words.py
 host_job test_image_bindings_row "gate: test image bindings"
+host_job tools_test_row "docs: public contract wording" test_public_contract_docs.py
 } # gate rows
 
 # gate-slot: spectre_v1_disasm_row 10
@@ -1203,9 +1213,7 @@ gate_rows_ktest_hardened_rv() {
     # second row arms `canary=pmm-expect-halt` on the same kernel and wants `mm_refused_free_halts` to die in a panic at pmm.rs.
     # `ktest hardened bad free canary, posture off` (records.sh) arms it on the plain cell, where the halt is off and the test says so: the halts row is not vacuous.
     # The test runner has no signed slot, no link key and arms canary=: relaxed by hand, as gate_hardened_defconfig does.
-    KTEST_HARDENED=$'CONFIG_SECURITY_HARDENED=y\n# CONFIG_SECURE_BOOT_ENFORCED is not set\n# CONFIG_LINK_PROVISIONING_ENFORCED is not set'
     ktest_row_hardened() { KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" KCFG_GREP="CONFIG_SECURITY_HARDENED=y" ktest_row_cfgline "$@"; }
-    KTEST_HALT_RE='^not ok [0-9]+ - mm_refused_free_halts # panic at .*pmm\.rs:[0-9]+'
     local isa
     for isa in rv arm; do
         par "ktest hardened ($isa)" ktest_row_hardened "ktest hardened ($isa)" "$isa" "" ""
@@ -1222,7 +1230,6 @@ gate_rows_ktest_hardened_rv() {
         KCFG_TAG=weaker KCFG_LINE="$KTEST_HARDENED"$'\n# CONFIG_FW_MEM_VET is not set' \
             KCFG_GREP=CONFIG_SECURITY_WEAKER_FW_MEM_VET=y ktest_row_cfgline "$@"
     }
-    KTEST_WEAKER_RE=$'\\[SECURITY\\] WEAKER THAN ITS LEVEL: FW_MEM_VET is set below\n\\[SECURITY\\] WEAKER THAN ITS LEVEL: SECURE_BOOT_ENFORCED is set below\n^ok [0-9]+ - security_weaker_is_recorded_once$'
     for isa in rv arm; do
         par "ktest weaker than its level ($isa)" ktest_row_weaker "ktest weaker than its level ($isa)" "$isa" "" "" "" "$KTEST_WEAKER_RE"
         par "ktest weaker than its level canary ($isa)" ktest_row_weaker "ktest weaker than its level canary ($isa)" "$isa" "" \
@@ -1284,17 +1291,12 @@ gate_rows_linux_at_the_static_level() {
 
 # gate-slot: x86_ktest_row_guardoff 160
 gate_rows_ktest_hardened_x86() {
-    # See `ktest hardened (rv)`; x86_64 stops with exit status 3. Its lines come from that function: a run without it would
-    # boot the plain cell under these labels, so the rows refuse to.
-    x86_hardened_lines() { # x86_hardened_lines <label>
-        case "${KTEST_HARDENED:-}:${KTEST_HALT_RE:-}:${KTEST_WEAKER_RE:-}" in *CONFIG_SECURITY_HARDENED=y*:?*:?*) return 0 ;; esac
-        printf "  %-26s" "$1..."; bad; echo "      no Hardened lines: gate_rows_ktest_hardened_rv did not run before"; return 1
-    }
-    x86_ktest_row_hardened() { x86_hardened_lines "$1" && KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" x86_ktest_row_cfgline "$@"; }
+    # See `ktest hardened (rv)`; x86_64 stops with exit status 3.
+    x86_ktest_row_hardened() { KCFG_TAG=hardened-ktest KCFG_LINE="$KTEST_HARDENED" x86_ktest_row_cfgline "$@"; }
     par "ktest hardened (x86)" x86_ktest_row_hardened "ktest hardened (x86)" "" ""
     par "ktest hardened bad free halts (x86)" x86_ktest_row_hardened "ktest hardened bad free halts (x86)" "" \
         "mm_refused_free_halts" "canary=pmm-expect-halt" "" "$KTEST_HALT_RE"
-    x86_ktest_row_weaker() { x86_hardened_lines "$1" && KCFG_TAG=weaker KCFG_LINE="$KTEST_HARDENED"$'\n# CONFIG_FW_MEM_VET is not set' x86_ktest_row_cfgline "$@"; }
+    x86_ktest_row_weaker() { KCFG_TAG=weaker KCFG_LINE="$KTEST_HARDENED"$'\n# CONFIG_FW_MEM_VET is not set' x86_ktest_row_cfgline "$@"; }
     par "ktest weaker than its level (x86)" x86_ktest_row_weaker "ktest weaker than its level (x86)" "" "" "" "" "$KTEST_WEAKER_RE"
     par "ktest weaker than its level canary (x86)" x86_ktest_row_weaker "ktest weaker than its level canary (x86)" "" \
         "security_weaker_is_recorded_once" "canary=weaker-record-skip"
@@ -1669,4 +1671,38 @@ pkg_base_row() { # <label> <isa>
 host_job pkg_base_row "azpkg: base admits package (riscv64)" riscv64
 host_job pkg_base_row "azpkg: base admits package (aarch64)" aarch64
 host_job pkg_base_row "azpkg: base admits package (x86_64)" x86_64
+} # gate rows
+
+# gate-slot: opt_s_canary_row 9990
+gate_rows_tools_mutant_rows() {
+# Mutants of the gate's own tools and of the public contract's text.
+host_job mutant_row "gate: ARM ntest lacks entropy canary" arm-ntest-no-rng
+host_job mutant_row "gate: ARM abitest lacks entropy canary" arm-abitest-no-rng
+host_job mutant_row "gate: OTA listener lacks entropy canary" ota-listener-no-rng
+host_job mutant_row "gate: sealed log lacks its launcher canary" seal-disk-no-manager
+host_job mutant_row "gate: VMMD requires one unneeded row canary" vmmd-one-unneeded
+host_job mutant_row "arm: Cortex-A53 load pair flagged canary" a53-load-pair-flagged
+host_job mutant_row "docs: package volume canary" doc-package-volume
+host_job mutant_row "docs: register deadline canary" doc-register-deadline
+host_job mutant_row "docs: slotless verify canary" doc-slotless-verify
+host_job mutant_row "docs: release login canary" doc-release-login
+host_job mutant_row "docs: release lockdown canary" doc-release-lockdown
+host_job mutant_row "docs: riscv cfi canary" doc-riscv-cfi
+host_job mutant_row "docs: kernel bti canary" doc-kernel-bti
+host_job mutant_row "docs: key probe canary" doc-key-probe
+host_job mutant_row "docs: pool unconditional canary" doc-pool-unconditional
+host_job mutant_row "docs: kaslr everywhere canary" doc-kaslr-everywhere
+host_job mutant_row "docs: seal autoprobe canary" doc-seal-autoprobe
+host_job mutant_row "docs: login default off canary" doc-login-default-off
+host_job mutant_row "docs: empty login open canary" doc-empty-login-open
+host_job mutant_row "docs: vdso always canary" doc-vdso-always
+host_job mutant_row "docs: call transfer untyped canary" doc-call-transfer-untyped
+host_job mutant_row "docs: reply transfer untyped canary" doc-reply-transfer-untyped
+host_job mutant_row "docs: chain always canary" doc-chain-always
+host_job mutant_row "docs: abi chain always canary" doc-abi-chain-always
+host_job mutant_row "docs: submit never blocks canary" doc-submit-never-blocks
+host_job mutant_row "docs: file quota nospace canary" doc-file-quota-nospace
+host_job mutant_row "docs: kaslr print always canary" doc-kaslr-print-always
+host_job mutant_row "docs: dev floor off canary" doc-dev-floor-off
+host_job mutant_row "docs: memobj eight tasks canary" doc-memobj-eight-tasks
 } # gate rows

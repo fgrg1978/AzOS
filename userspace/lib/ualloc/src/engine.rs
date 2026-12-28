@@ -74,6 +74,22 @@ impl Fault {
             Fault::SeedMissing => "no kernel entropy",
         }
     }
+
+    /// Write the fault diagnostic into a stack buffer and return the used length.
+    pub fn write_line(self, addr: usize, line: &mut [u8; 96]) -> usize {
+        let mut n = 0;
+        for part in [b"[ualloc] FAULT: ".as_slice(), self.name().as_bytes(), b" at 0x".as_slice()] {
+            line[n..n + part.len()].copy_from_slice(part);
+            n += part.len();
+        }
+        let addr = addr as u64;
+        for i in (0..16).rev() {
+            let d = ((addr >> (4 * i)) & 0xf) as u8;
+            line[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+            n += 1;
+        }
+        n
+    }
 }
 
 /// Result of drawing bytes to initialize the heap.

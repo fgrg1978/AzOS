@@ -110,7 +110,7 @@ pub(super) fn claim_ring_ref(caller_tid: u32, r: u32, worker: bool) -> Result<Re
     let st = &mut rings[i];
     // The device checks use the owner's authority. Refuse before claiming
     // or waking a poller, in the same hold that validates the reference.
-    if st.owner_task != caller_tid as usize {
+    if st.owner_task != caller_tid as usize && !cfg!(feature = "borrowed-ring-runs-canary") {
         return Err(IoRingCapError::Cap(CapError::MissingPerms));
     }
     if st.poller_tid != 0 {

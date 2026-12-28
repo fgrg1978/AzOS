@@ -883,6 +883,7 @@ mod tests {
             (Rule::SysimagePlace, 123, "sysimage-place"),
             (Rule::KeyChange, 124, "key-change"),
             (Rule::AddressReuse, 125, "address-reuse"),
+            (Rule::CopiedChildren, 126, "copied-children"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {

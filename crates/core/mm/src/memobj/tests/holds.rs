@@ -313,3 +313,32 @@ fn ending_space_lets_table_go() {
         }
     }
 }
+
+#[test]
+fn exit_times_full_window() {
+    let _g = setup();
+    let _h = Hooks::install();
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    set_unmap_written_hook(|_, _, pages| {
+        TICKS.fetch_add(pages as u64, Ordering::Relaxed);
+        0
+    });
+    let pages = MAX_MEMOBJ_PAGES;
+    let r = memobj_create_paged(file(0), FKEY, 0, pages, (pages * PAGE) as u64, MemPerms::ReadWrite).expect("window");
+    // Run once with only a partial window, then with both sizes. Time outside the lock exceeds either hold.
+    for full in [false, true] {
+        for (va, n) in [(VA, 1), (VA + pages * PAGE, pages)].into_iter().take(if full { 2 } else { 1 }) {
+            memobj_acquire_ref(A, r).expect("reference");
+            assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), va, n, MapAccess::RW), Ok(true));
+        }
+        *LET_GO.lock() = Some(|| { TICKS.fetch_add(MAX_MEMOBJ_PAGES as u64 + 1, Ordering::Relaxed); });
+        in_space(A, ROOT_A, || {
+            let measured = memobj_exit_holds(A, || {
+                assert!(MEMOBJS.try_lock().is_none(), "each timestamp belongs inside its hold");
+                TICKS.load(Ordering::Relaxed)
+            });
+            assert_eq!(measured, (usize::from(full), if full { pages as u64 } else { 1 }));
+        });
+    }
+    memobj_paged_close_ref(r).expect("close");
+}

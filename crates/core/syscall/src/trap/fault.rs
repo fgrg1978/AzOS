@@ -10,7 +10,7 @@ use azos_abi::exit_note::{fault_class, ExitNote, FaultClass, FaultKind, LimitKin
 
 use super::Frame;
 use azos_arch_api::ras::{Action, HwError};
-use azos_syscall_api::services::{Cow, Demand, Disposition, FaultServices, KernelFault, NoPage};
+use azos_syscall_api::services::{Cow, Demand, Disposition, FaultServices, KernelFault, NoPage, SyscallServices};
 
 /// Armed, the first kernel fault in the `SPAN` bytes before `resume` steps there. Anywhere else stays fatal.
 #[cfg(feature = "ktest")]
@@ -128,7 +128,7 @@ pub fn fatal_note<S: FaultServices<F>, F: Frame>(args: fmt::Arguments<'_>) -> ! 
 
 /// Out of line. Inlined, it grew the trap entry every syscall runs through.
 #[inline(never)]
-pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
+pub fn page_fault<S: FaultServices<F> + SyscallServices<F>, F: Frame>(frame: &mut F) {
     let va = frame.fault_addr();
     let write = frame.fault_is_write();
     // The fault class's tracepoint, on EVERY fault, resolved or not.
@@ -137,6 +137,7 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
         return;
     }
     if frame.came_from_user() {
+        S::interrupts_on();
         // Nearly every fault is a COW break after `fork`. A banner for each of those reads like a crash, so report only what did not resolve.
         if let Some(space) = S::user_space() {
             if write {

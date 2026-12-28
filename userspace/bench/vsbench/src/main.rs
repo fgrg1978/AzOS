@@ -32,6 +32,7 @@ mod domains;
 mod ioring;
 mod ipc;
 mod mem;
+mod fault_cost;
 mod net;
 mod periodic;
 mod proc;

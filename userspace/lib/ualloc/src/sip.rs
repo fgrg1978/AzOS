@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-#[inline]
-fn round(v: &mut [u64; 4]) {
-    v[0] = v[0].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(13) ^ v[0];
-    v[0] = v[0].rotate_left(32);
-    v[2] = v[2].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(16) ^ v[2];
-    v[0] = v[0].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(21) ^ v[0];
-    v[2] = v[2].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(17) ^ v[2];
-    v[2] = v[2].rotate_left(32);
-}
+include!("../../../../crates/core/common/src/sipround.rs");
 
 /// SipHash over whole little-endian message words.
 #[inline]
@@ -23,11 +11,11 @@ pub(super) fn siphash<const C: usize, const D: usize>([k0, k1]: [u64; 2], words:
     let length_word = (words.len() as u64) << 59;
     for &w in words.iter().chain(core::iter::once(&length_word)) {
         v[3] ^= w;
-        for _ in 0..C { round(&mut v); }
+        for _ in 0..C { sipround(&mut v); }
         v[0] ^= w;
     }
     v[2] ^= 0xff;
-    for _ in 0..D { round(&mut v); }
+    for _ in 0..D { sipround(&mut v); }
     v[0] ^ v[1] ^ v[2] ^ v[3]
 }
 

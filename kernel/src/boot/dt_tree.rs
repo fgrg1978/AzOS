@@ -1,12 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The device tree of this boot, checked once where its address arrives. Readers take the [`Dtb`] handle and follow no address.
 
-/// `f` on the tree at physical address `dtb_ptr`. `None` if there is no tree (0) or it cannot be read.
-pub(crate) fn with_tree<T>(dtb_ptr: usize, f: impl FnOnce(&azos_soc::Fdt<'_>) -> T) -> Option<T> {
-    if dtb_ptr == 0 {
-        return None;
-    }
-    // SAFETY: the firmware handed the kernel this pointer and `early_main` parsed the header.
-    let fdt = unsafe { azos_soc::Fdt::at(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }?;
-    Some(f(&fdt))
+use azos_dtb::Dtb;
+use azos_sync::SpinLock;
+
+// Early hooks may borrow the boot mapping only for the duration of a call.
+static EARLY: SpinLock<Option<Dtb<'static>>> = SpinLock::new(None);
+static TREE: azos_common::cell::SetOnce<Dtb<'static>> = azos_common::cell::SetOnce::new();
+
+pub(super) fn set_early(tree: Option<Dtb<'static>>) {
+    *EARLY.lock() = tree;
+}
+
+// arch-only: riscv64 and aarch64 ask the tree before the heap is up; x86 boots from ACPI.
+#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+pub(crate) fn early<T>(f: impl FnOnce(Dtb<'_>) -> T) -> Option<T> {
+    let guard = EARLY.lock();
+    Some(f((*guard)?))
+}
+
+pub(super) fn publish(tree: Dtb<'static>) {
+    TREE.put(tree);
+}
+
+pub(crate) fn tree() -> Option<Dtb<'static>> {
+    TREE.get()
+}
+
+#[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc", feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "gpio-power-key"))]
+pub(crate) fn with_tree<T>(f: impl FnOnce(&azos_dtb::fdt::Fdt<'static>) -> T) -> Option<T> {
+    Some(f(&tree()?.fdt()))
 }

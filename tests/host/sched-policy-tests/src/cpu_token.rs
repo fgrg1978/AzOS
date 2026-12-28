@@ -65,3 +65,43 @@ fn every_lock_in_the_fair_class_mints_its_token() {
     assert!(body(&f, "unsafe fn assume<'g>(").contains("CPU_LOCKS[cpu].load(Relaxed) == 0"));
     assert!(body(&f, "pub fn ktest_lists(").contains("UNHELD.load(Relaxed) != 0"), "the ktest no longer reads the count");
 }
+
+#[test]
+fn placement_ignores_saved_tp() {
+    let code = crate::pool_discipline::crate_code();
+    let fields = code.split('.').skip(1).map(|s| {
+        s.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_')).next()
+    });
+    assert_eq!(fields.filter(|field| *field == Some("tp")).count(), 1);
+    assert!(body(&code, "fn set_last_cpu(").contains("self.context.tp = cpu as CtxReg;"));
+}
+
+#[test]
+fn placement_uses_relaxed_accesses() {
+    let task = strip(include_str!("../../../../crates/core/sched/src/task.rs"));
+    assert!(body(&task, "fn last_cpu(").contains("self.last_cpu.load(Relaxed)"));
+    assert!(body(&task, "fn set_last_cpu(").contains("self.last_cpu.store(cpu as u8, Relaxed);"));
+    assert_eq!(task.matches("self.last_cpu.").count(), 2);
+}
+
+#[test]
+fn reused_slot_gets_placement() {
+    let lifecycle = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+    let create = body(&lifecycle, "fn try_task_create_in_state(");
+    let (_, initialized) = create.split_once("task.context = TaskContext {").unwrap();
+    let (before_account, _) = initialized.split_once("hist_reaccount(idx)").unwrap();
+    assert!(before_account.contains("task.set_last_cpu(target_cpu)"));
+}
+
+#[test]
+fn placement_needs_no_token() {
+    let code = crate::pool_discipline::crate_code();
+    for name in [
+        "core_claim_of", "core_direct_ok", "core_started", "find_best_cpu_scan",
+        "find_best_cpu", "pick_target_cpu", "wake_target_cpu", "eas_wake_cpu",
+        "ipc_wake_target_cpu", "outranked_on",
+    ] {
+        assert!(code.contains(&format!("fn {name}(")));
+        assert!(!code.contains(&format!("unsafe fn {name}(")));
+    }
+}

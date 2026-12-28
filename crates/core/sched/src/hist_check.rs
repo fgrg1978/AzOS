@@ -47,11 +47,11 @@ pub(super) fn audit_tick(now: u64) {
                 let len = t.name.iter().position(|&x| x == 0).unwrap_or(t.name.len());
                 azos_records::kprintln!(
                     "[SCHED] HIST_DRIFT slot={} name={} recorded={:#x} live={:#x} \
-                     state={:?} prio={} affinity={} tp={} for_ticks={} ready_site={:#x}",
+                     state={:?} prio={} affinity={} last_cpu={} for_ticks={} ready_site={:#x}",
                     i,
                     core::str::from_utf8(&t.name[..len]).unwrap_or("<?>"),
                     rec, live, t.state(), t.priority.load(Ordering::Relaxed),
-                    t.affinity(), t.context.tp, now - since,
+                    t.affinity(), t.last_cpu(), now - since,
                     t.ready_site.load(Ordering::Relaxed),
                 );
             }

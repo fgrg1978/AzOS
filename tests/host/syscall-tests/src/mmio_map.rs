@@ -288,6 +288,7 @@ fn message_needs_the_function() {
         supported: || true,
         alloc: || Some(0x41),
         free: |_| {},
+        unroute: |_, _| true,
         enable: |_, _| true,
         message: |id, _, rid| (rid == 0x0918).then_some((0xfee0_0000, id)),
     });

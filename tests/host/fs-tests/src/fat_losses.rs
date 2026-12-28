@@ -649,7 +649,7 @@ fn replay_spares_edited_old_file() {
 /// **Mutant** `fat-discard-before-the-flush`.
 #[test]
 fn full_hold_table_discards_nothing() {
-    if !fs_test_drivers::blkdev::DISCARD { return; }
+    host_needs!(fs_test_drivers::blkdev::DISCARD, "CONFIG_BLK_DISCARD_OFF=n");
     let _g = serial();
     const FILES: usize = azos_limits::FS_DEFERRED_FREE_SLOTS + 1;
     let names: Vec<[u8; 11]> = (0..FILES).map(|i| { let mut n = *b"F0      DAT"; n[1] = b'0' + i as u8; n }).collect();

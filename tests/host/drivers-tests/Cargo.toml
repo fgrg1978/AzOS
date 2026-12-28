@@ -84,6 +84,7 @@ ring3-masked-reported-canary = ["azos_drvkit/ring3-masked-reported-canary"]
 ring3-noncoherent-canary = ["azos_drvkit/ring3-noncoherent-canary"]
 # rtc_alarm.rs: the canaries of the RTC wake alarm (crates/drivers/rtc/Cargo.toml).
 rtc-late-arm-canary = ["azos_rtc/rtc-late-arm-canary"]
+rtc-alarm-not-armed-canary = ["azos_rtc/rtc-alarm-not-armed-canary"]
 rtc-alarm-wraps-canary = ["azos_rtc/rtc-alarm-wraps-canary"]
 rtc-cmos-stale-flag-canary = ["azos_rtc/rtc-cmos-stale-flag-canary"]
 rtc-goldfish-low-first-canary = ["azos_rtc/rtc-goldfish-low-first-canary"]

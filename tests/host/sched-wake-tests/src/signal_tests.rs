@@ -137,11 +137,12 @@ fn full_table_refuses_realtime() {
     host::set_current(7);
     let n = azos_limits::LINUX_SIGINFO_SLOTS;
     let sigs = order();
+    host_needs!(n < sigs.len(), "CONFIG_LINUX_SIGINFO_SLOTS=32");
     for (i, s) in sigs.iter().take(n).enumerate() {
         assert_eq!(sig::post_thread(tid, *s, 100 + i as u32), sig::Posted::Pending);
     }
     let rest: Vec<u32> = sigs[n..].iter().copied().filter(|s| *s >= 32).collect();
-    let Some(&rt) = rest.first() else { return };
+    let rt = *rest.first().expect("the last signal is a real-time one");
     assert_eq!(sig::post_thread(tid, rt, 5), sig::Posted::Overflow, "a new real-time signal finds no entry");
     let first = sigs[0];
     assert_eq!(sig::post_thread(tid, first, 9999), sig::Posted::Pending);
@@ -158,9 +159,7 @@ fn full_table_delivers_standard_unsent() {
     let n = azos_limits::LINUX_SIGINFO_SLOTS;
     // Fill with real-time signals, then post a standard one.
     let rts: Vec<u32> = (32..=64).collect();
-    if n > rts.len() {
-        return;
-    }
+    host_needs!(n <= rts.len(), "CONFIG_LINUX_SIGINFO_SLOTS=32");
     for (i, s) in rts.iter().take(n).enumerate() {
         assert_eq!(sig::post_thread(tid, *s, 100 + i as u32), sig::Posted::Pending);
     }

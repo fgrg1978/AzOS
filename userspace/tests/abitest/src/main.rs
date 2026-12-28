@@ -209,7 +209,7 @@ fn domain_wait(tid: u32, status: *mut i32) -> isize {
 
 /// The subreaper op's word: the mark after `op`, or the negative status.
 fn task_subreaper(op: u64) -> isize {
-    sys::invoke_values::<{ sys::invoke_abi::DOMAIN_SUBREAPER }>(sys::invoke_abi::DOMAIN_SELF.to_word(), [op, 0, 0, 0]).0
+    sys::invoke_values::<{ sys::invoke_abi::DOMAIN_ADOPT_ORPHANS }>(sys::invoke_abi::DOMAIN_SELF.to_word(), [op, 0, 0, 0]).0
 }
 
 /// **A refused task reads its own receipt** (`VTP_LAST_DECISION`): a child

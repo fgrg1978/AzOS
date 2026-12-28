@@ -11,7 +11,9 @@
 //! slot goes and kept until the sweep has confirmed that no slot names it: whoever finds a link gone finds its mark, or its row.
 //!
 //! There is room for a number of entries and marks, of which a Domain takes a share. What is past it is counted by Domain
-//! ([`super::rest`]): a program that fills the list makes nobody wait but those that lent it what it uses, for the revoke of that.
+//! ([`super::rest`]): a program that fills the list makes those wait that lent it what it uses, for the revoke of that. Only a Domain
+//! started at the place of one whose items still end, with every record taken, shares a record with another, each ask no longer than the
+//! confirm bound.
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 

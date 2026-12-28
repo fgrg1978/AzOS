@@ -9,6 +9,9 @@ use azos_iommu::vtd_ir::{self as ir, Delivery};
 use azos_iommu::{IntrMsi, IommuError, IommuUnit};
 use std::sync::{Arc, Mutex};
 
+#[path = "../../../../kernel/src/boot/dma/hw/ir/routes.rs"]
+mod routes;
+
 const FIXED: Delivery = Delivery { vector: 0x41, dest: 3, mode: 0, logical: false, level: false };
 
 #[test]
@@ -180,13 +183,21 @@ fn route_binds_requester_and_index() {
     let (mut unit, _, mem) = up(&events);
     let table = mem.page(3);
     let a = unit.intr_route(0x18, 0x41, 3).unwrap();
-    let b = unit.intr_route(0x20, 0x42, 3).unwrap();
+    let b = unit.intr_route(0x20, 0x41, 3).unwrap();
     assert_eq!(a, IntrMsi { address: ir::msi_address(0), data: 0 });
     assert_eq!(b.address, ir::msi_address(1));
     assert_eq!([read64(table, 0), read64(table, 1)], ir::irte(Delivery { vector: 0x41, ..FIXED }, 0x18, true));
     assert_eq!(read64(table, 3), 0x0004_0020, "entry 1 only accepts requester 0x20");
-    unit.intr_unroute(0x18, a).unwrap();
+    let mut routes = [
+        Some(routes::Route { rid: 0x20, vector: 0x41, dest: 3, msi: b }),
+        Some(routes::Route { rid: 0x18, vector: 0x41, dest: 3, msi: a }),
+    ];
+    let i = routes::find(&routes, Some(0x18), 0x41).unwrap();
+    let held = routes[i].take().unwrap();
+    assert_eq!((held.rid, held.dest), (0x18, 3));
+    unit.intr_unroute(held.rid, held.msi).unwrap();
     assert_eq!([read64(table, 0), read64(table, 1)], [0, 0]);
+    assert_eq!([read64(table, 2), read64(table, 3)], ir::irte(FIXED, 0x20, true));
     assert_eq!(unit.intr_route(0x30, 0x43, 1).unwrap().address, ir::msi_address(0), "the freed index is reused");
 }
 

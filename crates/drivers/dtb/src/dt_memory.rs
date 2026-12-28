@@ -176,7 +176,7 @@ enum Region {
 }
 
 /// Call `f` with each enabled bank node's or `/reserved-memory` child's `reg` and the cells to read it with.
-fn memory_nodes(blob: &[u8], f: &mut dyn FnMut(Region, &[u8], (u32, u32))) -> Result<(), MemMapError> {
+fn memory_nodes(tree: Dtb<'_>, f: &mut dyn FnMut(Region, &[u8], (u32, u32))) -> Result<(), MemMapError> {
     #[derive(Clone, Copy)]
     struct Open {
         region: Region,
@@ -189,7 +189,7 @@ fn memory_nodes(blob: &[u8], f: &mut dyn FnMut(Region, &[u8], (u32, u32))) -> Re
     let mut depth = 0usize;
     let mut in_reserved = false;
     let mut open: Option<Open> = None;
-    let mut cur = TokCursor::open(blob).ok_or(MemMapError::Damaged)?;
+    let mut cur = tree.cursor();
     while let Some(tok) = cur.next() {
         if matches!(tok, Tok::Begin | Tok::End) {
             // A node's properties precede its children, so an open node is complete here.
@@ -275,19 +275,11 @@ fn reservation_block(blob: &[u8], f: &mut dyn FnMut(u64, u64) -> Result<(), MemM
 
 /// Fill `map` from the tree, in pages of `page` bytes (a power of two).
 /// On an error the map is not complete and must not be used.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-pub unsafe fn dtb_mem_map(ptr: *const u8, page: u64, map: &mut BootMemMap) -> Result<(), MemMapError> {
-    // SAFETY: the caller's precondition.
-    mem_map(unsafe { blob_at(ptr) }.ok_or(MemMapError::Damaged)?, page, map)
-}
-
-pub(crate) fn mem_map(blob: &[u8], page: u64, map: &mut BootMemMap) -> Result<(), MemMapError> {
+pub fn dtb_mem_map(tree: Dtb<'_>, page: u64, map: &mut BootMemMap) -> Result<(), MemMapError> {
     *map = BootMemMap::EMPTY;
     let mut kept = Ok(());
-    reservation_block(blob, &mut |base, size| map.reserve(page, base, size, false))?;
-    memory_nodes(blob, &mut |region, reg, cells| match region {
+    reservation_block(tree.blob(), &mut |base, size| map.reserve(page, base, size, false))?;
+    memory_nodes(tree, &mut |region, reg, cells| match region {
         Region::Ram => {
             each_reg(reg, cells, |base, size| map.add_ram(page, base, size));
         }
@@ -322,9 +314,9 @@ pub fn pack_ranges(ranges: impl Iterator<Item = (u64, u64)>, out: &mut [(u64, u6
 
 /// `(base, size)` from the lowest bank to the end of the highest, `(0, 0)` without one. What was read before a
 /// damaged tree's end counts.
-pub(crate) fn ram_span(blob: &[u8]) -> (u64, u64) {
+pub(crate) fn ram_span(tree: Dtb<'_>) -> (u64, u64) {
     let (mut lo, mut hi) = (u64::MAX, 0u64);
-    let _ = memory_nodes(blob, &mut |region, reg, cells| {
+    let _ = memory_nodes(tree, &mut |region, reg, cells| {
         if let Region::Ram = region {
             each_reg(reg, cells, |base, size| {
                 if let Some(end) = base.checked_add(size).filter(|&end| end > base) {

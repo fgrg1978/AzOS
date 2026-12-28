@@ -282,7 +282,7 @@ fn a_device_tree_model_places_small_tasks_little_and_big_tasks_big() {
     let p = format!("{}/fixtures/energy-2cluster.dtb", env!("CARGO_MANIFEST_DIR"));
     let mut blob = std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"));
     blob.extend_from_slice(&[0; 8]);
-    let dt = unsafe { azos_dtb::dtb_energy(blob.as_ptr()) }.expect("readable blob");
+    let dt = azos_dtb::dtb_energy(azos_dtb::check(&blob).expect("a whole tree")).expect("readable blob");
     let m = azos_energy::dt::from_dt(&dt, &crate::by_reg).unwrap().unwrap();
     assert!(m.is_asymmetric());
     let idle = [0u32; 4];

@@ -46,6 +46,7 @@ azos_arch = { path = "shims/arch", package = "ipc_test_arch" }
 azos_arch_api = { path = "../../../arch/api" }
 
 [features]
+borrowed-ring-runs-canary = []
 # Mirrors azos_caps's (the pulled-in cap_store.rs).
 personality-linux = []
 # Mirrors azos_mm's (the pulled-in memobj.rs): on, for the test of a fork's pipe ends.
@@ -388,7 +389,7 @@ files-right-widened-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 install-at-swept-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
-fork-reserve-live-canary = []
+reservation-is-live-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 caveat-read-no-recheck-canary = []
 caveat-block-reused-canary = []

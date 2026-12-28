@@ -39,6 +39,9 @@
 #[cfg(feature = "verdict-only")]
 compile_error!("a verdict-only build may stand in for a program that is not built: it signs nothing");
 
+#[path = "../../../../../kernel/build/folders.rs"]
+mod folders;
+
 use std::process::exit;
 
 use azos_topology::{emit, Binding, Topology};
@@ -98,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
 fn run(args: Args) -> Result<(), String> {
     let mut built = Box::new(Topology::empty());
     azos_topology::fill_default_minimal(&mut built);
+    folders::check(&built)?;
     let mut sched = String::new();
     emit::emit_sched(&built, &mut sched).map_err(|e| format!("SCHED.TOM: {e:?}"))?;
     let binding = Binding {
@@ -206,6 +210,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_counts_granted_folders() {
+        std::thread::Builder::new().stack_size(512 << 20).spawn(|| {
+            use azos_abi::cap::DirRights;
+            use azos_topology::{CapSpec, MaybeStr};
+            let paths: Vec<_> = (1..azos_topology_tests::file_cap::MAX_TREES).map(|i| format!("/dir{i}")).collect();
+            let mut topo = Box::new(Topology::empty());
+            let class = MaybeStr::from_bytes(b"best_effort");
+            let grants: Vec<_> = paths.iter().map(|p| CapSpec::folder(p.as_bytes(), DirRights::READ)).collect();
+            topo.push_task(MaybeStr::from_bytes(b"A"), class, 1, &grants).unwrap();
+            topo.push_task(MaybeStr::from_bytes(b"B"), class, 1, &[CapSpec::folder(b"//dir1/", DirRights::READ)]).unwrap();
+            assert_eq!(folders::check(&topo), Ok(()));
+            topo.push_task(MaybeStr::from_bytes(b"C"), class, 1, &[CapSpec::folder(b"/extra", DirRights::READ)]).unwrap();
+            assert!(folders::check(&topo).unwrap_err().contains("C: /extra: more than"));
+            let mut invalid = Box::new(Topology::empty());
+            invalid.push_task(MaybeStr::from_bytes(b"D"), class, 1, &[CapSpec::folder(b"/dir1/..", DirRights::READ)]).unwrap();
+            assert!(folders::check(&invalid).unwrap_err().contains("D: /dir1/..: invalid"));
+        }).unwrap().join().unwrap();
+    }
 
     #[test]
     fn emitted_binding_reads_back() {

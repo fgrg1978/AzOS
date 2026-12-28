@@ -10,7 +10,7 @@ use azos_sched::{BlockOutcome, WaitReason};
 const TICKS_PER_MS: u64 = TIMER_FREQ / 1000;
 
 
-fn arm_sleep(mut on_wake: impl FnMut(u64) + Send + 'static) {
+pub(super) fn arm_sleep(mut on_wake: impl FnMut(u64) + Send + 'static) {
     azos_sched::shim_arm_yield();
     azos_sched::shim_arm_block_outcome(BlockOutcome::Returned);
     azos_sched::shim_set_block_hook(Some(Box::new(move |r| {

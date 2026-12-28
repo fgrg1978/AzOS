@@ -13,162 +13,115 @@ mod checked_tree;
 
 #[cfg(test)]
 mod tests {
-    use azos_dtb::{dtb_compatible_str, dtb_cpu_regs, dtb_drop_harts, dtb_parse, DtbInfo};
+    use azos_dtb::{dtb_compatible_str, dtb_cpu_regs, dtb_drop_harts, dtb_parse, Damage, DtbInfo};
 
     const FDT_MAGIC: u32 = 0xd00d_feed;
 
-    /// A valid 40-byte header; the struct and strings blocks are empty and start right after it.
+    /// A 40-byte header of a tree of `totalsize` bytes: an empty reservation list at 40, the structure block right after it, the
+    /// strings block empty at the end.
     fn minimal_header(version: u32, totalsize: u32) -> [u8; 40] {
         let mut hdr = [0u8; 40];
-        hdr[0..4].copy_from_slice(&FDT_MAGIC.to_be_bytes());
-        hdr[4..8].copy_from_slice(&totalsize.to_be_bytes());
-        // off_dt_struct = 40 (immediately after header).
-        hdr[8..12].copy_from_slice(&40u32.to_be_bytes());
-        // off_dt_strings = 40 (also empty).
-        hdr[12..16].copy_from_slice(&40u32.to_be_bytes());
-        // off_mem_rsvmap = 40.
-        hdr[16..20].copy_from_slice(&40u32.to_be_bytes());
-        // version
-        hdr[20..24].copy_from_slice(&version.to_be_bytes());
-        // last_comp_version
-        hdr[24..28].copy_from_slice(&16u32.to_be_bytes());
-        // boot_cpuid_phys
-        hdr[28..32].copy_from_slice(&0u32.to_be_bytes());
-        // size_dt_strings
-        hdr[32..36].copy_from_slice(&0u32.to_be_bytes());
-        // size_dt_struct
-        hdr[36..40].copy_from_slice(&0u32.to_be_bytes());
+        for (i, w) in [FDT_MAGIC, totalsize, 56, totalsize, 40, version, 16, 0, 0, totalsize.saturating_sub(56)].into_iter().enumerate() {
+            hdr[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+        }
         hdr
     }
 
-    /// The minimal header plus an FDT_END token, so the walker terminates inside the blob.
+    /// The smallest tree: an empty root.
     fn minimal_blob(version: u32) -> Vec<u8> {
-        const FDT_END: u32 = 9;
-        let totalsize: u32 = 40 + 4; // header + one 4-byte END token
+        let totalsize: u32 = 56 + 16;
         let mut buf = minimal_header(version, totalsize).to_vec();
-        buf.extend_from_slice(&FDT_END.to_be_bytes());
+        buf.extend_from_slice(&[0; 16]);
+        for w in [1u32, 0, 2, 9] {
+            buf.extend_from_slice(&w.to_be_bytes());
+        }
         buf
+    }
+
+    fn damage(blob: &[u8]) -> Option<Damage> {
+        azos_dtb::check(blob).err()
     }
 
     // ── Rejection cases (bounds & sanity) ──────────────────────
 
     #[test]
-    fn rejects_null_pointer() {
-        // SAFETY: passing a null pointer is the documented "this
-        // is bogus" entry path; impl returns None.
-        let result = unsafe { dtb_parse(core::ptr::null()) };
-        assert!(result.is_none());
+    fn rejects_an_empty_slice() {
+        assert_eq!(damage(&[]), Some(Damage::Short));
     }
 
     #[test]
     fn rejects_wrong_magic() {
         let mut buf = minimal_blob(17);
-        // Corrupt magic.
         buf[0] = 0xAA;
-        let info = unsafe { dtb_parse(buf.as_ptr()) };
-        assert!(info.is_none());
+        assert_eq!(damage(&buf), Some(Damage::Magic));
     }
 
     #[test]
     fn rejects_old_version() {
-        // Version 15 is below the minimum (16).
-        let buf = minimal_blob(15);
-        let info = unsafe { dtb_parse(buf.as_ptr()) };
-        assert!(info.is_none(),
-            "version 15 must be rejected (impl requires >= 16)");
+        assert_eq!(damage(&minimal_blob(15)), Some(Damage::Version), "version 15 is below the minimum (16)");
     }
 
     #[test]
     fn accepts_minimum_supported_version() {
         let buf = minimal_blob(16);
-        let info = unsafe { dtb_parse(buf.as_ptr()) };
-        assert!(info.is_some(),
-            "version 16 is the documented minimum and must parse");
+        assert!(dtb_parse(azos_dtb::check(&buf).expect("a whole tree")).is_some(), "version 16 is the documented minimum");
     }
 
     #[test]
     fn rejects_totalsize_below_header() {
-        // totalsize below the 40-byte header is structurally impossible.
-        let mut hdr = minimal_header(17, 30);
-        hdr[4..8].copy_from_slice(&30u32.to_be_bytes());
-        let info = unsafe { dtb_parse(hdr.as_ptr()) };
-        assert!(info.is_none());
+        assert_eq!(damage(&minimal_header(17, 30)), Some(Damage::Size));
     }
 
     // ── Header offsets must lie inside the blob ────────────────
     //
-    // Firmware-supplied u32s read from the raw `a1` before the trap handler is useful;
-    // under `panic = "abort"` a fault is a silent board reset, so such a blob is rejected, not walked.
+    // Under `panic = "abort"` a fault is a silent board reset, so such a blob is refused, not walked.
 
     #[test]
     fn rejects_strings_block_past_end_of_blob() {
-        // off_dt_strings = 0xFFFF_F000 with size 0x1000 wraps strings_end to 0x1_0000_0000; the old
-        // `off < strings_end` guard passed it and the first FDT_PROP read its name ~4 GiB past the blob.
+        // off_dt_strings = 0xFFFF_F000 with size 0x1000: past the blob, and past 4 GiB on a 32-bit sum.
         let mut buf = minimal_blob(17);
-        buf[12..16].copy_from_slice(&0xFFFF_F000u32.to_be_bytes()); // off_dt_strings
-        buf[32..36].copy_from_slice(&0x1000u32.to_be_bytes());      // size_dt_strings
-        let info = unsafe { dtb_parse(buf.as_ptr()) };
-        assert!(info.is_none(),
-            "strings block outside totalsize must be rejected");
+        buf[12..16].copy_from_slice(&0xFFFF_F000u32.to_be_bytes());
+        buf[32..36].copy_from_slice(&0x1000u32.to_be_bytes());
+        assert_eq!(damage(&buf), Some(Damage::Layout));
     }
 
     #[test]
     fn rejects_strings_block_overrunning_end_by_one() {
-        // A strings block ending exactly at totalsize is the normal dtc layout; one byte more is not.
+        // An empty strings block ending exactly at totalsize is a valid layout; one byte more is not.
         let mut buf = minimal_blob(17);
-        // totalsize is 44 and off_dt_strings 40: size 4 fits, 5 does not.
-        buf[32..36].copy_from_slice(&4u32.to_be_bytes());
-        assert!(unsafe { dtb_parse(buf.as_ptr()) }.is_some(),
-            "strings ending exactly at totalsize is a valid dtc layout");
-
-        buf[32..36].copy_from_slice(&5u32.to_be_bytes());
-        assert!(unsafe { dtb_parse(buf.as_ptr()) }.is_none(),
-            "strings overrunning totalsize by one byte must be rejected");
+        assert_eq!(damage(&buf), None);
+        buf[32..36].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(damage(&buf), Some(Damage::Layout));
     }
 
     #[test]
     fn rejects_struct_block_past_end_of_blob() {
-        // walk() bounds its cursor from off_dt_struct; a base outside the blob voids every later bound.
         let mut buf = minimal_blob(17);
         buf[8..12].copy_from_slice(&0xFFFF_F000u32.to_be_bytes());
-        assert!(unsafe { dtb_parse(buf.as_ptr()) }.is_none());
+        assert_eq!(damage(&buf), Some(Damage::Layout));
     }
 
     #[test]
     fn rejects_absurd_totalsize() {
-        // totalsize is the walker's only extent bound: a blob claiming 4 GiB would be walked past the end of RAM.
-        // Real DTBs are tens of KiB; the parser caps at a few MiB.
+        // Real DTBs are tens of KiB; a totalsize of 4 GiB would be walked past the end of RAM.
         let mut buf = minimal_blob(17);
         buf[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
-        assert!(unsafe { dtb_parse(buf.as_ptr()) }.is_none(),
-            "a totalsize far beyond any real DTB must be rejected");
+        assert_eq!(damage(&buf), Some(Damage::Size));
     }
 
     // ── Unterminated strings must not scan out of the blob ─────
 
     #[test]
-    fn unterminated_node_name_aborts_walk_instead_of_scanning_past_blob() {
-        // Last token FDT_BEGIN_NODE, name without a NUL before the blob's end: the old unbounded strlen scanned RAM.
-        // The blob ends at the Vec's last initialised byte, so Miri/ASAN flags a read past `totalsize`;
-        // the asserts pin that an unterminated name aborts the walk and leaves the zeroed defaults.
-        const FDT_BEGIN_NODE: u32 = 1;
-        let name = b"memory@"; // deliberately NOT NUL-terminated
-        let totalsize = (40 + 4 + name.len()) as u32;
-
+    fn unterminated_node_name_is_refused() {
+        // The last token is FDT_BEGIN_NODE and its name has no NUL before the blob's end.
+        let name = b"memory@";
+        let totalsize = (56 + 4 + name.len()) as u32;
         let mut buf = minimal_header(17, totalsize).to_vec();
-        // off_dt_strings = totalsize, size 0: an empty strings block at the very end is legal.
-        buf[12..16].copy_from_slice(&totalsize.to_be_bytes());
-        buf[32..36].copy_from_slice(&0u32.to_be_bytes());
-        buf.extend_from_slice(&FDT_BEGIN_NODE.to_be_bytes());
+        buf.extend_from_slice(&[0; 16]);
+        buf.extend_from_slice(&1u32.to_be_bytes());
         buf.extend_from_slice(name);
         assert_eq!(buf.len(), totalsize as usize);
-
-        let info = unsafe { dtb_parse(buf.as_ptr()) }
-            .expect("header is well-formed; only the node name is truncated");
-        assert_eq!(info.mem_base, 0);
-        assert_eq!(info.mem_size, 0);
-        assert_eq!(info.num_cpus, 0);
-        assert_eq!(info.uart_base, 0);
+        assert_eq!(damage(&buf), Some(Damage::Token));
     }
 
     // ── Happy-path minimal blob ────────────────────────────────
@@ -176,7 +129,7 @@ mod tests {
     #[test]
     fn minimal_valid_blob_parses_with_zeroed_fields() {
         let buf = minimal_blob(17);
-        let info = unsafe { dtb_parse(buf.as_ptr()) }.unwrap();
+        let info = dtb_parse(azos_dtb::check(&buf).expect("a whole tree")).unwrap();
         // No /memory or /cpu node: fields stay zero; a valid but content-empty blob is not a parse error.
         assert_eq!(info.mem_base, 0);
         assert_eq!(info.mem_size, 0);
@@ -270,17 +223,19 @@ mod tests {
             self
         }
 
-        fn blob(&mut self) -> Vec<u8> {
-            self.structs.extend_from_slice(&9u32.to_be_bytes()); // FDT_END
-            let off_struct = 40u32;
-            let off_strings = off_struct + self.structs.len() as u32;
+        fn blob(&self) -> Vec<u8> {
+            let struct_len = self.structs.len() + 4; // FDT_END
+            let off_struct = 56u32;
+            let off_strings = off_struct + struct_len as u32;
             let total = off_strings + self.strings.len() as u32;
             let mut buf = minimal_header(17, total).to_vec();
             buf[8..12].copy_from_slice(&off_struct.to_be_bytes());
             buf[12..16].copy_from_slice(&off_strings.to_be_bytes());
             buf[32..36].copy_from_slice(&(self.strings.len() as u32).to_be_bytes());
-            buf[36..40].copy_from_slice(&(self.structs.len() as u32).to_be_bytes());
+            buf[36..40].copy_from_slice(&(struct_len as u32).to_be_bytes());
+            buf.extend_from_slice(&[0; 16]);
             buf.extend_from_slice(&self.structs);
+            buf.extend_from_slice(&9u32.to_be_bytes());
             buf.extend_from_slice(&self.strings);
             assert_eq!(buf.len(), total as usize);
             buf
@@ -295,7 +250,7 @@ mod tests {
     }
 
     fn sstc_of(blob: &[u8]) -> bool {
-        unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob").isa_sstc
+        dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob").isa_sstc
     }
 
     /// A C string property value.
@@ -338,7 +293,7 @@ mod tests {
     /// line from the parser and the first two fail.
     #[test]
     fn sscofpmf_reaches_its_field() {
-        let of = |b: &[u8]| unsafe { dtb_parse(b.as_ptr()) }.expect("well-formed blob").isa_sscofpmf;
+        let of = |b: &[u8]| dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("well-formed blob").isa_sscofpmf;
         let list: Vec<u8> = ["i", "m", "a", "sscofpmf", "sstc"].iter().flat_map(|e| cstr(e)).collect();
         assert!(of(&cpu0_with("riscv,isa-extensions", &list)));
         assert!(of(&cpu0_with("riscv,isa", &cstr("rv64imafdch_zicsr_sscofpmf_sstc"))));
@@ -354,7 +309,7 @@ mod tests {
                 .begin("cpu@0").prop("riscv,isa", &cstr(a)).end()
                 .begin("cpu@1").prop("riscv,isa", &cstr(b)).end()
                 .end().end().blob();
-            let i = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+            let i = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
             (i.isa_svadu, i.isa_svade)
         };
         assert_eq!(of("rv64imac_svadu", "rv64imac_svadu"), (true, false));
@@ -378,8 +333,8 @@ mod tests {
     }
 
     fn drop_harts(blob: &[u8], usable: impl Fn(&DtbInfo) -> bool) -> (DtbInfo, Vec<u64>) {
-        let mut info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
-        let dropped = unsafe { dtb_drop_harts(blob.as_ptr(), &mut info, 4, usable) };
+        let mut info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
+        let dropped = dtb_drop_harts(azos_dtb::check(&blob).expect("a whole tree"), &mut info, 4, usable);
         (info, dropped.regs().to_vec())
     }
 
@@ -444,7 +399,7 @@ mod tests {
     #[test]
     fn profile_tokens_reach_their_fields() {
         let of = |isa: &str| {
-            let i = unsafe { dtb_parse(cpu0_with("riscv,isa", &cstr(isa)).as_ptr()) }.expect("well-formed blob");
+            let i = dtb_parse(azos_dtb::check(&cpu0_with("riscv,isa", &cstr(isa))).expect("a whole tree")).expect("well-formed blob");
             [i.isa_zicond, i.isa_zcb, i.isa_zfa, i.isa_zfhmin, i.isa_ztso]
         };
         assert_eq!(of("rv64imafdc"), [false; 5]);
@@ -462,7 +417,7 @@ mod tests {
     #[test]
     fn zicfiss_and_zicfilp_reach_their_own_fields() {
         let of = |b: &[u8]| {
-            let i = unsafe { dtb_parse(b.as_ptr()) }.expect("well-formed blob");
+            let i = dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("well-formed blob");
             (i.isa_zicfiss, i.isa_zicfilp)
         };
         let list: Vec<u8> = ["i", "m", "a", "zicfiss"].iter().flat_map(|e| cstr(e)).collect();
@@ -517,11 +472,11 @@ mod tests {
     // the fast path to a runtime probe that should never have been asked. Same exact-token discipline as Sstc.
 
     fn zicboz_of(blob: &[u8]) -> bool {
-        unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob").isa_zicboz
+        dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob").isa_zicboz
     }
 
     fn cboz_block_size_of(blob: &[u8]) -> u32 {
-        unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob").cboz_block_size
+        dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob").cboz_block_size
     }
 
     #[test]
@@ -621,11 +576,11 @@ mod tests {
     // ── Zicbom: the same two inputs, for cache maintenance before DMA ──
 
     fn zicbom_of(blob: &[u8]) -> bool {
-        unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob").isa_zicbom
+        dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob").isa_zicbom
     }
 
     fn cbom_block_size_of(blob: &[u8]) -> u32 {
-        unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob").cbom_block_size
+        dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob").cbom_block_size
     }
 
     #[test]
@@ -670,7 +625,7 @@ mod tests {
             .end().end().blob();
 
         let mut out = [0u64; 8];
-        let n = unsafe { dtb_cpu_regs(blob.as_ptr(), &mut out) }
+        let n = dtb_cpu_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut out)
             .expect("well-formed blob");
         assert_eq!(n, 4);
         assert_eq!(&out[..4], &[0, 1, 2, 3]);
@@ -688,7 +643,7 @@ mod tests {
             .end().end().blob();
 
         let mut out = [0u64; 8];
-        let n = unsafe { dtb_cpu_regs(blob.as_ptr(), &mut out) }
+        let n = dtb_cpu_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut out)
             .expect("well-formed blob");
         assert_eq!(n, 2);
         assert_eq!(out[0], 0);
@@ -705,7 +660,7 @@ mod tests {
             .end().end().blob();
 
         let mut out = [0u64; 2];
-        let n = unsafe { dtb_cpu_regs(blob.as_ptr(), &mut out) }
+        let n = dtb_cpu_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut out)
             .expect("well-formed blob");
         assert_eq!(n, 3, "the true count, even though only 2 fit in `out`");
         assert_eq!(&out[..2], &[0, 1]);
@@ -726,7 +681,7 @@ mod tests {
             .end().blob();
 
         let mut out = [0u64; 8];
-        let n = unsafe { dtb_cpu_regs(blob.as_ptr(), &mut out) }
+        let n = dtb_cpu_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut out)
             .expect("well-formed blob");
         assert_eq!(n, 1, "only the real cpu@0, not the UART's reg");
         assert_eq!(out[0], 0);
@@ -750,19 +705,17 @@ mod tests {
             .end().end().blob();
 
         let mut out = [0u64; 8];
-        let n = unsafe { dtb_cpu_regs(blob.as_ptr(), &mut out) }.expect("well-formed blob");
+        let n = dtb_cpu_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut out).expect("well-formed blob");
         assert_eq!(n, 3, "the S7 and the failed node are no CPUs");
         assert_eq!(&out[..3], &[1, 2, 4]);
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("parses");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("parses");
         assert_eq!(info.num_cpus, 3);
     }
 
     #[test]
-    fn cpu_regs_null_and_bad_magic_return_none() {
-        assert!(unsafe { dtb_cpu_regs(core::ptr::null(), &mut [0u64; 8]) }.is_none());
-        let mut buf = minimal_blob(17);
-        buf[0] = 0xAA;
-        assert!(unsafe { dtb_cpu_regs(buf.as_ptr(), &mut [0u64; 8]) }.is_none());
+    fn empty_tree_has_no_regs() {
+        let buf = minimal_blob(17);
+        assert_eq!(dtb_cpu_regs(azos_dtb::check(&buf).expect("a whole tree"), &mut [0u64; 8]), Some(0));
     }
 
     // ── #address-cells / #size-cells values the read logic cannot encode ──
@@ -772,19 +725,8 @@ mod tests {
     // `#size-cells` has no depth restriction, so setting it on `/memory` itself reaches this.
 
     #[test]
-    fn mem_reg_size_cells_zero_does_not_read_past_the_declared_property() {
-        // Hand-rolled so the 4-byte `reg` payload ends exactly at `totalsize`, with 4 different bytes after it
-        // that stand for adjacent RAM: on hardware a load fault, here ordinary Vec bytes the DTB never claims.
-        // The parser must never read them. String offsets are computed, not hand-counted.
-        //
-        // struct block:
-        //   BEGIN_NODE ""                                     (8 bytes)
-        //   BEGIN_NODE "memory@80000000"                       (20 bytes)
-        //   PROP #address-cells = 1                            (16 bytes)
-        //   PROP #size-cells    = 0                            (16 bytes)
-        //   PROP reg            = 0x8000_0000 (4 bytes payload) (16 bytes)
-        //                                                total = 76 bytes
-        // No FDT_END: `walk()` stops on its `totalsize` bound.
+    fn cut_property_refuses_tree() {
+        // The 4-byte `reg` payload ends exactly at `totalsize`, no FDT_END, and 4 marker bytes follow: the tree is not read at all.
         let mut strings: Vec<u8> = Vec::new();
         let off_addr_cells = strings.len() as u32;
         strings.extend_from_slice(b"#address-cells\0");
@@ -794,55 +736,33 @@ mod tests {
         strings.extend_from_slice(b"reg\0");
 
         let mut structs: Vec<u8> = Vec::new();
-        // BEGIN_NODE "" (root).
         structs.extend_from_slice(&1u32.to_be_bytes());
-        structs.extend_from_slice(&[0, 0, 0, 0]); // NUL + pad4
-        // BEGIN_NODE "memory@80000000" (15 chars + NUL = 16, already 4-aligned).
+        structs.extend_from_slice(&[0, 0, 0, 0]);
         structs.extend_from_slice(&1u32.to_be_bytes());
         structs.extend_from_slice(b"memory@80000000\0");
-        assert_eq!(b"memory@80000000\0".len() % 4, 0, "no padding needed");
-        // PROP #address-cells = 1.
-        structs.extend_from_slice(&3u32.to_be_bytes());
-        structs.extend_from_slice(&4u32.to_be_bytes());
-        structs.extend_from_slice(&off_addr_cells.to_be_bytes());
-        structs.extend_from_slice(&1u32.to_be_bytes());
-        // PROP #size-cells = 0 — the trigger.
-        structs.extend_from_slice(&3u32.to_be_bytes());
-        structs.extend_from_slice(&4u32.to_be_bytes());
-        structs.extend_from_slice(&off_size_cells.to_be_bytes());
-        structs.extend_from_slice(&0u32.to_be_bytes());
-        // PROP reg = 0x8000_0000: exactly `ac * 4` bytes, `entry_bytes == prop_len`, the tightest case.
-        structs.extend_from_slice(&3u32.to_be_bytes());
-        structs.extend_from_slice(&4u32.to_be_bytes());
-        structs.extend_from_slice(&off_reg.to_be_bytes());
-        structs.extend_from_slice(&0x8000_0000u32.to_be_bytes());
-        assert_eq!(structs.len(), 76, "layout comment above must match");
+        for (off, v) in [(off_addr_cells, 1u32), (off_size_cells, 0), (off_reg, 0x8000_0000)] {
+            for w in [3u32, 4, off, v] {
+                structs.extend_from_slice(&w.to_be_bytes());
+            }
+        }
 
-        let off_dt_strings: u32 = 40;
-        let off_dt_struct: u32 = off_dt_strings + strings.len() as u32;
+        let off_dt_strings: u32 = 56;
+        let off_dt_struct: u32 = (off_dt_strings + strings.len() as u32 + 3) & !3;
         let totalsize: u32 = off_dt_struct + structs.len() as u32;
-
         let mut hdr = minimal_header(17, totalsize);
         hdr[8..12].copy_from_slice(&off_dt_struct.to_be_bytes());
         hdr[12..16].copy_from_slice(&off_dt_strings.to_be_bytes());
         hdr[32..36].copy_from_slice(&(strings.len() as u32).to_be_bytes());
+        hdr[36..40].copy_from_slice(&(structs.len() as u32).to_be_bytes());
 
         let mut buf = hdr.to_vec();
+        buf.extend_from_slice(&[0; 16]);
         buf.extend_from_slice(&strings);
+        buf.resize(off_dt_struct as usize, 0);
         buf.extend_from_slice(&structs);
-        assert_eq!(buf.len(), totalsize as usize,
-            "the malicious reg's data must be the exact last bytes counted by totalsize");
-        // Marker bytes past `totalsize`, so the guarded read hits Vec-owned memory, not out-of-bounds UB.
+        assert_eq!(buf.len(), totalsize as usize);
         buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-
-        let info = unsafe { dtb_parse(buf.as_ptr()) }
-            .expect("header and strings are well-formed");
-        // mem_size first: an out-of-bounds read surfaces as `left: 0xDEADBEEF`.
-        assert_eq!(info.mem_size, 0,
-            "must never surface the marker bytes (0xDEADBEEF) as mem_size — \
-             that would be the out-of-bounds read this test exists to catch");
-        assert_eq!(info.mem_base, 0,
-            "a #size-cells=0 /memory reg must be refused, not partially trusted");
+        assert_eq!(damage(&buf), Some(Damage::Token));
     }
 
     #[test]
@@ -853,7 +773,7 @@ mod tests {
             .prop("#size-cells", &0u32.to_be_bytes())
             .prop("reg", &0x8000_0000u32.to_be_bytes())
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.mem_base, 0);
         assert_eq!(info.mem_size, 0);
     }
@@ -865,7 +785,7 @@ mod tests {
             .prop("#size-cells", &1u32.to_be_bytes())
             .prop("reg", &0x8000_0000u32.to_be_bytes())
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.mem_base, 0);
         assert_eq!(info.mem_size, 0);
     }
@@ -880,7 +800,7 @@ mod tests {
             .prop("#size-cells", &1u32.to_be_bytes())
             .prop("reg", &reg)
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.mem_base, 0);
         assert_eq!(info.mem_size, 0);
     }
@@ -893,7 +813,7 @@ mod tests {
             .prop("#size-cells", &1u32.to_be_bytes())
             .prop("reg", &[0x8000_0000u32.to_be_bytes(), 0x800_0000u32.to_be_bytes()].concat())
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.mem_base, 0x8000_0000);
         assert_eq!(info.mem_size, 0x800_0000);
 
@@ -906,7 +826,7 @@ mod tests {
             .prop("#size-cells", &2u32.to_be_bytes())
             .prop("reg", &reg)
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.mem_base, 0x8000_0000);
         assert_eq!(info.mem_size, 0x1_0000_0000);
     }
@@ -930,7 +850,7 @@ mod tests {
                 .begin("evil-child").prop("reg", &evil_reg).end()
             .end()
             .end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.mem_base, 0x8000_0000, "the child's reg must not win");
         assert_eq!(info.mem_size, 0x800_0000);
     }
@@ -947,7 +867,7 @@ mod tests {
                 .end()
             .end()
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.timer_freq, 0,
             "a grandchild of /cpus must not set timer_freq");
     }
@@ -976,7 +896,7 @@ mod tests {
             (Some(4_000_000), [0, 10_000_000], (4_000_000, true)),
             (None, [24_000_000, 10_000_000], (24_000_000, true)),
         ] {
-            let info = unsafe { dtb_parse(blob(cpus, harts).as_ptr()) }.expect("well-formed blob");
+            let info = dtb_parse(azos_dtb::check(&blob(cpus, harts)).expect("a whole tree")).expect("well-formed blob");
             assert_eq!((info.timer_freq, info.timer_freq_differs), want, "{cpus:?} {harts:?}");
         }
     }
@@ -990,11 +910,11 @@ mod tests {
             .begin("cpu@0").prop("reg", &0u32.to_be_bytes()).end()
             .end().end().blob();
         let mut out = [0u64; 8];
-        let n = unsafe { dtb_cpu_regs(blob.as_ptr(), &mut out) }.expect("well-formed blob");
+        let n = dtb_cpu_regs(azos_dtb::check(&blob).expect("a whole tree"), &mut out).expect("well-formed blob");
         // `dtb_cpu_regs` returns the entries recorded, which an unreadable `reg` must not inflate.
         assert_eq!(n, 0, "an address-cells=0 reg must not be recorded");
         // `DtbInfo::num_cpus` counts every `cpu@` node independently of its `reg`, and must still see it.
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.num_cpus, 1);
     }
 
@@ -1013,7 +933,7 @@ mod tests {
                 .prop("reg", &reg)
             .end()
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.uart_base, 0,
             "an address-cells=3 reg must be refused, not misread as 2 cells");
     }
@@ -1031,7 +951,7 @@ mod tests {
                 .end()
             .end()
             .end().end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.uart_base, 0,
             "a nested child's reg must not be mistaken for the UART's own");
     }
@@ -1087,7 +1007,7 @@ mod tests {
                 .prop("reg", &reg64(0xd00_0000, 0x8000))
             .end()
             .end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.aplic_base, 0xd00_0000, "must pick the leaf (S-domain), not the root with riscv,children");
         assert_eq!(info.aplic_num_sources, 0x60);
     }
@@ -1110,7 +1030,7 @@ mod tests {
                 .prop("reg", &reg64(0x2800_0000, 0x4000))
             .end()
             .end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.imsic_base, 0x2800_0000, "must pick the S-level (cause 9) group, not the first one in document order");
         assert_eq!(info.imsic_num_ids, 0xff);
     }
@@ -1125,7 +1045,7 @@ mod tests {
                 .prop("compatible", &compat(&["qemu,aplic", "riscv,aplic"]))
             .end()
             .end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.aplic_base, 0xd00_0000);
     }
 
@@ -1139,7 +1059,7 @@ mod tests {
                 .prop("reg", &reg64(0xc00_0000, 0x40_0000))
             .end()
             .end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.plic_base, 0xc00_0000, "plain-virt PLIC discovery must be unchanged");
         assert_eq!(info.aplic_base, 0, "a plain PLIC must never be mistaken for an APLIC");
         assert_eq!(info.imsic_base, 0);
@@ -1155,7 +1075,7 @@ mod tests {
                 .prop("reg", &reg64(0x2800_0000, 0x4000))
             .end()
             .end().blob();
-        let info = unsafe { dtb_parse(with_guest_bits.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&with_guest_bits).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.imsic_guest_index_bits, 2);
 
         let without = Fdt::new().begin("")
@@ -1165,7 +1085,7 @@ mod tests {
                 .prop("reg", &reg64(0x2800_0000, 0x4000))
             .end()
             .end().blob();
-        let info2 = unsafe { dtb_parse(without.as_ptr()) }.expect("well-formed blob");
+        let info2 = dtb_parse(azos_dtb::check(&without).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info2.imsic_guest_index_bits, 0, "absent property must default to 0, not leak a stale value");
     }
 
@@ -1204,7 +1124,7 @@ mod tests {
     #[test]
     fn pl011_spi_1_level_is_intid_33() {
         let blob = virt_like("pl011@9000000", &cells3(0, 1, 4), &["arm,pl011", "arm,primecell"]);
-        let got = unsafe { azos_dtb::dtb_pl011_irq(blob.as_ptr()) };
+        let got = azos_dtb::dtb_pl011_irq(azos_dtb::check(&blob).expect("a whole tree"));
         assert_eq!(got, Some(azos_dtb::Pl011Irq { base: 0x0900_0000, intid: 33, edge: false }));
     }
 
@@ -1213,9 +1133,9 @@ mod tests {
         // A node named `pl011@...` that is not one, and a PL011 whose node
         // name says nothing.
         let not_one = virt_like("pl011@9000000", &cells3(0, 1, 4), &["arm,primecell"]);
-        assert_eq!(unsafe { azos_dtb::dtb_pl011_irq(not_one.as_ptr()) }, None);
+        assert_eq!(azos_dtb::dtb_pl011_irq(azos_dtb::check(&not_one).expect("a whole tree")), None);
         let renamed = virt_like("serial@9000000", &cells3(0, 5, 1), &["arm,pl011"]);
-        assert_eq!(unsafe { azos_dtb::dtb_pl011_irq(renamed.as_ptr()) },
+        assert_eq!(azos_dtb::dtb_pl011_irq(azos_dtb::check(&renamed).expect("a whole tree")),
             Some(azos_dtb::Pl011Irq { base: 0x0900_0000, intid: 37, edge: true }));
     }
 
@@ -1230,7 +1150,7 @@ mod tests {
             cells3(0, 1, 0),
         ] {
             let blob = virt_like("pl011@9000000", &bad, &["arm,pl011"]);
-            assert_eq!(unsafe { azos_dtb::dtb_pl011_irq(blob.as_ptr()) }, None, "{:?}", bad);
+            assert_eq!(azos_dtb::dtb_pl011_irq(azos_dtb::check(&blob).expect("a whole tree")), None, "{:?}", bad);
         }
     }
 
@@ -1246,7 +1166,7 @@ mod tests {
                 .end()
             .end()
             .end().blob();
-        assert_eq!(unsafe { azos_dtb::dtb_pl011_irq(blob.as_ptr()) }, None);
+        assert_eq!(azos_dtb::dtb_pl011_irq(azos_dtb::check(&blob).expect("a whole tree")), None);
     }
 
     // ── dtb_cpu_line: the PMU's overflow interrupt (PROFILER_PMU) and the tick ──
@@ -1254,7 +1174,7 @@ mod tests {
     use azos_dtb::{CpuLine, LineId::{self, Local, Ppi}};
 
     fn pmu_line(b: &[u8]) -> Option<LineId> {
-        unsafe { azos_dtb::dtb_cpu_line(b.as_ptr(), CpuLine::Pmu, 3) }
+        azos_dtb::dtb_cpu_line(azos_dtb::check(&b).expect("a whole tree"), CpuLine::Pmu, 3)
     }
 
     /// `/ { gic; <pmu node> }` with the PMU's properties in QEMU's order
@@ -1308,7 +1228,7 @@ mod tests {
     /// Canary `virt-timer-line-fixed`: the reader answers the usual INTID whatever the node says.
     #[test]
     fn tick_line_from_node() {
-        let read = |b: &[u8], cells| unsafe { azos_dtb::dtb_cpu_line(b.as_ptr(), CpuLine::VirtTimer, cells) };
+        let read = |b: &[u8], cells| azos_dtb::dtb_cpu_line(azos_dtb::check(&b).expect("a whole tree"), CpuLine::VirtTimer, cells);
         let virt = fixture(include_bytes!("../fixtures/qemu-aarch64-virt.dtb"));
         assert_eq!((read(&virt, 3), read(&virt, 2)), (Some(Ppi(27)), None), "another controller's cells");
         assert_eq!(read(&fixture(include_bytes!("../fixtures/rpi5-bcm2712.dtb")), 3), Some(Ppi(27)));
@@ -1345,13 +1265,11 @@ mod tests {
         ] {
             let b = fixture(b);
             let mut found = vec![];
-            unsafe {
-                azos_dtb::dtb_devices(b.as_ptr(), &mut |d| {
-                    if d.compatible.split(|&c| c == 0).any(|c| c == b"virtio,mmio") {
-                        found.push((d.base, d.size, d.irq));
-                    }
-                })
-            };
+            azos_dtb::dtb_devices(azos_dtb::check(&b).expect("a whole tree"), &mut |d| {
+                if d.compatible.split(|&c| c == 0).any(|c| c == b"virtio,mmio") {
+                    found.push((d.base, d.size, d.irq));
+                }
+            });
             found.sort();
             assert_eq!(found, (0..count).map(|i| (base + stride * i, stride, line + i as u32)).collect::<Vec<_>>());
         }
@@ -1391,7 +1309,7 @@ mod tests {
 
     #[test]
     fn plic_base_is_zero_on_the_aia_machine() {
-        let info = unsafe { dtb_parse(aia_machine().as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&aia_machine()).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.plic_base, 0, "an APLIC is not a PLIC");
         assert_eq!(info.aplic_base, 0xd00_0000);
         assert_eq!(info.imsic_base, 0x2800_0000);
@@ -1406,7 +1324,7 @@ mod tests {
                     .prop("compatible", &compat(c))
                 .end()
                 .end().blob();
-            let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+            let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
             assert_eq!(info.plic_base, 0xc00_0000, "{:?}", c);
         }
     }
@@ -1423,7 +1341,7 @@ mod tests {
                 .prop("compatible", &compat(&["riscv,plic0"]))
             .end()
             .end().blob();
-        let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+        let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).expect("well-formed blob");
         assert_eq!(info.plic_base, 0xc00_0000);
     }
 
@@ -1478,7 +1396,7 @@ mod tests {
 
     #[test]
     fn pci_host_riscv_virt_ecam_and_three_windows() {
-        let got = unsafe { azos_dtb::dtb_pci_host(riscv_virt_pci(false).as_ptr()) }
+        let got = azos_dtb::dtb_pci_host(azos_dtb::check(&riscv_virt_pci(false)).expect("a whole tree"))
             .expect("the ECAM host bridge is found");
         assert_eq!((got.ecam_base, got.ecam_size), (0x3000_0000, 0x1000_0000));
         let w = |cpu, bus, size| Some(azos_dtb::PciWindow { cpu_base: cpu, bus_base: bus, size, prefetchable: false });
@@ -1508,7 +1426,7 @@ mod tests {
                 f.prop("dma-ranges", d);
             }
             f.end().end();
-            unsafe { azos_dtb::dtb_pci_host(f.blob().as_ptr()) }.expect("found")
+            azos_dtb::dtb_pci_host(azos_dtb::check(&f.blob()).expect("a whole tree")).expect("found")
         };
         assert_eq!(host(Some(&dma)).dma_mask, 0xffff_ffff);
         assert_eq!(host(None).dma_mask, u64::MAX, "no dma-ranges: no limit");
@@ -1517,14 +1435,14 @@ mod tests {
 
     #[test]
     fn pci_host_matched_by_compatible_not_by_position() {
-        let got = unsafe { azos_dtb::dtb_pci_host(riscv_virt_pci(true).as_ptr()) }
+        let got = azos_dtb::dtb_pci_host(azos_dtb::check(&riscv_virt_pci(true)).expect("a whole tree"))
             .expect("the ECAM host bridge is found");
         assert_eq!(got.ecam_base, 0x3000_0000, "the non-ECAM bridge declared first must be skipped");
     }
 
     #[test]
     fn pci_host_absent_is_none() {
-        assert_eq!(unsafe { azos_dtb::dtb_pci_host(aia_machine().as_ptr()) }, None);
+        assert_eq!(azos_dtb::dtb_pci_host(azos_dtb::check(&aia_machine()).expect("a whole tree")), None);
     }
 
     /// aarch64 `virt` with `highmem-ecam`: the node is at the root and its
@@ -1548,7 +1466,7 @@ mod tests {
                 .end()
             .end()
             .end().blob();
-        let got = unsafe { azos_dtb::dtb_pci_host(blob.as_ptr()) }.expect("found");
+        let got = azos_dtb::dtb_pci_host(azos_dtb::check(&blob).expect("a whole tree")).expect("found");
         assert_eq!((got.ecam_base, got.ecam_size), (0x40_1000_0000, 0x1000_0000),
             "reg is read with the PARENT's cells even though the node's own #address-cells = 3 came first");
         assert_eq!(got.mem32.map(|w| (w.cpu_base, w.size)), Some((0x1000_0000, 0x2eff_0000)));
@@ -1595,10 +1513,10 @@ mod tests {
     #[test]
     fn qemu_riscv64_virt_plic_and_pci() {
         let b = fixture(include_bytes!("../fixtures/qemu-riscv64-virt.dtb"));
-        let info = unsafe { dtb_parse(b.as_ptr()) }.expect("QEMU blob parses");
+        let info = dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("QEMU blob parses");
         assert_eq!(info.plic_base, 0xc00_0000);
         assert_eq!((info.aplic_base, info.imsic_base), (0, 0));
-        let h = unsafe { azos_dtb::dtb_pci_host(b.as_ptr()) }.expect("pci@30000000");
+        let h = azos_dtb::dtb_pci_host(azos_dtb::check(&b).expect("a whole tree")).expect("pci@30000000");
         assert_eq!((h.ecam_base, h.ecam_size), (0x3000_0000, 0x1000_0000));
         assert_eq!(h.mem32.map(|w| (w.cpu_base, w.bus_base, w.size)),
             Some((0x4000_0000, 0x4000_0000, 0x4000_0000)));
@@ -1614,24 +1532,22 @@ mod tests {
     #[test]
     fn qemu_riscv64_virt_dma_ranges_on_the_pci_host() {
         let plain = fixture(include_bytes!("../fixtures/qemu-riscv64-virt.dtb"));
-        let h = unsafe { azos_dtb::dtb_pci_host(plain.as_ptr()) }.expect("pci@30000000");
+        let h = azos_dtb::dtb_pci_host(azos_dtb::check(&plain).expect("a whole tree")).expect("pci@30000000");
         assert_eq!(h.dma_mask, u64::MAX, "QEMU's own tree restricts nothing");
 
         let b = fixture(include_bytes!("../fixtures/qemu-riscv64-virt-dma-2g.dtb"));
-        let h = unsafe { azos_dtb::dtb_pci_host(b.as_ptr()) }.expect("pci@30000000");
+        let h = azos_dtb::dtb_pci_host(azos_dtb::check(&b).expect("a whole tree")).expect("pci@30000000");
         assert_eq!(h.dma_mask, 0x7fff_ffff);
         assert_eq!(h.ecam_base, 0x3000_0000, "the rest of the node reads as before");
 
         // The same node as a bus device: its own `dma-ranges` describes the
         // functions behind it, so nothing is limited.
         let mut limited = Vec::new();
-        let n = unsafe {
-            azos_dtb::dtb_devices(b.as_ptr(), &mut |d: &azos_dtb::DtDevice<'_>| {
-                if d.dma_mask != u64::MAX {
-                    limited.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_mask));
-                }
-            })
-        };
+        let n = azos_dtb::dtb_devices(azos_dtb::check(&b).expect("a whole tree"), &mut |d: &azos_dtb::DtDevice<'_>| {
+            if d.dma_mask != u64::MAX {
+                limited.push((String::from_utf8_lossy(d.name).into_owned(), d.dma_mask));
+            }
+        });
         assert!(n.is_some());
         assert!(limited.is_empty(), "{limited:?}");
     }
@@ -1639,11 +1555,11 @@ mod tests {
     #[test]
     fn qemu_riscv64_virt_aia_has_no_plic() {
         let b = fixture(include_bytes!("../fixtures/qemu-riscv64-virt-aia.dtb"));
-        let info = unsafe { dtb_parse(b.as_ptr()) }.expect("QEMU blob parses");
+        let info = dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("QEMU blob parses");
         assert_eq!(info.plic_base, 0, "the AIA machine has no PLIC");
         assert_eq!(info.aplic_base, 0xd00_0000);
         assert_ne!(info.imsic_base, 0);
-        let h = unsafe { azos_dtb::dtb_pci_host(b.as_ptr()) }.expect("pci@30000000");
+        let h = azos_dtb::dtb_pci_host(azos_dtb::check(&b).expect("a whole tree")).expect("pci@30000000");
         assert_eq!(h.ecam_base, 0x3000_0000);
         assert_eq!(h.mem32.map(|w| w.cpu_base), Some(0x4000_0000));
     }
@@ -1651,7 +1567,7 @@ mod tests {
     #[test]
     fn qemu_aarch64_virt_pci_high_ecam() {
         let b = fixture(include_bytes!("../fixtures/qemu-aarch64-virt.dtb"));
-        let h = unsafe { azos_dtb::dtb_pci_host(b.as_ptr()) }.expect("pcie@10000000");
+        let h = azos_dtb::dtb_pci_host(azos_dtb::check(&b).expect("a whole tree")).expect("pcie@10000000");
         assert_eq!((h.ecam_base, h.ecam_size), (0x40_1000_0000, 0x1000_0000));
         assert_eq!(h.mem32.map(|w| (w.cpu_base, w.bus_base, w.size)),
             Some((0x1000_0000, 0x1000_0000, 0x2eff_0000)));
@@ -1662,15 +1578,13 @@ mod tests {
     /// The device `stdout-path` names, among `dtb_devices`' (the console the
     /// aarch64 boot drives, `boot_hooks::console_from_dt`).
     fn stdout_device(b: &[u8]) -> Option<(Vec<u8>, u64)> {
-        let node = unsafe { azos_dtb::dtb_stdout_node(b.as_ptr()) }?;
+        let node = (azos_dtb::dtb_stdout_node(azos_dtb::check(&b).expect("a whole tree")))?;
         let mut found = None;
-        unsafe {
-            azos_dtb::dtb_devices(b.as_ptr(), &mut |d| {
-                if d.dt_node == node {
-                    found = Some((d.compatible.split(|&c| c == 0).next().unwrap().to_vec(), d.base));
-                }
-            })
-        };
+        azos_dtb::dtb_devices(azos_dtb::check(&b).expect("a whole tree"), &mut |d| {
+            if d.dt_node == node {
+                found = Some((d.compatible.split(|&c| c == 0).next().unwrap().to_vec(), d.base));
+            }
+        });
         found
     }
 
@@ -1693,7 +1607,7 @@ mod tests {
     fn qemu_raspi3b_stdout_is_the_mini_uart_through_an_alias() {
         let b = fixture(include_bytes!("../fixtures/qemu-raspi3b.dtb"));
         assert_eq!(stdout_device(&b), Some((b"brcm,bcm2835-aux-uart".to_vec(), 0x3f21_5040)));
-        let info = unsafe { dtb_parse(b.as_ptr()) }.expect("raspi3b blob parses");
+        let info = dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("raspi3b blob parses");
         assert_eq!((info.mem_base, info.mem_size), (0, 0x3c00_0000), "QEMU's /memory: RAM at 0, VC RAM out");
     }
 
@@ -1708,7 +1622,7 @@ mod tests {
     fn rpi5_stdout_is_the_debug_pl011_far_above_ram() {
         let b = fixture(include_bytes!("../fixtures/rpi5-bcm2712.dtb"));
         assert_eq!(stdout_device(&b), Some((b"arm,pl011".to_vec(), 0x10_7d00_1000)));
-        let info = unsafe { dtb_parse(b.as_ptr()) }.expect("rpi5 blob parses");
+        let info = dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("rpi5 blob parses");
         assert_eq!((info.mem_base, info.mem_size), (0, 0x2_0000_0000), "both /memory ranges");
         assert_eq!(info.num_cpus, 4);
     }
@@ -1721,12 +1635,10 @@ mod tests {
     fn rpi5_devices_are_at_their_cpu_addresses() {
         let b = fixture(include_bytes!("../fixtures/rpi5-bcm2712.dtb"));
         let mut seen = Vec::new();
-        let _ = unsafe {
-            azos_dtb::dtb_devices(b.as_ptr(), &mut |d: &azos_dtb::DtDevice<'_>| {
-                let c = d.compatible.split(|&c| c == 0).next().unwrap().to_vec();
-                seen.push((c, d.base, d.size, d.reg2));
-            })
-        };
+        let _ = azos_dtb::dtb_devices(azos_dtb::check(&b).expect("a whole tree"), &mut |d: &azos_dtb::DtDevice<'_>| {
+            let c = d.compatible.split(|&c| c == 0).next().unwrap().to_vec();
+            seen.push((c, d.base, d.size, d.reg2));
+        });
         let find = |c: &[u8]| seen.iter().filter(|s| s.0 == c).map(|s| (s.1, s.2, s.3)).collect::<Vec<_>>();
         assert_eq!(find(b"arm,gic-400"), [(0x10_7fff_9000, 0x1000, Some((0x10_7fff_a000, 0x2000)))]);
         assert_eq!(find(b"brcm,bcm2835-mbox"), [(0x10_7c01_3880, 0x40, None)]);
@@ -1746,15 +1658,15 @@ mod tests {
     fn qemu_raspi3b_cpus_are_spin_table_ones() {
         let b = fixture(include_bytes!("../fixtures/qemu-raspi3b.dtb"));
         let mut out = [azos_dtb::SpinCpu::default(); 8];
-        let n = unsafe { azos_dtb::dtb_spin_table(b.as_ptr(), &mut out) };
+        let n = azos_dtb::dtb_spin_table(azos_dtb::check(&b).expect("a whole tree"), &mut out);
         assert_eq!(n, Some(4));
         let got: Vec<(u64, u64)> = out[..4].iter().map(|c| (c.reg, c.release_addr)).collect();
         assert_eq!(got, [(0, 0xd8), (1, 0xe0), (2, 0xe8), (3, 0xf0)]);
         let v = fixture(include_bytes!("../fixtures/qemu-aarch64-virt.dtb"));
-        assert_eq!(unsafe { azos_dtb::dtb_spin_table(v.as_ptr(), &mut out) }, Some(0));
+        assert_eq!(azos_dtb::dtb_spin_table(azos_dtb::check(&v).expect("a whole tree"), &mut out), Some(0));
         // A short buffer keeps the count.
         let mut one = [azos_dtb::SpinCpu::default(); 1];
-        assert_eq!(unsafe { azos_dtb::dtb_spin_table(b.as_ptr(), &mut one) }, Some(4));
+        assert_eq!(azos_dtb::dtb_spin_table(azos_dtb::check(&b).expect("a whole tree"), &mut one), Some(4));
         assert_eq!(one[0], azos_dtb::SpinCpu { reg: 0, release_addr: 0xd8 });
     }
 
@@ -1769,14 +1681,14 @@ mod tests {
         t.begin("uart@1000").prop("compatible", b"arm,pl011\0").prop("reg", &cells(&[0x1000, 0x100])).end();
         t.end();
         let b = t.blob();
-        assert_eq!(unsafe { azos_dtb::dtb_stdout_node(b.as_ptr()) }, None, "an alias /aliases lacks");
+        assert_eq!(azos_dtb::dtb_stdout_node(azos_dtb::check(&b).expect("a whole tree")), None, "an alias /aliases lacks");
         let mut t = Fdt::new();
         t.begin("").prop("#address-cells", &cells(&[1])).prop("#size-cells", &cells(&[1]));
         t.begin("chosen").prop("stdout-path", b"/soc/uart@1000\0").end();
         t.begin("uart@1000").prop("compatible", b"arm,pl011\0").prop("reg", &cells(&[0x1000, 0x100])).end();
         t.end();
         let b = t.blob();
-        assert_eq!(unsafe { azos_dtb::dtb_stdout_node(b.as_ptr()) }, None, "a path no node has");
+        assert_eq!(azos_dtb::dtb_stdout_node(azos_dtb::check(&b).expect("a whole tree")), None, "a path no node has");
         let mut t = Fdt::new();
         t.begin("").prop("#address-cells", &cells(&[1])).prop("#size-cells", &cells(&[1]));
         t.begin("chosen").prop("stdout-path", b"serial0\0").end();
@@ -1805,13 +1717,13 @@ mod tests {
         for capacity in [0, 4, seed.len(), seed.len() + 1] {
             let mut blob = original.clone();
             let mut out = vec![0xff; capacity];
-            let n = azos_dtb::dtb_take_rng_seed(&mut blob, &mut out);
+            let n = azos_dtb::DtbMut::check(&mut blob).unwrap().take_rng_seed(&mut out);
             assert_eq!(n, capacity.min(seed.len()));
             assert_eq!(out[..n], seed[..n]);
             assert!(out[n..].iter().all(|&b| b == 0xff));
             assert_eq!(blob, erased);
             let mut again = [0xff; 16];
-            assert_eq!(azos_dtb::dtb_take_rng_seed(&mut blob, &mut again), 0);
+            assert_eq!(azos_dtb::DtbMut::check(&mut blob).unwrap().take_rng_seed(&mut again), 0);
             assert_eq!(again, [0xff; 16]);
         }
     }
@@ -1821,14 +1733,14 @@ mod tests {
         let original = chosen_seed_blob(&[0, 0, 0, 0, 1]);
         for cut in 0..original.len() {
             let mut blob = original[..cut].to_vec();
-            assert_eq!(azos_dtb::dtb_take_rng_seed(&mut blob, &mut [0xff; 8]), 0);
+            assert!(azos_dtb::DtbMut::check(&mut blob).is_err());
             assert_eq!(blob, original[..cut]);
         }
         let mut blob = original;
         let mut out = [0xff; 4];
-        assert_eq!(azos_dtb::dtb_take_rng_seed(&mut blob, &mut out), 0);
+        assert_eq!(azos_dtb::DtbMut::check(&mut blob).unwrap().take_rng_seed(&mut out), 0);
         assert_eq!(out, [0xff; 4]);
-        assert_eq!(azos_dtb::dtb_take_rng_seed(&mut blob, &mut [0xff; 8]), 0);
+        assert_eq!(azos_dtb::DtbMut::check(&mut blob).unwrap().take_rng_seed(&mut [0xff; 8]), 0);
     }
 
     // ── dtb_irq_triggers: trigger type per line ─────
@@ -1885,7 +1797,7 @@ mod tests {
     #[test]
     fn gic_spis_decode_with_their_trigger() {
         let blob = gic_virt();
-        let t = unsafe { dtb_irq_triggers(blob.as_ptr(), IrqController::GicV3) }.expect("GIC found");
+        let t = dtb_irq_triggers(azos_dtb::check(&blob).expect("a whole tree"), IrqController::GicV3).expect("GIC found");
         assert_eq!(t.edge(34), Some(false), "PL031 <0 2 4> is level INTID 34");
         assert_eq!(t.edge(48), Some(true), "virtio-mmio <0 16 1> is edge INTID 48");
         assert_eq!(t.edge(29), None, "a PPI is not an SPI");
@@ -1903,16 +1815,16 @@ mod tests {
     fn gic_v2_nodes_decode_under_their_own_variant() {
         for name in ["arm,gic-400", "arm,cortex-a15-gic"] {
             let blob = gic_virt_with(name);
-            let t = unsafe { dtb_irq_triggers(blob.as_ptr(), IrqController::GicV2) }
+            let t = dtb_irq_triggers(azos_dtb::check(&blob).expect("a whole tree"), IrqController::GicV2)
                 .unwrap_or_else(|| panic!("{name}: GIC found"));
             assert_eq!(t.edge(34), Some(false), "{name}: PL031 level");
             assert_eq!(t.edge(48), Some(true), "{name}: virtio-mmio edge");
             assert_eq!(t.counts(), (2, 1), "{name}");
-            assert_eq!(unsafe { dtb_irq_triggers(blob.as_ptr(), IrqController::GicV3) }, None,
+            assert_eq!(dtb_irq_triggers(azos_dtb::check(&blob).expect("a whole tree"), IrqController::GicV3), None,
                 "{name} is not a v3 tree");
         }
         let v3 = gic_virt();
-        assert_eq!(unsafe { dtb_irq_triggers(v3.as_ptr(), IrqController::GicV2) }, None,
+        assert_eq!(dtb_irq_triggers(azos_dtb::check(&v3).expect("a whole tree"), IrqController::GicV2), None,
             "a v3 tree is not a v2 tree");
     }
 
@@ -1958,7 +1870,7 @@ mod tests {
     fn aplic_sources_decode_against_the_s_domain() {
         for s_first in [false, true] {
             let blob = aplic_virt(s_first);
-            let t = unsafe { dtb_irq_triggers(blob.as_ptr(), IrqController::AplicS) }
+            let t = dtb_irq_triggers(azos_dtb::check(&blob).expect("a whole tree"), IrqController::AplicS)
                 .expect("S-domain APLIC found");
             assert_eq!(t.edge(11), Some(false), "goldfish RTC <11 4> is level");
             assert_eq!(t.edge(12), Some(true), "<12 1> is edge");
@@ -1971,20 +1883,20 @@ mod tests {
     #[test]
     fn a_missing_controller_is_none() {
         let blob = aplic_virt(false);
-        assert_eq!(unsafe { dtb_irq_triggers(blob.as_ptr(), IrqController::GicV3) }, None);
+        assert_eq!(dtb_irq_triggers(azos_dtb::check(&blob).expect("a whole tree"), IrqController::GicV3), None);
         let gic = gic_virt();
-        assert_eq!(unsafe { dtb_irq_triggers(gic.as_ptr(), IrqController::AplicS) }, None);
+        assert_eq!(dtb_irq_triggers(azos_dtb::check(&gic).expect("a whole tree"), IrqController::AplicS), None);
     }
 
-    /// A blob cut anywhere never reads past its end (every prefix is walked
-    /// by the real scanner under the test harness's bounds).
+    /// A blob cut anywhere, its `totalsize` cut with it, is no tree: no reader is handed one.
     #[test]
-    fn a_truncated_blob_is_scanned_without_overrun() {
+    fn a_truncated_blob_is_refused() {
         let blob = gic_virt();
+        assert!(azos_dtb::check(&blob).is_ok());
         for cut in 40..blob.len() {
             let mut b = blob[..cut].to_vec();
             b[4..8].copy_from_slice(&(cut as u32).to_be_bytes());
-            let _ = unsafe { dtb_irq_triggers(b.as_ptr(), IrqController::GicV3) };
+            assert!(azos_dtb::check(&b).is_err(), "cut at {cut}");
         }
     }
 
@@ -2015,7 +1927,7 @@ mod tests {
         use azos_dtb::dtb_simple_framebuffer;
         for (ac, base) in [(2u32, 0x1_8000_0000u64), (1, 0x8000_0000)] {
             let b = fb_blob(None, "a8r8g8b8", ac, base);
-            let fb = unsafe { dtb_simple_framebuffer(b.as_ptr()) }.expect("node found");
+            let fb = dtb_simple_framebuffer(azos_dtb::check(&b).expect("a whole tree")).expect("node found");
             assert_eq!((fb.base, fb.size), (base, 0x12_0000), "ac={ac}");
             assert_eq!((fb.width, fb.height, fb.stride), (640, 480, 2560));
             assert_eq!(&fb.format[..9], b"a8r8g8b8\0");
@@ -2025,7 +1937,7 @@ mod tests {
     #[test]
     fn a_disabled_or_incomplete_or_other_node_is_not_a_framebuffer() {
         use azos_dtb::dtb_simple_framebuffer;
-        let find = |b: &[u8]| unsafe { dtb_simple_framebuffer(b.as_ptr()) };
+        let find = |b: &[u8]| dtb_simple_framebuffer(azos_dtb::check(&b).expect("a whole tree"));
         assert!(find(&fb_blob(Some("okay"), "r5g6b5", 2, 0x8000_0000)).is_some());
         assert!(find(&fb_blob(Some("disabled"), "r5g6b5", 2, 0x8000_0000)).is_none());
         // No width/stride/format: a node that only says it is a framebuffer.
@@ -2039,12 +1951,12 @@ mod tests {
             .prop("width", &be32(1)).prop("height", &be32(1)).prop("stride", &be32(4))
             .prop("format", &cstr("x8r8g8b8")).end().end().blob();
         assert!(find(&other).is_none());
-        // Truncations never read out of bounds.
+        // A cut tree is no tree.
         let blob = fb_blob(None, "a8r8g8b8", 2, 0x8000_0000);
         for cut in 40..blob.len() {
             let mut b = blob[..cut].to_vec();
             b[4..8].copy_from_slice(&(cut as u32).to_be_bytes());
-            let _ = find(&b);
+            assert!(azos_dtb::check(&b).is_err(), "cut at {cut}");
         }
     }
 
@@ -2055,7 +1967,7 @@ mod tests {
         use azos_dtb::{dtb_cpu_topology, DtTopology, DT_TOPO_NONE};
 
         fn read(b: &[u8]) -> DtTopology {
-            unsafe { dtb_cpu_topology(b.as_ptr()) }.expect("readable blob")
+            dtb_cpu_topology(azos_dtb::check(&b).expect("a whole tree")).expect("readable blob")
         }
 
         fn be(v: u32) -> [u8; 4] {
@@ -2103,7 +2015,7 @@ mod tests {
             isa_cpu(&mut f, 3, "rv64imac", true);
             f.end().end();
             let b = fixture(&f.blob());
-            let info = unsafe { dtb_parse(b.as_ptr()) }.expect("readable blob");
+            let info = dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("readable blob");
             assert!(info.isa_zba, "all enabled CPUs declare zba");
             assert!(!info.isa_zbb, "cpu@1 lacks zbb");
             assert!(!info.isa_zbc && !info.isa_f, "cpu@2 lacks zbc and f");
@@ -2111,7 +2023,7 @@ mod tests {
 
         #[test]
         fn a_disabled_cpu0_does_not_count_and_an_enabled_cpu_without_an_isa_has_none() {
-            let parse = |f: &mut Fdt| unsafe { dtb_parse(fixture(&f.blob()).as_ptr()) }.expect("readable blob");
+            let parse = |f: &mut Fdt| dtb_parse(azos_dtb::check(&fixture(&f.blob())).expect("a whole tree")).expect("readable blob");
             let mut f = Fdt::new();
             f.begin("").begin("cpus");
             isa_cpu(&mut f, 0, "rv64imac", true);
@@ -2300,10 +2212,9 @@ mod tests {
         }
 
         #[test]
-        fn unreadable_blobs_give_none() {
-            assert!(unsafe { dtb_cpu_topology(core::ptr::null()) }.is_none());
-            let junk = [0u8; 64];
-            assert!(unsafe { dtb_cpu_topology(junk.as_ptr()) }.is_none());
+        fn empty_tree_has_no_cpus() {
+            let blob = Fdt::new().begin("").end().blob();
+            assert!(dtb_cpu_topology(azos_dtb::check(&blob).expect("a whole tree")).is_none_or(|t| t.cpus().is_empty()));
         }
     }
 
@@ -2327,7 +2238,7 @@ mod tests {
 
     fn windows_in(blob: &[u8], lo: u64, hi: u64) -> Vec<(u64, u64)> {
         let mut out = [(0u64, 0u64); 8];
-        let n = unsafe { azos_dtb::dtb_mem_windows(blob.as_ptr(), lo, hi, &mut out) }.expect("walks");
+        let n = azos_dtb::dtb_mem_windows(azos_dtb::check(&blob).expect("a whole tree"), lo, hi, &mut out).expect("walks");
         out[..n.min(8)].to_vec()
     }
 
@@ -2336,7 +2247,7 @@ mod tests {
     #[test]
     fn fw_mem_huge_claim_is_read_as_claimed() {
         let b = memory_and_devices((0x8000_0000, 1 << 40), &[]);
-        let info = unsafe { azos_dtb::dtb_parse(b.as_ptr()) }.expect("parses");
+        let info = azos_dtb::dtb_parse(azos_dtb::check(&b).expect("a whole tree")).expect("parses");
         assert_eq!((info.mem_base, info.mem_size), (0x8000_0000, 1 << 40));
     }
 
@@ -2388,7 +2299,7 @@ mod tests {
             .map(|(i, n)| (n.as_str(), "ns16550a", 0x8010_0000 + i as u64 * 0x1000, 0x100)).collect();
         let b = memory_and_devices((0x8000_0000, 0x1000_0000), &nodes);
         let mut out = [(0u64, 0u64); 8];
-        let n = unsafe { azos_dtb::dtb_mem_windows(b.as_ptr(), 0x8000_0000, 0x9000_0000, &mut out) };
+        let n = azos_dtb::dtb_mem_windows(azos_dtb::check(&b).expect("a whole tree"), 0x8000_0000, 0x9000_0000, &mut out);
         assert_eq!(n, Some(12));
         assert_eq!(out[7], (0x8010_7000, 0x100));
     }

@@ -12,6 +12,7 @@ pub(crate) fn preempt_deferred() {
 }
 
 static TASK_HOOKS: azos_sched::TaskHooks = azos_sched::TaskHooks {
+    rt_left: azos_ipc::io_ring::realtime_left,
     // Anything narrower leaks. Nothing reports an un-revoked capability.
     exit: task_release_all_resources,
     exec: task_execed,

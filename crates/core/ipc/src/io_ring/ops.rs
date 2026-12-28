@@ -103,8 +103,8 @@ pub struct IoRingOps {
     /// that is not the worker's hands the entry over and the worker's
     /// `block_io` writes them back, then reads.
     pub block_start:   fn(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: SharedWindow<'_>, deadline: u64) -> BlockStart,
-    /// May a block entry of the ring owned by `owner_tid` reach the block layer at all? A real-time owner's is refused and recorded, whoever runs the pass: the worker and the poller are fair, so queueing or handing off its entry would put the owner's block I/O behind a fair task. `Err` is the entry's errno, asked before the entry is queued or handed off.
-    pub block_gate:    fn(owner_tid: u32, write: bool, sector: u64) -> Result<(), i32>,
+    /// Before queueing or handing off a block entry, check the owner's live threads, then any prior RT writer the ring still holds.
+    pub block_gate:    fn(owner_tid: u32, write: bool, sector: u64, previous: &dyn Fn() -> Option<(u32, u32)>) -> Result<(), i32>,
     /// Has the request `token` ended? `None` while it is queued or in the
     /// device. Otherwise the request is collected (its slot freed), a read's
     /// bytes are copied to `out`, and the entry's result is answered:

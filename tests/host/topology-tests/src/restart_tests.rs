@@ -106,9 +106,7 @@ fn the_inadrv_row_follows_the_placement() {
 #[test]
 fn the_buzzdrv_row_declares_where_the_driver_starts_and_that_it_may_move() {
     use azos_topology::placement::Host;
-    if !azos_topology::builder::BUZZDRV_ROW {
-        return; // no board I/O, no buzzer
-    }
+    host_needs!(azos_topology::builder::BUZZDRV_ROW, "CONFIG_USERSPACE_BUZZDRV=y");
     let topo = default_minimal();
     let task = topo.find_task(&azos_topology::MaybeStr::from_bytes(b"BUZZDRV.ELF")).expect("the row is there with board I/O");
     assert_eq!(task.place.host, azos_topology::builder::BUZZER_START_HOST);

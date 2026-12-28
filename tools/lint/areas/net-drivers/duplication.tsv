@@ -6,4 +6,4 @@
 # appear; when one shrinks or goes, lower it in the same commit with
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
-284	crates/drivers/net/src/e1000e.rs	crates/drivers/net/src/igc.rs
+189	crates/drivers/net/src/e1000e.rs	crates/drivers/net/src/igc.rs

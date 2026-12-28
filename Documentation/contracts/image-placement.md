@@ -6,10 +6,10 @@ from its linked address. The kernel does the move; the program carries no reloca
 
 ## The distance
 
-- The places an image has are `k * step` for `k` in `0..count`, `step` being the policy's (the kernel
-  page size, or 2 MiB) raised to the page size and to the largest `p_align` of the image, and `count`
-  the steps that leave the image's end under the low area (`SegLimits::low_max`, 32 MiB), plus one:
-  `elf_bounds::aslr_steps`. An image with no second place, a fixed-address image and a foreign image have
+- Native PIE displacements are multiples of the policy step (the kernel page size or 2 MiB), raised
+  to the largest segment alignment. The loader counts placements below 32 MiB and placements that fit
+  entirely between 34 MiB and the lower of 64 MiB and the module window base, above the last recorded
+  device block in that band. One uniform draw covers both sets (`elf_bounds::aslr_steps_above`). An image with no second place, a fixed-address image and a foreign image have
   none and stay where they were linked. A program that names a shared system image has the places clear of it
   (*Shared system images*).
 - The distance of a spawn is `HMAC-SHA256(boot key, "azos-aslr-1" || spawn count)`, first 8 bytes, taken
@@ -55,7 +55,7 @@ what bounds these.
 
 The walk (`SegWalk`, `elf_bounds::load_slide`) takes the distance as `ImageParams::aslr_delta` and checks
 it before the first segment is mapped: a multiple of the page size and of every segment alignment, the
-lowest segment above the null guard, the end under the low area. Every segment address, the entry, the
+lowest segment above the null guard, the end within the selected placement band. Every segment address, the entry, the
 program-header address of the auxiliary vector and the break move with it. The stack, the mmap area and the
 vDSO each move on a draw of their own (below; Documentation/abi.md, "The vDSO"), so the address of one says
 nothing of the others.
@@ -73,8 +73,8 @@ when present). Every relocated word has to lie in a writable `PT_LOAD`, so no te
 written: an executable segment holds the same bytes at every distance. Another relocation type, a
 library, a text relocation or a `DT_REL` table refuses the image.
 
-A verified image kept for faster spawns holds frames mapped at the linked address, so while `USER_ASLR`
-is on the loader keeps none (`spawn::capture_image`).
+With `USER_ASLR`, the verified-image cache keeps native executable frames in segment order. Each hit maps them
+at that spawn's addresses. The loader reads the private segments again, relocates them and seals the new process's data. The optional spawn census counts these completed spawns in `text_hits`.
 
 ## Shared system images
 

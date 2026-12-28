@@ -211,6 +211,18 @@ pub(crate) fn take_clear_tid(idx: usize) -> u64 {
     if idx < MAX_TASKS { CLEAR_TID[idx].swap(0, Ordering::AcqRel) } else { 0 }
 }
 
+/// Reserve a place before taking a task slot. The caller must join a child that was created.
+pub(crate) fn admit_child<T>(leader: u32, leader_idx: usize, create: impl FnOnce() -> Option<T>) -> Option<T> {
+    if exiting(leader).is_some() || !admit(leader, leader_idx) {
+        return None;
+    }
+    let child = create();
+    if child.is_none() {
+        unadmit(leader, leader_idx);
+    }
+    child
+}
+
 /// On `true` the caller must [`join`] or [`unadmit`].
 pub(crate) fn admit(leader: u32, leader_idx: usize) -> bool {
     let joined = GROUPS.with(leader_idx, leader, |_, e| {

@@ -7,7 +7,7 @@
 pub use azos_limits::MAX_TASKS;
 
 use azos_arch::{ArchImpl, ArchPlatform};
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 /// The `fork()` hand-off register file, the ISA's own shape
 /// (`ArchPlatform::ForkRegs`): riscv64 the trap frame's `[u64; 32]` itself,
@@ -104,13 +104,11 @@ pub type CtxReg = u64;
 ///
 /// **`ra`/`sp`/`pc`/`tp` are cross-ISA and always present** — generic code
 /// (`try_task_create_init` in `scheduler.rs`) initialises a fresh task with
-/// `TaskContext { sp: stack_top, pc: entry_addr, ra: entry_addr, tp:
-/// target_cpu, .. }`. `ra` is the register a plain return uses (`x30`/LR on
+/// `TaskContext { sp: stack_top, pc: entry_addr, ra: entry_addr, .. }`. `ra` is the register a plain return uses (`x30`/LR on
 /// aarch64, `ra` on riscv64); `pc` is the address the asm jumps to on
 /// restore — the two coincide except for a never-yet-switched-out fresh
 /// task, where both are `entry_addr` (`task_entry_wrapper`) so either path
-/// lands there. `tp` is scheduler bookkeeping ("which CPU this task is
-/// logically enqueued on", the placement heuristic's), plain memory: it is
+/// lands there. The saved `tp` is plain register state. It is
 /// never loaded into a hart's identity register (on aarch64 that is
 /// `TPIDR_EL1`, published once per hart by `boot.S`; see
 /// `entry/aarch64/asm/context_switch.S`'s header for the hazard it was).
@@ -131,7 +129,7 @@ pub struct TaskContext {
     pub sp:  CtxReg,
     pub callee: <ArchImpl as ArchPlatform>::CalleeSaved,
     pub pc:  CtxReg,
-    pub tp:  CtxReg,  // placement record: the CPU the task last ran on or is queued for; saved, never loaded into the hart's tp
+    pub tp:  CtxReg,
 }
 
 // No padding: every word is a `CtxReg`.
@@ -793,7 +791,8 @@ pub struct Task {
     /// has a concurrent writer: the settle only reads this field.
     pub base_priority: core::sync::atomic::AtomicU32,  // the priority the task asked for, under any graph boost
     cpu_affinity:      crate::pin::Pin,  // see `affinity`
-    pub _pad:          [u8; 3],  // explicit padding for repr(C) alignment
+    last_cpu:          AtomicU8,
+    pub _pad:          [u8; 2],  // explicit padding for repr(C) alignment
 
     // == name ==
     pub name: [u8; TASK_NAME_CAPACITY],  // null-terminated ASCII
@@ -1206,6 +1205,19 @@ impl Task {
         } else {
             self.personality()
         }
+    }
+
+    /// Last CPU assigned at placement or dispatch. A remote placement may sample a stale hint.
+    #[inline(always)]
+    pub(crate) fn last_cpu(&self) -> usize {
+        usize::from(self.last_cpu.load(Relaxed))
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_last_cpu(&mut self, cpu: usize) {
+        const _: () = assert!(azos_limits::NR_CPUS <= u8::MAX as usize + 1);
+        self.context.tp = cpu as CtxReg;
+        self.last_cpu.store(cpu as u8, Relaxed);
     }
 
     /// The CPU the task is pinned to (-1: none). Relaxed: RT admission writes

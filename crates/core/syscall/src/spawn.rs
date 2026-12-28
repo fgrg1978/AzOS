@@ -55,6 +55,7 @@ pub(crate) struct ImageRead {
     pub hit: bool,
     /// The content stamp, when it held across the read. A kept image is keyed by it.
     pub stamp: Option<crate::file_ops::ContentStamp>,
+    text: Option<crate::image_cache::Pinned>,
     streamed: bool,
     /// The bytes from the start of the file it is judged by, at the start of the buffer. All of them when it is not streamed.
     head: usize,
@@ -74,7 +75,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], slot: 
     let mut file = ImageFile { fd: -1 };
     if size <= buf.len() {
         let v = crate::image_cache::read_verified(ops, path, buf)?;
-        return Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, streamed: false, head: v.total, file });
+        return Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, text: None, streamed: false, head: v.total, file });
     }
     if size > STREAM_MAX_BYTES {
         kwarn!("[SPAWN] REFUSED: image of {} bytes exceeds {}", size, STREAM_MAX_BYTES);
@@ -92,7 +93,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], slot: 
         at += n;
         n
     })?;
-    Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, streamed: true, head, file })
+    Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, text: None, streamed: true, head, file })
 }
 
 /// The bytes in `buf`, or the header and a filler that streams the segments again and checks the digest.
@@ -103,7 +104,11 @@ pub(crate) fn with_elf<R>(
     buf: &mut [u8],
     f: &mut dyn FnMut(azos_sched::spawn::ElfImage<'_>) -> R,
 ) -> R {
+    let text = img.text.as_ref().map(|pin| &pin.pages);
     if !img.streamed {
+        if let Some(pages) = text {
+            return f(azos_sched::spawn::ElfImage::WithText(&buf[..img.total], pages));
+        }
         return f(azos_sched::spawn::ElfImage::Bytes(&buf[..img.total]));
     }
     let (hdr, chunk) = buf.split_at_mut(img.head);
@@ -115,7 +120,7 @@ pub(crate) fn with_elf<R>(
             lay_head(hdr, off, &mut dst[..n]);
             n
         };
-        if !azos_sched::process::fill_elf_segments(user_pt, delta, hdr, img.total, chunk, &mut rd, &mut h) {
+        if !azos_sched::process::fill_elf_segments((user_pt, delta), hdr, img.total, chunk, &mut rd, &mut h, text.is_some()) {
             return false;
         }
         // The bytes in memory must be the bytes the image was planned by.
@@ -131,7 +136,7 @@ pub(crate) fn with_elf<R>(
         );
         false
     };
-    f(azos_sched::spawn::ElfImage::Streamed { hdr: &hdr[..], len: img.total, digest: &img.digest, fill: &mut fill })
+    f(azos_sched::spawn::ElfImage::Streamed { hdr: &hdr[..], len: img.total, digest: &img.digest, text, fill: &mut fill })
 }
 
 /// Closed on every exit.
@@ -193,24 +198,27 @@ pub fn spawn_path_ex(
     let mut cs = census::Local::default();
 
     // Hashed and loaded under one hold of the buffer, before any capability table is touched.
-    // Same stamp as a spawn that already verified these bytes: start from the frames it kept. Nothing is read or hashed.
+    // Only a stamp for previously verified bytes can supply reusable frames.
     let stamp = if crate::image_cache::FRAME_BUDGET != 0 { ops.content_stamp(path) } else { None };
-    let (child, plan, sched, hit, digest) = {
+    let (child, plan, sched, hit, text_hit, digest) = {
         // Read twice: once to hash (the plan is the digest), once to copy while hashing again. The spawn goes ahead only if they match.
-        // A kept image takes no bounce slot.
+        // A full cached image takes no bounce slot. Shared text still needs the file for its private data.
         let mut src = match stamp.as_ref().and_then(crate::image_cache::frames_for) {
-            Some(pin) => Source::Kept(pin),
-            None => {
+            Some(pin) if !pin.pages.text_only() => Source::Kept(pin),
+            pin => {
                 let Some(mut buf) = crate::exec_bounce::exec_bounce() else { return SpawnEx::Failed(Status::NoMemory.to_syscall_ret()) };
                 match read_image(ops, path, &mut buf) {
-                    Ok(i) => Source::Read(i, buf),
+                    Ok(mut i) => {
+                        i.text = pin.filter(|p| i.stamp.is_some() && i.stamp == stamp && p.digest == i.digest);
+                        Source::Read(i, buf)
+                    },
                     Err(e) => return SpawnEx::Failed(e),
                 }
             }
         };
-        let (digest, hit) = match &src {
-            Source::Kept(p) => (p.digest, true),
-            Source::Read(i, _) => (i.digest, i.hit),
+        let (digest, hit, text_hit) = match &src {
+            Source::Kept(p) => (p.digest, true, false),
+            Source::Read(i, _) => (i.digest, i.hit, i.text.is_some()),
         };
         let digest = crate::image_by_name::bound_digest(path, digest);
         let t_policy = census::now();
@@ -335,7 +343,7 @@ pub fn spawn_path_ex(
         };
         // Before anything writes into the child.
         if let Source::Read(img, buf) = &src {
-            if let Some(st) = img.stamp.filter(|_| crate::image_cache::FRAME_BUDGET != 0) {
+            if let Some(st) = img.stamp.filter(|_| img.text.is_none() && crate::image_cache::FRAME_BUDGET != 0) {
                 let hdr = &buf[..img.head];
                 if let Some((pages, kept)) =
                     azos_sched::spawn::capture_image(&child, hdr, crate::image_cache::FRAME_BUDGET)
@@ -344,7 +352,7 @@ pub fn spawn_path_ex(
                 }
             }
         }
-        (child, plan, sched, hit, digest)
+        (child, plan, sched, hit, text_hit, digest)
     };
 
     let t_post = census::now();
@@ -425,7 +433,7 @@ pub fn spawn_path_ex(
     let t_end = census::now();
     cs.add(census::PRINT, t_p, t_end);
     cs.add(census::POST, t_post, t_end);
-    cs.done(t_entry, hit);
+    cs.done(t_entry, hit, text_hit);
     SpawnEx::Started(tid)
 }
 
@@ -445,6 +453,7 @@ pub mod census {
         use core::sync::atomic::{AtomicU64, Ordering};
         static ACC: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
         static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static TEXT_HITS: AtomicU64 = AtomicU64::new(0);
         const NAMES: [&str; 7] = ["read", "sha256", "policy", "elf+as", "post", "print", "total"];
         pub fn now() -> u64 { azos_time::now() }
         /// One spawn's phases, committed by [`Local::done`] under its kind.
@@ -452,7 +461,8 @@ pub mod census {
         pub struct Local([u64; 7]);
         impl Local {
             pub fn add(&mut self, i: usize, t0: u64, t1: u64) { self.0[i] += t1.wrapping_sub(t0); }
-            pub fn done(mut self, t_entry: u64, hit: bool) {
+            pub fn done(mut self, t_entry: u64, hit: bool, text_hit: bool) {
+                if text_hit { TEXT_HITS.fetch_add(1, Ordering::Relaxed); }
                 self.add(super::TOTAL, t_entry, now());
                 let k = hit as usize;
                 for (a, v) in ACC[k].iter().zip(self.0.iter()) { a.fetch_add(*v, Ordering::Relaxed); }
@@ -465,9 +475,9 @@ pub mod census {
                     line[j] = a.swap(0, Ordering::Relaxed).saturating_mul(1_000_000_000 / f) / every;
                 }
                 azos_records::kprintln!(
-                    "[SPAWN-CENSUS] kind={} spawns={} hits={} misses={} avg_ns {}={} {}={} {}={} {}={} {}={} {}={} {}={}",
+                    "[SPAWN-CENSUS] kind={} spawns={} hits={} misses={} text_hits={} avg_ns {}={} {}={} {}={} {}={} {}={} {}={} {}={}",
                     if hit { "hit" } else { "miss" }, n,
-                    N[1].load(Ordering::Relaxed), N[0].load(Ordering::Relaxed),
+                    N[1].load(Ordering::Relaxed), N[0].load(Ordering::Relaxed), TEXT_HITS.load(Ordering::Relaxed),
                     NAMES[0], line[0], NAMES[1], line[1], NAMES[2], line[2], NAMES[3], line[3],
                     NAMES[4], line[4], NAMES[5], line[5], NAMES[6], line[6],
                 );
@@ -489,7 +499,7 @@ pub mod census {
         #[inline(always)]
         pub fn add(&mut self, _: usize, _: u64, _: u64) {}
         #[inline(always)]
-        pub fn done(self, _: u64, _: bool) {}
+        pub fn done(self, _: u64, _: bool, _: bool) {}
     }
 }
 

@@ -9,7 +9,7 @@
 /// [`Provider`] and [`Manifest`] only grow by addition, each raising [`API_MINOR`].
 pub const API_LEVEL: u16 = 1;
 /// The contract's minor: the additions since its major.
-pub const API_MINOR: u16 = 0;
+pub const API_MINOR: u16 = 1;
 
 pub struct Provider {
     /// Named in the boot banner and in a refused install.
@@ -82,6 +82,9 @@ pub enum BootHook {
     SecurityReport(fn()),
     /// A command of the recovery console.
     RecoveryCommand(&'static RecoveryCommand),
+    /// Polled before boot confirmation. Return a reason while a required service is unhealthy.
+    /// Runs in task context and must not wait.
+    Unhealthy(fn() -> Option<&'static str>),
 }
 
 /// A manifest uses this count to assert that the enforcement task has room.

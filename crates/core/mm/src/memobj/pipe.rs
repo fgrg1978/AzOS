@@ -208,13 +208,13 @@ pub(super) fn pipe_drop_all_ref_key(key: u32, r: u32) {
 /// `BrokenPipe` or a free lock instead of waiting for a holder that will not come.
 /// The ring publishes an index only after the bytes are copied, so a lock
 /// opened under a holder killed mid-copy exposes no half-written data.
-pub(super) fn pipe_drop_all(key: u32) {
+pub(super) fn pipe_drop_all(key: u32, holds: &impl release::ExitTable) {
     // Regions in small batches: the wake table is bounded, the regions are not.
-    let (mut next, slots) = (0usize, slots());
+    let (mut next, slots) = (0usize, holds.slot_count());
     while next < slots {
         let mut wakes = PipeWakes::new();
         {
-            let mut regions = MEMOBJS.lock();
+            let mut regions = holds.lock();
             while next < slots && wakes.n + 4 <= wakes.at.len() {
                 let i = next;
                 next += 1;

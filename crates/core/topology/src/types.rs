@@ -465,6 +465,8 @@ pub struct TaskSpec<'a> {
     /// the row N times; the kernel refuses the N+1th live spawned (or exec'd)
     /// instance. A fork child is an instance.
     pub instances: u16,
+    /// Maximum live fork children within the instance limit. None keeps the legacy COW reservation.
+    pub fork_children: Option<u16>,
     /// `start = true` in the row: the system starts
     /// this image at boot, from `/fat/<name>`, with the row's own
     /// capabilities, class and frame budget: the component manager does,
@@ -799,6 +801,7 @@ impl<'a> TaskSpec<'a> {
             mem_locked: false,
             sqpoll_idle_ms: 0,
             instances: 0,
+            fork_children: None,
             start: false,
             image: MaybeStr::from_bytes(&[]),
             install: InstallMode::Required,
@@ -5074,6 +5077,7 @@ impl<'a> Topology<'a> {
             // One live instance unless the row says otherwise
             // (`set_last_task_instances`).
             instances: 0,
+            fork_children: None,
             // Not started at boot unless the row says `start = true`
             // (`set_last_task_start`).
             start: false,
@@ -5223,6 +5227,15 @@ impl<'a> Topology<'a> {
             return false;
         }
         self.tasks[self.tasks_len as usize - 1].instances = n;
+        true
+    }
+
+    /// Set the maximum number of live fork children of the last row.
+    pub fn set_last_task_fork_children(&mut self, n: u16) -> bool {
+        if self.tasks_len == 0 || usize::from(n) > MAX_TASKS {
+            return false;
+        }
+        self.tasks[self.tasks_len as usize - 1].fork_children = Some(n);
         true
     }
 

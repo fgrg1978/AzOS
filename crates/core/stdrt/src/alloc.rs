@@ -55,16 +55,7 @@ impl Sys for NativeSys {
 
     fn fault(&mut self, kind: Fault, addr: usize) -> ! {
         let mut line = [0u8; 96];
-        let mut n = 0;
-        for part in [b"[ualloc] FAULT: ".as_slice(), kind.name().as_bytes(), b" at 0x".as_slice()] {
-            line[n..n + part.len()].copy_from_slice(part);
-            n += part.len();
-        }
-        for i in (0..16).rev() {
-            let d = ((addr >> (4 * i)) & 0xf) as u8;
-            line[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-            n += 1;
-        }
+        let n = kind.write_line(addr, &mut line);
         self.note(&line[..n]);
         sys::trap()
     }

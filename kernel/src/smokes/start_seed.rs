@@ -53,7 +53,7 @@ fn prepare(elf: spawn::ElfImage<'_>, limit: u32) -> Result<spawn::SpawnPrepared,
 }
 
 azos_ktest::ktest_late! {
-    fn foreign_interp_records_refusal() {
+    fn interpreter_refusal_is_recorded() {
         let mut elf = [0u8; 192];
         elf[..120].copy_from_slice(&image()[..120]);
         let entry = 0x20_0000u64 + 176;
@@ -70,7 +70,7 @@ azos_ktest::ktest_late! {
         let violations = || azos_actuation::logger::logger_analytics().safety_violations;
         let mut fill_called = false;
         let mut fill = |_, _| { fill_called = true; false };
-        let stream = spawn::ElfImage::Streamed { hdr: &elf[..176], len: elf.len(), digest: &digest, fill: &mut fill };
+        let stream = spawn::ElfImage::Streamed { hdr: &elf[..176], len: elf.len(), digest: &digest, text: None, fill: &mut fill };
         for attempt in [spawn::ElfImage::Bytes(&elf), stream] {
             let before = violations();
             if !matches!(prepare(attempt, 0), Err(spawn::SpawnError::ForeignInterp)) {
@@ -89,7 +89,7 @@ azos_ktest::ktest_late! {
                 let head = u32::from_be_bytes(digest[..4].try_into().unwrap());
                 crate::ktest::wait("the foreign interpreter refusal never reached disk", || {
                     log::logger_request_flush();
-                    super::find_safety_record_detail_on_disk(log::SAFETY_EXEC_REFUSED, log::EXEC_REFUSED_FOREIGN_INTERP, Some(head)).0
+                    super::find_safety_record_detail_on_disk(log::SAFETY_EXEC_REFUSED, log::EXEC_REFUSED_INTERPRETER, Some(head)).0
                 })?;
             }
         }
@@ -132,7 +132,7 @@ fn probe() -> Verdict {
 
     let mut protect = |pt, _| azos_mm::vmm::protect_user_range(pt, USER_STACK_TOP - azos_arch::PAGE_SIZE, USER_STACK_TOP, false) == 1;
     let digest = azos_crypto::sha256::sha256(&elf);
-    match prepare(spawn::ElfImage::Streamed { hdr: &elf, len: elf.len(), digest: &digest, fill: &mut protect }, 0) {
+    match prepare(spawn::ElfImage::Streamed { hdr: &elf, len: elf.len(), digest: &digest, text: None, fill: &mut protect }, 0) {
         Err(spawn::SpawnError::NoMemory) => Ok(()),
         Err(_) => Err("spawn refused before the seed copy"),
         Ok(child) => { spawn::spawn_abort(child); Err("spawn admitted a read-only seed slot") }

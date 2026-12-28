@@ -126,3 +126,18 @@ fn forks_keep_the_servers_time() {
     row_note_start(0, 1);
     assert_eq!((row_started(0), row_since(0)), (false, None));
 }
+
+#[test]
+fn fork_children_share_limit() {
+    use crate::row_gate::copies::{release, Claim};
+    const ROW: u16 = 13;
+    assert!(Claim::take(ROW, Some(0)).is_none());
+    let first = Claim::take(ROW, Some(1)).unwrap();
+    assert!(Claim::take(ROW, Some(1)).is_none());
+    drop(first);
+    Claim::take(ROW, Some(1)).unwrap().install(0);
+    assert!(Claim::take(ROW, Some(1)).is_none());
+    release(0);
+    release(0);
+    assert!(Claim::take(ROW, Some(1)).is_some());
+}

@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-fn main() {
+pub fn main() {
     let f16 = env::var_os("CARGO_FEATURE_PAGE_16K").is_some();
     let f64 = env::var_os("CARGO_FEATURE_PAGE_64K").is_some();
     if f16 && f64 {

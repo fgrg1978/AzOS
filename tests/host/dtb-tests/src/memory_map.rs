@@ -11,8 +11,7 @@ const GIB: u64 = 1 << 30;
 
 fn map(blob: &[u8]) -> Result<BootMemMap, MemMapError> {
     let mut m = BootMemMap::EMPTY;
-    // SAFETY: `blob` holds its declared size.
-    unsafe { dtb_mem_map(blob.as_ptr(), PAGE, &mut m) }.map(|()| m)
+    dtb_mem_map(azos_dtb::check(&blob).expect("a whole tree"), PAGE, &mut m).map(|()| m)
 }
 
 fn reg(ranges: &[(u64, u64)]) -> Vec<u8> {
@@ -53,7 +52,7 @@ fn all_memory_nodes_are_banks() {
         bank(b, "memory@80000000", &[(2 * GIB, GIB)]);
     });
     assert_eq!(map(&blob).unwrap().ram(), [(2 * GIB, 3 * GIB), (8 * GIB, 9 * GIB)]);
-    let info = unsafe { dtb_parse(blob.as_ptr()) }.unwrap();
+    let info = dtb_parse(azos_dtb::check(&blob).expect("a whole tree")).unwrap();
     assert_eq!((info.mem_base as u64, info.mem_size as u64), (2 * GIB, 7 * GIB), "the span of both");
 }
 
@@ -161,14 +160,15 @@ fn reservation_never_dropped() {
 
 #[test]
 fn damaged_tree_refused() {
+    use azos_dtb::{check, Damage};
     let mut open = B::new();
     open.begin("").begin("reserved-memory").end();
-    assert_eq!(map(&open.blob()).err(), Some(MemMapError::Damaged), "the root never closes");
+    assert_eq!(check(&open.blob()).err(), Some(Damage::Nesting), "the root never closes");
 
     let mut blob = tree(|b| bank(b, "memory@0", &[(0, GIB)]));
-    let past = blob.len() as u32 - 8;
+    let past = (blob.len() as u32 - 8) & !7;
     blob[16..20].copy_from_slice(&past.to_be_bytes());
-    assert_eq!(map(&blob).err(), Some(MemMapError::Damaged), "the reservation block runs off the blob");
+    assert!(matches!(check(&blob).err(), Some(Damage::Reservations | Damage::Layout)), "the reservation block runs off the blob");
 }
 
 #[test]

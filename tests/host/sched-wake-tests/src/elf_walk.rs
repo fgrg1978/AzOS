@@ -35,7 +35,7 @@ pub(super) fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
         abi: ABI,
         sysimage_note_type: SYSIMAGE_TYPE,
         sysimages: [None; 2],
-        foreign_dyn: None,
+        guest_dyn: None,
         aslr_delta: 0,
     }
 }
@@ -294,7 +294,7 @@ fn a_segment_without_memory_receives_no_file_bytes() {
             let (mut bytes, mut off) = (0usize, 0usize);
             while off < img.len() {
                 let n = chunk.min(img.len() - off);
-                assert!(fill_runs(&img, img.len(), hdr, params(m, true), off, n, |page, in_page, src, len| {
+                assert!(fill_runs(&img, img.len(), hdr, params(m, true), off..off + n, false, |page, in_page, src, len| {
                     assert_eq!(page, 0x20_0000, "a run on page {page:#x}: bytes for a segment that maps none");
                     assert!(in_page + len <= 0x100 && src + len <= n);
                     bytes += len;
@@ -314,7 +314,7 @@ fn fill_runs_split_at_pages_and_start_where_the_segment_does() {
     let img = image(m, 0x20_0800, &[(PT_LOAD, RX, 0x1000, 0x20_0800, 0x1000, 0x1000)], 0x3000);
     let hdr = parse_header(&img, m).unwrap();
     let mut runs = Vec::new();
-    assert!(fill_runs(&img, img.len(), hdr, params(m, true), 0, img.len(), |page, in_page, src, len| {
+    assert!(fill_runs(&img, img.len(), hdr, params(m, true), 0..img.len(), false, |page, in_page, src, len| {
         runs.push((page, in_page, src, len));
         true
     }));

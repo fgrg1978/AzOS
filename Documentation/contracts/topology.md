@@ -84,7 +84,8 @@ What a native spawn reads and hashes, by case (`spawn_path_ex`, `read_image`, `i
 
 | Case | When | Bytes read | Bytes hashed | Memory held while it runs |
 |---|---|---|---|---|
-| Saved frames | `EXEC_IMAGE_CACHE_KB` is not 0 and the stamp matches an image spawned before | none | none | no bounce buffer; executable pages shared, the rest copied from a kernel template, all of them charged to the spawner |
+| Saved frames at fixed placement | `EXEC_IMAGE_CACHE_KB` is not 0 and the stamp matches an image spawned before | none | none | no bounce buffer; executable pages shared, the rest copied from a kernel template, all of them charged to the spawner |
+| Saved text with ASLR | a native program has verified executable frames for this stamp | file data for the private load | as for a digest hit or miss | one bounce buffer and the shared executable frames |
 | Digest hit | the stamp is in the digest cache, no frames kept (the cache is 0, or the image was evicted) | once | image up to `EXEC_BOUNCE_KB`: none. Larger: once, while the load copies it, and a changed byte refuses the spawn | one of `EXEC_BOUNCE_SLOTS` buffers of `EXEC_BOUNCE_KB`; a larger image streams through it |
 | Bounce miss | no digest known, image up to `EXEC_BOUNCE_KB` | once | once, in the same pass | one bounce buffer |
 | Stream miss | no digest known, image over `EXEC_BOUNCE_KB` and up to `EXEC_STREAM_MAX_MB` | twice: once to identify, once to load | twice | one bounce buffer |
@@ -100,8 +101,8 @@ program that ends them later. The console says why an image is refused (`[EXEC] 
 
 An image over `EXEC_STREAM_MAX_MB` is refused with `NoMemory`. A spawn that finds every bounce buffer taken waits for
 one; the bytes are billed to the spawning Domain while it holds the buffer, and the buffer is zeroed before another
-Domain takes it. With `EXEC_IMAGE_CACHE_KB` at 0, or while `USER_ASLR` moves images, only the digest cache remains and
-the first row of the table never applies: kept frames are mapped at the linked address. The frames a kept image holds are described in [memory.md](../memory.md).
+Domain takes it. With `EXEC_IMAGE_CACHE_KB` at 0 only the digest cache remains. With `USER_ASLR`, a native program can reuse
+its verified executable frames at a new address. The spawn still takes a bounce buffer for the private segments. The frames a kept image holds are described in [memory.md](../memory.md).
 
 ## 3. How components start
 
