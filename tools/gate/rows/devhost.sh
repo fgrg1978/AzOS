@@ -786,6 +786,10 @@ host_job host_canary_row "srv: refused reply canary" srv-tests reply-error-ignor
 gate_rows_virtio_snd_stuck_device_not_reset_canary() {
 host_job host_canary_row "virtio-snd: stuck device not reset canary" drivers-tests snd-no-reset-canary \
     a_close_the_device_did_not_answer_resets_it_before_the_arena_goes_back
+host_job host_canary_row "virtio: used entry twice refused canary" drivers-tests virtio-chain-table-walk-canary \
+    used_entry_twice_is_refused
+host_job host_canary_row "virtio: mid-chain used id refused canary" drivers-tests virtio-chain-table-walk-canary \
+    foreign_used_ids_are_refused
 } # gate rows
 
 # gate-slot: noext_host_row 330
@@ -2106,4 +2110,83 @@ gate_rows_ktest_supervisor_panic_x86() {
     }
     par "ktest supervisor panic (x86)" x86_ktest_row_contain "ktest supervisor panic (x86)" "" "" "" "" '^ok [0-9]+ - supervisor_panic_restarts_driver$'
     par "ktest supervisor panic canary (x86)" x86_ktest_row_contain "ktest supervisor panic canary (x86)" "" "supervisor_panic_restarts_driver" "canary=supervisor-end-unseen" "" "^not ok [0-9]+ - supervisor_panic_restarts_driver # .*no other supervisor was made"
+} # gate rows
+
+# gate-slot: net_reset_row 35
+gate_rows_usb_contained_row() {
+    # A keyboard plugged into a contained machine, on a kernel whose USB_HID_CONFIRM is off: the serial line shows a code,
+    # and the keyboard is let in when that code is typed on it and not before. The boot is contained by
+    # `canary=usb-contained-run`. The canary, `usb-contained-unsaid`, keeps it from the USB core: the keyboard reports with
+    # no code asked. Written for the test phase; not run yet.
+    usb_contained_row() { # usb_contained_row <label> <riscv64|aarch64> <PASS|CANARY>
+        local label="$1" isa="$2" want="$3" cfg dsrc table base disk pid code digit why="" append="canary=usb-contained-run" QEMU_MON_DIR=""
+        local log="$ROW_DIR/usb-contained-$isa-$want.log" kcopy="$ROW_DIR/kernel-usb-contained-$isa-$want"
+        local let_in='\[USB\] an input device was let in'
+        printf "  %-26s" "${label}..."
+        [ "$want" = CANARY ] && append="$append,usb-contained-unsaid"
+        cfg="$ROW_DIR/usb-contained-$isa-$want.config"
+        disk="$ROW_DIR/disk-usb-contained-$isa-$want.img"
+        if [ "$isa" = riscv64 ]; then
+            base="$PRIMARY_CONFIG"; dsrc="$AZOS_OUT/build/disk.img"; table="$AZOS_OUT/build/image_hashes.rs"
+        else
+            base="$AARCH64_CONFIG"; dsrc="$AZOS_OUT/build/disk-aarch64.img"; table="$AZOS_OUT/build/image_hashes_aarch64.rs"
+        fi
+        python3 tools/build/kconfig_to_cargo.py --select qemu,pci,usb-xhci,CONFIG_USB_HID_CONFIRM=n,CONFIG_USB_HID_ADMIT=y,CONFIG_CANARY_RUNTIME=y --out "$cfg" "$base" >/dev/null \
+            && ! grep -qxF CONFIG_USB_HID_CONFIRM=y "$cfg" && grep -qxF CONFIG_USB_HID_ADMIT=y "$cfg" \
+            && grep -qxF CONFIG_CANARY_RUNTIME=y "$cfg" || { bad; echo "      the configuration with no USB_HID_CONFIRM did not expand"; return; }
+        KCONFIG_CONFIG="$cfg" make_disk "$dsrc" "$table" || return
+        KCONFIG_CONFIG="$cfg" row_disk "$dsrc" "$disk" || { bad; return; }
+        if [ "$isa" = riscv64 ]; then
+            KCONFIG_CONFIG="$cfg" kbuild "qemu,pci,usb-xhci" || return; ci_kernel_check || return; cp "$KERNEL" "$kcopy"
+        else
+            AARCH64_CONFIG="$cfg" a64_kbuild "qemu,pci,usb-xhci" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
+        fi
+        KCONFIG_CONFIG="$base" make_disk "$table" || return
+        qemu_mon_open || { bad; echo "      no directory for the monitor's socket"; return; }
+        : >"$log"
+        par_ready
+        local dev=(-m 256M -append "$append" -global virtio-mmio.force-legacy=false -drive "file=$disk,if=none,format=raw,id=hd0"
+            -device virtio-blk-device,drive=hd0 -device qemu-xhci,id=xhci "${QEMU_MON_ARGS[@]}")
+        if [ "$isa" = riscv64 ]; then
+            "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+        else
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+        fi
+        pid=$!
+        qemu_mon --log "$log" --after '\[USB\] contained, for the gate' --limit 90 device_add driver=usb-kbd bus=xhci.0 id=kbd0 >"$log.mon" 2>&1 \
+            || why="no keyboard was plugged into a contained machine: $(sed -n 1p "$log.mon")"
+        if [ -z "$why" ] && [ "$want" = CANARY ]; then
+            qemu_mon --log "$log" --after '\[USB-HID\] 1 interface\(s\) delivering reports' --limit 30 query-status >"$log.mon" 2>&1 \
+                || why="canary did not bite: the keyboard was not heard"
+            # As long as the prompt could take to come.
+            sleep 5
+            [ -z "$why" ] && grep -aqF '[TRUSTED]' "$log" && why="canary did not bite: a code was asked"
+        elif [ -z "$why" ]; then
+            qemu_mon --log "$log" --after '\[TRUSTED\] .* Type [0-9]{6} on it' --limit 30 query-status >"$log.mon" 2>&1 \
+                || why="the serial line showed no code"
+            code="$(grep -aoE 'Type [0-9]{6} on it' "$log" | sed -n '1s/[^0-9]//gp')"
+            [ -z "$why" ] && grep -aqE "$let_in" "$log" && why="the keyboard was let in before its code"
+            if [ -z "$why" ]; then
+                for digit in $(printf '%s' "$code" | sed 's/./& /g') ret; do
+                    qemu_mon human-monitor-command "command-line=sendkey $digit" >"$log.mon" 2>&1 || why="the key $digit was not sent"
+                    sleep 0.3
+                done
+                qemu_mon --log "$log" --after "$let_in" --limit 20 query-status >"$log.mon" 2>&1 \
+                    || why="${why:-its code did not let the keyboard in}"
+            fi
+        fi
+        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        rm -rf "${QEMU_MON_DIR:?}"; rm -f "${kcopy:?}" "${disk:?}" "${cfg:?}"
+        grep -aqE 'KERNEL PANIC|\[FATAL\]' "$log" && why="$(grep -aE 'KERNEL PANIC|\[FATAL\]' "$log" | sed -n 1p)"
+        if [ -z "$why" ]; then ok; rm -f "${log:?}" "${log:?}.mon"; return; fi
+        bad; echo "      $why"; echo "      log kept: $log"
+    }
+    par "usb-hid: contained machine asks a late keyboard (riscv64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (riscv64)" riscv64 PASS
+    par "usb-hid: contained machine asks a late keyboard canary (riscv64)" usb_contained_row "usb-hid: contained machine asks a late keyboard canary (riscv64)" riscv64 CANARY
+    par "usb-hid: contained machine asks a late keyboard (aarch64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (aarch64)" aarch64 PASS
+} # gate rows
+
+# gate-slot: sshd_row 21
+gate_rows_release_restart_over_ssh() {
+    par -s "release: an administrator restarts the machine over SSH (server x86_64)" release_ssh_row "release: an administrator restarts the machine over SSH (server x86_64)" x86_64 reboot
 } # gate rows

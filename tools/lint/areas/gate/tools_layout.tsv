@@ -40,6 +40,7 @@ gate	fast_make/	placed	-
 gate	gate_lanes.py	placed	-
 gate	gate_out.py	placed	-
 gate	gate_rows.py	placed	-
+gate	row_paths.py	placed	-
 gate	row_paths.tsv	placed	-
 gate	gen_driver.py	placed	-
 gate	driver_equiv.py	placed	-

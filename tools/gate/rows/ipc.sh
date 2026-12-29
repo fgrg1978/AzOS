@@ -1377,6 +1377,11 @@ gate_rows_x86_ktest_ring_poller() {
     x86_ktest_row_ring_poller() { KCFG_TAG=ring-poller KCFG_LINE="CONFIG_IORING_SQPOLL=y" x86_ktest_row_cfgline "$@"; }
     par "ktest ring poller (x86)" x86_ktest_row_ring_poller "ktest ring poller (x86)" "" "" "" "" '^ok [0-9]+ - ioring_drive_keeps_agent_label$'
     par "ktest ring call unlabelled canary (x86)" x86_ktest_row_ring_poller "ktest ring call unlabelled canary (x86)" ",ring-call-unlabelled-canary" "ioring_drive_keeps_agent_label"
+    # covers: CONFIG_X86_ISOLATE_KERNEL_ALWAYS red
+    par "ktest isolated kernel leak canary (x86)" x86_ktest_row_isolated "ktest isolated kernel leak canary (x86)" "" \
+        "x86_ring3_root_lacks_kernel" "canary=x86-isolate-leak"
+    par "ktest NMI flood register canary (x86)" x86_ktest_row_isolated "ktest NMI flood register canary (x86)" "" \
+        "x86_nmi_flood_spares_ring3" "canary=x86-nmi-spoils-rbx"
 } # gate rows
 
 # gate-slot: ktest_ipc_timing_icount_rv 20
@@ -2450,7 +2455,7 @@ file_moved_canary_row() { # file_moved_canary_row <label>
     fi
     local img_copy="$ROW_DIR/kernel.img" disk_copy="$ROW_DIR/disk.img"
     cp "$A64_IMG" "$img_copy"
-    row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk_copy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
+    row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk_copy" || { bad; echo "      the volume did not build"; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$img_copy" \
         -global virtio-mmio.force-legacy=false \

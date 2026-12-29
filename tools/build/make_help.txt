@@ -119,6 +119,7 @@ Release & OTA
   $AZOS_OUT/build/disk-sh-signed.img  The shell volume (installer, pkg, ota) with a signed slot A.
   build TPM_APPROVAL=<file>  The image with the release key's TPM approval as KERN_A.TPL (none: without one). TPM_LOADERS=: loaders started before this build's.
   build|vf2|k1|rpi5|build-fleet RECOVERY_KERNEL=<file>  The image with that kernel and <file>.sig (sign-recovery) in the recovery slot. One that enforces signatures stops without it, unless the TEST key signs.
+  build SYSTEM_SET=<file>  The image with that signed update (sign-update) as slot A's own system. SYSTEM_EPOCH=<n>: the epoch of the one a development image signs with the TEST key.
   topology-files         Write the signed capability topology files for both ISAs.
   sim                    Dry-boot a topology on the host (SIM_DEFCONFIG=, SIM_TOPOLOGY=, SIM_CPUS=).
   ota-send               Send firmware to a robot over TCP (ROBOT=, PORT=, PLATFORM=, FW_VER=).

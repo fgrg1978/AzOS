@@ -22,6 +22,9 @@ pub use std::{eprintln as kerr, eprintln as kwarn, println as kprintln};
 mod slots;
 #[path = "../../../../crates/core/ota/src/vfs_store.rs"]
 mod vfs_store;
+#[path = "../src/signed_set.rs"]
+mod signed_set;
+use signed_set::{bundle, bundle_with, signer, spec, Spec};
 
 pub struct SpinLock<T>(Mutex<T>);
 impl<T> SpinLock<T> {
@@ -57,15 +60,17 @@ fn silent_loader_trusted() -> bool {
 fn ota_current_platform() -> u8 {
     OTA_PLATFORM_QEMU
 }
+/// The build embeds no key.
+static NO_KEY: AtomicBool = AtomicBool::new(false);
 fn trusted_keys() -> [u8; 32] {
-    [1; 32]
+    if NO_KEY.load(SeqCst) { [0; 32] } else { signed_set::pubkey() }
 }
 mod secure_boot {
     pub fn secure_boot_recovery_fw_version() -> Option<u32> {
         Some(3)
     }
     pub fn hash_slot_image(slot: u8) -> Option<([u8; 32], u32)> {
-        super::read(super::slots::ota_slot_path(slot), |b| (azos_crypto::sha256::sha256(b), b.len() as u32))
+        super::whole(super::slots::ota_slot_path(slot)).map(|b| (azos_crypto::sha256::sha256(&b), b.len() as u32))
     }
 }
 #[cfg(feature = "key-rotation")]
@@ -91,6 +96,18 @@ fn read<T>(path: &[u8], parse: impl FnOnce(&[u8]) -> T) -> Option<T> {
     let n = vfs_read(&mut fds, fd, buf.as_mut_ptr(), buf.len());
     vfs_close(&mut fds, fd);
     Some(parse(buf.get(..usize::try_from(n).ok()?)?))
+}
+
+/// A file of any size.
+fn whole(path: &[u8]) -> Option<Vec<u8>> {
+    use update::Source;
+    let mut file = vfs_store::Bundle::open(path)?;
+    let mut bytes = vec![0; file.len() as usize];
+    let mut got = 0;
+    while got < bytes.len() {
+        got += file.read(got as u64, &mut bytes[got..]).ok().filter(|&n| n != 0)?;
+    }
+    Some(bytes)
 }
 
 /// The files a read of fails, by their place in [`META_FILES`].
@@ -271,6 +288,12 @@ impl FileSystem for Volume {
         }
         FILES.write_all(&stored(k), bytes)
     }
+    fn mkdir(&self, name: &[u8]) -> Result<(), FsErr> {
+        FILES.mkdir(name)
+    }
+    fn readdir_each(&self, dir: &[u8], cookie: u64, each: DirEach<'_>) -> Result<bool, FsErr> {
+        FILES.readdir_each(dir, cookie, each)
+    }
 }
 
 fn reset() -> MutexGuard<'static, ()> {
@@ -293,6 +316,7 @@ fn reset() -> MutexGuard<'static, ()> {
     *NV.lock().unwrap() = None;
     BOUND.store(KERNEL.load(SeqCst), SeqCst);
     OWNED.store(false, SeqCst);
+    NO_KEY.store(false, SeqCst);
     slots::ota_load_held_floors();
     DEV_BUILD.store(true, SeqCst);
     floor::allow_updates_for_test();
@@ -1984,4 +2008,164 @@ fn kernel_leaves_record_to_owner() {
         assert!(!boot.contains(raw), "{raw}");
     }
     assert_eq!(boot.matches("azos_ota::ota_choose_next_slot(").count(), 2);
+}
+
+/// Within the life of every set [`spec`] makes.
+const NOW: u32 = signed_set::ISSUED + signed_set::DAY;
+
+/// A set of which only `bytes` come in before the line is cut.
+struct Sent {
+    bytes: Vec<u8>,
+    len: u64,
+}
+
+impl update::Source for Sent {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, update::IoErr> {
+        let here = self.bytes.get(off as usize..).filter(|here| !here.is_empty()).ok_or(update::IoErr::Io)?;
+        let n = here.len().min(buf.len());
+        buf[..n].copy_from_slice(&here[..n]);
+        Ok(n)
+    }
+}
+
+fn install(bytes: Vec<u8>) -> Result<update::Verified, slots::SetRefusal> {
+    let len = bytes.len() as u64;
+    slots::ota_install_set(&mut Sent { bytes, len }, NOW)
+}
+
+fn marker_of(slot: u8) -> Vec<u8> {
+    [update::set_dir(slot).unwrap(), b"/", update::MARKER].concat()
+}
+
+/// Where the console installs a set, the slot that runs and the record are as `before`, and the other slot holds no set.
+fn nothing_installed(before: &[(&'static [u8], Option<Vec<u8>>)]) {
+    assert_eq!(volume(), before);
+    assert_eq!(whole(OTA_SLOT_B_PATH).as_deref(), Some(&b"the kernel before"[..]));
+    assert_eq!(whole(&marker_of(SLOT_B)), None);
+}
+
+/// A machine with an epoch floor, slot A confirmed and a kernel in slot B. Its record and its floor.
+fn machine_with_floor() -> (Vec<(&'static [u8], Option<Vec<u8>>)>, u32) {
+    let _ = vfs_unlink(&marker_of(SLOT_B));
+    slots::fs_replace_file(OTA_SLOT_B_PATH, b"the kernel before").unwrap();
+    let floor = slots::ota_read_boot_meta().min_sec_epoch;
+    assert_ne!(floor, 0);
+    (volume(), floor)
+}
+
+/// The console installs a signed set over a floor that no kernel alone clears, and the next start runs it whole.
+/// Mutants `set-install-not-staged-free`, `set-install-as-kernel`.
+#[test]
+fn console_installs_signed_set() {
+    let _guard = reset();
+    let (_, floor) = machine_with_floor();
+    assert_eq!(slots::ota_recv_guard().is_err(), REQUIRE_SIG);
+    let set = spec(floor, 3);
+    assert_eq!(install(bundle(&set)).unwrap().slot, SLOT_B);
+    let meta = slots::ota_read_boot_meta();
+    assert_eq!((meta.active_slot, meta.last_good, meta.sec_epoch_b, meta.authenticated_fw_version_b), (SLOT_B, SLOT_A, floor, 3));
+    assert_eq!(whole(OTA_SLOT_B_PATH).as_ref(), Some(&set.parts[0].bytes));
+    slots::ota_set_loader_slot(Some(SLOT_B));
+    let started = slots::ota_install_boot_set();
+    assert!(matches!(started, slots::BootSetOutcome::Set { slot: SLOT_B, sec_epoch, .. } if sec_epoch == floor), "{started:?}");
+    vfs_set_root_overlay(b"", std::iter::empty());
+}
+
+/// Below the floor, signed by another or for another machine, a set changes nothing. Neither does one from a file that is not there.
+#[test]
+fn console_refuses_what_updates_refuse() {
+    let _guard = reset();
+    let (before, floor) = machine_with_floor();
+    let good = spec(floor, 3);
+    let forger = ed25519_dalek::SigningKey::from_bytes(&[0x13; 32]);
+    let elsewhere = Spec { platform: OTA_PLATFORM_VF2, ..good.clone() };
+    for (set, key, why) in [
+        (&spec(floor - 1, 3), &signer(), update::Refusal::EpochFloor),
+        (&good, &forger, update::Refusal::Signature),
+        (&elsewhere, &signer(), update::Refusal::Platform),
+    ] {
+        assert_eq!(install(bundle_with(set, key)).unwrap_err(), slots::SetRefusal::Stage(why));
+        nothing_installed(&before);
+    }
+    assert!(vfs_store::Bundle::open(b"/fat/SYSTEM.AZU").is_none());
+}
+
+/// A build that trusts no key takes no set. Mutant `set-install-keyless`.
+#[test]
+fn keyless_build_takes_no_set() {
+    let _guard = reset();
+    let (before, floor) = machine_with_floor();
+    NO_KEY.store(true, SeqCst);
+    assert_eq!(install(bundle(&spec(floor, 3))).unwrap_err(), slots::SetRefusal::Switch(slots::UpdateError::NoKey));
+    nothing_installed(&before);
+}
+
+/// Cut anywhere, a set that comes in leaves the machine as it was, and the next whole one is taken.
+#[test]
+fn cut_set_changes_nothing() {
+    let _guard = reset();
+    let (before, floor) = machine_with_floor();
+    let set = bundle(&spec(floor, 3));
+    for at in [0, 40, 1000, set.len() / 2, set.len() - 1] {
+        let mut sent = Sent { bytes: set[..at].to_vec(), len: set.len() as u64 };
+        assert!(matches!(slots::ota_install_set(&mut sent, NOW), Err(slots::SetRefusal::Stage(_))), "cut at {at}");
+        nothing_installed(&before);
+    }
+    assert!(install(set).is_ok());
+}
+
+/// A start that may still be confirmed keeps its slots. One whose attempts are spent never is, and a set is its way out, though an
+/// update's switch is not. Mutant `set-install-unconfirmed`.
+#[test]
+fn spent_start_takes_a_set() {
+    let _guard = reset();
+    let (_, floor) = machine_with_floor();
+    let set = bundle(&spec(floor, 3));
+    let first = slots::ota_boot_validate();
+    assert_eq!(install(set.clone()).unwrap_err(), slots::SetRefusal::Slot(RecvRefusal::BootUnconfirmed));
+    for _ in 0..first.max_attempts {
+        slots::ota_boot_validate();
+    }
+    assert_eq!(slots::ota_update_switch(NOW).unwrap_err(), slots::UpdateError::BootUnconfirmed);
+    assert_eq!(install(set).unwrap().slot, SLOT_B);
+}
+
+/// The volume of an image as `make build` leaves it: a new one, with slot A's set and the epoch `claimed` for it.
+fn delivered(set: &Spec, claimed: u32) {
+    for path in META_FILES {
+        let _ = vfs_unlink(path);
+    }
+    let meta = format!("format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\nsec_epoch_a={claimed}\n");
+    slots::fs_replace_file(OTA_META_PATH, meta.as_bytes()).unwrap();
+    slots::fs_replace_file(OTA_SLOT_A_PATH, &set.parts[0].bytes).unwrap();
+    let dir = update::set_dir(SLOT_A).unwrap();
+    update::Store::ensure_dir(&mut vfs_store::VfsStore::new(&Volume), dir).unwrap();
+    for part in &set.parts {
+        slots::fs_replace_file(&[dir, b"/", part.name.as_bytes()].concat(), &part.bytes).unwrap();
+    }
+    slots::fs_replace_file(&marker_of(SLOT_A), &signed_set::manifest_with(set, &signer())).unwrap();
+}
+
+/// A machine whose TPM holds a floor starts a disk installed again from an image at the floor or above it, and refuses an older one.
+/// An epoch the image's set does not have is not believed.
+#[test]
+fn delivered_image_meets_the_floor() {
+    let _guard = reset();
+    let floor = HELD.load(SeqCst);
+    for (epoch, starts) in [(floor - 1, false), (floor, true), (floor + 1, true)] {
+        delivered(&spec(epoch, 3), epoch);
+        let set = slots::ota_install_boot_set();
+        assert!(matches!(set, slots::BootSetOutcome::Set { slot: SLOT_A, sec_epoch, .. } if sec_epoch == epoch), "{set:?}");
+        let boot = slots::ota_boot_validate();
+        assert!(boot.fresh);
+        let meta = boot.meta;
+        let judged = ota_boot_floor_pure(SLOT_A, 0, meta.slot_sec_epoch(SLOT_A), meta.min_fw_version, meta.min_sec_epoch);
+        assert_eq!(judged.is_ok(), starts, "epoch {epoch} over floor {floor}");
+    }
+    delivered(&spec(floor - 1, 3), floor);
+    assert!(matches!(slots::ota_install_boot_set(), slots::BootSetOutcome::Refused { slot: SLOT_A, .. }));
+    vfs_set_root_overlay(b"", std::iter::empty());
 }

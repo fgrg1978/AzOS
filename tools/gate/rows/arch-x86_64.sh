@@ -68,6 +68,8 @@ host_job mutant_row "x86: resume publishes its table early canary" x86-resume-pu
 host_job mutant_row "x86: refused stop keeps a stale entry canary" x86-refused-stop-stale
 host_job mutant_row "x86: damaged TPM2 table is absence canary" acpi-tpm2-damage-is-absence
 host_job mutant_row "x86: damaged TPM2 table kept over a sound one canary" acpi-tpm2-damaged-kept
+host_job mutant_row "vmx: guest inherits supervisor keys canary" vmx-pks-inherited
+host_job mutant_row "vmx: guest write of PKS passes canary" vmx-pks-write-passes
 } # gate rows
 
 # gate-slot: x86_boot_row 10
@@ -596,7 +598,7 @@ gate_rows_x86_seclog_tpm_row() {
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
-        local kimg="$CI_LOG_DIR/kernel-x86-${tag}" def="$CI_LOG_DIR/x86-${tag}.defconfig" t1="$CI_LOG_DIR/swtpm1.$$.${tag}" t2
+        local kimg="$CI_LOG_DIR/kernel-x86-${tag}" def="$CI_LOG_DIR/x86-${tag}.defconfig" t1="$ROW_DIR/tpm1" t2
         { cat config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config; echo 'CONFIG_SEC_LOG=y'; echo 'CONFIG_SEC_LOG_SEAL_S=1'; } >"$def"
         logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-seclog-${tag}.config" \
             X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-seclog" X86_64_IMG="$kimg" \
@@ -604,7 +606,7 @@ gate_rows_x86_seclog_tpm_row() {
             || { bad; echo "      make x86_64 (+ SEC_LOG, a seal a second) did not build"; return; }
         grep -q '^CONFIG_SEC_LOG_SEAL_TPM_NV=y$' "$AZOS_OUT/build/x86_64-seclog-${tag}.config" \
             || { bad; echo "      the configuration does not seal to the TPM"; return; }
-        t2="$t1"; [ "$mode" = fresh ] && t2="$CI_LOG_DIR/swtpm2.$$.${tag}"
+        t2="$t1"; [ "$mode" = fresh ] && t2="$ROW_DIR/tpm2"
         tpm_state_new "$t1" && { [ "$t2" = "$t1" ] || tpm_state_new "$t2"; } || { bad; echo "      $TPM_WHY"; return; }
         local n
         for n in 1 2; do
@@ -1261,6 +1263,10 @@ gate_rows_x86_ktest_row_hotplug() {
     par "ktest hotplug coming back canary (x86)" x86_ktest_row_hotplug "ktest hotplug coming back canary (x86)" "" "hotplug_cpu_coming_back_is_waited_for" "canary=rcu-back-unseen"
     par "ktest hotplug stop window wake canary (x86)" x86_ktest_row_hotplug "ktest hotplug stop window wake canary (x86)" "" "hotplug_deferred_wake_in_the_stop_window_runs" "canary=hotplug-wake-list-skip"
     par "ktest hotplug second stop watcher canary (x86)" x86_ktest_row_hotplug "ktest hotplug second stop watcher canary (x86)" "" "hotplug_second_stop_watcher_comes_back" "canary=stop-peer-blind"
+    par "ktest cpu gap record canary (x86)" x86_ktest_row_hardened "ktest cpu gap record canary (x86)" "" \
+        "security_cpu_gaps_recorded_once" "canary=cpu-gap-record-skip"
+    # covers: CONFIG_X86_ISOLATE_KERNEL_ALWAYS test
+    par "ktest isolated kernel (x86)" x86_ktest_row_isolated "ktest isolated kernel (x86)" "" ""
 } # gate rows
 
 # gate-slot: ktest_hold_bound_icount_x86 20
@@ -1788,10 +1794,6 @@ gate_rows_acpi_iommu_scope_canaries() {
 host_job mutant_row "iommu: scope owner ignored canary" vtd-scope-owner-ignored
 host_job mutant_row "iommu: unread scope dropped canary" vtd-scope-lost
 host_job mutant_row "iommu: aliased requester held canary" ivhd-alias-held
-} # gate rows
-
-# gate-slot: opt_s_canary_row 540
-gate_rows_iommu_vt_d_registers_past_the_window_canary_arch_x86_64() {
 host_job mutant_row "iommu: kept region writable canary" kept-region-writable
 host_job mutant_row "iommu: lost scope silent canary" vtd-lost-scope-silent
 host_job mutant_row "iommu: two catch-all units canary" vtd-two-catch-alls
@@ -1799,4 +1801,58 @@ host_job mutant_row "iommu: kept region for all canary" kept-region-for-all
 host_job mutant_row "iommu: kept region in RAM canary" kept-region-in-ram
 host_job mutant_row "iommu: backward IVHD range canary" ivhd-range-backwards
 host_job mutant_row "iommu: DMAR hole believed canary" dmar-hole-believed
+host_job mutant_row "irq: apic route tells nobody canary" apic-route-tells-nobody
+host_job mutant_row "irq: x86 token is message data canary" apic-token-is-message-data
+} # gate rows
+
+# gate-slot: ntpd_boot_row 10
+gate_rows_ntpd_boot_row() {
+# NTPD.ELF on the gate's x86_64 cell (kernel SNTP client off), its NIC on a `-netdev dgram` link to
+# tools/gate/ntp_peer.py, the whole network: the lease and time servers at 10.0.2.10 to .13, some of which lie by an
+# hour. The daemon needs two servers that agree (NTPD_MIN_SOURCES=2) and offers the clock the measurement of one of
+# them, which the clock takes (slewed or stepped). No other network is there, so the line comes from the peer's answers.
+#   two:      .10 and .11 tell the truth
+#   outvoted: .10 and .11 tell the truth, .12 lies: an honest server is the one followed
+#   canaries: every server answers, but no two agree
+ntpd_boot_row() { # ntpd_boot_row <label> <sync|split> <server spec>...
+    local label="$1" mode="$2" plog def qport pport ppid spec list="" srv=()
+    shift 2
+    local want="^\[ntpd\] 2 servers agree; \[10, 0, 2, 1[01]\] offset -?[0-9]+ ns: (slewed|stepped) \($# of $# servers answered\)$"
+    local forbid="$RECOVERY_PROMPT_RE|\[ntpd\] .*not running"
+    if [ "$mode" = split ]; then
+        want="^\[ntpd\] no measurement: $# of $# servers answered, too few agree$"
+        forbid="$forbid|^\[ntpd\] [0-9]+ servers agree;"
+    fi
+    for spec in "$@"; do srv+=(--server "$spec"); list="${list:+$list,}${spec%%:*}"; done
+    mkdir -p "$ROW_DIR"; plog="$ROW_DIR/ntp.peer.$mode.log"; def="$ROW_DIR/ush-x86-ntpd-$mode.config"
+    if ! python3 tools/gate/ntp_peer.py --self-test >"$plog" 2>&1; then
+        printf "  %-26s" "${label}..."; bad; echo "      ntp_peer.py --self-test failed: $plog"; return
+    fi
+    { cat "$GATE_CELLS/$GATE_DEFC_X86.config"
+      # The RTC seed needs two reference samples. Poll again within the boot budget.
+      printf '# CONFIG_NTP_CLIENT is not set\nCONFIG_NTPD=y\nCONFIG_NTPD_SERVERS="%s"\nCONFIG_NTPD_MIN_SOURCES=2\nCONFIG_NTPD_INTERVAL_S=64\n' "$list"; } >"$def"
+    read -r qport pport <<<"$(python3 -c 'import socket
+s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')"
+    python3 tools/gate/ntp_peer.py --listen "$pport" --qemu "$qport" "${srv[@]}" >"$plog" 2>&1 &
+    ppid=$!
+    USH_X86_DEFCONFIG="$def" USH_FORBID="$forbid" \
+        USH_QEMU_EXTRA="-netdev dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$qport,remote.type=inet,remote.host=127.0.0.1,remote.port=$pport -device virtio-net-device,netdev=net0" \
+        ushell_row "$label" x86 "qemu" PASS "#wait $want
+echo ntpd-round-done" 240 "[ntpd] AzOS NTP daemon" "re:$want"
+    kill "$ppid" 2>/dev/null; wait "$ppid" 2>/dev/null
+    rm -f "$plog" "$def"
+}
+par -s "time: ntpd syncs from two servers (x86)" ntpd_boot_row "time: ntpd syncs from two servers (x86)" sync 10.0.2.10 10.0.2.11
+par -s "time: ntpd syncs from two servers (x86) canary" ntpd_boot_row "time: ntpd syncs from two servers (x86) canary" split 10.0.2.10 10.0.2.11:3600
+par -s "time: ntpd outvotes a false server (x86)" ntpd_boot_row "time: ntpd outvotes a false server (x86)" sync 10.0.2.10 10.0.2.11 10.0.2.12:3600
+par -s "time: ntpd outvotes a false server (x86) canary" ntpd_boot_row "time: ntpd outvotes a false server (x86) canary" split 10.0.2.10 10.0.2.12:3600 10.0.2.13:-3600
+} # gate rows
+
+# gate-slot: sshd_row 21
+gate_rows_release_orders_over_ssh_x86_64() {
+    # The administrator's orders over SSH on the server preset of x86_64, which the rows of sshd_row do not boot.
+    par -s "release: an administrator turns the machine off over SSH (server x86_64)" release_ssh_row "release: an administrator turns the machine off over SSH (server x86_64)" x86_64 admin
+    par -s "release: an update order over SSH with the passphrase (server x86_64)" release_ssh_row "release: an update order over SSH with the passphrase (server x86_64)" x86_64 order
 } # gate rows

@@ -1232,7 +1232,7 @@ and Alt held on an accepted keyboard. That yes, and nothing else, opens the reco
 (`ENTROPY_HOLD_CONSOLE`, on by default; `CONSOLE_LOCKDOWN` and `RECOVERY_CONSOLE` are not asked), and what `SAFE_MODE_SET`
 leaves in safe mode may start. The console takes fewer orders there than elsewhere
 (`crates/core/recovery/src/held_orders.rs`): the crash log and the decisions, the state of the slots, `ota rollback`,
-`ota bootmeta repair`, `ota install` of a signed kernel from a stick, `shutdown` and `reboot`. None makes, adds or
+`ota bootmeta repair`, `ota install` of a signed kernel or system set from a stick, `shutdown` and `reboot`. None makes, adds or
 changes a key, a user or a setting, none uses the network, and none shows a file. It is on the
 screen (`ENTROPY_HOLD_SCREEN`, on by default where there is a framebuffer; from the yes on, and in no other boot, and no
 display server gets the screen in that start), and on a serial line to a person (`UART_CONSOLE_WIRED=n`) where safe mode
@@ -2133,7 +2133,7 @@ end of the window. Each is a capability with an op mask, which `admit` in
 |------|------------|--------------|
 | log tail | `MemObj klog.sec`, read-only, under the auditor role | reads the last records of the security ring; it cannot write a record, hide one or declare a loss ([Auditors](#sealed-security-log)) |
 | boot record | `ota` endpoint, a read-only op | reads the boot record (BOOTMETA); `OTA_OP_STATUS` returns a summary, and the contract requires a read-only op that returns the whole record |
-| install | `ota` endpoint, an install op the contract requires | the slot image travels over the session and goes through the kernel-only install with every guard of `ota recv` ([update.md](update.md)), except the trial guard in a safe mode entered because `last_good` is in `bad_slots`, where a signed image is the way out: the image's own signature by the firmware key, the floors, the trial and confirmation guards |
+| install | `ota` endpoint, an install op the contract requires | the slot image, or a signed system set, travels over the session and goes through the install of `ota recv` with every guard ([update.md](update.md)), except the trial guard in a safe mode entered because `last_good` is in `bad_slots`, where a signed image is the way out: the image's own signature by the firmware key, the floors, the trial and confirmation guards |
 | rollback | `ota` endpoint, `WRITE`, mask `OTA_OP_ROLLBACK` only | returns to `last_good` at the next boot, with that op's refusals |
 | reboot | `power` endpoint, `WRITE`, mask: reboot only | an orderly reboot; the mask keeps shutdown, suspend and the energy policy out of reach |
 

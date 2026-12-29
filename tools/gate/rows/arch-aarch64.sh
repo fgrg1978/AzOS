@@ -1251,6 +1251,7 @@ hyp_gate_selftest_row() {
     if hyp_gate_selftest "hyp: gate self-test (arm)"; then ok; else bad; fi
 }
 par -h -n 0 "hyp: gate self-test (arm)" hyp_gate_selftest_row
+host_job mutant_row "irq: its route tells nobody canary" its-route-tells-nobody
 } # gate rows
 
 # gate-slot: iommu_net_row_aarch64 30

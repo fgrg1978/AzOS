@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Reader, Wire, Writer};
 
-/// Interface id, ASCII "SENS".
 pub const SENSOR_ID: u32 = 0x5345_4E53;
 
 /// The board's own sensors by instance number, the badge of a `sensor.<n>` endpoint: the default numbering of a robot board,

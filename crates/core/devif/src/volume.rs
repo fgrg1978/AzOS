@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Reader, Wire, Writer};
 
-/// Interface id, ASCII "VOLU".
 pub const VOLUME_ID: u32 = 0x564F_4C55;
 
 /// The boot volume plus the most `[volume.NAME]` rows a topology can declare (Kconfig `TOPOLOGY_MAX_VOLUMES`).

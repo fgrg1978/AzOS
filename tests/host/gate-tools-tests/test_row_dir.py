@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/gate"))
 import gate_rows
+import row_paths
 
 
 class RowDirectoryTests(unittest.TestCase):
@@ -151,6 +152,113 @@ par "row" row
             with self.subTest(other=other), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(gate_rows.check_row_paths(row.replace(own, other), baseline), 1)
                 self.assertIn("shared row artifact", out.getvalue())
+
+    def judge(self, text, allowed=""):
+        """The findings of a gate text, each without its advice."""
+        baseline = self.work / "baseline.tsv"
+        baseline.write_text(allowed)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            red = gate_rows.check_row_paths(text, baseline)
+        found = [line.split(";")[0].removeprefix("gate_rows: ") for line in out.getvalue().splitlines()]
+        self.assertEqual(red, int(bool(found)))
+        return found
+
+    def assert_red(self, text, changes, path):
+        """Each change of a text that is clean makes `path` a shared artifact."""
+        self.assertEqual(self.judge(text), [])
+        for own, other in changes:
+            with self.subTest(other=other):
+                self.assertIn(own, text)
+                self.assertTrue([f for f in self.judge(text.replace(own, other)) if f.endswith("artifact " + path)])
+
+    def test_private_folder_reaches_callee(self):
+        text = """
+boot() {
+    local isa="$1" state="$2"
+    swtpm --tpmstate dir="$state" >"$state/tpm.log"; cp k "$work/k.img"; cp k "$2/k2.img"
+}
+up() {
+    boot "$@" && return 0
+}
+row() {
+    local work="$ROW_DIR/w" state="$ROW_DIR/s"
+    mkdir -p "$work"
+    up "$1" "$state" || return
+}
+other() {
+    local work="$ROW_DIR/o"
+    if ! boot x86_64 "$work" fast; then bad; fi
+}
+par "row" row rv
+par "other" other
+"""
+        calls = (("boot x86_64 \"$work\"", 'boot x86_64 "$CI_LOG_DIR"'), ("boot x86_64 ", "boot $flags "), ("boot x86_64 ", "boot "),
+                 ("boot x86_64 \"$work\" fast", "logged_by boot"),
+                 ("boot x86_64 \"$work\" fast", 'boot x86_64 "$work" && boot x86_64 /tmp/a'))
+        for path in ("$state/tpm.log", "$2/k2.img"):
+            self.assert_red(text, calls, path)
+        self.assert_red(text, ((' state="$ROW_DIR/s"', ' state="$CI_LOG_DIR/s"'), ('    boot "$@"', '    shift; boot "$@"'),
+                               ('    boot "$@"', '    boot x "$@"'), ('par "other" other', 'par "other" boot x "$ROW_DIR/o"')), "$2/k2.img")
+        self.assert_red(text, (('work="$ROW_DIR/o"', "work=/tmp/o"), ('work="$ROW_DIR/o"', 'wide="$ROW_DIR/o"'),
+                               ('local work="$ROW_DIR/o"', 'work="$ROW_DIR/o" true'),
+                               ('local isa="$1"', 'local work isa="$1"')), "$work/k.img")
+
+    def test_scratch_folder_is_private(self):
+        text = """
+row() {
+    local dir
+    dir="$(mktemp -d "$AZOS_OUT/row.XXXXXX")" || return
+    echo boot >"$dir/boot.log"
+}
+par "row" row
+"""
+        self.assert_red(text, (('mktemp -d "$AZOS_OUT/row.XXXXXX"', 'dirname "$AZOS_OUT/row"'), ("|| return", '|| dir="$CI_LOG_DIR"')),
+                        "$dir/boot.log")
+
+    def test_one_maker_writes_folder(self):
+        text = """
+row() {
+    local base="$CI_LOG_DIR/state"
+    if mkdir "$base" 2>/dev/null; then
+        make_state >"$base/make.log"
+    fi
+    cat "$base/make.log"
+}
+par "row" row
+"""
+        self.assert_red(text, (('if mkdir "$base"', 'if mkdir -p "$base"'), ('    cat "$base', '    echo >"$base'),
+                               ('local base', 'base=/tmp/a; local base')), "$base/make.log")
+
+    def test_volume_only_helpers_read(self):
+        text = """
+row() {
+    local vol
+    case "$1" in
+        rv) vol="$AZOS_OUT/build/disk.img" ;;
+        *) vol=$AZOS_OUT/build/disk-a.img ;;
+    esac
+    [ -f "$vol" ] || { echo "no $vol"; return; }
+    make_disk "$vol" "$table" && row_disk "$vol" "$ROW_DIR/disk.img" && boot "$ROW_DIR/disk.img"
+}
+boot() {
+    qemu "$1"
+}
+par "row" row rv
+"""
+        self.assert_red(text, (('&& boot "$ROW_DIR/disk.img"', '&& boot "$vol"'), ('    qemu "$1"', '    qemu "$vol"'),
+                               ('row_disk "$vol"', 'cp "$vol"'), ('echo "no $vol"', 'echo "$(rm "$vol")"')),
+                        "$AZOS_OUT/build/disk.img")
+        self.assertEqual(self.judge(text.replace('    qemu "$1"', '    local vol="$1"; qemu "$vol"')), [])
+
+    def test_baseline_never_rises(self):
+        text = 'row() {\n    cp k "$CI_LOG_DIR/k.img"\n}\npar "row" row\n'
+        baseline = self.work / "baseline.tsv"
+        for allowed, red in (("", 1), ("row\t$CI_LOG_DIR/k.img\t2\n", 0)):
+            baseline.write_text(allowed)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(row_paths.write_row_paths(text, baseline), red)
+            self.assertEqual(baseline.read_text() == allowed, bool(red))
+        self.assertEqual(self.judge(text, baseline.read_text()), [])
 
 
 if __name__ == "__main__":

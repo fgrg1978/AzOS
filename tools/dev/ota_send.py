@@ -4,11 +4,12 @@
 """
 AzOS — OTA firmware sender.
 
-Reads a kernel binary, wraps it in an OTA header (24 bytes), and sends
-it to the robot over TCP.
+Reads a kernel binary, or a signed system set with `--set`, wraps it in an OTA
+header (24 bytes), and sends it to the robot over TCP.
 
 Usage:
     python3 tools/dev/ota_send.py <kernel.bin> <robot-ip> [--port 8080] [--platform qemu] [--version 1]
+    python3 tools/dev/ota_send.py --set <new.bundle> <robot-ip> [--port 8080]
     python3 tools/dev/ota_send.py <kernel.bin> --inventory fleet.csv [--canary 1] [--batch 5] \
         [--parallel 5] [--group G] [--health-port 9100] [--health-wait 30] [--seed 0]
     python3 tools/dev/ota_send.py <new.bundle> --delta-from <running.bundle> --out <new.azd>
@@ -25,11 +26,14 @@ control-plane network); one that does not answer 200 stops the rollout (exit
 2) and the robots not yet sent keep their slot. A failed send stops it too
 (exit 1). `--group` keeps only the robots of that group column.
 
-This installs a KERNEL on its own. A device is a kernel plus the userspace
-images, the topology and the configuration that go with it; to update those
-together, atomically and under one anti-rollback epoch, build a bundle with
-`tools/sign/sign_ota.py bundle` and stage it with `azpkg update` (see
-`crates/core/ota/src/update.rs`).
+Without `--set` this installs a KERNEL on its own. A device is a kernel plus the
+userspace images, the topology and the configuration that go with it; to update
+those together, atomically and under one anti-rollback epoch, build a bundle
+with `tools/sign/sign_ota.py bundle` and stage it with `azpkg update` (see
+`crates/core/ota/src/update.rs`). `--set` sends that bundle to `ota recv`, for a
+device whose installer does not run: it is checked and installed as the update
+is. A device that enforces signatures and holds an epoch floor takes no kernel
+on its own, so this is what reaches it. Platform and version are the bundle's.
 
 `--delta-from` is the second form of that update: instead of the whole new
 bundle, a patch against the bundle the device is running (the one it was staged
@@ -37,8 +41,8 @@ from), made by `tools/image/ota_delta.py`. The device applies it by reading the 
 slot's set (`SetBase` and `DeltaSource`, `crates/core/ota/src/pure.rs`) and
 staging the result through the same atomic path. The installer recognises a patch
 by its magic, so the file is given to `azpkg update` like a whole bundle
-(`userspace/lib/packages/src/service.rs`); the `ota recv` socket takes kernels
-only, so this mode writes the patch to a file and does not connect.
+(`userspace/lib/packages/src/service.rs`); the `ota recv` socket takes no patch,
+so this mode writes it to a file and does not connect.
 """
 
 import argparse
@@ -57,11 +61,14 @@ from urllib.request import urlopen
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
 import ota_delta  # noqa: E402
+from sign_ota import UPDATE_MAGIC  # noqa: E402
 
 # Must match crates/core/ota/src/lib.rs
 OTA_MAGIC = b"ROTA"
 OTA_HEADER_VERSION = 1
 OTA_HEADER_SIZE = 24
+# The head of a set's manifest (crates/core/ota/src/update.rs HEAD_LEN).
+UPDATE_HEAD = 32
 
 
 def _read_ota_max_image_size() -> int:
@@ -113,6 +120,8 @@ def crc32(data: bytes) -> int:
 # are the image's alone. A build that requires a signature takes no stream without it.
 OTA_FLAG_SIGNED = 0x02
 OTA_SIDECAR_LEN = 48 + 64
+# Header flag SET (pure.rs OTA_FLAG_SET), alone: the payload is a signed system set, not a kernel.
+OTA_FLAG_SET = 0x08
 
 
 def build_header(image_size: int, image_crc32: int, fw_version: int,
@@ -131,12 +140,25 @@ def build_header(image_size: int, image_crc32: int, fw_version: int,
     )
 
 
-def load_image(path: str, version: int, platform: str, sig_path=None):
+def load_set(bundle: bytes):
+    """-> (header, bundle, crc) of a signed system set. Its manifest's head names the version and the platform."""
+    if bundle[:4] != UPDATE_MAGIC or len(bundle) < UPDATE_HEAD:
+        print("ERROR: not a signed system set (tools/sign/sign_ota.py bundle)")
+        sys.exit(1)
+    version, platform = struct.unpack_from("<IB", bundle, 12)
+    crc = crc32(bundle)
+    return build_header(len(bundle), crc, version, platform, OTA_FLAG_SET), bundle, crc
+
+
+def load_image(args):
     """-> (header, wire bytes after the header, crc) of one OTA image; exits on an
-    image the receiver would refuse for its size. With `sig_path` (the image's
+    image the receiver would refuse for its size. With `args.sig` (the image's
     KERN_x.SIG from tools/sign/sign_ota.py) the signature file follows the image."""
-    with open(path, "rb") as f:
+    version, platform, sig_path = args.version, args.platform, getattr(args, "sig", None)
+    with open(args.kernel, "rb") as f:
         payload = f.read()
+    if getattr(args, "set", False):
+        return load_set(payload)
     if len(payload) > OTA_MAX_IMAGE_SIZE:
         print(f"ERROR: Kernel too large ({len(payload)} > {OTA_MAX_IMAGE_SIZE})")
         sys.exit(1)
@@ -203,12 +225,13 @@ TCP = TcpTransport()
 
 
 def send_one(args, transport=TCP):
-    header, payload, image_crc = load_image(args.kernel, args.version, args.platform, getattr(args, "sig", None))
-    print(f"[OTA] Kernel: {args.kernel}")
+    header, payload, image_crc = load_image(args)
+    print(f"[OTA] Image:  {args.kernel}")
     print(f"[OTA] Size:   {len(payload)} bytes")
     print(f"[OTA] CRC-32: {image_crc:#010x}")
-    print(f"[OTA] FW ver: {args.version}")
-    print(f"[OTA] Target: {args.platform} (id={PLATFORMS[args.platform]})")
+    version, platform = struct.unpack_from("<IB", header, 16)
+    print(f"[OTA] FW ver: {version}")
+    print(f"[OTA] Target: platform {platform}")
     print(f"[OTA] Connecting to {args.host}:{args.port}...")
     try:
         transport.send(args.host, args.port, header, payload,
@@ -230,15 +253,16 @@ def parse_inventory(path: str):
 
 
 def deploy(args, transport=TCP) -> int:
-    header, payload, crc = load_image(args.kernel, args.version, args.platform, getattr(args, "sig", None))
+    header, payload, crc = load_image(args)
     inventory = parse_inventory(args.inventory)
     if args.group:
         inventory = [r for r in inventory if r[3] == args.group]
     if not inventory:
         print("Empty inventory after filter — nothing to do.")
         return 0
+    version, platform = struct.unpack_from("<IB", header, 16)
     print(f"Deploying {len(payload)} bytes (crc={crc:#010x}, "
-          f"v{args.version}, {args.platform}) to {len(inventory)} robots")
+          f"v{version}, platform {platform}) to {len(inventory)} robots")
     random.seed(args.seed)
     random.shuffle(inventory)
     canary, rest = inventory[:args.canary], inventory[args.canary:]
@@ -343,6 +367,21 @@ def self_test() -> int:
         if tr.sent() != [want_signed]:
             fails.append("signed send: the receiver did not get header (flag SIGNED) + image + signature")
 
+        # A set, larger than any kernel may be: only the flag SET, version and platform from its head.
+        bundle = struct.pack("<4sHHIIB3x", UPDATE_MAGIC, 1, 1, 5, 9, PLATFORMS["k1"]) + bytes(OTA_MAX_IMAGE_SIZE)
+        new = os.path.join(d, "new.bundle")
+        with open(new, "wb") as f:
+            f.write(bundle)
+        tr = LoopbackTransport()
+        quiet(send_one, argparse.Namespace(**{**vars(ns), "kernel": new}, host="127.0.0.1", port=1, set=True), tr)
+        if tr.sent() != [build_header(len(bundle), crc32(bundle), 9, PLATFORMS["k1"], OTA_FLAG_SET) + bundle]:
+            fails.append("set: the receiver did not get header (flag SET) + bundle")
+        try:
+            quiet(send_one, argparse.Namespace(**vars(ns), host="127.0.0.1", port=1, set=True), LoopbackTransport())
+            fails.append("set: a kernel was sent as a set")
+        except SystemExit:
+            pass
+
         inv = os.path.join(d, "fleet.csv")
         with open(inv, "w") as f:
             f.write("robot_id,ip,port,group\n" + "".join(f"r{i},10.0.0.{i},9000,prod\n" for i in range(3)))
@@ -370,7 +409,8 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         sys.exit(self_test())
     parser = argparse.ArgumentParser(description="AzOS OTA firmware sender")
-    parser.add_argument("kernel", help="Path to kernel binary (with --delta-from: the new bundle)")
+    parser.add_argument("kernel", help="Path to kernel binary (with --set or --delta-from: the new bundle)")
+    parser.add_argument("--set", action="store_true", help="send a signed system set (tools/sign/sign_ota.py bundle), not a kernel")
     parser.add_argument("host", nargs="?", help="Robot IP address (not with --delta-from or --inventory)")
     parser.add_argument("--port", type=int, default=8080, help="TCP port (default: 8080)")
     parser.add_argument("--platform", default="qemu",
@@ -394,6 +434,8 @@ def main():
     fleet.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
+    if args.set and (args.sig or args.delta_from):
+        parser.error("a set carries its own signatures and goes whole: give no --sig and no --delta-from")
     if args.delta_from:
         if args.host or args.inventory or not args.out:
             parser.error("--delta-from writes a patch file: give --out and no robot-ip")

@@ -39,7 +39,6 @@
 use crate::outcome::Out;
 use azos_idl::azos_interface;
 
-/// The interface id (ASCII "POWR").
 pub const POWER_ID: u32 = 0x504F_5752;
 
 #[azos_interface(id = 0x504F_5752, level = 2)]
@@ -110,7 +109,6 @@ pub trait Power {
     fn wake_all(&mut self) -> Out<()>;
 }
 
-/// The interface id of [`EnergyPolicy`] (ASCII "EPOL").
 pub const ENERGY_POLICY_ID: u32 = 0x4550_4F4C;
 
 /// The energy policy: every setter needs `WRITE`, every reader `READ`.
@@ -192,7 +190,6 @@ const _: () = {
     assert!(P::OP_REPORT_BATTERY as u64 == POLICY_SETTER_BATTERY);
 };
 
-/// The interface id of [`DevicePower`] (ASCII "DPWR").
 pub const DEVICE_POWER_ID: u32 = 0x4450_5752;
 
 /// [`DevicePower::state`]: the device is powered and serving.

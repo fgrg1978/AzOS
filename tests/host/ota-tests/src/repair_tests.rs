@@ -337,7 +337,7 @@ fn refusals_leave_the_disk() {
     };
     let theirs = SigningKey::from_bytes(&[0x51; 32]);
     let mut m = disk();
-    let other = crate::stream_tests::sidecar(&theirs, azos_crypto::sig::RsigKind::Kernel, 2, &old_kernel(), old_kernel().len());
+    let other = crate::signed_set::sidecar(&theirs, azos_crypto::sig::RsigKind::Kernel, 2, &old_kernel(), old_kernel().len());
     put(&mut m, "/repair/KERN_A.SIG", other);
     refused(&mut m, &set(7), medium(&keys, 7), RepairRefusal::OtherKey);
     m.files.remove("/repair/KERN_A.SIG".as_bytes());

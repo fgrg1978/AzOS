@@ -551,12 +551,12 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
     if otae2e_trap "$log"; then bad; echo "      the boot trapped"; echo "      log kept: $log"; return; fi
     files="$work/export"; mkdir -p "$files"
     for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do mtype -i "$disk" "::LOG/KLOG$n.TXT" 2>/dev/null | tr -d '\r' >"$files/KLOG$n.TXT"; done
-    if ! grep -aqE '^[0-9]+ [0-9]+ [0-9]+ I @security v6 [0-9]+ [0-9]+ 0 1 [0-9]+ [0-9]+ [0-9a-f]+ event cap-denial ' "$files"/KLOG*.TXT; then
+    if ! grep -aqE '^[0-9]+ [0-9]+ [0-9]+ I @security v[0-9]+ [0-9]+ [0-9]+ 0 1 [0-9]+ [0-9]+ [0-9a-f]+ event cap-denial ' "$files"/KLOG*.TXT; then
         bad; echo "      the files hold no @security capability denial (log kept: $log, volume: $disk)"; return
     fi
     if [ "$mode" = tamper ]; then
-        local f; f="$(grep -alE ' @security v6 [0-9]+ [0-9]+ 0 1 ' "$files"/KLOG*.TXT | sed -n 1p)"
-        awk '!done && / @security v6 [0-9]+ [0-9]+ 0 1 / { n = split($0, t, " "); h = t[13]; c = substr(h, 1, 1); t[13] = (c == "0" ? "1" : "0") substr(h, 2); $0 = t[1]; for (i = 2; i <= n; i++) $0 = $0 " " t[i]; done = 1 } { print }' "$f" >"$f.t" && mv "$f.t" "$f"
+        local f; f="$(grep -alE ' @security v[0-9]+ [0-9]+ [0-9]+ 0 1 ' "$files"/KLOG*.TXT | sed -n 1p)"
+        awk '!done && / @security v[0-9]+ [0-9]+ [0-9]+ 0 1 / { n = split($0, t, " "); h = t[13]; c = substr(h, 1, 1); t[13] = (c == "0" ? "1" : "0") substr(h, 2); $0 = t[1]; for (i = 2; i <= n; i++) $0 = $0 " " t[i]; done = 1 } { print }' "$f" >"$f.t" && mv "$f.t" "$f"
     fi
     out="$(cd "$REPO_ROOT" && make -s seclog-verify SECLOG_EXPORT="$files" SECLOG_WITNESS="$log" 2>&1)"
     if [ "$mode" = pass ]; then
@@ -1163,7 +1163,6 @@ host_job host_feature_row "topology: test image rows (linux-threads-test)" topol
 host_job host_feature_row "topology: shell launches listed (linux-threads-test)" topology-tests linux-threads-test shell_launch_tool_or_listed
 # The QEMU rows' autorun IPC probe starts its children against IPCTEST.ELF's own row (the QEMU rows `aarch64 ipctest`, `kill: dead client released`).
 host_job host_feature_row "topology: IPCTEST.ELF row declares its fork children" topology-tests ipc-endpoint-canary ipctest_row_declares_its_children
-host_job opt_host_row "ipc: phase W notifies the borrower" syscall-tests CONFIG_USERSPACE_IPCTEST=y+CONFIG_IPC_PORT_NOTICES=y+CONFIG_MM_WRITE_REVOKE_NOTICE_MS=20 phase_w_notifies_borrower --features=ipc-endpoint-canary
 host_job opt_host_row "topology: SDK directory child has its own row" topology-tests CONFIG_USERSPACE_SDKTEST=y+CONFIG_FS_SUBDIR_CAPS=y sdk_child_has_own_row --features=ipc-endpoint-canary
 host_job mutant_row "topology: SDK directory child shares its parent row canary" sdkdir-parent-row
 host_job mutant_row "topology: real-time IPC lender canary" ipctest-realtime-lender

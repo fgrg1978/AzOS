@@ -165,18 +165,18 @@ fn runtime_attribute_reserves_ram() {
 
 #[test]
 fn gop_validates_extent_and_masks() {
-    let rgb = efi::gop(0x1000, 4096, 32, 16, 64, 0, [0; 3]).unwrap();
+    let rgb = azos_uefi::screen::gop(0x1000, 4096, 32, 16, 64, 0, [0; 3]).unwrap();
     assert_eq!((rgb.pitch, rgb.red_shift, rgb.blue_shift), (256, 0, 16));
-    assert_eq!(efi::gop(0x1000, 4095, 32, 16, 64, 1, [0; 3]), None);
+    assert_eq!(azos_uefi::screen::gop(0x1000, 4095, 32, 16, 64, 1, [0; 3]), None);
     assert_eq!(
-        efi::gop(0x1000, 4096, 32, 16, 64, 2, [0xff, 0xff, 0xff00]),
+        azos_uefi::screen::gop(0x1000, 4096, 32, 16, 64, 2, [0xff, 0xff, 0xff00]),
         None
     );
     assert_eq!(
-        efi::gop(0x1000, 4096, 32, 16, 64, 2, [0, 0xff, 0xff00]),
+        azos_uefi::screen::gop(0x1000, 4096, 32, 16, 64, 2, [0, 0xff, 0xff00]),
         None
     );
-    assert_eq!(efi::gop(0x1000, 4096, 32, 16, 64, 3, [0; 3]), None);
+    assert_eq!(azos_uefi::screen::gop(0x1000, 4096, 32, 16, 64, 3, [0; 3]), None);
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn rsdp_checks_both_checksums() {
 
 #[test]
 fn gop_refuses_ram_alias() {
-    let fb = efi::gop(0x1000, 4096, 32, 16, 64, 0, [0; 3]).unwrap();
+    let fb = azos_uefi::screen::gop(0x1000, 4096, 32, 16, 64, 0, [0; 3]).unwrap();
     assert!(efi::gop_range(&map(&[(11, 0x1000, 1)]), STRIDE, fb));
     assert!(efi::gop_range(&map(&[(7, 0x2000, 1)]), STRIDE, fb));
     assert!(!efi::gop_range(&map(&[(2, 0x1000, 1)]), STRIDE, fb));
@@ -293,7 +293,7 @@ fn device_path_names_the_partition() {
     let pci = |function: u8, device: u8| node(1, 1, &[function, device]);
     let path = |nodes: &[Vec<u8>]| from(0, &[vec![pci(1, 3)], nodes.to_vec()].concat());
     // A partition's path names it by itself.
-    let named = |p: Vec<u8>| efi::boot_disk(false, |i| p[i]);
+    let named = |p: Vec<u8>| azos_uefi::disk::boot_disk(false, |i| p[i]);
     let guid = [7u8; 16];
     let at = |steps: &[[u8; 2]]| {
         let mut b = efi::BootPath { partition: guid, steps: steps.len() as u32, named: true, ..Default::default() };
@@ -335,7 +335,7 @@ fn device_path_names_the_partition() {
     // A disk with no table has no partition in its path: what the firmware can do with the device tells it from a network card.
     let bare = |nodes: &[Vec<u8>]| {
         let p = path(nodes);
-        efi::boot_disk(true, |i| p[i]).map(|b| (b.named, b.usb, b.partition))
+        azos_uefi::disk::boot_disk(true, |i| p[i]).map(|b| (b.named, b.usb, b.partition))
     };
     assert_eq!(bare(&[node(3, 5, &[1, 0])]), Some((true, true, [0; 16])), "a USB stick");
     assert_eq!(bare(&[sata(4, 0xFFFF)]), Some((true, false, [0; 16])));
@@ -354,10 +354,10 @@ fn device_path_names_the_partition() {
     // A path that cannot be followed: the firmware's word on the device is what is left, and no way to its controller.
     let lost = Some(efi::BootPath { named: true, ..Default::default() });
     let long = path(&vec![pci(0, 0); 40]);
-    assert_eq!(efi::boot_disk(true, |i| [4, 1, 0, 0][i]), lost, "a node with no length");
-    assert_eq!(efi::boot_disk(true, |i| long[i]), lost, "too many nodes");
-    assert_eq!(efi::boot_disk(false, |i| long[i]), None);
-    assert_eq!(efi::boot_disk(true, |_| 0), lost, "no path at all");
+    assert_eq!(azos_uefi::disk::boot_disk(true, |i| [4, 1, 0, 0][i]), lost, "a node with no length");
+    assert_eq!(azos_uefi::disk::boot_disk(true, |i| long[i]), lost, "too many nodes");
+    assert_eq!(azos_uefi::disk::boot_disk(false, |i| long[i]), None);
+    assert_eq!(azos_uefi::disk::boot_disk(true, |_| 0), lost, "no path at all");
     let app = include_str!("../../../../arch/x86_64/boot/efi_main.rs");
     assert!(app.contains("boot: boot.boot_disk(image).unwrap_or_default(),"), "the application does not ask");
     let hooks = include_str!("../../../../kernel/src/entry/x86_64/boot_hooks.rs");

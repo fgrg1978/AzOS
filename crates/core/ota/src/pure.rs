@@ -31,8 +31,10 @@ pub const OTA_FLAG_COMPRESSED: u8 = 0x01;
 pub const OTA_FLAG_SIGNED: u8 = 0x02;
 /// Inclusion proof follows the signature. This build verifies none, so a stream that carries one is refused.
 pub const OTA_FLAG_PROOF: u8 = 0x04;
+/// The payload is a signed system set, not a kernel, and goes the way of an update. No other flag goes with it.
+pub const OTA_FLAG_SET: u8 = 0x08;
 /// The flag bits this header version defines; a header with any other is malformed.
-pub const OTA_FLAGS_DEFINED: u8 = OTA_FLAG_COMPRESSED | OTA_FLAG_SIGNED | OTA_FLAG_PROOF;
+pub const OTA_FLAGS_DEFINED: u8 = OTA_FLAG_COMPRESSED | OTA_FLAG_SIGNED | OTA_FLAG_PROOF | OTA_FLAG_SET;
 
 /// Proof trailer head, outside the header and the signature: magic, version, zeros, then length.
 pub const OTA_PROOF_MAGIC: [u8; 4] = *b"OPRF";
@@ -93,6 +95,7 @@ pub fn ota_parse_header(buf: &[u8]) -> Option<OtaHeader> {
     let flags = buf[21];
     let malformed = flags & !OTA_FLAGS_DEFINED != 0
         || (flags & OTA_FLAG_PROOF != 0 && flags & OTA_FLAG_SIGNED == 0)
+        || (flags & OTA_FLAG_SET != 0 && flags != OTA_FLAG_SET)
         || buf[22..24] != [0, 0];
     if malformed && !cfg!(feature = "update-canary-header-malformed") { return None; }
 
@@ -106,13 +109,14 @@ pub fn ota_parse_header(buf: &[u8]) -> Option<OtaHeader> {
     })
 }
 
-/// Header matches `platform` and fits in `max_image_size`. The ceiling is a parameter so this file skips `azos_limits`.
+/// Header matches `platform` and fits in `max_image_size`, a kernel's ceiling: a set says the size of its own in its manifest.
+/// The ceiling is a parameter so this file skips `azos_limits`.
 #[must_use]
 pub fn ota_validate_header(h: &OtaHeader, platform: u8, max_image_size: usize) -> bool {
     if h.platform_id != platform { return false; }
     // A zero-length image CRCs as 0 and looks like success, or leaves a stale `.TMP`.
     if h.image_size == 0 { return false; }
-    if h.image_size as usize > max_image_size { return false; }
+    if h.flags & OTA_FLAG_SET == 0 && h.image_size as usize > max_image_size { return false; }
     if h.flags & OTA_FLAG_COMPRESSED != 0 { return false; } // no decompressor on this path
     // **Canary:** `update-canary-proof-accepted` takes a stream whose proof it cannot read.
     if h.flags & OTA_FLAG_PROOF != 0 && !cfg!(feature = "update-canary-proof-accepted") { return false; }

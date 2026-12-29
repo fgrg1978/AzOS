@@ -92,9 +92,3 @@ gate_rows_aarch64_package_set_picks_its_row() {
 gate_rows_riscv64_package_set_picks_its_row() {
     par "exec: package set picks its row (riscv64)" pkgset_row riscv64
 } # gate rows
-
-# gate-slot: x86_64_pkg_outdated_and_upgrade 20
-gate_rows_x86_64_package_set_picks_its_row() {
-# The x86_64 twin, on the microvm and the kernel of `x86_64: azpkg outdated and upgrade`: three boots.
-    par "exec: package set picks its row (x86_64)" pkgset_row x86_64
-} # gate rows

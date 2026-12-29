@@ -202,7 +202,6 @@ The interfaces only a ring-3 task serves, which have no `IFACES` row:
 | `VmCtl` | `vmctl` | `VMMD.ELF`, on `endpoint.vmctl` |
 | `Infer` | `infer` | the inference service, on `endpoint.infer` |
 | `Input` | `input` | `INPUTD.ELF`, on `endpoint.input` |
-| `Acpi` | `acpi` | reserved for the ACPI namespace service, on `endpoint.acpi`: no image serves it yet |
 
 `fs` holds the file protocol, `Node` (an open file) and `Dir` (a directory).
 The kernel serves its ops as the `SYS_INVOKE` ops of a `Cap<File>` and a

@@ -542,3 +542,10 @@ gate_rows_smbus_rows() {
     # covers: CONFIG_SMBUS_I801 red
     par "x86_64: SMBus lists the memory modules canary" smbus_row "x86_64: SMBus lists the memory modules canary" FAIL
 } # gate rows
+
+# gate-slot: x86_pc_nehalem 41
+gate_rows_x86_product_floors() {
+    par -s "x86_64: server volume's floors rise when confirmed" x86_product_floors_row "x86_64: server volume's floors rise when confirmed" server PASS
+    par -s "x86_64: desktop volume's floors rise when confirmed" x86_product_floors_row "x86_64: desktop volume's floors rise when confirmed" desktop PASS
+    par -s "x86_64: volume's floors, not confirmed canary" x86_product_floors_row "x86_64: volume's floors, not confirmed canary" server FAIL
+} # gate rows

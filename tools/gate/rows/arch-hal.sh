@@ -190,6 +190,7 @@ host_job host_feature_row "uaccess: bad user byte fails reads" syscall-tests "" 
 host_job mutant_row "uaccess: lost copy unseen canary" ras-copy-loss-unseen
 host_job host_canary_row "trap: foreign resume skips the load canary" trap-tests foreign-resume-skips-load-canary \
     a_resume_loads_the_frame_it_names
+host_job mutant_row "time: deadline early on a long uptime canary" scale-inverse-truncated
 } # gate rows
 
 # gate-slot: host_cfg_row 705

@@ -49,30 +49,43 @@ def programs(medium):
     return sorted(n for n in names if n.endswith(".ELF"))
 
 
-def signed_here(medium, kernel, loader, key):
-    """The set of the medium's own system, signed with `key`."""
+def signed_here(medium, kernel, loader, key, epoch):
+    """The set of the medium's own system, signed with `key`. `loader`: the EFI application, None for a set that repairs nothing."""
     version = 1
     parts = [(sign_ota.KIND_KERNEL, "KERN.BIN", kernel), (sign_ota.KIND_KERNEL_SIG, "KERN.SIG", sigalg.rsig(key, kernel, version))]
     parts += [(sign_ota.KIND_TOPOLOGY, n, on_medium(medium, n)) for n in TOPOLOGY]
     parts += [(sign_ota.KIND_CONFIG, n, data) for n in CONFIG if (data := on_medium(medium, n))]
     parts += [(sign_ota.KIND_IMAGE, n, on_medium(medium, n)) for n in programs(medium)]
-    parts.append((sign_ota.KIND_LOADER, sign_ota.LOADER_NAME, loader))
+    parts += [(sign_ota.KIND_LOADER, sign_ota.LOADER_NAME, loader)] if loader else []
     now = int(time.time())
     try:
-        return sign_ota.build_bundle(key, 1, version, sign_ota.PLATFORMS["qemu"], parts, now, now + VALID_S)
+        return sign_ota.build_bundle(key, epoch, version, sign_ota.PLATFORMS["qemu"], parts, now, now + VALID_S)
     except ValueError as e:
         raise recovery_slot.Refused(str(e)) from None
 
 
+def parts_of(bundle):
+    """[(kind, name, bytes)] of a whole bundle, each part the one its table names, and where its manifest ends."""
+    head = HEAD <= len(bundle) and bundle[:4] == sign_ota.UPDATE_MAGIC
+    count, sig_len = struct.unpack_from("<HH", bundle, 20) if head else (0, 0)
+    end = at = HEAD + count * ENTRY + sig_len
+    parts = []
+    for i in range(HEAD, HEAD + count * ENTRY if len(bundle) >= end else 0, ENTRY):
+        kind, size, name = struct.unpack_from("<B3xI12s", bundle, i)
+        data = bundle[at:at + size]
+        if hashlib.sha256(data).digest() == bundle[i + 20:i + ENTRY]:
+            parts.append((kind, name.rstrip(b"\0").decode("ascii", "replace"), data))
+        at += size
+    if not count or len(parts) != count or at != len(bundle):
+        raise recovery_slot.Refused("it is not a bundle of `sign_ota.py bundle`")
+    return parts, end
+
+
 def check(bundle, kernel, loader):
     """Refuse a set the medium's kernel would refuse as another system's."""
-    if len(bundle) < HEAD or bundle[:4] != sign_ota.UPDATE_MAGIC:
-        raise recovery_slot.Refused("it is not a bundle of `sign_ota.py bundle`")
-    count = struct.unpack_from("<H", bundle, 20)[0]
-    table = bundle[HEAD:HEAD + count * ENTRY]
-    held = {table[i]: table[i + 20:i + ENTRY] for i in range(0, len(table), ENTRY)}
+    held = {kind: data for kind, _, data in parts_of(bundle)[0]}
     for kind, data, what in ((sign_ota.KIND_KERNEL, kernel, "kernel"), (sign_ota.KIND_LOADER, loader, "EFI application")):
-        if held.get(kind) != hashlib.sha256(data).digest():
+        if held.get(kind) != data:
             raise recovery_slot.Refused(f"it does not hold this build's {what}")
 
 
@@ -83,6 +96,7 @@ def main(argv):
     p.add_argument("--loader", type=Path, required=True, help="the EFI application")
     p.add_argument("--medium", type=Path, required=True)
     p.add_argument("--set", default="", help="a signed bundle for it")
+    p.add_argument("--epoch", type=int, default=1, help="the epoch of the set a development image signs itself")
     a = p.parse_args(argv)
     config = set(a.kconfig.read_text(encoding="utf-8").splitlines())
     recovery_slot.clear(a.medium, (NAME,))
@@ -101,7 +115,7 @@ def main(argv):
         if a.set:
             bundle = recovery_slot.read(a.set, "no set")
         else:
-            bundle = signed_here(a.medium, kernel, loader, sigalg.signer(recovery_slot.KEYS / "test_priv.bin"))
+            bundle = signed_here(a.medium, kernel, loader, sigalg.signer(recovery_slot.KEYS / "test_priv.bin"), a.epoch)
         check(bundle, kernel, loader)
         recovery_slot.put(a.medium, (bundle,), (NAME,))
     except recovery_slot.Refused as e:

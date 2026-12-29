@@ -8,9 +8,9 @@ use super::bootinfo::{
 };
 
 pub use azos_uefi::acpi::GUID_ACPI20;
-pub use azos_uefi::disk::{boot_disk, BootPath};
+pub use azos_uefi::disk::BootPath;
 pub use azos_uefi::map::*;
-pub use azos_uefi::screen::{gop, gop_range, GopInfo};
+pub use azos_uefi::screen::{gop_range, GopInfo};
 
 pub const GUID_ACPI10: [u8; 16] = [
     0x30, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,

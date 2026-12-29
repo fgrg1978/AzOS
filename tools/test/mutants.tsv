@@ -705,8 +705,6 @@ acpi-checksum-ignored	arch/uefi/src/acpi.rs	    if checksum_ok(t) { Some(t) } el
 acpi-length-unbounded	arch/uefi/src/acpi.rs	len < SDT_HEADER_LEN || len > MAX_TABLE_LEN	len > MAX_TABLE_LEN	uefi-tests	table_length_and_checksum_checked	-
 acpi-bank-dropped	arch/uefi/src/describe.rs	n if n > MAX_BANKS => Err(Error::OutputFull { count: n }),	n if n > MAX_BANKS => Ok(Banks { banks, n: MAX_BANKS }),	uefi-tests	too_many_banks_refused	-
 fdt-write-short-tree	crates/lib/fdt-write/src/lib.rs	            return None;\n	            return Some(self.at);\n	uefi-tests	short_buffer_gives_no_tree	-
-acpi-read-acts	crates/core/devif/src/acpi.rs	"_PSV", "_CCA",	"_PSV", "_PS3",	devif-tests	only_reports_are_read	-
-acpi-eval-unmarked	crates/core/devif/src/acpi.rs	    #[effect(irreversible, physical)]	    #[effect(irreversible)]	devif-tests	acpi_ops_are_fixed	-
 path-copy-refused-is-lost	crates/core/syscall/src/name_lease.rs	                self.kept = [const { None }; N];\n                return;	                self.kept = [const { None }; N];\n                break;	syscall-tests	refused_copy_keeps_units	-
 task-page-crosses-threads	crates/core/libsys/src/task_page.rs	pub struct TaskPage {\n    base: *const u8,\n}	pub struct TaskPage {\n    base: *const u8,\n}\nunsafe impl Send for TaskPage {}	libsys-tests	page_stays_in_its_thread	-
 task-page-read-once	crates/core/libsys/src/task_page.rs	                if self.u32_at(VTP_SEQ) == seq {	                if self.u32_at(VTP_SEQ) == seq || true {	libsys-tests	overlapped_read_runs_again	-
@@ -894,6 +892,7 @@ aml-late-name-refused	userspace/lib/aml/src/eval.rs	                    Err(_) i
 aml-method-names-stay	userspace/lib/aml/src/eval.rs	        self.ns.truncate(mark);\n		aml-tests	method_names_are_its_own	-
 aml-local-shares	userspace/lib/aml/src/eval.rs	                f.local[i] = self.copy(v, NESTING)?;	                f.local[i] = v.clone();	aml-tests	index_reaches_the_object	-
 aml-index-after-data	userspace/lib/aml/src/field.rs	                self.whole(index, Some(offset))?;\n                self.whole(data, write)\n	                let v = self.whole(data, write)?;\n                self.whole(index, Some(offset))?;\n                Ok(v)\n	aml-tests	index_field_selects_first	-
+aml-notify-code-unread	userspace/lib/aml/src/eval.rs	                self.named_node(c, f)?;\n                self.int(c, f)?;\n	                self.named_node(c, f)?;\n	aml-tests	notify_reads_its_operands	-
 nic-mac-constant	crates/core/crypto/src/nic_mac.rs	    local(core::array::from_fn(|i| tag[i]))	    let _ = tag;\n    local([0x02, 0x41, 0x7A, 0x4F, 0x53, 0x01])	crypto-tests	two_boards_two_macs	-
 nic-mac-unkeyed	crates/core/crypto/src/nic_mac.rs	hmac_sha256(key, &[selector])	hmac_sha256(&[0; 32], &[selector, &key[..0]])	crypto-tests	two_boards_two_macs	-
 nic-mac-one-per-board	crates/core/crypto/src/nic_mac.rs	hmac_sha256(key, &[selector])	hmac_sha256(key, &[&selector[..0]])	crypto-tests	two_interfaces_two_macs	-
@@ -1131,7 +1130,6 @@ acpid-window-end	userspace/services/acpid/src/firmware.rs	base <= at && end <= b
 acpid-failed-event-stays	userspace/services/acpid/src/events.rs	                ran\n            });	                ran || true\n            });	acpid-tests	failing_event_is_turned_off	-
 acpid-enable-over-status	userspace/services/acpid/src/events.rs	self.first + self.half + i	self.first + i	acpid-tests	only_served_events_are_on	-
 acpid-wake-event-on	userspace/services/acpid/src/events.rs	 && !wakes.contains(&u64::from(e.number))		acpid-tests	only_served_events_are_on	-
-acpid-eval-unbadged	userspace/services/acpid/src/service.rs	        if !self.may_eval {	        if false {	acpid-tests	reader_cannot_act	-
 acpid-ini-below-absent	userspace/services/acpid/src/service.rs	hidden.contains(&self.ns.parent(n)) || 		acpid-tests	absent_devices_are_not_started	-
 acpi-nvs-over-ram	arch/x86_64/src/firmware/bootinfo.rs	    let Some((rs, re)) = ram.find(|&(rs, re)| rs < e && s < re) else { return f(s, e - s) };	    let Some((rs, re)) = ram.find(|&(rs, re)| false && rs < e && s < re) else { return f(s, e - s) };	x86-platform-tests	nvs_is_never_ram	-
 acpi-event-left-on	arch/x86_64/src/firmware/power.rs	                io.outb(enable, 0);\n		x86-platform-tests	fired_event_is_turned_off	-
@@ -1627,6 +1625,7 @@ acpi-config-writable	crates/core/ipc/src/mmio_cap.rs	    if perms.contains(CapPe
 acpi-config-any-page	crates/drivers/hwbus/src/bus.rs	s.dev.kind == BusKind::Acpi && s.dev.read_only && matches!(why, WindowRefusal::PciHost | WindowRefusal::OtherDevice)	s.dev.kind == BusKind::Acpi && s.dev.read_only	hwbus-tests	config_page_is_offered	-
 acpid-config-any-function	userspace/services/acpid/src/firmware.rs	self.configs.iter().position(|&c| c == of)?	self.configs.iter().position(|&c| c == of).unwrap_or(0)	acpid-tests	config_read_by_function	-
 acpid-config-any-bus	userspace/services/acpid/src/service.rs	self.root_bridge(n) == Some(0)	self.root_bridge(n).is_some()	acpid-tests	config_follows_the_device	-
+acpid-bridge-text-unread	userspace/services/acpid/src/service.rs	Object::String(id) => ROOT_BRIDGES.iter().any(|b| id.as_slice() == b)	Object::String(_) => false	acpid-tests	bridges_go_by_either_id	-
 amdvi-seal-forwards	crates/drivers/iommu/src/amdvi.rs	                wr64(self.mem, slot, 2, DTE_INTR_ABORT);	                wr64(self.mem, slot, 2, 0);	iommu-tests	seal_leaves_no_way_through	-
 amdvi-attach-forwards	crates/drivers/iommu/src/amdvi.rs	let bare = if self.sealed { DTE_INTR_ABORT } else { dte[2] };	let bare = dte[2];	iommu-tests	seal_leaves_no_way_through	-
 amdvi-seal-uncovered-tail	crates/drivers/iommu/src/amdvi.rs	        for i in 0..bytes / DTE_BYTES {\n            let slot	        for i in 0..self.max_dev as u64 + 1 {\n            let slot	iommu-tests	seal_leaves_no_way_through	-
@@ -5767,3 +5766,29 @@ repair-mount-writable	crates/core/caps/src/file_cap.rs	fat_tree_covers_path(REPA
 launch-names-table-halved	crates/core/ipc/src/launch_cap.rs	pub const MAX_LAUNCH_NAMES: usize = azos_limits::LAUNCH_NAMES_MAX;	pub const MAX_LAUNCH_NAMES: usize = azos_limits::LAUNCH_NAMES_MAX / 2;	topology-tests	the_launch_names_fit_the_kernels_table	--features ipc-endpoint-canary
 ipctest-window-past-ram	crates/core/topology/src/builder/image_budgets.rs	const IPC_WINDOW_PAGES: u32 = (256 << 10)	const IPC_WINDOW_PAGES: u32 = (64 << 20)	topology-tests	the_default_topology_is_admitted	kconfig:CONFIG_USERSPACE_IPCTEST=y --features ipc-endpoint-canary
 way-back-strict-when-lenient	crates/core/ota/src/pure.rs	            0 if !enforced => meta.min_sec_epoch,	            0 if !enforced => 0,	ota-tests	unknown_epoch_clears_no_floor	--lib
+set-install-not-staged-free	crates/core/ota/src/slots.rs	for_stage(boot_volume(), slot_is_free)	new(boot_volume())	ota-tests	console_installs_signed_set	--test=boot_storage
+set-install-as-kernel	crates/core/ota/src/slots.rs	allowed_now(install_allowed).map_err	allowed_now(recv_allowed).map_err	ota-tests	console_installs_signed_set	--features secure-boot-enforced --test=boot_storage
+set-install-keyless	crates/core/ota/src/slots.rs	    if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {\n        return Err(UpdateError::NoKey);	    if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) && false {\n        return Err(UpdateError::NoKey);	ota-tests	keyless_build_takes_no_set	--test=boot_storage
+set-install-unconfirmed	crates/core/ota/src/slots.rs	    allowed_now(install_allowed).map_err(SetRefusal::Slot)?;\n		ota-tests	spent_start_takes_a_set	--test=boot_storage
+set-header-mixed	crates/core/ota/src/pure.rs	        || (flags & OTA_FLAG_SET != 0 && flags != OTA_FLAG_SET)\n		ota-tests	set_header_stands_alone	--lib
+set-header-kernel-ceiling	crates/core/ota/src/pure.rs	if h.flags & OTA_FLAG_SET == 0 && h.image_size	if h.image_size	ota-tests	set_header_stands_alone	--lib
+set-arrives-out-of-order	crates/core/recovery/src/ota/receive.rs	        if off != self.at {	        if off != self.at && false {	ota-tests	set_arrives_in_order	--lib
+set-dir-parent-missing	crates/core/ota/src/vfs_store.rs	                if vfs::vfs_stat(above).is_none() {	                if false {	ota-tests	set_directory_gets_its_parent	--lib
+recv-set-as-kernel	crates/core/recovery/src/ota.rs	        if hdr.flags & azos_ota::OTA_FLAG_SET != 0 {	        if false {	ota-tests	receiver_hands_sets_to_updates	--lib
+recv-set-unread-head	crates/core/recovery/src/ota.rs	    if recv(head).is_err() {	    if false {	ota-tests	receiver_hands_sets_to_updates	--lib
+overlay-half-a-set	crates/fs/src/vfs_mount.rs	pub const OVERLAY_NAMES_MAX: usize = 64;	pub const OVERLAY_NAMES_MAX: usize = 32;	fs-tests	what_does_not_fit_changes_nothing	-
+delivered-set-any-key	tools/sign/delivered_set.py	    except InvalidSignature:\n        raise Refused("the update key this kernel trusts did not sign it") from None	    except InvalidSignature:\n        pass	gate-tools-tests	test_a_refused_set_stops	-
+delivered-set-any-platform	tools/sign/delivered_set.py	    if bundle[16] != platform:	    if False:	gate-tools-tests	test_a_refused_set_stops	-
+delivered-set-other-system	tools/sign/delivered_set.py	held.get(n) != system.get(n)):	held.get(n) != system.get(n) and False):	gate-tools-tests	test_a_refused_set_stops	-
+delivered-set-epoch-zero	tools/sign/delivered_set.py	        if not 1 <= epoch <= top:	        if not epoch <= top:	gate-tools-tests	test_a_refused_set_stops	-
+delivered-set-epoch-past-tpm	tools/sign/delivered_set.py	        if not 1 <= epoch <= top:	        if epoch < 1:	gate-tools-tests	test_epoch_fits_the_tpm	-
+delivered-set-stale-kept	tools/sign/delivered_set.py	        if record is not None:\n            clear(a.medium, record)\n		gate-tools-tests	test_older_set_does_not_stay	-
+delivered-set-half-kept	tools/sign/delivered_set.py	    except Refused:\n        clear(medium, record)\n        raise	    except Refused:\n        raise	gate-tools-tests	test_no_room_leaves_none	-
+delivered-set-used-volume	tools/sign/delivered_set.py	if record is None or b"factory=1" not in record.splitlines() or any(on_medium(medium, n) is not None for n in STARTED):	if record is None:	gate-tools-tests	test_other_builds_carry_none	-
+delivered-set-unenforced	tools/sign/delivered_set.py	        if not {"CONFIG_SECURE_BOOT_ENFORCED=y", "CONFIG_BOOT_SLOTS=y"} <= config:	        if False:	gate-tools-tests	test_other_builds_carry_none	-
+delivered-set-stand-in	tools/sign/delivered_set.py	        elif emulated and "CONFIG_X86_BOOT_EFI=y" not in config:	        elif False:	gate-tools-tests	test_other_builds_carry_none	-
+delivered-set-release-signs	tools/sign/delivered_set.py	            if not a.set and not emulated:	            if False:	gate-tools-tests	test_unsigned_release_leaves_the_files	-
+delivered-set-other-kernel	tools/sign/delivered_set.py	        elif on_medium(a.medium, "KERN_A.BIN") != kernel:	        elif False:	gate-tools-tests	test_slot_a_holds_the_kernel	-
+delivered-set-parts-unread	tools/sign/repair_set.py	        if hashlib.sha256(data).digest() == bundle[i + 20:i + ENTRY]:	        if True:	gate-tools-tests	test_a_refused_set_stops	-
+recovery-medium-keeps-the-set	tools/sign/recovery_slot.py	            clear_set(a.medium)\n		gate-tools-tests	test_recovery_medium_drops_the_set	-
+delivered-set-after-the-disk	mk/kernel.mk	\t@$(if $(filter y,$(call QEMU_CONFIG,BOOT_SLOTS)),$(MAKE) --no-print-directory system-set,:)\n		gate-tools-tests	test_set_goes_on_before_the_disk	-

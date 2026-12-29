@@ -76,6 +76,7 @@ host_job mutant_row "console: code spliced canary" console-code-deferred
 host_job mutant_row "console: rt line on a slow wire canary" console-rt-line-written
 host_job mutant_row "console: input byte lost unsaid canary" console-rx-drop-unsaid
 host_job mutant_row "display: repaint under the trusted plane canary" display-repaint-nothing
+host_job mutant_row "input: a mouse button confirms canary" input-vouch-button-digit
 } # gate rows
 
 # gate-slot: ush_safe_mode_row 20

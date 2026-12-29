@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 56;
+pub const API_LEVEL: u16 = 57;
 
 pub mod accounts;
 pub mod adopted;

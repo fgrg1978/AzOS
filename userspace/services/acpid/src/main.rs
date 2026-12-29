@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `ACPID.ELF`: the firmware's AML in ring 3, behind `Acpi` on `endpoint.acpi` (Kconfig `X86_ACPI_SERVICE`). The row is the whole authority: the tables
+//! `ACPID.ELF`: the firmware's AML in ring 3 (Kconfig `X86_ACPI_SERVICE`). It starts the devices, answers the kernel (`acpi.answers`) and serves the events;
+//! no program calls it. The row is the whole authority: the tables
 //! (`acpi.tables`, read-only), the firmware's memory (`mmio.acpi:nvs`), the configuration pages of the chipset's bridges (`mmio.acpi:pci1f0`, read-only), the event registers (`ioport.acpi:gpe0`) with the line the kernel raises when one fired
 //! (`irq.acpi:gpe0`), and any port region written into it. Everything decided is in `firmware.rs`, `events.rs` and `service.rs`; this file is the machine.
 
@@ -21,14 +22,10 @@ use alloc::format;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
 use azos_abi::cap::CapPerms;
-use azos_devif::acpi::{AcpiIdl, EVAL_BADGE};
 use azos_devif::acpi_answers;
 use azos_devif::acpi_tables::Tables;
 use azos_drvkit::{Mmio, PortIo, Width, Window};
-use azos_idl::MsgDesc;
 use azos_libsys as sys;
-use azos_srv::sys::Port;
-use azos_srv::{Handler, Idle, Server};
 use azos_ualloc::UserAlloc;
 use firmware::{Firmware, Hardware};
 use service::Service;
@@ -37,10 +34,9 @@ use sys::device::{Device, IoPorts};
 #[global_allocator]
 static ALLOC: UserAlloc = UserAlloc::new();
 
-const CALLS: u64 = 1;
-const FIRED: u64 = 2;
-/// How often the events are looked at when their line reaches no port (Kconfig `IRQ_THREADED` wants a reservation the row does not have).
-const LOOK_NS: u64 = 1_000_000_000;
+const FIRED: u64 = 1;
+/// How often the events are looked at when their line reaches no port.
+const LOOK_MS: u64 = 1000;
 
 fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
@@ -133,41 +129,30 @@ impl PortIo for Gpe {
     }
 }
 
-struct Acpid {
-    svc: Service<'static, Pc, Gpe>,
-    line: Option<sys::CapRef<'static, sys::targets::Irq>>,
-    look: bool,
+/// The line of the events, told on a port of its own.
+struct Line {
+    line: sys::CapRef<'static, sys::targets::Irq>,
+    port: sys::Cap<sys::targets::Port>,
+    /// What the binding answered to acknowledge with.
+    bound: Option<sys::Cap<sys::targets::Irq>>,
 }
 
-impl Acpid {
-    fn serve_events(&mut self) {
-        let lost = self.svc.fired();
-        if lost != 0 {
-            put(&format!("[acpid] {lost} event(s) turned off: the method failed\n"));
-        }
-    }
-}
-
-impl Handler<Port> for Acpid {
-    fn call(&mut self, _port: &mut Port, _handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
-        self.svc.may_eval = req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 && req.badge as u32 == EVAL_BADGE;
-        let _ = AcpiIdl::dispatch(&mut self.svc, req, rep);
+impl Line {
+    /// `None` when it reaches no port: Kconfig `IRQ_THREADED` wants a reservation the row does not have.
+    fn listen(number: u32) -> Option<Line> {
+        let line = sys::device::irq(number).ok()?;
+        let port = sys::port::create().ok()?;
+        let bound = sys::device::irq_bind(line, port.as_ref(), FIRED, None).ok()?;
+        Some(Line { line, port, bound })
     }
 
-    fn irq(&mut self, _port: &mut Port, _key: u64, _cpu: u8) {
-        // Before the look: an event that fires during it is told again.
-        if let Some(line) = self.line {
-            let _ = sys::device::irq_ack(line);
+    /// Acknowledged before the events are looked at: one that fires meanwhile is told again. `false` when the wait was refused.
+    fn wait(&self) -> bool {
+        let told = sys::port::wait(self.port.as_ref(), u64::MAX).is_ok();
+        if told {
+            let _ = sys::device::irq_ack(self.bound.as_ref().map_or(self.line, |b| b.as_ref()));
         }
-        self.serve_events();
-    }
-
-    fn idle(&mut self, _port: &mut Port) -> Idle {
-        if !self.look {
-            return Idle::Sleep;
-        }
-        self.serve_events();
-        Idle::Until(sys::vdso_now_ns().saturating_add(LOOK_NS))
+        told
     }
 }
 
@@ -230,26 +215,18 @@ fn main() -> ! {
             sys::exit(1);
         }
     };
-    let Ok(port) = Port::create() else {
-        put("[acpid] no event port\n");
-        sys::exit(1);
-    };
-    if port.bind_served(CALLS).is_err() {
-        put("[acpid] the calls on endpoint.acpi reach no port\n");
-        sys::exit(1);
-    }
     let ev = t.events();
-    let (mut events, mut line, mut look) = (0, None, false);
+    let (mut events, mut line) = (0, None);
     if ev.half != 0 {
         if let Ok(ports) = sys::device::ioport_open(ev.first, 2 * ev.half) {
-            line = sys::device::irq(ev.line).ok().filter(|&l| sys::device::irq_bind(l, port.cap.as_ref(), FIRED, None).is_ok());
-            look = line.is_none();
+            line = Line::listen(ev.line);
             events = svc.take_events(Gpe(ports), ev.first, ev.half);
         }
     }
+    let how = if events != 0 && line.is_none() { ", looked at each second" } else { "" };
     put(&format!(
-        "[acpid] {} AML table(s), {} refused, {} missing; {} window(s) of firmware memory; {} configuration page(s); {} event(s){}\n",
-        did.tables, did.tables_refused, t.missing(), n_windows, n_configs, events, if look { ", looked at each second" } else { "" }
+        "[acpid] {} AML table(s), {} refused, {} missing; {} window(s) of firmware memory; {} configuration page(s); {} event(s){how}\n",
+        did.tables, did.tables_refused, t.missing(), n_windows, n_configs, events
     ));
     if did.failed != 0 || svc.fw.refused != 0 {
         put(&format!("[acpid] at the start {} method(s) failed and {} access(es) were refused\n", did.failed, svc.fw.refused));
@@ -263,6 +240,16 @@ fn main() -> ! {
         page.finish();
         put(&format!("[acpid] PCI Express errors: {given} root bridge(s) gave them to the kernel, {kept} kept them\n"));
     }
-    let mut acpid = Acpid { svc, line, look };
-    Server::new(port).run(&mut acpid)
+    if events == 0 {
+        sys::exit(0);
+    }
+    loop {
+        if !line.as_ref().is_some_and(Line::wait) {
+            sys::sleep(LOOK_MS);
+        }
+        let lost = svc.fired();
+        if lost != 0 {
+            put(&format!("[acpid] {lost} event(s) turned off: the method failed\n"));
+        }
+    }
 }

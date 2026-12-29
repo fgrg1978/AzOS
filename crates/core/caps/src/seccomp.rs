@@ -1151,21 +1151,20 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     },
     // The ACPI service (Kconfig X86_ACPI_SERVICE), which runs the firmware's
     // AML: one thread on one port (`DOMAIN_CREATE_PORT`, `PORT_BIND` for the
-    // calls on `endpoint.acpi` and for the events' line, `SYS_PORT_WAIT`), the
-    // poll accept and the reply. Finds what its row grants (`SYS_CAP_INFO`),
+    // events' line, `SYS_PORT_WAIT`). Finds what its row grants (`SYS_CAP_INFO`),
     // maps the tables (`MEMOBJ_ACQUIRE`, `SYS_MO_MAP`) and the firmware's
     // memory (`DEVICE_MMIO_MAP`), opens ports (`DEVICE_IOPORT_ENABLE`; the
     // handles close with `SYS_CAP_CLOSE`), gives the line back
     // (`DEVICE_IRQ_ACK`), sleeps when AML does and after a refused wait
     // (`SYS_SLEEP_UNTIL`), and links the allocator (`SYS_MO_MAP`,
     // `SYS_MO_UNMAP`; its lock sleeps on `SYS_FUTEX_WAIT`, its heap key comes
-    // from `entropy` by `SYS_IPC_CALL`). No spawn, no file, no network, no call
-    // to another service.
+    // from `entropy` by `SYS_IPC_CALL`). It serves no call. No spawn, no file,
+    // no network, no call to another service.
     ImageProfile {
         image: "ACPID.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE,
-            SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_PORT_WAIT,
+            SYS_IPC_CALL, SYS_PORT_WAIT,
             SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL,
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
         ],

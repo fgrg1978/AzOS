@@ -32,8 +32,8 @@ network, fault injection, wall-clock judgement, more than one boot).
                          that filter check alone
   gate_rows.py --check-linux-native
                          every linux row has a native, abi or gap line in linux_native.tsv
-  gate_rows.py --check-row-paths  reject new shared log and image paths in par rows
-  gate_rows.py --write-row-paths  regenerate the legacy shared artifact baseline
+  gate_rows.py --check-row-paths  reject new shared log and image paths in par rows (row_paths.py)
+  gate_rows.py --write-row-paths  lower the legacy shared artifact baseline; it never rises
   gate_rows.py --robot-features
                          the kernel features whose closure in kernel/Cargo.toml
                          names `use-robot`: the gate builds a kernel that asks
@@ -85,7 +85,6 @@ and deps is a space-separated list of path globs (tools/gate/rows_for_diff.py).
 import fnmatch
 import functools
 import os
-from collections import Counter
 from pathlib import Path
 import re
 import shlex
@@ -100,6 +99,7 @@ import host_skips  # noqa: E402
 from ktap import _one_line, ktap_check, ktap_from_log, ktap_lines, parse_gate_log  # noqa: E402
 import row_args  # noqa: E402
 import row_layout  # noqa: E402
+from row_paths import SHELL_COMMAND, check_row_paths, shared_row_paths, write_row_paths  # noqa: E402
 
 ROOT = azos_tools.ROOT
 MANIFEST = row_layout.ROWS + "/*.tsv"
@@ -108,7 +108,6 @@ NEEDS = os.path.join(ROOT, "tools/gate/gate_needs.tsv")
 LINUX_NATIVE = os.path.join(ROOT, "tools/gate/linux_native.tsv")
 LINUX_ROW_RE = re.compile(r"^(x86_64 |userland: )?linux")
 LINUX_NATIVE_KINDS = ("native", "abi", "gap")
-ROW_PATHS = Path(ROOT) / "tools/gate/row_paths.tsv"
 
 PAR_RE = re.compile(r"^\s*((?:[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)\s+)*)(par|par_row|host_job)\s+(.*)$")
 FOR_RE = re.compile(r'^(\s*)for\s+(\w+)\s+in\s+([^;$`()]+?)\s*;\s*do\s*$')
@@ -316,95 +315,6 @@ def called_bodies(body, fns):
                 out.append(fns[name][2])
                 todo.append(fns[name][2])
     return "\n".join(out)
-
-
-# Match artifact path words, including assignments, redirects and QEMU file= options.
-ARTIFACT_RE = re.compile(
-    r'''(?:^|[\s='"<>,])((?:\$\{[^}\n]*\}|[\w/.$:+@%~-])+\.(?:log|img|qcow2|raw))(?=$|[\s'";,):])'''
-)
-# The volume a helper of tools/gate/ci/disk.sh makes or copies under its lock: only the row's copy is an artifact of the row.
-HELPER_VOLUME = re.compile(r'''\b((?:row|make|try|fresh|job)_disk)((?:\s+"?\$\{?AZOS_OUT(?::\?)?\}?/build/disk[^\s";|&)]*\.img"?)+)''')
-PRIVATE_PATH = re.compile(r"^(?:\$ROW_DIR|\$\{ROW_DIR(?::\?)?\})/")
-SHELL_VALUE = re.compile(r'(?:^|[\s;(])(\w+)=("[^"\n]*"|[^\s;]*)|\bfor\s+(\w+)\s+in\b', re.M)
-SHELL_VAR = re.compile(r"\$(?:(\w+)|\{(\w+)(?::\?)?\})")
-SHELL_COMMAND = re.compile(
-    r"(?:^|&&|[;|(])\s*(?:(?:if|elif|then|else|do|!|\{)\s+|\w+=\S+\s+)*([a-zA-Z_]\w*)\b"
-)
-
-
-def private_names(body):
-    """The variables of a function that only ever hold a path under $ROW_DIR."""
-    held = {}
-    for name, value, loop in SHELL_VALUE.findall(body):
-        held.setdefault(name or loop, []).append(value.strip('"'))
-    return {name for name, values in held.items()
-            if all(PRIVATE_PATH.match(v) and ".." not in v.split("/") for v in values)}
-
-
-def shared_row_paths(text):
-    fns = functions(text)
-    for line in text.splitlines():
-        match = FN_RE.match(line)
-        if match and line.rstrip().endswith("}"):
-            fns[match[2]] = (0, 0, line[match.end():])
-    pending = set()
-    paths = Counter()
-
-    def scan(owner, line, private=frozenset()):
-        if line.lstrip().startswith("#"):
-            return
-        for path in ARTIFACT_RE.findall(HELPER_VOLUME.sub(r"\1", line.split(" #", 1)[0])):
-            var = SHELL_VAR.match(path)
-            own = PRIVATE_PATH.match(path) or (var and (var[1] or var[2]) in private)
-            if not own or ".." in path.split("/"):
-                paths[owner, path] += 1
-
-    for _, line in joined_lines(text):
-        call = PAR_RE.match(line)
-        if not call:
-            continue
-        _, verb, rest = call.groups()
-        _, fn, _, _ = par_args(verb, rest)
-        if fn:
-            pending.add(fn)
-            scan(f"{fn} (call)", line)
-    seen = set()
-    while pending:
-        fn = pending.pop()
-        if fn in seen or fn not in fns:
-            continue
-        seen.add(fn)
-        private = private_names(fns[fn][2])
-        for _, line in joined_lines(fns[fn][2]):
-            scan(fn, line, private)
-            pending.update(SHELL_COMMAND.findall(line.split(" #", 1)[0]))
-    return paths
-
-
-def check_row_paths(text=None, baseline=ROW_PATHS):
-    allowed = Counter()
-    for line in baseline.read_text().splitlines():
-        if line and not line.startswith("#"):
-            fn, path, count = line.split("\t")
-            allowed[fn, path] = int(count)
-    actual = shared_row_paths(azos_tools.gate_text() if text is None else text)
-    added, removed = actual - allowed, allowed - actual
-    for fn, path in sorted(added):
-        print(f"gate_rows: {fn}: shared row artifact {path}; use $ROW_DIR")
-    for fn, path in sorted(removed):
-        print(f"gate_rows: {fn}: lower the baseline for {path} in {baseline.name}")
-    return int(bool(added or removed))
-
-
-def write_row_paths():
-    paths = shared_row_paths(azos_tools.gate_text())
-    ROW_PATHS.write_text(
-        "# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
-        "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
-        "# Generated by gate_rows.py --write-row-paths. Remove entries as rows move to $ROW_DIR.\n"
-        "# Legacy shared artifacts in par rows: function, path, occurrences.\n"
-        + "".join(f"{fn}\t{path}\t{count}\n" for (fn, path), count in sorted(paths.items()))
-    )
 
 
 def rows(text=None, lost=None):
@@ -631,22 +541,27 @@ def placed(parts):
 def check_areas(root=ROOT):
     if (Path(root) / "tools/gate/gate_rows.tsv").exists():
         raise ValueError("unexpected unsplit gate_rows.tsv alongside area files")
-    directory = Path(root) / row_layout.ROWS
-    if {part_of(rel) for rel in azos_tools.gate_sources(root)[1:]} != {part for part, _ in manifest_files(root)}:
-        raise ValueError("each gate area and each drop-in needs a matching .sh and .tsv")
+    bad = 0
+    alone = {part_of(rel) for rel in azos_tools.gate_sources(root)[1:]} ^ {part for part, _ in manifest_files(root)}
+    for part in sorted(alone):
+        print(f"gate_rows: rows/{part} needs a matching .sh and .tsv")
+        bad = 1
     sections = list(azos_tools.gate_sections(root))
     text = "".join(line for _, _, lines in sections for line in lines)
     paths = [rel for rel, _, lines in sections for _ in lines]
     rs = rows(text)
     manifest = read_manifest(root)
-    if {r["key"] for r in rs} != manifest.keys():
-        print("gate_rows: shell and manifest row keys disagree")
-        return 1
-    owners = row_layout.row_areas(root, rs, manifest, placed({r["line"]: part_of(paths[r["line"] - 1]) for r in rs}))
+    keys, listed = {r["key"] for r in rs}, rs
+    if keys != manifest.keys():
+        print("gate_rows: shell and manifest row keys disagree: " + "; ".join(sorted(keys ^ manifest.keys())))
+        bad = 1
+        # A call is judged when every row it makes has its line.
+        unlisted = {r["line"] for r in rs if r["key"] not in manifest}
+        listed = [r for r in rs if r["line"] not in unlisted]
+    owners = row_layout.row_areas(root, listed, manifest, placed({r["line"]: part_of(paths[r["line"] - 1]) for r in listed}))
     tables = {key: part for part, key, _, _ in manifest_entries(root)}
-    bad = 0
     first = {}
-    for r in rs:
+    for r in listed:
         key, line = r["key"], r["line"]
         owner = owners[line]
         part = part_of(paths[line - 1])
@@ -2255,6 +2170,26 @@ def self_test():
     return 1 if bad else 0
 
 
+CHECKS = ("check_lost_labels", "check_manifest", "check_areas", "check_functions", "check_args", "check_needs", "check_linux_native",
+          "check_robot_rows", "check_labels", "check_deps", "check_kernels", "check_filters", "check_row_paths", "check_skips")
+
+
+def check_args():
+    return row_args.check()
+
+
+def check_all():
+    """Every check, each on its own: one that cannot run is red and says why, and the others still say what they find."""
+    red = 0
+    for name in CHECKS:
+        try:
+            red |= globals()[name]()
+        except Exception as error:  # noqa: BLE001
+            print(f"gate_rows: {name} stopped: {type(error).__name__}: {error}")
+            red = 1
+    return red
+
+
 def main(argv):
     if "--self-test" in argv:
         import subprocess
@@ -2284,8 +2219,7 @@ def main(argv):
         print("gate_rows: %d rows written to %s" % (write_manifest(), MANIFEST))
         return 0
     if "--write-row-paths" in argv:
-        write_row_paths()
-        return 0
+        return write_row_paths()
     if "--check-deps" in argv:
         return check_deps()
     if "--check-areas" in argv:
@@ -2301,8 +2235,7 @@ def main(argv):
     if "--check-linux-native" in argv:
         return check_linux_native()
     if "--check" in argv:
-        return (check_lost_labels() | check_manifest() | check_areas() | check_functions() | row_args.check() | check_needs() | check_linux_native() | check_robot_rows() | check_labels() | check_deps() | check_kernels()
-                | check_filters() | check_row_paths() | check_skips())
+        return check_all()
     if "--robot-features" in argv:
         print("\n".join(robot_features()))
         return 0

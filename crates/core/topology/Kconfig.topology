@@ -1133,9 +1133,9 @@ config ACPID_WORK_PAGES
     range 0 1048576
     default 1024
     help
-      The nodes of the firmware's namespace, the values its methods build
-      and the results kept for callers. A PC's tables make some thousands
-      of nodes; past the limit the service ends and is started again.
+      The nodes of the firmware's namespace and the values its methods
+      build. A PC's tables make some thousands of nodes; past the limit
+      the service ends and is started again.
 
 config AUDIOD_WORK_PAGES
     int "AUDIOD.ELF mappings for stream queues and arenas (4 KiB working pages)" if USERSPACE_AUDIOD

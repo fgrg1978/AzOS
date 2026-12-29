@@ -12,7 +12,6 @@ use azos_idl::{azos_interface, Lent, Reader, Wire, Writer};
 use azos_rings::region::{RingHead, SharedWords};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The interface id (ASCII "INPT").
 pub const INPUT_ID: u32 = 0x494E_5054;
 
 pub const ENDPOINT: &str = "endpoint.input";

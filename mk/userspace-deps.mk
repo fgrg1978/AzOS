@@ -282,10 +282,9 @@ CARGO_ELF_DEPS_userspace/services/acpid := $(wildcard \
     crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs crates/drivers/dma/Cargo.lock crates/drivers/dma/Cargo.toml \
     crates/drivers/dma/src/*.rs crates/drivers/dma/src/lib.rs crates/drivers/kit/Cargo.toml crates/drivers/kit/src/*.rs \
     crates/drivers/kit/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml userspace/lib/aml/Cargo.toml \
-    userspace/lib/aml/src/*.rs userspace/lib/aml/src/lib.rs userspace/lib/srv/Cargo.lock userspace/lib/srv/Cargo.toml \
-    userspace/lib/srv/src/*.rs userspace/lib/srv/src/lib.rs userspace/lib/srv/src/sys/*.rs userspace/lib/ualloc/Cargo.lock \
-    userspace/lib/ualloc/Cargo.toml userspace/lib/ualloc/src/*.rs userspace/lib/ualloc/src/lib.rs userspace/services/acpid/Cargo.lock \
-    userspace/services/acpid/Cargo.toml userspace/services/acpid/build.rs userspace/services/acpid/src/*.rs userspace/services/acpid/src/main.rs \
+    userspace/lib/aml/src/*.rs userspace/lib/aml/src/lib.rs userspace/lib/ualloc/Cargo.lock userspace/lib/ualloc/Cargo.toml \
+    userspace/lib/ualloc/src/*.rs userspace/lib/ualloc/src/lib.rs userspace/services/acpid/Cargo.lock userspace/services/acpid/Cargo.toml \
+    userspace/services/acpid/build.rs userspace/services/acpid/src/*.rs userspace/services/acpid/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/audiod := $(wildcard \

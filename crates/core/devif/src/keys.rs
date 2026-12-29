@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap, Reader, Wire, Writer};
 
-/// Interface id, ASCII "KEYS".
 pub const KEYS_ID: u32 = 0x4B45_5953;
 
 /// Words of a key's name: 16 bytes.

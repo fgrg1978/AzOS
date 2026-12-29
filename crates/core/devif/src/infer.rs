@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap, Reader, Wire, Writer};
 
-/// The interface id (ASCII "INFR").
 pub const INFER_ID: u32 = 0x494E_4652;
 
 /// The badge of a call is the topology row it was granted to (`azos_ipc::cap_seed::row_badge`), and the service keeps one context for each.

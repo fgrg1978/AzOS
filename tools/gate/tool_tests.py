@@ -6,7 +6,7 @@
   tool_tests.py [FILE...]      every test file, or the named ones (`test_ci_split`)
   tool_tests.py --case NAME    one test method, reported as `test FILE::Class::NAME ... ok` (tools/test/mutate.py)
   tool_tests.py --builds       also the files that build images with cargo (BUILDS), which nothing else runs in parallel with
-  tool_tests.py --changed PATH...   the test files a change of these paths can turn red (reaching); --list prints them only
+  tool_tests.py --changed PATH...   the test files a change of these paths can turn red (reaching), and ALWAYS; --list prints them only
   --root TREE                  the tree under test (default: this one)
 
 Each file is a process of its own with a clean environment, so no test sees the caller's build settings or another
@@ -27,7 +27,10 @@ import time
 DIR = "tests/host/gate-tools-tests"
 SPLIT = frozenset(("test_shell_rows", "test_power_button_row", "test_gate_out", "test_gate_lanes"))
 # These start first: one that starts late sets the time of the whole run.
-LONG = SPLIT | {"test_kernel_variants", "test_move_paths", "test_user_lto", "test_linux_native", "test_configured_build", "test_size_cells"}
+LONG = SPLIT | {"test_kernel_variants", "test_move_paths", "test_user_lto", "test_linux_native", "test_configured_build", "test_size_cells",
+                "test_gate_rows_tree"}
+# What these judge can turn red with any change of the tree, so --changed always takes them.
+ALWAYS = frozenset(("test_gate_rows_tree",))
 BUILDS = frozenset(("test_image_overflow",))
 KEPT = ("PATH", "HOME", "USER", "TMPDIR", "AZOS_COMPANION_DIR")
 MISSING = re.compile(r"^(?:ModuleNotFoundError|ImportError): No module named '([\w.]+)'", re.M)
@@ -79,7 +82,7 @@ def reaching(root, paths):
     name or import), and a changed test file reaches itself. When in doubt a test is taken: one too many costs time, one too
     few hides a red."""
     there = present(root)
-    tests = {os.path.basename(p)[:-3] for p in paths if os.path.dirname(p) == DIR} & set(there)
+    tests = ({os.path.basename(p)[:-3] for p in paths if os.path.dirname(p) == DIR} | ALWAYS) & set(there)
     code = [p for p in paths if (p.startswith("tools/") or os.path.dirname(p) == DIR) and p.endswith((".py", ".sh"))
             and not os.path.basename(p).startswith("test_")]
     texts = {t: read(root, t) for t in tool_files(root) if t.endswith(".py")}

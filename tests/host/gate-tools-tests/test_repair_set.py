@@ -7,7 +7,6 @@ Run: python3 tests/host/gate-tools-tests/test_repair_set.py"""
 
 import hashlib
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
@@ -24,17 +23,6 @@ RELEASE = "CONFIG_BLK_REPAIR_TARGET=y\nCONFIG_BUILD_TYPE_RELEASE=y\nCONFIG_BOARD
 KERNEL, LOADER = b"this build's kernel" * 200, b"the application that carries it" * 300
 FILES = {"CAPS.TOM": b"caps", "CAPS.SIG": b"signature", "SCHED.TOM": b"sched", "CONFIG.INI": b"config", "SH.ELF": b"shell", "CAT.ELF": b"cat",
          "HELLO.TXT": b"not a part"}
-
-
-def parts(bundle):
-    """{name: bytes} of a bundle, by its own table."""
-    count, sig = struct.unpack_from("<HH", bundle, 20)
-    at, out = 32 + 52 * count + sig, {}
-    for i in range(count):
-        size, name = struct.unpack_from("<I12s", bundle, 32 + 52 * i + 4)
-        out[name.rstrip(b"\0").decode()] = bundle[at:at + size]
-        at += size
-    return out if at == len(bundle) else None
 
 
 class RepairSet(unittest.TestCase):
@@ -63,12 +51,12 @@ class RepairSet(unittest.TestCase):
 
     def bundle(self, kernel=KERNEL, loader=LOADER):
         path = self.work / "set"
-        path.write_bytes(repair_set.signed_here(self.medium(), kernel, loader, self.key))
+        path.write_bytes(repair_set.signed_here(self.medium(), kernel, loader, self.key, 1))
         return path
 
     def test_the_set_is_the_mediums_system(self):
         bundle = self.bundle().read_bytes()
-        held = parts(bundle)
+        held = {name: data for _, name, data in repair_set.parts_of(bundle)[0]}
         self.assertEqual(held.pop("KERN.SIG"), sigalg.rsig(self.key, KERNEL, 1))
         want = {n: d for n, d in FILES.items() if n != "HELLO.TXT"}
         self.assertEqual(held, {"KERN.BIN": KERNEL, "BOOTX64.EFI": LOADER, **want})

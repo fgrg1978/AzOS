@@ -49,5 +49,6 @@ host_job host_canary_row "ext4: a damaged journal copy replayed canary" ext4-tes
     a_damaged_copy_is_refused --test=journal
 host_job host_canary_row "ext4: damage in the middle of the journal is its end canary" ext4-tests jbd2-damage-is-end-canary \
     damage_before_the_end_refuses --test=journal
+host_job mutant_row "ext4: a name past its block canary" fuzz-ext4-dirent-past-block
 } # gate rows
 

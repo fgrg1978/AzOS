@@ -300,6 +300,9 @@ host_job host_canary_row "ota: release key canary" ota-tests update-canary-relea
 host_job mutant_row "ota: slot of no epoch canary" boot-floor-no-epoch
 host_job host_feature_row "ota: kernel alone over an epoch floor" ota-tests secure-boot-enforced kernel_alone_needs_zero_floor
 host_job mutant_row "ota: kernel alone unasked canary" kernel-alone-unasked
+host_job host_feature_row "ota: console installs a signed set" ota-tests secure-boot-enforced console_installs_signed_set
+host_job mutant_row "ota: console set judged as a kernel canary" set-install-as-kernel
+host_job mutant_row "image: set signed by another key canary" delivered-set-any-key
 host_job host_feature_row "ota: enforced boot refuses unsigned" ota-tests secure-boot-enforced enforced_boot_refuses_unsigned
 host_job host_canary_row "ota: require-sig canary" ota-tests secure-boot-enforced,update-canary-require-sig-off enforced_boot_refuses_unsigned
 # One update key signs kernel images, livepatches and microcode: each kind has its
@@ -757,9 +760,6 @@ gate_rows_x86_floor_anchor_row() {
         fi
         efi_tpm_verdict
     }
-    par -s "x86_64: server volume's floors rise when confirmed" x86_product_floors_row "x86_64: server volume's floors rise when confirmed" server PASS
-    par -s "x86_64: desktop volume's floors rise when confirmed" x86_product_floors_row "x86_64: desktop volume's floors rise when confirmed" desktop PASS
-    par -s "x86_64: volume's floors, not confirmed canary" x86_product_floors_row "x86_64: volume's floors, not confirmed canary" server FAIL
     # The stick a person starts recovery from (target recovery-medium, tools/sign/recovery_slot.py), in a PC whose own disk
     # holds the system of the same build, slot A of the same kernel. The stick starts as recovery with a signature of that
     # role, and the machine's disk has the bytes it had. In the canary the stick has the signature of slot A instead, which
@@ -1113,6 +1113,37 @@ PY
         efi_tpm_verdict
     }
     par -s "x86_64: TPM state deleted under a started volume" x86_floor_gone_row "x86_64: TPM state deleted under a started volume"
+    # A disk installed again from a delivered image (tools/sign/delivered_set.py) on a machine whose TPM holds the epoch floor, in
+    # three boots, each over an image written whole:
+    #   1: the image of epoch 2 is confirmed, and the TPM's floor is 2;
+    #   2: the same image again starts over that floor and is confirmed;
+    #   3: the image of epoch 1, the same kernel and files, is refused for its epoch.
+    # First boot: not run when this was written.
+    x86_reinstalled_image_row() {
+        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk log n epoch
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
+            CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
+        "${mk[@]}" SYSTEM_EPOCH=2 system-set efi-disk >>"$ROW_DIR/make.log" 2>&1 && cp "$volume" "$ROW_DIR/newer.img" \
+            || { bad; echo "      no image of epoch 2: $ROW_DIR/make.log"; return; }
+        par_ready
+        for n in 1 2 3; do
+            log="$ROW_DIR/boot$n.log"; epoch=2; [ "$n" = 3 ] && epoch=1
+            if [ "$n" = 3 ]; then cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"; else cp "$ROW_DIR/newer.img" "$ROW_DIR/disk.img"; fi
+            efi_tpm_boot "$n" '\[OTA\] Boot marked good|\[SECURE-BOOT\] FATAL|KERNEL PANIC|\[X86-TRAP\]|no NV index is defined' 10 || return
+            [ -z "$why" ] || break
+            grep -aqF "[OTA] System set of slot A (epoch $epoch) in force" "$log" || { why="boot $n: slot A has no set of epoch $epoch"; break; }
+            [ "$n" = 1 ] || grep -aqF "holds epoch 2" "$log" || { why="boot $n: the TPM does not hold a floor of 2"; break; }
+            if [ "$n" = 3 ]; then
+                grep -aqF "below the anti-rollback floor" "$log" || why="boot 3: the older image was not refused for its epoch"
+                grep -aqF '[OTA] Boot marked good' "$log" && why="boot 3: the older image was confirmed"
+                break
+            fi
+            grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot $n was not confirmed"; break; }
+        done
+        rm -f "${ROW_DIR:?}/newer.img"
+        efi_tpm_verdict
+    }
+    par -s "x86_64: image installed again over the TPM's epoch" x86_reinstalled_image_row "x86_64: image installed again over the TPM's epoch"
     # The TPM keystore root under the approval the image build signs with the TEST key (tools/sign/tpm_approval.py), with
     # the signed loader list enforced (KEYSTORE_TPM_BOOT_CODE), in three boots.
     #   1: the TPM is new: the root is made;

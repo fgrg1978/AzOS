@@ -4,8 +4,6 @@
 # gate-slot: opt_s_canary_row 280
 gate_rows_aarch64_bhb_guest_exit_clear_dropped_canary() {
 host_job mutant_row "aarch64 bhb: guest exit clear dropped canary" a64-bhb-guest-exit-dropped
-host_job mutant_row "vmx: guest inherits supervisor keys canary" vmx-pks-inherited
-host_job mutant_row "vmx: guest write of PKS passes canary" vmx-pks-write-passes
 host_job mutant_row "hyp: first entry wins canary" hyp-entry-first-wins
 host_job mutant_row "hyp: record loses its aux word canary" hyp-record-aux-lost
 host_job mutant_row "hyp: call returns past one instruction canary" hyp-hvc-steps-twice

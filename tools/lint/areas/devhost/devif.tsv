@@ -1,52 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 36
-acpi::const ACPI_ID	const ACPI_ID: u32 = 0x4143_5049
-acpi::const ARGS	const ARGS: usize = 3
-acpi::const ENDPOINT	const ENDPOINT: &str = "endpoint.acpi"
-acpi::const EVAL_BADGE	const EVAL_BADGE: u32 = 1
-acpi::const HELD	const HELD: usize = 8
-acpi::const KIND_BUFFER	const KIND_BUFFER: u32 = 2
-acpi::const KIND_DEVICE	const KIND_DEVICE: u32 = 5
-acpi::const KIND_END	const KIND_END: u32 = 0
-acpi::const KIND_INTEGER	const KIND_INTEGER: u32 = 1
-acpi::const KIND_PACKAGE	const KIND_PACKAGE: u32 = 4
-acpi::const KIND_STRING	const KIND_STRING: u32 = 3
-acpi::const PIECE_BYTES	const PIECE_BYTES: usize = PIECE_WORDS * 8
-acpi::const PIECE_WORDS	const PIECE_WORDS: usize = 4
-acpi::const READ_ONLY	const READ_ONLY: [&str; 16] = ["_ADR", "_UID", "_STA", "_CRS", "_PRT", "_PRW", "_BIF", "_BIX", "_BST...#3e929cf14a
-acpi::const STATUS_DEFAULT	const STATUS_DEFAULT: u32 = 0xf
-acpi::field Device.adr	u64
-acpi::field Device.hid	u64
-acpi::field Device.index	u32
-acpi::field Device.parent	u32
-acpi::field Device.status	u32
-acpi::field Held.pieces	u32
-acpi::field Held.result	u32
-acpi::field Notice.code	u32
-acpi::field Notice.device	u32
-acpi::field Notice.seq	u32
-acpi::field Piece.kind	u32
-acpi::field Piece.len	u32
-acpi::field Piece.w	[u64; PIECE_WORDS]
-acpi::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-acpi::fn name	const fn name(text: &str) -> Option<u64>
-acpi::fn read_only	fn read_only(object: u64) -> bool
-acpi::impl impl Wire for Device	
-acpi::impl impl Wire for Held	
-acpi::impl impl Wire for Notice	
-acpi::impl impl Wire for Piece	
-acpi::struct Device	struct Device
-acpi::struct Held	struct Held
-acpi::struct Notice	struct Notice
-acpi::struct Piece	struct Piece
-acpi::trait Acpi	trait Acpi
-acpi::trait Acpi/fn eval	fn eval(&mut self, device: u32, object: u64, count: u32, args: [u64; ARGS]) -> Out<Held> @req
-acpi::trait Acpi/fn next	fn next(&mut self, after: u32, hid: u64) -> Out<Device> @req
-acpi::trait Acpi/fn notice	fn notice(&self, seen: u32) -> Out<Notice> @req
-acpi::trait Acpi/fn piece	fn piece(&self, result: u32, at: u32) -> Out<Piece> @req
-acpi::trait Acpi/fn read	fn read(&mut self, device: u32, object: u64) -> Out<Held> @req
+# api_level 37
 acpi_answers::const BUSES	const BUSES: usize = 256
 acpi_answers::const WORDS	const WORDS: usize = ERRORS + BUSES
 acpi_answers::fn Page::answer_errors	fn answer_errors(&self, bus: u8, given: bool)
@@ -301,7 +256,7 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 36
+crate::const API_LEVEL	const API_LEVEL: u16 = 37
 crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#7b503ca9bf
 crate::field Iface.id	u32
 crate::field Iface.key	u16
@@ -332,7 +287,6 @@ crate::format uart_port	{ index_below(rest, uart::PORTS) }
 crate::format vcpu_index	{ let (n, k) = rest.split_once('.')?; let (n, k) = (index_below(n, vm::VMS)?, index_below(k, vm::VCPUS)?); Some(vm::vcpu_badge(n, k)) }
 crate::format vm_index	{ index_below(rest, vm::VMS).map(vm::vm_badge) }
 crate::format volume_index	{ index_below(rest, volume::VOLUMES).map(volume::badge) }
-crate::mod acpi	
 crate::mod acpi_answers	
 crate::mod acpi_tables	
 crate::mod adc	
@@ -375,7 +329,6 @@ crate::mod vm
 crate::mod vmctl	
 crate::mod volume	
 crate::struct Iface	struct Iface
-crate::use acpi::{Acpi, AcpiCall, AcpiClient, AcpiIdl, ACPI_ID}	
 crate::use adc::{Adc, AdcCall, AdcClient, AdcIdl, ADC_ID}	
 crate::use authority::{Authority, AuthorityCall, AuthorityClient, AuthorityIdl, AUTHORITY_ID}	
 crate::use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer}	

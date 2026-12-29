@@ -1134,7 +1134,7 @@ thread_object_verdict() {
 # A check added, removed or no longer reached changes the number: the row goes red and names both, and `want` changes in the
 # same commit as the check. The Generic riscv64 boot requires a nonzero count of its own.
 abitest_verdict() { # abitest_verdict <log> [arm|rv]
-    local log="$1" isa="${2:-arm}" want=339 ran fails
+    local log="$1" isa="${2:-arm}" want=345 ran fails
     ran="$(grep -aoE '\[ABITEST\] [0-9]+ check\(s\) run' "$log" 2>/dev/null | sed -n '1s/[^0-9]*\([0-9]*\).*/\1/p')"
     if [ -z "$ran" ]; then echo "abitest never printed its own summary line"; return; fi
     # A seeded pool serves five entropy checks where an unseeded one is refused in one.

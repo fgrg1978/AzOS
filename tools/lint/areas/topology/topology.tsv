@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 56
+# api_level 57
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -105,7 +105,7 @@ boot_admission::fn rt_rows	fn rt_rows(topo: &Topology<'_>) -> u64
 boot_admission::fn undeclared_row_receipt	fn undeclared_row_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt>
 boot_admission::struct DeadlineStep	struct DeadlineStep @opaque
 boot_admission::struct Receipt	struct Receipt
-builder::const ACPID_CAPS	const ACPID_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: M...#da0cc28fcd
+builder::const ACPID_CAPS	const ACPID_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPer...#f891f82ca1
 builder::const ACPID_ROW	const ACPID_ROW: bool = azos_limits::X86_ACPI_SERVICE && azos_limits::USERSPACE_ACPID
 builder::const AUDIOD_ROW	const AUDIOD_ROW: bool = azos_limits::AUDIOD
 builder::const AUDREF_CAPS	const AUDREF_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#bc1b53328f
@@ -333,7 +333,7 @@ builder::~sensors::const INA219_DECLARED	const INA219_DECLARED: bool = INA219.1 
 builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec { name: MaybeStr::from_bytes(b"main"), partition: matc...#3fc632247a
 builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
 builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
-crate::const API_LEVEL	const API_LEVEL: u16 = 56
+crate::const API_LEVEL	const API_LEVEL: u16 = 57
 crate::const REPAIR_PATH	const REPAIR_PATH: &[u8] = b"/repair"
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	

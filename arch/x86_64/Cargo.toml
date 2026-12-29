@@ -59,10 +59,10 @@ test = false
 bench = false
 
 [dependencies]
+azos_common = { path = "../../crates/core/common" }
 azos_uefi = { path = "../uefi" }
 
 [target.'cfg(not(target_os = "uefi"))'.dependencies]
-azos_common = { path = "../../crates/core/common" }
 azos_arch_api = { path = "../api" }
 azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/core" }
 azos_percpu = { path = "../../crates/core/percpu" }

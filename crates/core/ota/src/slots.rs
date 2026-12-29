@@ -989,12 +989,16 @@ fn fallback_usable() -> bool {
 }
 
 /// [`ota_recv_allowed_pure`] on `meta`, once the installed image has an entry that would boot it.
-fn recv_allowed(meta: &BootMeta, fallback: bool) -> Result<u8, RecvRefusal> {
+fn install_allowed(meta: &BootMeta, fallback: bool) -> Result<u8, RecvRefusal> {
     if install_never_runs() {
         return Err(RecvRefusal::OwnKernel);
     }
-    let free = ota_recv_allowed_pure(
-        meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed), running_slot(), fallback)?;
+    ota_recv_allowed_pure(meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed), running_slot(), fallback)
+}
+
+/// [`install_allowed`] for a kernel that comes without a set.
+fn recv_allowed(meta: &BootMeta, fallback: bool) -> Result<u8, RecvRefusal> {
+    let free = install_allowed(meta, fallback)?;
     if !pure::ota_kernel_alone_starts_pure(REQUIRE_SIG, meta.min_sec_epoch) {
         return Err(RecvRefusal::NoEpoch);
     }
@@ -1042,9 +1046,13 @@ fn still_free(free: u8, target: u8) -> Result<(), RecvRefusal> {
 }
 
 fn recv_allowed_now() -> Result<u8, RecvRefusal> {
+    allowed_now(recv_allowed)
+}
+
+fn allowed_now(rule: fn(&BootMeta, bool) -> Result<u8, RecvRefusal>) -> Result<u8, RecvRefusal> {
     let fallback = fallback_usable();
     let _g = ota_own_boot_meta();
-    recv_allowed(&ota_read_boot_meta(), fallback)
+    rule(&ota_read_boot_meta(), fallback)
 }
 
 /// The record side of a kernel-only install: under the lock the confirmation takes, the guard is decided again on the record as it stands, and only then does it name the slot active ([`ota_kernel_install_pure`]). The claim ends with it.
@@ -1272,6 +1280,52 @@ pub(crate) static UPDATE_WORK: azos_sync::claim::Claim<update::Work> = azos_sync
 /// `clock` is the wall clock in UTC seconds (0 without one): a set past its `expires` is refused ([`update::Refusal::Expired`]).
 /// The new system boots on trial. [`ota_mark_boot_good`] moves `last_good` and both floors. `ota_boot_validate` rolls the whole slot back if it never is confirmed. Ring 3 stages. It does not call this.
 pub fn ota_update_switch(clock: u32) -> Result<update::Verified, UpdateError> {
+    let work = update_claim()?;
+    if UNCONFIRMED.load(Ordering::Acquire) != 0 {
+        return Err(UpdateError::BootUnconfirmed);
+    }
+    switch_staged(work, clock, &mut [0u8; OTA_RECV_BUF_SIZE])
+}
+
+/// Why [`ota_install_set`] left the record as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetRefusal {
+    /// No slot may be written now.
+    Slot(RecvRefusal),
+    /// The set was refused, or its copy failed.
+    Stage(update::Refusal),
+    Switch(UpdateError),
+}
+
+/// Install the signed system set `set` for the console, where no installer runs: into the slot a kernel alone could go to
+/// ([`ota_recv_guard`]), by the update's own [`update::stage`] and the switch of [`ota_update_switch`]. In the safe mode of a slot whose
+/// attempts are spent it is a way out, as that install is. Nothing is written before the manifest is verified and admitted.
+pub fn ota_install_set<R: update::Source>(set: &mut R, clock: u32) -> Result<update::Verified, SetRefusal> {
+    let mut work = update_claim().map_err(SetRefusal::Switch)?;
+    allowed_now(install_allowed).map_err(SetRefusal::Slot)?;
+    let mut store = crate::vfs_store::VfsStore::for_stage(boot_volume(), slot_is_free);
+    let mut buf = [0u8; OTA_RECV_BUF_SIZE];
+    let dev = update_device(ota_read_boot_meta(), clock);
+    update::stage(&mut store, set, &dev, &crate::trusted_keys(), &mut work, &mut buf).map_err(SetRefusal::Stage)?;
+    switch_staged(work, clock, &mut buf).map_err(SetRefusal::Switch)
+}
+
+fn slot_is_free(slot: u8) -> bool {
+    let _own = ota_own_boot_meta();
+    update::free_slot(ota_read_boot_meta().active_slot, running_slot()) == Ok(slot)
+}
+
+fn update_device(meta: BootMeta, clock: u32) -> update::Device {
+    update::Device {
+        platform: Some(ota_current_platform()),
+        meta,
+        max_kernel_size: OTA_MAX_IMAGE_SIZE.min(u32::MAX as usize) as u32,
+        clock,
+    }
+}
+
+/// The right to write a slot with a system set, where one could start.
+fn update_claim() -> Result<azos_sync::claim::ClaimGuard<'static, update::Work>, UpdateError> {
     if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return Err(UpdateError::NoKey);
     }
@@ -1282,11 +1336,10 @@ pub fn ota_update_switch(clock: u32) -> Result<update::Verified, UpdateError> {
     if install_never_runs() || running_slot().is_none() {
         return Err(UpdateError::Switch(update::SwitchError::Refused(update::Refusal::LoaderSlot)));
     }
-    let mut work = UPDATE_WORK.try_acquire().ok_or(UpdateError::Busy)?;
-    if UNCONFIRMED.load(Ordering::Acquire) != 0 {
-        return Err(UpdateError::BootUnconfirmed);
-    }
+    UPDATE_WORK.try_acquire().ok_or(UpdateError::Busy)
+}
 
+fn switch_staged(mut work: azos_sync::claim::ClaimGuard<'static, update::Work>, clock: u32, buf: &mut [u8]) -> Result<update::Verified, UpdateError> {
     // Slow part, on a snapshot, without owning BOOTMETA. Hashing a kernel on FAT takes long, and the confirmation waits for it.
     let snapshot = ota_read_boot_meta();
     if snapshot.refused {
@@ -1294,17 +1347,11 @@ pub fn ota_update_switch(clock: u32) -> Result<update::Verified, UpdateError> {
     }
     let slot = pure::ota_free_slot_pure(snapshot.active_slot, running_slot())
         .ok_or(UpdateError::Switch(update::SwitchError::Refused(update::Refusal::NotInactive)))?;
-    let dev = update::Device {
-        platform: Some(ota_current_platform()),
-        meta: snapshot,
-        max_kernel_size: OTA_MAX_IMAGE_SIZE.min(u32::MAX as usize) as u32,
-        clock,
-    };
+    let dev = update_device(snapshot, clock);
     let boot = update::BootPaths { kernel: ota_slot_path(slot), kernel_sig: ota_sig_path(slot) };
 
     let mut store = crate::vfs_store::VfsStore::new(boot_volume());
-    let mut buf = [0u8; OTA_RECV_BUF_SIZE];
-    let v = update::switch(&mut store, &dev, &crate::trusted_keys(), &boot, &mut work, &mut buf)
+    let v = update::switch(&mut store, &dev, &crate::trusted_keys(), &boot, &mut work, buf)
         .map_err(|e| if e == update::SwitchError::FloorUnknown { UpdateError::FloorUnknown } else { UpdateError::Switch(e) })?;
 
     // Read the record again under the lock and decide again. A rollback or another install during the copy shows up here, and the switch refuses what no longer fits.
@@ -1347,6 +1394,9 @@ pub enum BootSetOutcome {
     /// The running slot or its signed set could not be verified. Boot in safe mode.
     Refused { slot: u8, why: update::Refusal },
 }
+
+// A set the update takes is one the start serves whole.
+const _: () = assert!(update::MAX_PARTS <= azos_fs::vfs::OVERLAY_NAMES_MAX);
 
 /// Resolve the running slot's files: the first thing the boot does once the volume is mounted, before the configuration, the topology or any image is read.
 /// Resolve the loader slot against BOOTMETA before selecting a directory. Install a verified set's names as the root overlay. A legacy slot uses the volume's root.

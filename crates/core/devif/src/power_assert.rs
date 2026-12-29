@@ -15,7 +15,6 @@
 use crate::outcome::Out;
 use azos_idl::azos_interface;
 
-/// The interface id (ASCII "PASR").
 pub const POWER_ASSERT_ID: u32 = 0x5041_5352;
 
 /// A reason: a package is being staged or installed.

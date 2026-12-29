@@ -76,7 +76,6 @@ host_job mutant_row "usb-hid: prompt without the port canary" usb-hid-confirm-po
 host_job mutant_row "usb-hid: code a program saw stays canary" usb-hid-confirm-leak-kept
 host_job mutant_row "input: chorded digit released to a program canary" input-vouch-stuck-release
 host_job mutant_row "input: digits kept with no code canary" input-vouch-always-on
-host_job mutant_row "input: a mouse button confirms canary" input-vouch-button-digit
 host_job mutant_row "input: PS/2 digit reaches the console canary" input-ps2-digit-leaks
 host_job mutant_row "input: virtio digit reaches the console canary" input-virtio-digit-leaks
 } # gate rows
@@ -101,80 +100,6 @@ host_job mutant_row "usb-hid: unreadable descriptor uncharged canary" usb-hid-no
 # gate-slot: usb_limits_row 20
 gate_rows_usb_hid_drop_counter_canary() {
 host_job mutant_row "usb-hid: drop counter canary" usb-hid-counter-wrap
-} # gate rows
-
-# gate-slot: net_reset_row 35
-gate_rows_usb_contained_row() {
-    # A keyboard plugged into a contained machine, on a kernel whose USB_HID_CONFIRM is off: the serial line shows a code,
-    # and the keyboard is let in when that code is typed on it and not before. The boot is contained by
-    # `canary=usb-contained-run`. The canary, `usb-contained-unsaid`, keeps it from the USB core: the keyboard reports with
-    # no code asked. Written for the test phase; not run yet.
-    usb_contained_row() { # usb_contained_row <label> <riscv64|aarch64> <PASS|CANARY>
-        local label="$1" isa="$2" want="$3" cfg dsrc table base disk pid code digit why="" append="canary=usb-contained-run" QEMU_MON_DIR=""
-        local log="$ROW_DIR/usb-contained-$isa-$want.log" kcopy="$ROW_DIR/kernel-usb-contained-$isa-$want"
-        local let_in='\[USB\] an input device was let in'
-        printf "  %-26s" "${label}..."
-        [ "$want" = CANARY ] && append="$append,usb-contained-unsaid"
-        cfg="$ROW_DIR/usb-contained-$isa-$want.config"
-        disk="$ROW_DIR/disk-usb-contained-$isa-$want.img"
-        if [ "$isa" = riscv64 ]; then
-            base="$PRIMARY_CONFIG"; dsrc="$AZOS_OUT/build/disk.img"; table="$AZOS_OUT/build/image_hashes.rs"
-        else
-            base="$AARCH64_CONFIG"; dsrc="$AZOS_OUT/build/disk-aarch64.img"; table="$AZOS_OUT/build/image_hashes_aarch64.rs"
-        fi
-        python3 tools/build/kconfig_to_cargo.py --select qemu,pci,usb-xhci,CONFIG_USB_HID_CONFIRM=n,CONFIG_USB_HID_ADMIT=y,CONFIG_CANARY_RUNTIME=y --out "$cfg" "$base" >/dev/null \
-            && ! grep -qxF CONFIG_USB_HID_CONFIRM=y "$cfg" && grep -qxF CONFIG_USB_HID_ADMIT=y "$cfg" \
-            && grep -qxF CONFIG_CANARY_RUNTIME=y "$cfg" || { bad; echo "      the configuration with no USB_HID_CONFIRM did not expand"; return; }
-        KCONFIG_CONFIG="$cfg" make_disk "$dsrc" "$table" || return
-        KCONFIG_CONFIG="$cfg" row_disk "$dsrc" "$disk" || { bad; return; }
-        if [ "$isa" = riscv64 ]; then
-            KCONFIG_CONFIG="$cfg" kbuild "qemu,pci,usb-xhci" || return; ci_kernel_check || return; cp "$KERNEL" "$kcopy"
-        else
-            AARCH64_CONFIG="$cfg" a64_kbuild "qemu,pci,usb-xhci" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
-        fi
-        KCONFIG_CONFIG="$base" make_disk "$table" || return
-        qemu_mon_open || { bad; echo "      no directory for the monitor's socket"; return; }
-        : >"$log"
-        par_ready
-        local dev=(-m 256M -append "$append" -global virtio-mmio.force-legacy=false -drive "file=$disk,if=none,format=raw,id=hd0"
-            -device virtio-blk-device,drive=hd0 -device qemu-xhci,id=xhci "${QEMU_MON_ARGS[@]}")
-        if [ "$isa" = riscv64 ]; then
-            "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
-        else
-            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
-        fi
-        pid=$!
-        qemu_mon --log "$log" --after '\[USB\] contained, for the gate' --limit 90 device_add driver=usb-kbd bus=xhci.0 id=kbd0 >"$log.mon" 2>&1 \
-            || why="no keyboard was plugged into a contained machine: $(sed -n 1p "$log.mon")"
-        if [ -z "$why" ] && [ "$want" = CANARY ]; then
-            qemu_mon --log "$log" --after '\[USB-HID\] 1 interface\(s\) delivering reports' --limit 30 query-status >"$log.mon" 2>&1 \
-                || why="canary did not bite: the keyboard was not heard"
-            # As long as the prompt could take to come.
-            sleep 5
-            [ -z "$why" ] && grep -aqF '[TRUSTED]' "$log" && why="canary did not bite: a code was asked"
-        elif [ -z "$why" ]; then
-            qemu_mon --log "$log" --after '\[TRUSTED\] .* Type [0-9]{6} on it' --limit 30 query-status >"$log.mon" 2>&1 \
-                || why="the serial line showed no code"
-            code="$(grep -aoE 'Type [0-9]{6} on it' "$log" | sed -n '1s/[^0-9]//gp')"
-            [ -z "$why" ] && grep -aqE "$let_in" "$log" && why="the keyboard was let in before its code"
-            if [ -z "$why" ]; then
-                for digit in $(printf '%s' "$code" | sed 's/./& /g') ret; do
-                    qemu_mon human-monitor-command "command-line=sendkey $digit" >"$log.mon" 2>&1 || why="the key $digit was not sent"
-                    sleep 0.3
-                done
-                qemu_mon --log "$log" --after "$let_in" --limit 20 query-status >"$log.mon" 2>&1 \
-                    || why="${why:-its code did not let the keyboard in}"
-            fi
-        fi
-        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-        rm -rf "${QEMU_MON_DIR:?}"; rm -f "${kcopy:?}" "${disk:?}" "${cfg:?}"
-        grep -aqE 'KERNEL PANIC|\[FATAL\]' "$log" && why="$(grep -aE 'KERNEL PANIC|\[FATAL\]' "$log" | sed -n 1p)"
-        if [ -z "$why" ]; then ok; rm -f "${log:?}" "${log:?}.mon"; return; fi
-        bad; echo "      $why"; echo "      log kept: $log"
-    }
-    par "usb-hid: contained machine asks a late keyboard (riscv64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (riscv64)" riscv64 PASS
-    par "usb-hid: contained machine asks a late keyboard canary (riscv64)" usb_contained_row "usb-hid: contained machine asks a late keyboard canary (riscv64)" riscv64 CANARY
-    par "usb-hid: contained machine asks a late keyboard (aarch64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (aarch64)" aarch64 PASS
 } # gate rows
 
 # gate-slot: boot_x86_64_desktop_reaches_the_shell 33
@@ -207,16 +132,4 @@ echo unarmed-ok" 180 "[USB-HID] no USB controller has a window for the ring-3 HI
     par_row usb_hid3_absent_row "x86_64: no USB controller, the HID driver is not needed" PASS
     par_row usb_hid3_absent_row "x86_64: no USB controller, HID driver started canary" FAIL "-append canary=usb-hid-absent-starts"
     par_row usb_hid3_unarmed_row "x86_64: no HID window, nothing to serve"
-} # gate rows
-
-# gate-slot: preset_boot_generic_aarch64_hvf_canary 60
-gate_rows_usb_hid_late_keyboard_code_on_the_screen() {
-    # A USB keyboard plugged into the desktop preset as it is. With a screen the kernel shows the code there and not on the
-    # serial line; `usb_contained_row` has the machine that has none.
-    par -s "usb-hid: late keyboard, its code read off the screen (riscv64)" screen_row "usb-hid: late keyboard, its code read off the screen (riscv64)" keyboard desktop riscv64
-    par -s "usb-hid: late keyboard, its code read off the screen (aarch64)" screen_row "usb-hid: late keyboard, its code read off the screen (aarch64)" keyboard desktop aarch64
-    par -s "usb-hid: late keyboard, its code read off the screen (x86_64)" screen_row "usb-hid: late keyboard, its code read off the screen (x86_64)" keyboard desktop x86_64
-    par -s "usb-hid: late keyboard with another code canary (riscv64)" screen_row "usb-hid: late keyboard with another code canary (riscv64)" keyboard-wrong desktop riscv64
-    par -s "usb-hid: late keyboard with another code canary (aarch64)" screen_row "usb-hid: late keyboard with another code canary (aarch64)" keyboard-wrong desktop aarch64
-    par -s "usb-hid: late keyboard with another code canary (x86_64)" screen_row "usb-hid: late keyboard with another code canary (x86_64)" keyboard-wrong desktop x86_64
 } # gate rows

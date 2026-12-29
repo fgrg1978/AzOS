@@ -27,10 +27,6 @@ pub struct Id(pub(crate) u32);
 
 impl Id {
     pub const ROOT: Id = Id(0);
-
-    pub const fn number(self) -> u32 {
-        self.0
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +96,6 @@ pub struct Refused;
 pub trait Machine {
     fn read(&mut self, region: &Region, offset: u64, bytes: u8) -> Result<u64, Refused>;
     fn write(&mut self, region: &Region, offset: u64, bytes: u8, value: u64) -> Result<(), Refused>;
-    fn notify(&mut self, device: Id, code: u32);
     fn wait(&mut self, us: u64);
     /// 100 ns units, from any start.
     fn timer(&mut self) -> u64;

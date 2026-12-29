@@ -65,6 +65,7 @@ host_job host_canary_row "sshd: refusal per connection canary" sshd-tests sshd-f
 host_job host_canary_row "sshd: unseeded host key canary" sshd-tests sshd-unseeded-canary host_key_waits_for_seed
 # canary-tls-unseeded: a handshake starts on an unseeded pool.
 host_job host_canary_row "tls: unseeded handshake canary" tls-tests canary-tls-unseeded a_handshake_waits_for_seed
+host_job mutant_row "http: a body past its length canary" fuzz-http-body-past-length
 } # gate rows
 
 # gate-slot: lazy_host_row 130

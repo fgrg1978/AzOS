@@ -54,6 +54,26 @@ on the medium the machine boots from, or stops and says that update keys could n
   with `RECOVERY_KERNEL=<file>` checks that signature against the update key the kernel embeds and writes both
   files. Any kernel signed for that role will do, such as one kept from an earlier release.
 
+**The signed set of an image.** A kernel that enforces signatures starts a slot of unknown epoch only over an epoch floor
+of 0 ("Rollback floor and its backends" below), and the TPM of a machine keeps the floor when its disk is installed again. So
+`make build` with `SECURE_BOOT_ENFORCED` and `BOOT_SLOTS` puts the volume's own system in `PKG/SYS_A` as a signed set (wire form
+below), the marker after its parts and the epoch as `sec_epoch_a` in the new `BOOTMETA` last. The start verifies it as it does an
+update's, so an image at the floor or above it starts, and an older one is refused:
+
+- a development image for QEMU whose loader reads its slot signs it with the test key, at `SYSTEM_EPOCH` (default 1), and says so;
+- any other image leaves the files to sign in `$AZOS_OUT/build/system-to-sign` and says that it carries no set. Where the update
+  key is kept, `make sign-update FROM=<directory> VERSION=<n> EPOCH=<n> UPDATE_KEY=<file>` makes the bundle, and the same build
+  with `SYSTEM_SET=<bundle>` checks its signature against the update key the kernel embeds, that it is for this platform and that
+  its parts are this build's files, and stops if one is not so;
+- a build that enforces no signatures, one without a signed topology, and one whose kernel QEMU starts itself (`-kernel`) carry
+  none, and say why. Such an image starts as one without an epoch does.
+
+The set's `CONFIG.INI`, topology and programs are the ones the slot runs with, from the first start: a file changed in the root of
+the volume changes nothing until the slot has no set. A volume that was started keeps what it has. The images of `vf2`, `k1`,
+`build-fleet` and `rpi5` carry no set. An epoch above the TPM's floor starts the image and moves nothing else: where
+`OTA_FLOOR_TPM_NV` anchors the floors and a set was switched to or a kernel floor rose, the new disk's floors are still not the
+ones the TPM vouches for, and it is refused as an old copy.
+
 **A recovery medium.** After `make build` of an x86_64 configuration with `X86_BOOT_EFI`, `SECURE_BOOT_ENFORCED` and
 `BOOT_SLOTS`, `make recovery-medium` writes `$AZOS_OUT/build/recovery-medium.img`, an image for a USB stick: the EFI
 application, the recovery slot and no other, and a new `BOOTMETA` that names R. The slot has to hold the kernel the
@@ -113,7 +133,7 @@ stays in the medium's record, and `ota bootmeta repair` is refused there (`Mediu
 recovery's kernel and the volume has no slot A or B.
 
 Source: `tools/sign/recovery_slot.py`, `tools/sign/repair_set.py`, `mk/kernel.mk` (`recovery-slot`, `recovery-medium`),
-`crates/core/ota/src/repair.rs`, `kernel/src/boot/repair_disk.rs`.
+`tools/sign/delivered_set.py`, `crates/core/ota/src/repair.rs`, `kernel/src/boot/repair_disk.rs`.
 
 **The boot record** (`BootMeta`) is INI text: `active_slot` (`a`, `b` or `r`),
 `boot_count`, the confirmed-boot counter `good`, `last_good`, per-slot firmware version, image size and CRC-32,
@@ -227,6 +247,14 @@ are those of the kernel-only install below, and an image without a valid signatu
 whose header names another processor. The signature does not name the board: take the kernel that was built for this one. The
 running slot is never written. A power cut on the way leaves it selected, and the other slot without a system until the
 install is repeated.
+
+**A signed set at the console.** `ota install <set>` reads a signed system set (a bundle of `sign_ota.py bundle`) from a mounted
+volume, and `ota recv` takes one from `ota_send.py --set`, whose header has the flag `SET` (0x08) and no other. It is for a machine
+whose installer does not run, such as one in safe mode, and it is what a machine that enforces signatures takes once its epoch
+floor is not 0. The console asks what it asks for a kernel alone, except the epoch, and then stages and switches as an update does
+(`ota_install_set`: `update::stage`, `update::switch`): the signature, the platform, the floors and the expiry are judged on the
+manifest, before a byte is written, and each part on its digest. A set received over the network goes straight to its directory,
+never to memory whole. Cut or refused on the way, it leaves the record and the running slot as they were.
 
 **Kernel-only install.** `ota recv <port>` (recovery console) listens on the
 given TCP port (`tools/dev/ota_send.py` sends to `OTA_DEFAULT_PORT`, 8080, by default)
@@ -354,7 +382,7 @@ slot that is its own `last_good`, the install is the way out; a safe mode
 entered because `last_good` is in `bad_slots` leaves the active slot on trial,
 and the receive refuses there. With `SECURE_BOOT_ENFORCED` it is also refused while the epoch
 floor is not 0 (`NoEpoch`), since a kernel alone has no epoch and its slot would not start: such a
-machine takes a signed set, or is repaired from a recovery medium.
+machine takes a signed set (`azpkg update`, `ota install <set>`, `ota_send.py --set`), or is repaired from a recovery medium.
 
 ## Safe mode
 
@@ -407,7 +435,7 @@ leaves in the sealed log are in "Break-glass repair" in
 |---|---|
 | log tail | reads the tail of the sealed security log |
 | boot record | reads BOOTMETA |
-| install | receives a kernel image through the kernel-only install above, with its guards: the image is verified against the firmware key, which signs updates (the key set under `KEY_ROTATION`), and must clear the floors, as from `ota recv`. In a safe mode entered because `last_good` is in `bad_slots`, where `ota recv` refuses, this verb is the one that installs, and only a signed image. With `SECURE_BOOT_ENFORCED` and an epoch floor other than 0 it is refused as `ota recv` is |
+| install | receives a kernel image through the kernel-only install above, with its guards: the image is verified against the firmware key, which signs updates (the key set under `KEY_ROTATION`), and must clear the floors, as from `ota recv`. In a safe mode entered because `last_good` is in `bad_slots`, where `ota recv` refuses, this verb is the one that installs, and only a signed image. With `SECURE_BOOT_ENFORCED` and an epoch floor other than 0 a kernel alone is refused, as from `ota recv`, and a signed set is taken as there |
 | rollback | `OTA_OP_ROLLBACK`, with its answers: 1 when the active slot already is `last_good`, `Denied` when that slot is in `bad_slots` or below a floor |
 | reboot | an orderly reboot: the boot's mark is voided, so it spends no attempt, and the next boot enters safe mode again unless an install or a rollback moved the record |
 
@@ -417,7 +445,7 @@ still needs the image's own signature. `SAFE_MODE_BREAKGLASS` depends on
 warning does not offer the service. No verb changes the rollback floor.
 
 It does not cover microcode images or pkgd packages: the install verb takes a
-kernel image only, and those keep their own keys outside the update key set
+kernel image or a signed system set, and those keep their own keys outside the update key set
 (see `KEY_ROTATION`). There is no shell, no file write and no verb beyond the
 list. The service does not run under `SAFE_MODE_SET_NONE`, nor when the boot
 took the built-in topology, since then no row is `safe`.

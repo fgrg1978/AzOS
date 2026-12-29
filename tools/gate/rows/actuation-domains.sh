@@ -1085,9 +1085,6 @@ host_job subdir_host_canary_row "fs: subdirectory rights kept canary" y subdir-r
 host_job subdir_host_canary_row "fs: subdirectory warrant root canary" y subtree-root-warrant-canary minted_follows_parent_revocation
 host_job subdir_host_canary_row "fs: minted tree under /fat/PKG canary" y minted-pkg-write-canary minted_never_writes_installer
 host_job subdir_host_canary_row "fs: seeded directory lent canary" y lend-seeded-dir-canary granted_dir_is_not_lent
-host_job subdir_host_canary_row "fs: root minted to change canary" y root-mint-write-canary root_is_lent_once_to_look
-host_job subdir_host_canary_row "fs: minted root mints the root canary" y root-mint-minted-canary root_is_lent_once_to_look
-host_job subdir_host_canary_row "fs: root lent on canary" y root-lent-on-canary root_is_lent_once_to_look
 host_job subdir_host_canary_row "fs: subdirectory asked beneath the root canary" y beneath-root-canary subdir_mints_and_opens_beneath
 host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tree-never-freed-canary last_close_frees_the_slot
 host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees

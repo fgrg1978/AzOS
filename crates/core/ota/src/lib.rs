@@ -72,7 +72,7 @@ pub use pure::{
     OTA_FLOOR_PATHS, OTA_META_PATH, OTA_META_PATH_A, OTA_META_PATH_B,
     BootHold, BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, HoldNote, OtaHeader, PackagesGone, PackagesRun, Leave, NoWayBack, Undone, ota_way_back_pure,
     StagedSet, SwitchRefusal, KnownFloors, RepairRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
-    OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
+    OTA_FLAG_COMPRESSED, OTA_FLAG_SET, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
     OTA_PLATFORM_K1, OTA_PLATFORM_QEMU, OTA_PLATFORM_VF2,
     SLOT_A, SLOT_B, SLOT_R,
     OTA_DEFAULT_MAX_BOOT_ATTEMPTS,

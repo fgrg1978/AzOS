@@ -3,12 +3,12 @@
 //! [`crate::repair`] for a volume of the VFS, with what this start holds: its keys, its record, the TPM's floors.
 
 use azos_fs::usbvol;
-use azos_fs::vfs::{self, FileSystem, ScratchFds};
+use azos_fs::vfs::{self, FileSystem};
 
 use crate::pure::RepairRefusal;
 use crate::repair::{self, At, Medium, Refused, Volume};
-use crate::update::{IoErr, Source, Verified};
-use crate::vfs_store::VfsStore;
+use crate::update::{IoErr, Verified};
+use crate::vfs_store::{Bundle, VfsStore};
 use crate::{floor, floor_anchor, key_floor, slots};
 
 /// The signed system set the recovery medium carries, beside its own kernel.
@@ -23,45 +23,6 @@ impl Volume for VfsStore<'_> {
     fn replace(&mut self, from: &[u8], to: &[u8]) -> Result<(), IoErr> {
         vfs::vfs_rename(from, to).map_err(|_| IoErr::Io)?;
         self.sync()
-    }
-}
-
-/// A file read at any offset.
-struct Bundle {
-    fds: ScratchFds,
-    fd: i32,
-    len: u64,
-}
-
-impl Bundle {
-    fn open(path: &[u8]) -> Option<Bundle> {
-        let mut fds = ScratchFds::new();
-        let fd = vfs::vfs_open(&mut fds, path, vfs::O_RDONLY);
-        if fd < 0 {
-            return None;
-        }
-        let end = vfs::vfs_lseek(&mut fds, fd, 0, vfs::SEEK_END);
-        Some(Bundle { fds, fd, len: u64::try_from(end).unwrap_or(0) })
-    }
-}
-
-impl Drop for Bundle {
-    fn drop(&mut self) {
-        vfs::vfs_close(&mut self.fds, self.fd);
-    }
-}
-
-impl Source for Bundle {
-    fn len(&self) -> u64 {
-        self.len
-    }
-    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, IoErr> {
-        let at = i64::try_from(off).map_err(|_| IoErr::Io)?;
-        if vfs::vfs_lseek(&mut self.fds, self.fd, at, vfs::SEEK_SET) != at {
-            return Err(IoErr::Io);
-        }
-        let n = vfs::vfs_read(&mut self.fds, self.fd, buf.as_mut_ptr(), buf.len());
-        usize::try_from(n).map_err(|_| IoErr::Io)
     }
 }
 

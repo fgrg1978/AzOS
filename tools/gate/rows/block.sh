@@ -282,10 +282,6 @@ host_job mutant_row "nvme: queue priority not sent canary" nvme-priority-dropped
 host_job host_canary_row "irq: refused device takes the vector canary" drivers-tests one-vector-any-canary refused_device_keeps_the_first
 host_job mutant_row "virtio-net: refused NIC disarms canary" net-refused-nic-disarms
 host_job mutant_row "virtio-snd: refused card disarms canary" snd-refused-card-disarms
-host_job mutant_row "irq: imsic route tells nobody canary" imsic-route-tells-nobody
-host_job mutant_row "irq: its route tells nobody canary" its-route-tells-nobody
-host_job mutant_row "irq: apic route tells nobody canary" apic-route-tells-nobody
-host_job mutant_row "irq: x86 token is message data canary" apic-token-is-message-data
 host_job mutant_row "block: slow disk said silent canary" irq-watch-counts-slow
 host_job mutant_row "block: silent row never ends canary" irq-watch-keeps-row
 host_job mutant_row "block: silent disk said twice canary" irq-watch-repeats
@@ -414,9 +410,7 @@ gate_rows_nvme_reset_row() {
             '[CAPTEST]  FAIL  asked() of a partition is refused' '[CAPTEST]  FAIL  installed() of a partition is refused' \
             '[CAPTEST]  FAIL  ask() of a partition is refused' '[CAPTEST]  FAIL  erase() of a partition is refused')
         printf "  %-26s" "${label}..."
-        mkdir -p "$CI_LOG_DIR"
-        local at="$CI_LOG_DIR/blk-data${canary:+-canary}"
-        local log="$at-disk.log" boot="$at-boot.img" data="$at.img" kcopy="$at-kernel"
+        local log="$ROW_DIR/console.log" boot="$ROW_DIR/boot.img" data="$ROW_DIR/data.img" kcopy="$ROW_DIR/kernel"
         kbuild "qemu,pci,nvme,disk-data-row,captest-row${canary:+,$canary}" || { bad; echo "      kernel build failed"; return; }
         cp "$KERNEL" "$kcopy"
         # The boot disk has an MBR: its FAT32 volume is found, and none of its partitions has a name to grant.
@@ -471,8 +465,7 @@ PY
         local features="qemu,pci,nvme,virtio-input,disk-install-row,captest-row"
         if [ "$mode" = canary ]; then features="$features,block-sectors-unopened-canary"; fi
         printf "  %-26s" "${label}..."
-        mkdir -p "$CI_LOG_DIR"
-        local log="$CI_LOG_DIR/blk-install-$mode.log" boot="$CI_LOG_DIR/blk-install-$mode-boot.img" new="$CI_LOG_DIR/blk-install-$mode-new.img" kcopy="$CI_LOG_DIR/kernel-blk-install-$mode" sock="$CI_LOG_DIR/blk-install-$mode.mon"
+        local log="$ROW_DIR/console.log" boot="$ROW_DIR/boot.img" new="$ROW_DIR/new.img" kcopy="$ROW_DIR/kernel" sock="$ROW_DIR/mon"
         kbuild "$features" || { bad; echo "      kernel build failed"; return; }
         cp "$KERNEL" "$kcopy"
         row_disk $AZOS_OUT/build/disk-captest.img "$boot" || { bad; echo "      the volume did not build"; return; }

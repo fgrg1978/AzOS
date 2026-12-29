@@ -294,6 +294,7 @@ host_job mutant_row "login: no user is an open console canary" logind-first-user
 host_job mutant_row "login: lost first user is nobody yet canary" first-user-lost-is-nobody
 host_job mutant_row "login: no login service opens the console canary" console-open-without-login-service
 host_job mutant_row "login: terminal drops the device code canary" termd-first-user-no-code
+host_job mutant_row "time: recorder heartbeat counts a sleep canary" sink-silent-in-sleep
 } # gate rows
 
 # gate-slot: aead_link_enforced 10
@@ -940,15 +941,15 @@ for i in range(3):
             tpmonce) first=tpmset; second=tpmback; lost=(-append canary=tpm-count-lost-once) ;;
             tpmnever) first=tpmset; second=tpmshut; lost=(-append canary=tpm-count-lost) ;;
         esac
-        sk_snapshot() { cp "$img" "$work/old.img" && { [ "$mode" != oldboth ] || cp "$tdir/tpm2-00.permall" "$work/old.permall"; }; }
+        sk_snapshot() { cp "$img" "$ROW_DIR/old.img" && { [ "$mode" != oldboth ] || cp "$tdir/tpm2-00.permall" "$ROW_DIR/old.permall"; }; }
         tpm_state_new "$tdir" || { SK_WHY="$TPM_WHY"; return; }
         for boot in 1 2; do
-            blog="${log%.log}-boot1.log"; step=$first; args=("${tpm[@]}")
+            blog="$ROW_DIR/boot1.log"; step=$first; args=("${tpm[@]}")
             if [ "$boot" = 2 ]; then
                 blog="$log"; step=$second; qemu_wait; args+=(${lost[@]+"${lost[@]}"})
                 case "$mode" in oldcopy|oldboth)
-                    mv "$work/old.img" "$img" || { SK_WHY="no copy of the disk"; return; }
-                    [ "$mode" != oldboth ] || cp "$work/old.permall" "$tdir/tpm2-00.permall" || { SK_WHY="no copy of the TPM"; return; } ;;
+                    mv "$ROW_DIR/old.img" "$img" || { SK_WHY="no copy of the disk"; return; }
+                    [ "$mode" != oldboth ] || cp "$ROW_DIR/old.permall" "$tdir/tpm2-00.permall" || { SK_WHY="no copy of the TPM"; return; } ;;
                 esac
             fi
             tpm_swtpm_start "$tdir" "$work/boot$boot.bus" || { SK_WHY="boot $boot: $TPM_WHY"; return; }
@@ -981,10 +982,8 @@ for i in range(3):
         case "$mode" in oldcopy|oldboth|tpmonce|tpmnever)
             command -v swtpm >/dev/null 2>&1 || { skip_row "$label"; echo "SKIP (no swtpm on this host: the row needs a TPM)"; return 0; } ;;
         esac
-        local slug log img kimg cfg work seed pub tisa pid t0 feats=qemu
-        slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
-        log="$CI_LOG_DIR/sshd-${slug}.log"; img="$CI_LOG_DIR/sshd-${slug}.img"; kimg="$CI_LOG_DIR/sshd-${slug}-kernel"; work="$CI_LOG_DIR/sshd-${slug}.d"
-        rm -rf "${work:?}"; mkdir -p "$CI_LOG_DIR" "$work"; rm -f "$log" "$img" "$kimg"
+        local log="$ROW_DIR/console.log" img="$ROW_DIR/disk.img" kimg="$ROW_DIR/kernel" work="$ROW_DIR/work" cfg seed pub tisa pid t0 feats=qemu
+        mkdir -p "$work"
         [ "$mode" = canary ] && feats="qemu,azos_topology/sshd-open-canary"
         case "$mode" in
             usb|usbwrong) feats="qemu,pci,usb-xhci,usb-storage-volume" ;;
@@ -1050,12 +1049,12 @@ for i in range(3):
         case "$mode" in oldcopy|oldboth|tpmonce|tpmnever)
             sshd_old_copy
             rm -rf "${work:?}/swtpm"
-            rm -f "${img:?}" "${kimg:?}" "${work:?}/old.img" "${work:?}/old.permall" "${work:?}/k1" "${work:?}/k2" "${in:?}"
+            rm -f "${img:?}" "${kimg:?}" "${ROW_DIR:?}/old.img" "${ROW_DIR:?}/old.permall" "${work:?}/k1" "${work:?}/k2" "${in:?}"
             case "$mode:$ended:$SK_WHY" in
-                oldcopy:yes:*|tpmonce:yes:*|tpmnever:yes:*) ok; rm -f "${log:?}" "${log%.log}-boot1.log" ;;
+                oldcopy:yes:*|tpmonce:yes:*|tpmnever:yes:*) ok; rm -f "${log:?}" "${ROW_DIR:?}/boot1.log" ;;
                 "oldboth:no:the old copy brought k1 back: it logs in") ok; echo "      canary caught: with the TPM put back too, the old copy logs k1 in"
-                    rm -f "${log:?}" "${log%.log}-boot1.log" ;;
-                *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      logs kept: ${log%.log}-boot1.log $log" ;;
+                    rm -f "${log:?}" "${ROW_DIR:?}/boot1.log" ;;
+                *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      logs kept: $ROW_DIR/boot1.log $log" ;;
             esac
             return ;;
         esac
@@ -1163,34 +1162,6 @@ for i in range(3):
             *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      log kept: $log" ;;
         esac
     }
-} # gate rows
-
-# gate-slot: sshd_row 20
-gate_rows_release_log_in_over_ssh_server() {
-    par -s "release: log in over SSH (server riscv64)" release_ssh_row "release: log in over SSH (server riscv64)" riscv64 preset
-    par -s "release: log in over SSH (server aarch64)" release_ssh_row "release: log in over SSH (server aarch64)" aarch64 preset
-    # covers: Login.offer_key good
-    # covers: Login.ssh_key good
-    par -s "release: log in over SSH (server x86_64)" release_ssh_row "release: log in over SSH (server x86_64)" x86_64 preset
-    par -s "release: SSH port open canary (server riscv64)" release_ssh_row "release: SSH port open canary (server riscv64)" riscv64 early
-    par -s "release: SSH port open canary (server aarch64)" release_ssh_row "release: SSH port open canary (server aarch64)" aarch64 early
-    par -s "release: SSH port open canary (server x86_64)" release_ssh_row "release: SSH port open canary (server x86_64)" x86_64 early
-    par -s "release: SSH right key canary (server riscv64)" release_ssh_row "release: SSH right key canary (server riscv64)" riscv64 same
-    par -s "release: SSH right key canary (server aarch64)" release_ssh_row "release: SSH right key canary (server aarch64)" aarch64 same
-    par -s "release: SSH right key canary (server x86_64)" release_ssh_row "release: SSH right key canary (server x86_64)" x86_64 same
-    par -s "release: a package removed over SSH (server riscv64)" release_ssh_row "release: a package removed over SSH (server riscv64)" riscv64 package
-    par -s "release: a package removed over SSH (server aarch64)" release_ssh_row "release: a package removed over SSH (server aarch64)" aarch64 package
-    # covers: Keys.login_confirm good
-    # covers: CONFIG_SSHD_ADMIN_PKG_REMOVE boot
-    par -s "release: a package removed over SSH (server x86_64)" release_ssh_row "release: a package removed over SSH (server x86_64)" x86_64 package
-    par -s "release: a package over SSH with a wrong passphrase canary (server riscv64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server riscv64)" riscv64 packagewrong
-    par -s "release: a package over SSH with a wrong passphrase canary (server aarch64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server aarch64)" aarch64 packagewrong
-    # covers: CONFIG_SSHD_ADMIN_PKG_REMOVE red
-    par -s "release: a package over SSH with a wrong passphrase canary (server x86_64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server x86_64)" x86_64 packagewrong
-    # The administrator's orders over SSH on the server preset of x86_64, which the rows of sshd_row do not boot.
-    par -s "release: an administrator turns the machine off over SSH (server x86_64)" release_ssh_row "release: an administrator turns the machine off over SSH (server x86_64)" x86_64 admin
-    par -s "release: an administrator restarts the machine over SSH (server x86_64)" release_ssh_row "release: an administrator restarts the machine over SSH (server x86_64)" x86_64 reboot
-    par -s "release: an update order over SSH with the passphrase (server x86_64)" release_ssh_row "release: an update order over SSH with the passphrase (server x86_64)" x86_64 order
 } # gate rows
 
 # gate-slot: sshd_listens_with_a_login_sshd_isa 10

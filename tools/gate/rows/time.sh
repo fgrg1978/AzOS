@@ -4,9 +4,6 @@
 # gate-slot: lazy_host_row 250
 gate_rows_time_deadline_rounds_up_canary() {
 host_job host_canary_row "time: deadline rounds up canary" time-tests deadline-floor-canary a_deadline_is_never_reached_early
-host_job mutant_row "timer heap: fair backlog before RT" timer-fair-backlog-first
-host_job mutant_row "stop: IMU iterations unmeasured" stop-misses-imu-turn
-host_job mutant_row "stop: preempted work discarded" stop-slices-discarded
 host_job mutant_row "time: idle timer runs past a clock ramp canary" clock-ramp-unbounded
 host_job mutant_row "time: clock ramp end not published canary" clock-ramp-unpublished
 host_job mutant_row "time: clock ramp arms no timer canary" clock-ramp-no-arm
@@ -18,7 +15,6 @@ host_job mutant_row "time: clock ramp stays on a stopped CPU canary" clock-ramp-
 host_job mutant_row "time: CPU that takes a ramp not rung canary" offline-ramp-unrung
 host_job mutant_row "time: timer interrupt trusts the record canary" isr-arm-trusts-record
 host_job mutant_row "time: fired timer not armed again canary" fired-timer-not-armed
-host_job mutant_row "time: deadline early on a long uptime canary" scale-inverse-truncated
 host_job mutant_row "time: clock read torn by a sleep canary" awake-torn-read
 host_job mutant_row "time: awake clock runs in a sleep canary" awake-runs-asleep
 host_job mutant_row "time: control watchdog counts a sleep canary" watchdog-counts-sleep
@@ -28,7 +24,6 @@ host_job mutant_row "time: driver heartbeat counts a sleep canary" driver-counts
 host_job mutant_row "time: output left on at the freeze canary" output-left-on-asleep
 host_job mutant_row "time: output left on at the redark canary" output-left-on-redark
 host_job mutant_row "time: output waits for its bound asleep canary" bus-stale-waits-asleep
-host_job mutant_row "time: recorder heartbeat counts a sleep canary" sink-silent-in-sleep
 host_job mutant_row "time: motor command outlives a sleep canary" motor-cmd-outlives-sleep
 host_job mutant_row "time: motor silence counts a sleep canary" motor-silence-counts-sleep
 host_job mutant_row "time: awake clock runs on at the freeze canary" freeze-clock-runs
@@ -285,69 +280,9 @@ host_job host_canary_row "rtc: efi zone with the wrong sign canary" drivers-test
 gate_rows_time_ntpd_no_intersection_canary() {
 host_job opt_host_row "time: ntpd row with the option on" ntpd-tests CONFIG_NTP_CLIENT=n+CONFIG_NTPD=y ntpd_row_holds_two_caps
 host_job host_canary_row "time: ntpd no intersection canary" ntpd-tests ntpd-no-intersection-canary liar_is_outvoted
-} # gate rows
-
-
-# gate-slot: lazy_host_row 250
-gate_rows_time_ntp_origin_skip_canary() {
 host_job host_canary_row "time: ntp origin skip canary" ntpd-tests ntp-origin-ts-skip-canary forged_origin_is_refused
-} # gate rows
-
-
-# gate-slot: lazy_host_row 250
-gate_rows_time_ntp_dhcp_majority_canary() {
 host_job host_canary_row "time: ntp dhcp majority canary" ntpd-tests ntp-dhcp-majority-canary lease_cannot_carry_the_vote
-} # gate rows
-
-
-# gate-slot: lazy_host_row 250
-gate_rows_time_ntpd_min_sources_canary() {
 host_job host_canary_row "time: ntpd min sources canary" ntpd-tests ntpd-min-sources-ignored-canary min_sources_is_honoured
-} # gate rows
-
-# gate-slot: ntpd_boot_row 10
-gate_rows_ntpd_boot_row() {
-# NTPD.ELF on the gate's x86_64 cell (kernel SNTP client off), its NIC on a `-netdev dgram` link to
-# tools/gate/ntp_peer.py, the whole network: the lease and time servers at 10.0.2.10 to .13, some of which lie by an
-# hour. The daemon needs two servers that agree (NTPD_MIN_SOURCES=2) and offers the clock the measurement of one of
-# them, which the clock takes (slewed or stepped). No other network is there, so the line comes from the peer's answers.
-#   two:      .10 and .11 tell the truth
-#   outvoted: .10 and .11 tell the truth, .12 lies: an honest server is the one followed
-#   canaries: every server answers, but no two agree
-ntpd_boot_row() { # ntpd_boot_row <label> <sync|split> <server spec>...
-    local label="$1" mode="$2" plog def qport pport ppid spec list="" srv=()
-    shift 2
-    local want="^\[ntpd\] 2 servers agree; \[10, 0, 2, 1[01]\] offset -?[0-9]+ ns: (slewed|stepped) \($# of $# servers answered\)$"
-    local forbid="$RECOVERY_PROMPT_RE|\[ntpd\] .*not running"
-    if [ "$mode" = split ]; then
-        want="^\[ntpd\] no measurement: $# of $# servers answered, too few agree$"
-        forbid="$forbid|^\[ntpd\] [0-9]+ servers agree;"
-    fi
-    for spec in "$@"; do srv+=(--server "$spec"); list="${list:+$list,}${spec%%:*}"; done
-    mkdir -p "$ROW_DIR"; plog="$ROW_DIR/ntp.peer.$mode.log"; def="$ROW_DIR/ush-x86-ntpd-$mode.config"
-    if ! python3 tools/gate/ntp_peer.py --self-test >"$plog" 2>&1; then
-        printf "  %-26s" "${label}..."; bad; echo "      ntp_peer.py --self-test failed: $plog"; return
-    fi
-    { cat "$GATE_CELLS/$GATE_DEFC_X86.config"
-      # The RTC seed needs two reference samples. Poll again within the boot budget.
-      printf '# CONFIG_NTP_CLIENT is not set\nCONFIG_NTPD=y\nCONFIG_NTPD_SERVERS="%s"\nCONFIG_NTPD_MIN_SOURCES=2\nCONFIG_NTPD_INTERVAL_S=64\n' "$list"; } >"$def"
-    read -r qport pport <<<"$(python3 -c 'import socket
-s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
-for x in s: x.bind(("127.0.0.1", 0))
-print(*(x.getsockname()[1] for x in s))')"
-    python3 tools/gate/ntp_peer.py --listen "$pport" --qemu "$qport" "${srv[@]}" >"$plog" 2>&1 &
-    ppid=$!
-    USH_X86_DEFCONFIG="$def" USH_FORBID="$forbid" \
-        USH_QEMU_EXTRA="-netdev dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$qport,remote.type=inet,remote.host=127.0.0.1,remote.port=$pport -device virtio-net-device,netdev=net0" \
-        ushell_row "$label" x86 "qemu" PASS "#wait $want
-echo ntpd-round-done" 240 "[ntpd] AzOS NTP daemon" "re:$want"
-    kill "$ppid" 2>/dev/null; wait "$ppid" 2>/dev/null
-    rm -f "$plog" "$def"
-}
-par -s "time: ntpd syncs from two servers (x86)" ntpd_boot_row "time: ntpd syncs from two servers (x86)" sync 10.0.2.10 10.0.2.11
-par -s "time: ntpd syncs from two servers (x86) canary" ntpd_boot_row "time: ntpd syncs from two servers (x86) canary" split 10.0.2.10 10.0.2.11:3600
-par -s "time: ntpd outvotes a false server (x86)" ntpd_boot_row "time: ntpd outvotes a false server (x86)" sync 10.0.2.10 10.0.2.11 10.0.2.12:3600
-par -s "time: ntpd outvotes a false server (x86) canary" ntpd_boot_row "time: ntpd outvotes a false server (x86) canary" split 10.0.2.10 10.0.2.12:3600 10.0.2.13:-3600
 } # gate rows
 
 # gate-slot: suspend_ktest_row 35

@@ -155,15 +155,16 @@ fn package_names_a_later_device() {
     assert_eq!(ns.evaluate(prt, &[], &mut m), Ok(Object::Package(vec![route])));
 }
 
+/// A `Notify` reaches nobody, and the method goes on after it.
 #[test]
-fn notify_names_the_device() {
-    let aml = join(&[&device(b"PWRB", &[]), &method(b"_L02", 0, &[0x86, b'P', b'W', b'R', b'B', 0x0A, 0x80])]);
-    let t = table(b"DSDT", 2, &aml);
-    let mut m = Bench::new();
-    let mut ns = loaded(&t, &mut m).unwrap();
-    let gpe = at(&ns, &[b"_L02"]);
-    ns.evaluate(gpe, &[], &mut m).unwrap();
-    assert_eq!(m.notices, [(at(&ns, &[b"PWRB"]), 0x80)]);
+fn notify_reads_its_operands() {
+    let told = |operands: &[u8]| {
+        let body = join(&[&[0x86], operands]);
+        run(&join(&[&device(b"PWRB", &[]), &method(b"_L02", 0, &body)]), b"_L02", &[], &mut Bench::new())
+    };
+    assert_eq!(told(b"PWRB\x0A\x80\xA4\x0A\x07"), int(7));
+    assert!(told(b"PWRB").is_err(), "no code");
+    assert!(told(b"\x01\x0A\x80").is_err(), "no device");
 }
 
 /// Names made by a method end with it: a second call makes them again, and the namespace does not grow.

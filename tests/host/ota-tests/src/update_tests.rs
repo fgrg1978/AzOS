@@ -19,7 +19,7 @@
 //! nothing else.
 
 use crate::pure::*;
-use crate::stream_tests::sidecar;
+pub(crate) use crate::signed_set::*;
 use crate::update::*;
 use azos_crypto::sha256::sha256;
 use azos_crypto::sig::{RsigKind, SIG_LEN};
@@ -27,120 +27,6 @@ use ed25519_dalek::{Signer, SigningKey};
 use std::collections::{BTreeMap, BTreeSet};
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
-
-pub(crate) fn signer() -> SigningKey {
-    SigningKey::from_bytes(&[0x42; 32])
-}
-
-pub(crate) fn pubkey() -> [u8; 32] {
-    signer().verifying_key().to_bytes()
-}
-
-pub(crate) fn data(seed: u32, len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(seed) as u8).collect()
-}
-
-#[derive(Clone)]
-pub(crate) struct PartSpec {
-    kind: u8,
-    name: String,
-    pub(crate) bytes: Vec<u8>,
-}
-
-#[derive(Clone)]
-pub(crate) struct Spec {
-    pub(crate) epoch: u32,
-    pub(crate) fw: u32,
-    platform: u8,
-    issued: u32,
-    pub(crate) expires: u32,
-    /// The algorithm id the head names, and the signature length it declares.
-    alg: u16,
-    sig_len: u16,
-    pub(crate) parts: Vec<PartSpec>,
-}
-
-pub(crate) const ISSUED: u32 = 1_800_000_000;
-const DAY: u32 = 86_400;
-pub(crate) const MONTH: u32 = 30 * DAY;
-
-pub(crate) fn part(kind: u8, name: &str, bytes: Vec<u8>) -> PartSpec {
-    PartSpec { kind, name: name.to_string(), bytes }
-}
-
-pub(crate) fn kernel_sig(fw: u32, kernel: &[u8]) -> Vec<u8> {
-    sidecar(&signer(), RsigKind::Kernel, fw, kernel, kernel.len())
-}
-
-/// A complete, valid set. Its bytes depend on the epoch, so two epochs differ in
-/// every part.
-pub(crate) fn spec(epoch: u32, fw: u32) -> Spec {
-    let k = data(epoch, 9000);
-    Spec {
-        epoch,
-        fw,
-        platform: OTA_PLATFORM_QEMU,
-        issued: ISSUED,
-        expires: ISSUED + MONTH,
-        alg: 1,
-        sig_len: 64,
-        parts: vec![
-            part(1, "KERN.BIN", k.clone()),
-            part(2, "KERN.SIG", kernel_sig(fw, &k)),
-            part(3, "CAPS.TOM", data(epoch + 1, 3000)),
-            part(3, "CAPS.SIG", data(epoch + 2, 64)),
-            part(3, "SCHED.TOM", data(epoch + 3, 700)),
-            part(4, "CONFIG.INI", data(epoch + 4, 300)),
-            part(4, "CONFIG.SIG", data(epoch + 5, 64)),
-            part(5, "COMPCLI.ELF", data(epoch + 6, 20000)),
-            part(5, "GPIO.ELF", data(epoch + 7, 5000)),
-        ],
-    }
-}
-
-fn body(s: &Spec) -> Vec<u8> {
-    let mut b = b"AZUM".to_vec();
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&s.alg.to_le_bytes());
-    b.extend_from_slice(&s.epoch.to_le_bytes());
-    b.extend_from_slice(&s.fw.to_le_bytes());
-    b.push(s.platform);
-    b.extend_from_slice(&[0, 0, 0]);
-    b.extend_from_slice(&(s.parts.len() as u16).to_le_bytes());
-    b.extend_from_slice(&s.sig_len.to_le_bytes());
-    b.extend_from_slice(&s.issued.to_le_bytes());
-    b.extend_from_slice(&s.expires.to_le_bytes());
-    for p in &s.parts {
-        b.push(p.kind);
-        b.extend_from_slice(&[0, 0, 0]);
-        b.extend_from_slice(&(p.bytes.len() as u32).to_le_bytes());
-        let mut name = [0u8; 12];
-        name[..p.name.len()].copy_from_slice(p.name.as_bytes());
-        b.extend_from_slice(&name);
-        b.extend_from_slice(&sha256(&p.bytes));
-    }
-    b
-}
-
-fn manifest_with(s: &Spec, key: &SigningKey) -> Vec<u8> {
-    let mut b = body(s);
-    let mut msg = b"AZOS-SYSUPDATE-V1\0".to_vec();
-    msg.extend_from_slice(&b);
-    b.extend_from_slice(&key.sign(&msg).to_bytes());
-    b
-}
-
-pub(crate) fn bundle_with(s: &Spec, key: &SigningKey) -> Vec<u8> {
-    let mut b = manifest_with(s, key);
-    for p in &s.parts {
-        b.extend_from_slice(&p.bytes);
-    }
-    b
-}
-
-pub(crate) fn bundle(s: &Spec) -> Vec<u8> {
-    bundle_with(s, &signer())
-}
 
 pub(crate) struct Bytes(pub(crate) Vec<u8>);
 
@@ -957,7 +843,7 @@ fn switch_after_stage_refuses_the_set() {
 #[test]
 fn switch_looks_again_as_record_owner() {
     let slots = include_str!("../../../../crates/core/ota/src/slots.rs");
-    let switch = slots.split("pub fn ota_update_switch(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    let switch = slots.split("fn switch_staged(").nth(1).unwrap().split("\n}\n").next().unwrap();
     let mut from = 0;
     for step in ["update::switch(&mut store", "let _g = ota_own_boot_meta();", "update::still_staged(&mut store, &v, &mut work)", "ota_commit_slot_choice(&meta)"] {
         from += switch[from..].find(step).unwrap_or_else(|| panic!("no {step} there")) + step.len();

@@ -689,6 +689,7 @@ host_job opt_host_row "handles: fork words unmasked" cap-tests CONFIG_CAP_HANDLE
 host_job opt_host_row "handles: spawn words unmasked" cap-tests CONFIG_CAP_HANDLE_MASK=n spawn_draws_its_own
 host_job opt_host_row "handles: exec words unmasked" cap-tests CONFIG_CAP_HANDLE_MASK=n exec_draws_again
 host_job opt_host_row "caps: tables of several chunks" cap-tests CONFIG_CAP_CHUNK_SLOTS=64 chunks::
+host_job host_value_row "mmap: freed addresses wait out a full space (MM_VA_EARLY_REUSE=n)" syscall-tests MM_VA_EARLY_REUSE=n
 } # gate rows
 
 # gate-slot: usb_limits_row 370
@@ -1845,6 +1846,7 @@ host_job mutant_row "seccomp: exec by a thread, filter-store-ifaces-merged canar
 host_job mutant_row "seccomp: exec by a thread, filter-store-ops-merged canary" filter-store-ops-merged
 host_job mutant_row "seccomp: exec by a thread, exec-filter-not-carried canary" exec-filter-not-carried
 host_job mutant_row "seccomp: exec by a thread, exec-filter-from-leader canary" exec-filter-from-leader
+host_job opt_host_row "ipc: phase W notifies the borrower" syscall-tests CONFIG_USERSPACE_IPCTEST=y+CONFIG_IPC_PORT_NOTICES=y+CONFIG_MM_WRITE_REVOKE_NOTICE_MS=20 phase_w_notifies_borrower --features=ipc-endpoint-canary
 } # gate rows
 
 # gate-slot: anon_run_host_row 20

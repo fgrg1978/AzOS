@@ -973,6 +973,8 @@ host_job mutant_row "records: owned number given again canary" record-number-reu
 host_job mutant_row "spawn: request buffer unbilled canary" spawn-buffer-unbilled
 host_job mutant_row "stack: failed growth keeps its charge canary" stack-extension-keeps-charge
 host_job host_canary_row "timer heap: rank canary" sched-wake-tests timer-rank-canary wake_due_pops_the_urgent_class_first
+host_job mutant_row "timer heap: fair backlog before RT" timer-fair-backlog-first
+host_job mutant_row "stop: preempted work discarded" stop-slices-discarded
 } # gate rows
 
 # gate-slot: lazy_host_row 260
@@ -1380,6 +1382,7 @@ host_job host_canary_row "sched: switch early release canary (host)" regression-
     release_follows_root_install
 host_job host_canary_row "sched: group entry unchecked canary (host)" sched-wake-tests group-entry-unchecked-canary \
     stale_slot_finds_no_group
+host_job mutant_row "loader: exec stack unbacked canary" exec-stack-unbacked
 } # gate rows
 
 # gate-slot: noext_host_row 610
@@ -2751,4 +2754,18 @@ gate_rows_ktest_rt_lend_x86() {
     par "ktest rt lend unpaid canary (x86)" x86_ktest_row "ktest rt lend unpaid canary (x86)" "" "declared_caller_pays_for_its_server" "canary=rt-lend-unpaid"
     par "ktest rt lend caller wakes (x86)" x86_ktest_row "ktest rt lend caller wakes (x86)" "" "" "" "" '^ok [0-9]+ - declared_caller_takes_the_cpu_from_its_server$'
     par "ktest rt lend caller wakes canary (x86)" x86_ktest_row "ktest rt lend caller wakes canary (x86)" "" "declared_caller_takes_the_cpu_from_its_server" "canary=rt-lend-caller-queues"
+} # gate rows
+
+# gate-slot: usb_mount_row 91
+gate_rows_release_usb_stick_refused_x86_64() {
+# covers: Login.refuse_usb good
+par -s "release: a USB stick refused (desktop x86_64)" release_usb_row \
+    "release: a USB stick refused (desktop x86_64)" x86 refused no PASS
+# covers: Login.refuse_usb red
+par -s "release: a USB stick refused (desktop x86_64) canary" release_usb_row \
+    "release: a USB stick refused (desktop x86_64) canary" x86 refused yes FAIL
+par -s "release: a USB stick not answered (desktop x86_64)" release_usb_row \
+    "release: a USB stick not answered (desktop x86_64)" x86 waiting "" PASS
+par -s "release: a USB stick not answered (desktop x86_64) canary" release_usb_row \
+    "release: a USB stick not answered (desktop x86_64) canary" x86 waiting yes FAIL
 } # gate rows

@@ -158,7 +158,7 @@ class Gate(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = gate_rows.check_kernels(TEXT)
         self.assertEqual((rc, out.getvalue()), (0, ""))
-        self.assertIn("| check_kernels()", (REPO / "tools/gate/gate_rows.py").read_text())
+        self.assertIn('"check_kernels"', (REPO / "tools/gate/gate_rows.py").read_text())
 
     def test_the_reader_sees_the_kernels_of_each_isa(self):
         reader, seen = row_kernels.Reader(FNS), dict.fromkeys(("rv", "arm", "x86"), 0)

@@ -3166,12 +3166,11 @@ pub const fn decisd_caps(admin: bool, seal: bool) -> &'static [CapSpec<'static>]
 pub const ACPID_ROW: bool = azos_limits::X86_ACPI_SERVICE && azos_limits::USERSPACE_ACPID;
 /// The ACPI service's image (`userspace/services/acpid`).
 pub const TASK_ACPID_IMAGE: &[u8] = b"ACPID.ELF";
-/// `ACPID.ELF`'s authority: the endpoint it serves `Acpi` on, the tables, the
+/// `ACPID.ELF`'s authority: the tables, the page of its answers to the kernel, the
 /// firmware's memory, and the event registers with the line that says one fired.
 /// The kernel names the last three on the bus (`acpi:nvs`, `acpi:gpe0`) and
 /// refuses them where the firmware has none.
 pub const ACPID_CAPS: &[CapSpec] = &[
-    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: MaybeStr::from_bytes(b"endpoint.acpi"), transfer: false, actuator: false, ops: 0 },
     CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPerms::MAP), target: MaybeStr::from_bytes(b"acpi.tables"), transfer: false, actuator: false, ops: 0 },
     CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"mmio.acpi:nvs"), transfer: false, actuator: false, ops: 0 },
     CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"ioport.acpi:gpe0"), transfer: false, actuator: false, ops: 0 },

@@ -11,8 +11,8 @@ use std::sync::{Mutex, MutexGuard, Once};
 use azos_fs::tmpfs::TmpFs;
 use azos_fs::vfs::{self, FileStat, FileSystem, FsErr, InodeKey};
 
-use super::update::{IoErr, Store, NAME_BUF};
-use super::vfs_store::{replace_file, write_file_at, VfsStore};
+use super::update::{IoErr, Source, Store, NAME_BUF};
+use super::vfs_store::{replace_file, write_file_at, Bundle, VfsStore};
 
 static TMP: TmpFs = TmpFs::new(false);
 /// A volume that answers for no file, mounted at `/bad`.
@@ -104,6 +104,32 @@ fn a_written_file_is_synced_on_its_volume_and_reads_back() {
     s.remove(b"/fat/PKG/ONE").unwrap();
     assert_eq!(s.open_read(b"/fat/PKG/ONE"), Err(IoErr::Missing));
     assert_eq!(s.remove(b"/fat/PKG/ONE"), Err(IoErr::Missing));
+}
+
+/// A volume that never held a set gets the directory of one with the directory above it. Mutant `set-dir-parent-missing`.
+#[test]
+fn set_directory_gets_its_parent() {
+    let _g = mounted();
+    let mut s = VfsStore::new(&TMP);
+    s.ensure_dir(b"/fat/NEW/SYS_B").unwrap();
+    assert!(vfs::vfs_stat(b"/fat/NEW/SYS_B").is_some_and(|st| st.is_dir));
+    vfs::vfs_rmdir(b"/fat/NEW/SYS_B").unwrap();
+    vfs::vfs_rmdir(b"/fat/NEW").unwrap();
+}
+
+#[test]
+fn bundle_reads_at_any_offset() {
+    let _g = mounted();
+    replace_file(&TMP, b"/fat/SET.AZU", b"manifest+parts").unwrap();
+    let mut set = Bundle::open(b"/fat/SET.AZU").unwrap();
+    let mut buf = [0; 8];
+    assert_eq!(set.len(), 14);
+    assert_eq!((set.read(9, &mut buf), &buf[..5]), (Ok(5), &b"parts"[..]));
+    assert_eq!((set.read(0, &mut buf), &buf[..]), (Ok(8), &b"manifest"[..]));
+    assert_eq!(set.read(14, &mut buf), Ok(0));
+    drop(set);
+    vfs::vfs_unlink(b"/fat/SET.AZU").unwrap();
+    assert!(Bundle::open(b"/fat/SET.AZU").is_none());
 }
 
 /// Canary (by hand): `VfsStore::missing` answering `Missing` for every failed open.
@@ -200,6 +226,26 @@ fn receiver_asks_slot_per_push() {
         from += recv[from..].find(step).unwrap_or_else(|| panic!("no {step} there")) + step.len();
     }
     assert_eq!(recv.matches("ota_recv_guard()").count(), 1);
+}
+
+/// A set that is pushed is whole in its manifest before anything waits for its sender, and it goes the same way as one from a
+/// volume: into the update's own installer. Mutants `recv-set-as-kernel`, `recv-set-unread-head`.
+#[test]
+fn receiver_hands_sets_to_updates() {
+    let ota = include_str!("../../../../crates/core/recovery/src/ota.rs");
+    let body = |name: &str| ota.split(name).nth(1).unwrap().split("\n}\n").next().unwrap();
+    for (name, steps) in [
+        ("fn cmd_ota_recv(", &["ota_validate_header(&hdr, platform,", "if hdr.flags & azos_ota::OTA_FLAG_SET != 0 {",
+            "receive_set(cfd, u64::from(hdr.image_size), chunk);", "continue 'accept_loop;", "azos_ota::ota_recv_guard()"][..]),
+        ("fn receive_set(", &["if recv(head).is_err() {", "return;", "install_set(&mut receive::Arriving::new(len, head, recv));"][..]),
+        ("fn cmd_ota_install_set(", &["Bundle::open(source)", "install_set(&mut set)"][..]),
+        ("fn install_set(", &["azos_ota::ota_install_set(set, families::wall_secs())"][..]),
+    ] {
+        let (body, mut from) = (body(name), 0);
+        for step in steps {
+            from += body[from..].find(step).unwrap_or_else(|| panic!("{name}: no {step} there")) + step.len();
+        }
+    }
 }
 
 /// An image from a stick goes through the receiver's guards, and without a valid signature it goes nowhere. Mutants

@@ -14,7 +14,6 @@ dependencies = [
  "azos_aml",
  "azos_devif",
  "azos_drvkit",
- "azos_idl",
 ]
 
 [[package]]

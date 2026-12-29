@@ -567,7 +567,6 @@ host_job mutant_row "loader: stack taken, record kept canary" stack-take-keeps-r
 host_job mutant_row "loader: stack take stops at a page canary" stack-take-stops-at-a-page-there
 host_job mutant_row "loader: real-time stack lazy canary" stack-lazy-for-realtime
 host_job mutant_row "loader: real-time entry skips the stack canary" rt-entry-stack-skipped
-host_job mutant_row "loader: exec stack unbacked canary" exec-stack-unbacked
 host_job host_feature_row "sysimage: image without memory keeps nothing" syscall-tests sysimage short_image_keeps_nothing
 host_job mutant_row "sysimage: refused image keeps frames canary" sealed-draft-leaked
 host_job mutant_row "sysimage: slots taken one by one canary" sealed-slots-one-by-one
@@ -1224,11 +1223,6 @@ gate_rows_ktest_hardened_rv() {
         par "ktest hardened bad free halts ($isa)" ktest_row_hardened "ktest hardened bad free halts ($isa)" "$isa" "" \
             "mm_refused_free_halts" "canary=pmm-expect-halt" "$KTEST_HALT_RE"
     done
-    # QEMU's default riscv64 CPU has neither Zicfiss nor Zicfilp: the canary names them as lacking at Hardened, which they never are.
-    par "ktest unused protection lacking canary (rv)" ktest_row_hardened "ktest unused protection lacking canary (rv)" rv "" \
-        "security_unused_protection_never_lacking" "canary=unused-protection-lacking"
-    par "ktest unused protection untold canary (rv)" ktest_row_hardened "ktest unused protection untold canary (rv)" rv "" \
-        "security_unused_protections_are_told" "canary=unused-protection-untold"
     # A policy set by hand below what Hardened starts with: the boot names it beside the ones the
     # cell relaxes, and leaves one record with their number. FW_MEM_VET changes nothing else on QEMU's memory map. The other ktest rows are the
     # other half of the test: General with nothing set by hand, no record.
@@ -1249,52 +1243,6 @@ gate_rows_linux_static_level_mutants() {
     host_job mutant_row "security: misaligned kill off by Linux untold canary" linux-static-misaligned-untold
 } # gate rows
 
-# gate-slot: toposign_row 60
-gate_rows_linux_at_the_static_level() {
-    # The Linux personality is allowed in Separation static, and the boot says so: it is named, with RV_MISALIGNED_KILL, which it turns
-    # off, on riscv64, and one record holds the number of policies. The canary writes no record, and its line is gone.
-    linux_static_row() { # linux_static_row <label> <rv|arm|x86> <PASS|FAIL>
-        local label="$1" isa="$2" expect="$3" defc cfg kimg="$ROW_DIR/kernel" img="$ROW_DIR/volume.img" log="$ROW_DIR/boot.log" why="" n rec floor installed crashed lastlog
-        local -a topo_devices=()
-        printf "  %-26s" "${label}..."
-        mkdir -p "$ROW_DIR"; cfg="$(cd "$ROW_DIR" && pwd)/static.config"
-        case "$isa" in rv) defc="$GATE_DEFC_RV" ;; arm) defc="$GATE_DEFC_A64" ;; x86) defc="$GATE_DEFC_X86" ;; esac
-        gate_hardened_defconfig "$defc" "$cfg.hardened"
-        { sed 's/^CONFIG_SECURITY_HARDENED=y$/CONFIG_SECURITY_SEPARATION_STATIC=y/' "$cfg.hardened"; echo CONFIG_PERSONALITY_LINUX=y; } >"$cfg"
-        if [ "$isa" = x86 ]; then
-            local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg X86_64_KCONFIG=$cfg.full X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-linux-static"
-            x86_kbuild "" "$kimg" || { bad; echo "      the x86_64 kernel did not build"; return; }
-            cfg="$cfg.full"
-        else
-            (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      olddefconfig failed on $cfg"; return; }
-            if [ "$isa" = rv ]; then KCONFIG_CONFIG="$cfg" logged kbuild "qemu" && cp "$KERNEL" "$kimg"
-            else AARCH64_CONFIG="$cfg" a64_kbuild "qemu" && cp "$A64_IMG" "$kimg"; fi || { bad; echo "      the $isa kernel did not build"; return; }
-        fi
-        grep -qx 'CONFIG_SECURITY_SEPARATION_STATIC=y' "$cfg" && grep -qx 'CONFIG_PERSONALITY_LINUX=y' "$cfg" \
-            || { bad; echo "      $cfg is not Separation static with the Linux personality"; return; }
-        row_disk "$AZOS_OUT/build/disk.img" "$img"
-        [ "$expect" = FAIL ] && topo_devices=(-append "canary=weaker-record-skip")
-        topo_boot "$isa" "$kimg" "$img" "$log" "[TOPO]" 60
-        n="$(grep -aoE 'WEAKER THAN ITS LEVEL: [A-Z0-9_]+' "$log" | sort -u | wc -l | tr -d ' ')"
-        grep -aqF 'WEAKER THAN ITS LEVEL: PERSONALITY_LINUX ' "$log" || why="the boot does not name PERSONALITY_LINUX"
-        [ -n "$why" ] || [ "$isa" != rv ] || grep -aqF 'WEAKER THAN ITS LEVEL: RV_MISALIGNED_KILL ' "$log" || why="the boot does not name RV_MISALIGNED_KILL"
-        [ -n "$why" ] || grep -aqF '[TOPO]' "$log" || why="the boot stopped before the record is due"
-        if [ -z "$why" ] && [ "$expect" = FAIL ]; then
-            if ! grep -aqE '^\[CANARY\] armed: .*weaker-record-skip' "$log"; then why="the canary was not armed: it proves nothing"
-            elif grep -aqF 'policies below their level recorded' "$log"; then why="the record was written with the canary armed"
-            else ok; echo "      canary failed as it must: $n policies named and no record"; return; fi
-        fi
-        [ -n "$why" ] || grep -aqE "policies below their level recorded: $n([^0-9]|\$)" "$log" || why="no record of the $n policies the boot names"
-        if [ -z "$why" ]; then ok; return; fi
-        bad; echo "      $why"; echo "      log kept: $log"
-    }
-    local isa
-    for isa in rv arm x86; do
-        par "security: Linux at the static level ($isa)" linux_static_row "security: Linux at the static level ($isa)" "$isa" PASS
-        par "security: Linux at the static level canary ($isa)" linux_static_row "security: Linux at the static level canary ($isa)" "$isa" FAIL
-    done
-} # gate rows
-
 # gate-slot: x86_ktest_row_guardoff 160
 gate_rows_ktest_hardened_x86() {
     # See `ktest hardened (rv)`; x86_64 stops with exit status 3.
@@ -1306,19 +1254,10 @@ gate_rows_ktest_hardened_x86() {
     par "ktest weaker than its level (x86)" x86_ktest_row_weaker "ktest weaker than its level (x86)" "" "" "" "" "$KTEST_WEAKER_RE"
     par "ktest weaker than its level canary (x86)" x86_ktest_row_weaker "ktest weaker than its level canary (x86)" "" \
         "security_weaker_is_recorded_once" "canary=weaker-record-skip"
-    par "ktest cpu gap record canary (x86)" x86_ktest_row_hardened "ktest cpu gap record canary (x86)" "" \
-        "security_cpu_gaps_recorded_once" "canary=cpu-gap-record-skip"
     # The whole suite with ring 3 on roots without the kernel, on a CPU that does not need it. A page left in is the canary.
     x86_ktest_row_isolated() {
         KCFG_TAG=isolated KCFG_LINE='CONFIG_X86_ISOLATE_KERNEL_ALWAYS=y' x86_ktest_row_cfgline "$@"
     }
-    # covers: CONFIG_X86_ISOLATE_KERNEL_ALWAYS test
-    par "ktest isolated kernel (x86)" x86_ktest_row_isolated "ktest isolated kernel (x86)" "" ""
-    # covers: CONFIG_X86_ISOLATE_KERNEL_ALWAYS red
-    par "ktest isolated kernel leak canary (x86)" x86_ktest_row_isolated "ktest isolated kernel leak canary (x86)" "" \
-        "x86_ring3_root_lacks_kernel" "canary=x86-isolate-leak"
-    par "ktest NMI flood register canary (x86)" x86_ktest_row_isolated "ktest NMI flood register canary (x86)" "" \
-        "x86_nmi_flood_spares_ring3" "canary=x86-nmi-spoils-rbx"
 } # gate rows
 
 # gate-slot: ktest_bench_row 10
@@ -1715,4 +1654,16 @@ host_job mutant_row "docs: file quota nospace canary" doc-file-quota-nospace
 host_job mutant_row "docs: kaslr print always canary" doc-kaslr-print-always
 host_job mutant_row "docs: dev floor off canary" doc-dev-floor-off
 host_job mutant_row "docs: memobj eight tasks canary" doc-memobj-eight-tasks
+} # gate rows
+
+# gate-slot: preset_boot_generic_aarch64_hvf_canary 60
+gate_rows_usb_hid_late_keyboard_code_on_the_screen() {
+    # A USB keyboard plugged into the desktop preset as it is. With a screen the kernel shows the code there and not on the
+    # serial line; `usb_contained_row` has the machine that has none.
+    par -s "usb-hid: late keyboard, its code read off the screen (riscv64)" screen_row "usb-hid: late keyboard, its code read off the screen (riscv64)" keyboard desktop riscv64
+    par -s "usb-hid: late keyboard, its code read off the screen (aarch64)" screen_row "usb-hid: late keyboard, its code read off the screen (aarch64)" keyboard desktop aarch64
+    par -s "usb-hid: late keyboard, its code read off the screen (x86_64)" screen_row "usb-hid: late keyboard, its code read off the screen (x86_64)" keyboard desktop x86_64
+    par -s "usb-hid: late keyboard with another code canary (riscv64)" screen_row "usb-hid: late keyboard with another code canary (riscv64)" keyboard-wrong desktop riscv64
+    par -s "usb-hid: late keyboard with another code canary (aarch64)" screen_row "usb-hid: late keyboard with another code canary (aarch64)" keyboard-wrong desktop aarch64
+    par -s "usb-hid: late keyboard with another code canary (x86_64)" screen_row "usb-hid: late keyboard with another code canary (x86_64)" keyboard-wrong desktop x86_64
 } # gate rows

@@ -41,8 +41,8 @@ pci_net_rx_wake_riscv64	port 47123	datagrams reach the guest through this port
 preset_boot_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 preset_disk_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 preset_lines_row	dir	the same machine as preset_boot_row, which it calls
-prompt_memory_row	dir	the same machine as preset_boot_row, which it calls; it reads pages, not time
 preset_stack_row	dir	the preset's kernel is built and read in the gate's directory
+prompt_memory_row	dir	the same machine as preset_boot_row, which it calls; it reads pages, not time
 receipts_cost_canary_row	clock	a measured cost against its bound
 receipts_cost_row	clock	a measured cost against its bound
 reclaim_row	clock	memory pressure is told from the time tasks stall
@@ -86,4 +86,5 @@ x86_floor_update_row	dir	the preset's cell is built and its volume read in the g
 x86_product_floors_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_recovery_medium_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_recovery_repair_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_reinstalled_image_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_tpm_approval_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one

@@ -10,9 +10,7 @@ dependencies = [
  "azos_aml",
  "azos_devif",
  "azos_drvkit",
- "azos_idl",
  "azos_libsys",
- "azos_srv",
  "azos_ualloc",
 ]
 
@@ -157,15 +155,6 @@ name = "azos_rt_core"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
-]
-
-[[package]]
-name = "azos_srv"
-version = "0.1.0"
-dependencies = [
- "azos_abi",
- "azos_libsys",
- "azos_limits",
 ]
 
 [[package]]

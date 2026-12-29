@@ -1350,6 +1350,9 @@ host_job mutant_row "tmpfs: write inside a scratch file refused canary" tmpfs-in
 # gate-slot: lazy_host_row 60
 gate_rows_fs_root_reaches_another_scratch_canary() {
 host_job subdir_host_canary_row "fs: root reaches another scratch canary" y scratch-reach-canary root_misses_other_scratch
+host_job subdir_host_canary_row "fs: root minted to change canary" y root-mint-write-canary root_is_lent_once_to_look
+host_job subdir_host_canary_row "fs: minted root mints the root canary" y root-mint-minted-canary root_is_lent_once_to_look
+host_job subdir_host_canary_row "fs: root lent on canary" y root-lent-on-canary root_is_lent_once_to_look
 } # gate rows
 
 # gate-slot: noext_host_row 530
@@ -1420,7 +1423,6 @@ host_job mutant_row "fs: a page dirtied after a drop is forgotten canary" dirty-
 host_job mutant_row "fs: a volume reports its twin's failure canary" write-back-failure-by-type
 host_job mutant_row "fs: the number of an open wraps canary" open-number-32-bits
 host_job mutant_row "fs: a flush answers for a page whose write failed canary" settle-trusts-the-other
-host_job mutant_row "ext4: a name past its block canary" fuzz-ext4-dirent-past-block
 host_job host_canary_row "fs: old bytes before the end come back canary" fs-tests cache-old-end-canary write_across_the_end_stays
 host_job host_canary_row "fs: an unlink keeps the chain canary" fs-tests fat-unlink-no-free-canary \
     crash_log_and_staged_ota_files_leave_by_their_fat_path
@@ -2537,4 +2539,52 @@ par -s "release: back after a power cut (desktop x86_64)" release_cut_row "relea
 par -s "release: back after a power cut (desktop x86_64) canary" release_cut_row "release: back after a power cut (desktop x86_64) canary" x86 FAIL
 par -s "release: back after a power cut (desktop aarch64)" release_cut_row "release: back after a power cut (desktop aarch64)" arm PASS
 par -s "release: back after a power cut (desktop aarch64) canary" release_cut_row "release: back after a power cut (desktop aarch64) canary" arm FAIL
+} # gate rows
+
+# gate-slot: x86_64_pkg_outdated_and_upgrade 20
+gate_rows_x86_64_package_set_picks_its_row() {
+# The x86_64 twin, on the microvm and the kernel of `x86_64: azpkg outdated and upgrade`: three boots.
+    par "exec: package set picks its row (x86_64)" pkgset_row x86_64
+} # gate rows
+
+# What the next sections type on every ISA.
+ush_builtin_wrong="kill
+kill -9
+wait x
+jobs x
+history x
+help x
+pwd x
+type
+type zz
+echo type=\$?
+exit abc
+echo exit=\$?"
+ush_builtin_wrong_says=("kill: usage" "wait: usage" "jobs: usage" "history: usage" "help: usage" "pwd: usage" "type: usage" "type=1"
+    "exit=2")
+
+# gate-slot: input_focus_events_attention_key_ush_isa 40
+gate_rows_sh_builtins_asked_wrongly_ush_isa() {
+        # The shell's own commands asked with a word they have no use for: each says its usage and fails, and `exit abc` leaves the
+        # session open. The canary types the same words with every answer lost (runtime canary `console-answer-lost`).
+        # covers: cmd:kill bad
+        # covers: cmd:wait bad
+        # covers: cmd:jobs bad
+        # covers: cmd:history bad
+        # covers: cmd:help bad
+        # covers: cmd:pwd bad
+        # covers: cmd:exit bad
+        # covers: cmd:type bad
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: builtins asked wrongly ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "$ush_builtin_wrong" 200 "${ush_builtin_wrong_says[@]}"
+        USH_NONE=1 USH_QEMU_EXTRA="-append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
+            par_row ushell_row "sh: builtins asked wrongly, answers lost canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            "$ush_builtin_wrong" 200 "${ush_builtin_wrong_says[@]}"
+} # gate rows
+
+# gate-slot: boot_x86_64_desktop_reaches_the_shell 25
+gate_rows_sh_builtins_asked_wrongly_x86() {
+    local ush_x86_def="$GATE_CELLS/$GATE_DEFC_X86.config"
+    USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: builtins asked wrongly (x86)" x86 "" PASS \
+        "$ush_builtin_wrong" 200 "${ush_builtin_wrong_says[@]}"
 } # gate rows

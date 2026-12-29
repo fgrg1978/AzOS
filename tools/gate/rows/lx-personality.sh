@@ -253,3 +253,48 @@ gate_rows_foreign_off_linux_without_the_family_lo_isa() {
         host_job foreign_off_row "foreign on: the family without Linux ($lo_isa)" "$lo_isa" fonly
 } # gate rows
 
+# gate-slot: toposign_row 60
+gate_rows_linux_at_the_static_level() {
+    # The Linux personality is allowed in Separation static, and the boot says so: it is named, with RV_MISALIGNED_KILL, which it turns
+    # off, on riscv64, and one record holds the number of policies. The canary writes no record, and its line is gone.
+    linux_static_row() { # linux_static_row <label> <rv|arm|x86> <PASS|FAIL>
+        local label="$1" isa="$2" expect="$3" defc cfg kimg="$ROW_DIR/kernel" img="$ROW_DIR/volume.img" log="$ROW_DIR/boot.log" why="" n rec floor installed crashed lastlog
+        local -a topo_devices=()
+        printf "  %-26s" "${label}..."
+        mkdir -p "$ROW_DIR"; cfg="$(cd "$ROW_DIR" && pwd)/static.config"
+        case "$isa" in rv) defc="$GATE_DEFC_RV" ;; arm) defc="$GATE_DEFC_A64" ;; x86) defc="$GATE_DEFC_X86" ;; esac
+        gate_hardened_defconfig "$defc" "$cfg.hardened"
+        { sed 's/^CONFIG_SECURITY_HARDENED=y$/CONFIG_SECURITY_SEPARATION_STATIC=y/' "$cfg.hardened"; echo CONFIG_PERSONALITY_LINUX=y; } >"$cfg"
+        if [ "$isa" = x86 ]; then
+            local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg X86_64_KCONFIG=$cfg.full X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-linux-static"
+            x86_kbuild "" "$kimg" || { bad; echo "      the x86_64 kernel did not build"; return; }
+            cfg="$cfg.full"
+        else
+            (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      olddefconfig failed on $cfg"; return; }
+            if [ "$isa" = rv ]; then KCONFIG_CONFIG="$cfg" logged kbuild "qemu" && cp "$KERNEL" "$kimg"
+            else AARCH64_CONFIG="$cfg" a64_kbuild "qemu" && cp "$A64_IMG" "$kimg"; fi || { bad; echo "      the $isa kernel did not build"; return; }
+        fi
+        grep -qx 'CONFIG_SECURITY_SEPARATION_STATIC=y' "$cfg" && grep -qx 'CONFIG_PERSONALITY_LINUX=y' "$cfg" \
+            || { bad; echo "      $cfg is not Separation static with the Linux personality"; return; }
+        row_disk "$AZOS_OUT/build/disk.img" "$img"
+        [ "$expect" = FAIL ] && topo_devices=(-append "canary=weaker-record-skip")
+        topo_boot "$isa" "$kimg" "$img" "$log" "[TOPO]" 60
+        n="$(grep -aoE 'WEAKER THAN ITS LEVEL: [A-Z0-9_]+' "$log" | sort -u | wc -l | tr -d ' ')"
+        grep -aqF 'WEAKER THAN ITS LEVEL: PERSONALITY_LINUX ' "$log" || why="the boot does not name PERSONALITY_LINUX"
+        [ -n "$why" ] || [ "$isa" != rv ] || grep -aqF 'WEAKER THAN ITS LEVEL: RV_MISALIGNED_KILL ' "$log" || why="the boot does not name RV_MISALIGNED_KILL"
+        [ -n "$why" ] || grep -aqF '[TOPO]' "$log" || why="the boot stopped before the record is due"
+        if [ -z "$why" ] && [ "$expect" = FAIL ]; then
+            if ! grep -aqE '^\[CANARY\] armed: .*weaker-record-skip' "$log"; then why="the canary was not armed: it proves nothing"
+            elif grep -aqF 'policies below their level recorded' "$log"; then why="the record was written with the canary armed"
+            else ok; echo "      canary failed as it must: $n policies named and no record"; return; fi
+        fi
+        [ -n "$why" ] || grep -aqE "policies below their level recorded: $n([^0-9]|\$)" "$log" || why="no record of the $n policies the boot names"
+        if [ -z "$why" ]; then ok; return; fi
+        bad; echo "      $why"; echo "      log kept: $log"
+    }
+    local isa
+    for isa in rv arm x86; do
+        par "security: Linux at the static level ($isa)" linux_static_row "security: Linux at the static level ($isa)" "$isa" PASS
+        par "security: Linux at the static level canary ($isa)" linux_static_row "security: Linux at the static level canary ($isa)" "$isa" FAIL
+    done
+} # gate rows

@@ -1103,6 +1103,7 @@ gate_rows_ktest_misaligned_kill_rv() {
     # covers: CONFIG_RV_MISALIGNED_KILL red
     par "ktest misaligned kill canary (rv)" ktest_misaligned_row "ktest misaligned kill canary (rv)" rv "" \
         "rv_misaligned_reaches_kernel_everywhere" "canary=misaligned-boot-only"
+    par "riscv64: firmware tree refused" fw_tree_refused_row "riscv64: firmware tree refused"
 } # gate rows
 
 # gate-slot: ktest_row 39
@@ -1133,4 +1134,9 @@ gate_rows_ktest_rvv_rv() {
         '^ok [0-9]+ - hwcap_hides_what_ring3_cannot_use$'
     par "ktest rvv hwcap canary (rv)" ktest_rvv_row "ktest rvv hwcap canary (rv)" rv ",CONFIG_RV_V_PROBE=y" \
         "+hwcap_hides_what_ring3_cannot_use" "canary=rv-hwcap-v-early"
+    # QEMU's default riscv64 CPU has neither Zicfiss nor Zicfilp: the canary names them as lacking at Hardened, which they never are.
+    par "ktest unused protection lacking canary (rv)" ktest_row_hardened "ktest unused protection lacking canary (rv)" rv "" \
+        "security_unused_protection_never_lacking" "canary=unused-protection-lacking"
+    par "ktest unused protection untold canary (rv)" ktest_row_hardened "ktest unused protection untold canary (rv)" rv "" \
+        "security_unused_protections_are_told" "canary=unused-protection-untold"
 } # gate rows

@@ -1179,7 +1179,6 @@ host_job mutant_row "label: sender gone canary" localhost-sender-gone-clean
 host_job mutant_row "label: unlabelled send canary" socket-send-unlabelled
 host_job mutant_row "label: unlabelled ring send canary" ring-send-unlabelled
 host_job mutant_row "mcp: json nested without end canary" fuzz-mcp-array-depth-unbounded
-host_job mutant_row "http: a body past its length canary" fuzz-http-body-past-length
 } # gate rows
 
 # gate-slot: pid_max_dt_row 400

@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap};
 
-/// Interface id (ASCII "MCTL").
 pub const MEMCTL_ID: u32 = 0x4D43_544C;
 
 /// A memory object the caller owns, created with `SHM_ATTR_VOLATILE`.

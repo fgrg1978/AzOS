@@ -7,13 +7,9 @@ use crate::outcome::Out;
 use crate::stop::StopTaken;
 use azos_idl::azos_interface;
 
-/// The interface id of `Flight` (ASCII "FLGT").
 pub const FLIGHT_ID: u32 = 0x464C_4754;
-/// The interface id of `Behavior` (ASCII "BEHV").
 pub const BEHAVIOR_ID: u32 = 0x4245_4856;
-/// The interface id of `Config` (ASCII "CNFG").
 pub const CONFIG_ID: u32 = 0x434E_4647;
-/// The interface id of `Ota` (ASCII "OTAU").
 pub const OTA_ID: u32 = 0x4F54_4155;
 
 /// Layers the behavior stack has. Layer 0 (the safety reflex) cannot be switched by either op, as on the console.

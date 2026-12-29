@@ -287,6 +287,9 @@ def topology_volume(repo, env, selection, isa, cfg, scenario, log):
     sig = os.path.join(work, "CAPS.SIG")
     if subprocess.run(["mcopy", "-n", "-o", "-i", fat, "::CAPS.TOM", tom]).returncode:
         return "the volume holds no CAPS.TOM after make topo-volume"
+    # The signature binds CAPS.TOM to its SCHED.TOM, read beside it.
+    if subprocess.run(["mcopy", "-n", "-o", "-i", fat, "::SCHED.TOM", os.path.join(work, "SCHED.TOM")]).returncode:
+        return "the volume holds no SCHED.TOM after make topo-volume"
     with open(tom, "a") as f:
         f.write(rows)
     kconfig = os.path.join(env["AZOS_OUT"], "build", "topo", "vol-%s.kconfig" % isa)

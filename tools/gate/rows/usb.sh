@@ -546,9 +546,9 @@ gate_rows_usb_check_beside_row() {
     # between two of its requests; the check then ends and the first volume reads. The canary, `usb-check-deaf`, leaves
     # other disks' notes for the end of the check: the hold times out and says so.
     usb_check_beside_row() { # usb_check_beside_row <label> <rv|arm> <features> <PASS|FAIL>
-        local dir="$CI_LOG_DIR/usb-beside-$2-$4" stick second append="canary=usb-check-holds"
+        local dir="$ROW_DIR/sticks" stick second append="canary=usb-check-holds"
         [ "$4" = FAIL ] && append="$append,usb-check-deaf"
-        rm -rf "${dir:?}"; mkdir -p "$dir/files"; stick="$dir/stick.img"; second="$dir/second.img"
+        mkdir -p "$dir/files"; stick="$dir/stick.img"; second="$dir/second.img"
         printf 'stick says hello\n' >"$dir/files/HELLO.TXT"
         printf 'second says hello\n' >"$dir/files/OTHER.TXT"
         if ! usb_stick_image "$stick" "$dir/files/HELLO.TXT" || ! usb_stick_image "$second" "$dir/files/OTHER.TXT" \
@@ -653,16 +653,6 @@ par -s "release: a USB stick read (desktop x86_64)" release_usb_row \
 # covers: Login.allow_usb red
 par -s "release: a USB stick read (desktop x86_64) canary" release_usb_row \
     "release: a USB stick read (desktop x86_64) canary" x86 read no FAIL
-# covers: Login.refuse_usb good
-par -s "release: a USB stick refused (desktop x86_64)" release_usb_row \
-    "release: a USB stick refused (desktop x86_64)" x86 refused no PASS
-# covers: Login.refuse_usb red
-par -s "release: a USB stick refused (desktop x86_64) canary" release_usb_row \
-    "release: a USB stick refused (desktop x86_64) canary" x86 refused yes FAIL
-par -s "release: a USB stick not answered (desktop x86_64)" release_usb_row \
-    "release: a USB stick not answered (desktop x86_64)" x86 waiting "" PASS
-par -s "release: a USB stick not answered (desktop x86_64) canary" release_usb_row \
-    "release: a USB stick not answered (desktop x86_64) canary" x86 waiting yes FAIL
 # covers: Login.allow_usb good
 par -s "release: a USB stick read (desktop aarch64)" release_usb_row \
     "release: a USB stick read (desktop aarch64)" arm read yes PASS

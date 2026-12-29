@@ -11,6 +11,7 @@
 //! Canary: boot argument `canary=write-notice-skip` (the revoke tells nobody): the notice checks fail.
 
 use super::*;
+use azos_abi::call_error::MemError;
 use azos_abi::exit_note::code::FAULT_ACCESS;
 use azos_abi::syscall_nr::PORT_EVENT_SOURCE_GONE;
 use core::sync::atomic::Ordering;
@@ -62,9 +63,14 @@ fn borrower(keeps: bool) -> ! {
     if let Some((shm, page)) = lent {
         if keeps || seen & TOLD == 0 {
             kept = Some((shm, page));
-        } else if sys::mem::release(shm).is_ok() {
-            seen |= UNMAPPED;
-            post(TAG_W_UNMAP, now_ms());
+        } else {
+            // The time before the call: the revoke may return as soon as the mapping goes, ahead of the rest of the release,
+            // which then finds its handle taken.
+            let at = now_ms();
+            if matches!(sys::mem::release(shm), Ok(()) | Err(MemError::Cap(CapError::Stale))) {
+                seen |= UNMAPPED;
+                post(TAG_W_UNMAP, at);
+            }
         }
     }
     revoke::serve_one(0, |req| {

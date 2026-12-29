@@ -280,6 +280,11 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Removed
 
+- The interface `Acpi` (`0x4143_5049`, calls 1 to 5) and `endpoint.acpi`: no
+  program called them. `ACPID.ELF` starts the firmware's devices, answers the
+  kernel and serves the general-purpose events, and is called by nobody. The
+  number is not used again.
+
 - The kernel's behaviour, brain-tx and camera-tx tasks
   (`kernel/src/tasks/{behavior,brain_link,camera}.rs`, `kernel/src/behavior_*.rs`),
   the arbiter, layers, remote, brain-tx, camera-tx, offline, skill, habit,

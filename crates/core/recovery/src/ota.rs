@@ -2,18 +2,19 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Console `ota` command and the `ota-recv` task (Kconfig `BOOT_SLOTS`): slot status, verify, rollback, and image receive.
 
-use azos_ota::{Crc32State, SLOT_A};
+use azos_ota::{update, Crc32State, SLOT_A};
 
 use super::*;
 
 mod receive;
-use receive::HeaderError;
+use receive::ReceiveError;
 
 pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc < 2 {
         azos_records::kconsoleln!("Usage: ota <recv|install|status|verify|rollback>");
-        azos_records::kconsoleln!("  recv <port>  — receive firmware over TCP");
+        azos_records::kconsoleln!("  recv <port>  — receive a kernel or a signed system set over TCP");
         azos_records::kconsoleln!("  install <image> <signature> — a signed kernel from a mounted volume (a stick: /usb)");
+        azos_records::kconsoleln!("  install <set> — a signed system set from a mounted volume");
         azos_records::kconsoleln!("  status       — show OTA slot info");
         azos_records::kconsoleln!("  verify       — CRC-32 check firmware slots");
         azos_records::kconsoleln!("  rollback     — revert to last good slot");
@@ -37,8 +38,8 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_records::kconsoleln!("[OTA] 'ota keys' needs key rotation (KEY_ROTATION); this image was built without it");
     } else if args[1] == b"recv" || args[1] == b"install" {
         let install = args[1] == b"install";
-        if argc < if install { 4 } else { 3 } {
-            azos_records::kconsoleln!("Usage: ota recv <port> | ota install <image> <signature>");
+        if argc < 3 {
+            azos_records::kconsoleln!("Usage: ota recv <port> | ota install <image> <signature> | ota install <set>");
             return;
         }
         let port = parse_u16(args[2]);
@@ -46,11 +47,13 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
             azos_records::kconsoleln!("[OTA] Invalid port");
             return;
         }
-        // One right: both put a kernel in the other slot.
+        // One right: all of them put a kernel in the other slot.
         if !authority::check_power_row(authority_policy::CMD_OTA_RECV) {
             return;
         }
-        if install {
+        if install && argc == 3 {
+            cmd_ota_install_set(args[2]);
+        } else if install {
             cmd_ota_install(args[2], args[3]);
         } else {
             cmd_ota_recv(port);
@@ -215,7 +218,7 @@ fn cmd_ota_recv(port: u16) {
             + azos_time::TIMER_FREQ * OTA_PAYLOAD_IDLE_TIMEOUT_S;
         azos_records::kconsoleln!("[OTA] Client connected — receiving header...");
 
-        if let Err(err) = receive::receive_header(
+        if let Err(err) = receive::receive_all(
             hdr_buf,
             hdr_deadline,
             azos_time::now,
@@ -226,8 +229,8 @@ fn cmd_ota_recv(port: u16) {
             listen_poll_sleep,
         ) {
             match err {
-                HeaderError::Timeout => azos_records::kconsoleln!("[OTA] Header timed out — retry"),
-                HeaderError::Disconnected => azos_records::kconsoleln!("[OTA] Connection lost during header — retry"),
+                ReceiveError::Timeout => azos_records::kconsoleln!("[OTA] Header timed out — retry"),
+                ReceiveError::Disconnected => azos_records::kconsoleln!("[OTA] Connection lost during header — retry"),
             }
             azos_net::socket_close(cfd);
             continue 'accept_loop;
@@ -246,6 +249,12 @@ fn cmd_ota_recv(port: u16) {
                                               azos_ota::OTA_MAX_IMAGE_SIZE) {
             azos_records::kconsoleln!("[OTA] Header validation failed (platform={}, size={})",
                 hdr.platform_id, hdr.image_size);
+            azos_net::socket_close(cfd);
+            continue 'accept_loop;
+        }
+
+        if hdr.flags & azos_ota::OTA_FLAG_SET != 0 {
+            receive_set(cfd, u64::from(hdr.image_size), chunk);
             azos_net::socket_close(cfd);
             continue 'accept_loop;
         }
@@ -466,6 +475,47 @@ fn cmd_ota_recv(port: u16) {
 
     // Stay up for another push (the other slot, or a retry) before the reboot.
     } // 'session: loop
+}
+
+/// Take the signed set of `len` bytes that `client` sends, straight into the slot it goes to. Its manifest is whole before anything
+/// else waits for this sender, and only what that manifest signs reaches the volume.
+fn receive_set(client: i32, len: u64, chunk: &mut [u8; 4096]) {
+    const _: () = assert!(update::MANIFEST_MAX <= 4096);
+    let head = &mut chunk[..len.min(update::MANIFEST_MAX as u64) as usize];
+    let recv = |bytes: &mut [u8]| {
+        receive::receive_all(
+            bytes,
+            azos_time::now() + azos_time::TIMER_FREQ * OTA_PAYLOAD_IDLE_TIMEOUT_S,
+            azos_time::now,
+            |remaining| {
+                azos_net::net_poll();
+                azos_net::socket_recv(client, remaining)
+            },
+            azos_sched::task_yield,
+        )
+    };
+    if recv(head).is_err() {
+        azos_records::kconsoleln!("[OTA] Connection lost or silent before the set's manifest — nothing written");
+        return;
+    }
+    install_set(&mut receive::Arriving::new(len, head, recv));
+}
+
+/// Install `set` as an update is, and say how it went.
+fn install_set(set: &mut impl update::Source) {
+    match azos_ota::ota_install_set(set, families::wall_secs()) {
+        Ok(v) => azos_records::kconsoleln!("[OTA] System set installed: slot {} (epoch {}, fw {}). Reboot to apply.",
+            azos_ota::ota_slot_char(v.slot), v.sec_epoch, v.fw_version),
+        Err(why) => azos_records::kconsoleln!("[OTA] REFUSED: {:?} — the set is not installed, the running slot is as it was", why),
+    }
+}
+
+/// `ota install <set>`: a signed system set from a mounted volume.
+fn cmd_ota_install_set(source: &[u8]) {
+    match azos_ota::vfs_store::Bundle::open(source) {
+        Some(mut set) => install_set(&mut set),
+        None => azos_records::kconsoleln!("[OTA] cannot read the set — nothing written"),
+    }
 }
 
 /// Where an image waits for its checks, beside `slot`'s own.

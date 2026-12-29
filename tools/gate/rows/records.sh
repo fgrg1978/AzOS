@@ -1032,18 +1032,6 @@ gate_rows_ktest_svade_svadu_rv() {
         "+rv_hardware_ad_update_is_on_where_trusted" "canary=svadu-token-trust"
 } # gate rows
 
-# gate-slot: ktest_runtime_canaries_rv 26
-gate_rows_ktest_hv_exit_rv() {
-    # A guest exit leaves no guest caller-saved register to the host (kernel/src/entry/riscv64/ext/hv_exit_ktest.rs).
-    ktest_h_row() { KTEST_QEMU_EXTRA="-cpu rv64,h=true" ktest_row "$@"; }
-    par "ktest hv exit (rv)" ktest_h_row "ktest hv exit (rv)" rv ",CONFIG_VIRT_HOSTED=y" "" "" '^ok [0-9]+ - rv_guest_exit_zeroes_regs$'
-    par "ktest hv exit canary (rv)" ktest_h_row "ktest hv exit canary (rv)" rv ",CONFIG_VIRT_HOSTED=y,rv-guest-exit-canary" "rv_guest_exit_zeroes_regs"
-    # The same for x0-x30 at EL2 (kernel/src/entry/aarch64/ext/hv_exit_ktest.rs).
-    ktest_el2_row() { KTEST_QEMU_EXTRA="-machine virtualization=on" ktest_row "$@"; }
-    par "ktest hv exit (arm)" ktest_el2_row "ktest hv exit (arm)" arm ",CONFIG_VIRT_HOSTED=y" "" "" '^ok [0-9]+ - a64_guest_exit_hides_guest_regs$'
-    par "ktest hv exit canary (arm)" ktest_el2_row "ktest hv exit canary (arm)" arm ",CONFIG_VIRT_HOSTED=y,a64-guest-exit-canary" "a64_guest_exit_hides_guest_regs"
-} # gate rows
-
 # gate-slot: ktest_lockdep_canaries_rv 10
 gate_rows_ktest_lockdep_canaries_rv() {
     par "ktest lockdep canaries (rv)" ktest_row "ktest lockdep canaries (rv)" rv "" "$KTEST_LOCKDEP_CANARIED" "$KTEST_LOCKDEP_CANARIES" "$KTEST_LOCKDEP_RE"

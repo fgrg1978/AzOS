@@ -16,6 +16,8 @@ pub mod pure;
 pub mod update;
 
 #[cfg(test)]
+mod signed_set;
+#[cfg(test)]
 pub(crate) mod update_tests;
 
 // The repair of a machine's disk from the medium that started it.
@@ -246,7 +248,7 @@ mod tests {
     fn ota_header_malformed_proof_refused() {
         let proof_unsigned = encode(&OtaHeader { flags: OTA_FLAG_PROOF, ..good_header() });
         assert!(ota_parse_header(&proof_unsigned).is_none(), "a proof of an unsigned image");
-        let undefined = encode(&OtaHeader { flags: OTA_FLAG_SIGNED | 0x08, ..good_header() });
+        let undefined = encode(&OtaHeader { flags: OTA_FLAG_SIGNED | 0x10, ..good_header() });
         assert!(ota_parse_header(&undefined).is_none(), "a flag bit this version lacks");
         for at in [22, 23] {
             let mut reserved = encode(&OtaHeader { flags: OTA_FLAG_SIGNED, ..good_header() });
@@ -281,6 +283,19 @@ mod tests {
         let h = OtaHeader { flags: OTA_FLAG_SIGNED | OTA_FLAG_PROOF, ..good_header() };
         assert_eq!(ota_parse_header(&encode(&h)), Some(h));
         assert!(!ota_validate_header(&h, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+    }
+
+    /// A set comes with no other flag, and its manifest says how large its kernel is, so the kernel's ceiling is not the set's. The
+    /// platform still is. Mutants `set-header-mixed`, `set-header-kernel-ceiling`.
+    #[test]
+    fn set_header_stands_alone() {
+        let set = OtaHeader { flags: OTA_FLAG_SET, image_size: TEST_MAX_IMAGE_SIZE as u32 + 1, ..good_header() };
+        assert_eq!(ota_parse_header(&encode(&set)), Some(set));
+        assert!(ota_validate_header(&set, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+        assert!(!ota_validate_header(&set, OTA_PLATFORM_VF2, TEST_MAX_IMAGE_SIZE));
+        for other in [OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_FLAG_SIGNED | OTA_FLAG_PROOF] {
+            assert!(ota_parse_header(&encode(&OtaHeader { flags: OTA_FLAG_SET | other, ..good_header() })).is_none(), "{other:#x}");
+        }
     }
 
     #[test]

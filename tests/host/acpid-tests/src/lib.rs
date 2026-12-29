@@ -15,6 +15,6 @@ mod firmware;
 mod service;
 
 mod errors;
-mod interface;
 mod machine;
 mod reach;
+mod serve;

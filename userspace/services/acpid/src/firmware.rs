@@ -22,11 +22,6 @@ pub trait Hardware {
     fn sleep(&mut self, us: u64);
 }
 
-pub struct Notified {
-    pub device: Id,
-    pub code: u32,
-}
-
 pub struct Firmware<H> {
     pub hw: H,
     /// `(physical address, bytes)` of each window, in the bus's order.
@@ -38,20 +33,16 @@ pub struct Firmware<H> {
     /// What function of bus 0 a device of the namespace is.
     pub functions: Vec<(Id, u8)>,
     pub refused: u32,
-    /// Taken by the service after each evaluation.
-    pub notified: Vec<Notified>,
 }
 
 /// Port regions remembered. AML that declares more is asking, not using.
 const PORT_REGIONS: usize = 64;
-/// `Notify` calls kept of one evaluation.
-const NOTIFIED: usize = 64;
 /// Configuration space of one PCI Express function.
 const CONFIG_BYTES: u64 = 4096;
 
 impl<H: Hardware> Firmware<H> {
     pub fn new(hw: H, windows: Vec<(u64, u64)>, configs: Vec<u8>) -> Self {
-        Firmware { hw, windows, ports: Vec::new(), configs, functions: Vec::new(), refused: 0, notified: Vec::new() }
+        Firmware { hw, windows, ports: Vec::new(), configs, functions: Vec::new(), refused: 0 }
     }
 
     fn window(&self, at: u64, bytes: u8) -> Option<(usize, usize)> {
@@ -136,12 +127,6 @@ impl<H: Hardware> Machine for Firmware<H> {
             _ => {}
         }
         self.refuse()
-    }
-
-    fn notify(&mut self, device: Id, code: u32) {
-        if self.notified.len() < NOTIFIED {
-            self.notified.push(Notified { device, code });
-        }
     }
 
     fn wait(&mut self, us: u64) {

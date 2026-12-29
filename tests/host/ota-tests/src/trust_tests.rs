@@ -176,7 +176,7 @@ mod chain {
     }
 
     fn rsig_by(who: u8) -> Vec<u8> {
-        crate::stream_tests::sidecar(&sk(who), RsigKind::Recovery, 1, RECOVERY_IMAGE, RECOVERY_IMAGE.len())
+        crate::signed_set::sidecar(&sk(who), RsigKind::Recovery, 1, RECOVERY_IMAGE, RECOVERY_IMAGE.len())
     }
 
     /// Written whole to the mirror that is not kept: any power-cut prefix still boots a verifying key.
@@ -769,7 +769,7 @@ mod chain {
         let (add, revoke) = (record(A, 1, Op::Add, 0, &pk(B)), record(A, 2, Op::Revoke, 0, &key_id(1, &pk(A))));
         let mut both = set;
         assert_eq!(both.apply(&add).result, Ok(()));
-        let kernel = |who| crate::stream_tests::sidecar(&sk(who), RsigKind::Kernel, 1, b"run", 3);
+        let kernel = |who| crate::signed_set::sidecar(&sk(who), RsigKind::Kernel, 1, b"run", 3);
         assert!(!trust::signer_stays(&both, &revoke, &kernel(A)) && trust::signer_stays(&both, &revoke, &kernel(B)));
         assert!(trust::signer_stays(&set, &revoke, &kernel(A)), "a record that does not apply retires nothing");
         assert!(!trust::signer_stays(&both, &revoke, &[]));
@@ -795,7 +795,7 @@ mod chain {
         use crate::trust::{RecoveryFiles, RecoveryRule, RECOVERY_UNCHECKED};
         type Image = Option<(azos_crypto::sha256::Digest, u32)>;
         let rotate = record(A, 1, Op::Rotate, 1, &pk(B));
-        let kernel_by_a = crate::stream_tests::sidecar(&sk(A), RsigKind::Kernel, 1, RECOVERY_IMAGE, RECOVERY_IMAGE.len());
+        let kernel_by_a = crate::signed_set::sidecar(&sk(A), RsigKind::Kernel, 1, RECOVERY_IMAGE, RECOVERY_IMAGE.len());
         let damaged = || -> Image { Some((azos_crypto::sha256::sha256(b"rex"), RECOVERY_IMAGE.len() as u32)) };
         let unread = || -> Image { None };
         let (by_a, stranger) = (rsig_by(A), rsig_by(0x77));
@@ -859,7 +859,7 @@ for arch in ("RISCV64", "AARCH64", "X86_64"):
     #[test]
     fn retiring_needs_recovery_role() {
         use azos_crypto::keyset::Refusal;
-        let kernel_by_b = crate::stream_tests::sidecar(&sk(B), RsigKind::Kernel, 1, RECOVERY_IMAGE, RECOVERY_IMAGE.len());
+        let kernel_by_b = crate::signed_set::sidecar(&sk(B), RsigKind::Kernel, 1, RECOVERY_IMAGE, RECOVERY_IMAGE.len());
         let add = record(A, 1, Op::Add, 0, &pk(B));
         let revoke = record(A, 2, Op::Revoke, 0, &key_id(1, &pk(A)));
         let apply = |rule: &trust::RecoveryRule<'_>| {

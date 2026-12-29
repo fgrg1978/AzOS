@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::azos_interface;
 
-/// The interface id (ASCII "RTCD").
 pub const RTC_CHIP_ID: u32 = 0x5254_4344;
 
 /// The endpoint a topology row declares for this object.

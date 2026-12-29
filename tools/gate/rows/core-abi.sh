@@ -40,7 +40,6 @@ host_job mutant_row "power: interrupt refusal unnamed canary" hotplug-stays-unna
 host_job mutant_row "power: hotplug reason unlisted canary" hotplug-reason-unlisted
 host_job mutant_row "power: hotplug ABI count short canary" hotplug-abi-count-short
 host_job mutant_row "power: hotplug reason lost canary" hotplug-reason-of-lossy
-host_job mutant_row "limits: build range check skipped canary" build-ignores-limit-range
 if ci_row_begin "ABI: service map canaries"; then
     printf "  %-26s" "ABI: service map canaries..."
     if abi_lint_out="$(python3 "${REPO_ROOT}/tools/lint/service_map_lint.py" --self-test 2>&1)"; then

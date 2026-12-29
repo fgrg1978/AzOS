@@ -3450,21 +3450,6 @@ libsys	variant Stream::Console	#1 (u64)
 libsys	variant Stream::Handle	#2 (azos_abi::cap::HandleWord)
 libsys	variant Stream::Unlent	#0
 idl	@status	report
-idl	attr Acpi.eval.budget_us	10_000
-idl	attr Acpi.eval.deadline_ns	100_000_000
-idl	attr Acpi.eval.effect	irreversible,physical
-idl	attr Acpi.next.budget_us	1_000
-idl	attr Acpi.next.deadline_ns	10_000_000
-idl	attr Acpi.next.effect	safe
-idl	attr Acpi.notice.budget_us	50
-idl	attr Acpi.notice.deadline_ns	1_000_000
-idl	attr Acpi.notice.effect	safe
-idl	attr Acpi.piece.budget_us	50
-idl	attr Acpi.piece.deadline_ns	1_000_000
-idl	attr Acpi.piece.effect	safe
-idl	attr Acpi.read.budget_us	10_000
-idl	attr Acpi.read.deadline_ns	100_000_000
-idl	attr Acpi.read.effect	safe
 idl	attr Authority.frame.budget_us	1_000
 idl	attr Authority.frame.deadline_ns	5_000_000
 idl	attr Authority.put.budget_us	50
@@ -3611,7 +3596,6 @@ idl	const OP_ONCE_ONLY	u8=4
 idl	const SERVE_UNSTABLE	bool=cfg!(any(feature="unstable",feature="unstable-served-canary"))
 idl	const STATUS_OK	u64=0
 idl	const UNSTABLE_OP_BASE	u16=0x8000
-idl	iface Acpi	id=0x4143_5049,level=1
 idl	iface Adc	id=0x4144_4320,level=1
 idl	iface Authority	id=0x4155_5448,level=2
 idl	iface Behavior	id=0x4245_4856,level=1
@@ -3662,11 +3646,6 @@ idl	iface VmCtl	id=0x564D_0003,level=1
 idl	iface Volume	id=0x564F_4C55,level=1
 idl	layout~ Cmd	unstable
 idl	layout~ Completion	unstable
-idl	method Acpi.eval	#[op=3]#[at_most_once]#[on_failure(degrade)]fn eval(&mut self,device:u32,object:u64,count:u32,args:[u64;ARGS])->Out<Held>
-idl	method Acpi.next	#[op=1]#[idempotent]#[on_failure(degrade)]fn next(&mut self,after:u32,hid:u64)->Out<Device>
-idl	method Acpi.notice	#[op=5]#[idempotent]#[on_failure(degrade)]fn notice(&self,seen:u32)->Out<Notice>
-idl	method Acpi.piece	#[op=4]#[idempotent]#[on_failure(degrade)]fn piece(&self,result:u32,at:u32)->Out<Piece>
-idl	method Acpi.read	#[op=2]#[idempotent]#[on_failure(degrade)]fn read(&mut self,device:u32,object:u64)->Out<Held>
 idl	method Adc.rate	#[op=3]#[idempotent]fn rate(&self)->Out<u32>
 idl	method Adc.read	#[op=1]#[idempotent]fn read(&mut self)->Out<Reading>
 idl	method Adc.set_rate	#[op=2]#[idempotent]fn set_rate(&mut self,hz:u32)->Out<u32>
@@ -4487,9 +4466,10 @@ image	const MOD_FLOOR_NAME_MAX	usize=8
 image	const ModFloor::FREE	ModFloor=ModFloor{name:[0;MOD_FLOOR_NAME_MAX],epoch:0}
 image	const ModFloorGate::NEW	Self=Self{held:[ModFloor::FREE;MOD_FLOORS_MAX],confirmed:false}
 image	const OTA_DEFAULT_MAX_BOOT_ATTEMPTS	u32=3
-image	const OTA_FLAGS_DEFINED	u8=OTA_FLAG_COMPRESSED|OTA_FLAG_SIGNED|OTA_FLAG_PROOF
+image	const OTA_FLAGS_DEFINED	u8=OTA_FLAG_COMPRESSED|OTA_FLAG_SIGNED|OTA_FLAG_PROOF|OTA_FLAG_SET
 image	const OTA_FLAG_COMPRESSED	u8=0x01
 image	const OTA_FLAG_PROOF	u8=0x04
+image	const OTA_FLAG_SET	u8=0x08
 image	const OTA_FLAG_SIGNED	u8=0x02
 image	const OTA_FLOOR_PATHS	[&[u8];2]=[b"/fat/FLOORS.A",b"/fat/FLOORS.B"]
 image	const OTA_HEADER_MINOR	u32=0

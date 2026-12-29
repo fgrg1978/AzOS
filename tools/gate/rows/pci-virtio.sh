@@ -5,6 +5,7 @@
 # gate-slot: noext_host_row 570
 gate_rows_nvme_a_flush_with_a_declared_cache_is_not_nothing_canary_pci_virtio() {
 host_job mutant_row "virtio-blk: queue of 16 entries for any depth canary" virtio-blk-queue-of-16
+host_job mutant_row "irq: imsic route tells nobody canary" imsic-route-tells-nobody
 } # gate rows
 
 # gate-slot: opt_s_canary_row 540
@@ -134,10 +135,6 @@ host_job mutant_row "virtio: queue of any size canary" virtq-rings-any-size
 host_job mutant_row "virtio: ring past its memory canary" virtq-rings-short-kept
 host_job mutant_row "virtio: overlapping rings canary" virtq-rings-overlap-kept
 host_job mutant_row "virtio: misaligned ring canary" virtq-rings-misaligned-kept
-host_job host_canary_row "virtio: used entry twice refused canary" drivers-tests virtio-chain-table-walk-canary \
-    used_entry_twice_is_refused
-host_job host_canary_row "virtio: mid-chain used id refused canary" drivers-tests virtio-chain-table-walk-canary \
-    foreign_used_ids_are_refused
 host_job host_canary_row "virtio-net: receive buffer lent once canary" drivers-tests virtio-chain-table-walk-canary \
     rx_from_a_lying_device
 } # gate rows

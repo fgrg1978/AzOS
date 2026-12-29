@@ -228,7 +228,7 @@ pub fn vfs_content_stamp(path: &[u8]) -> Option<ContentStamp> {
 pub const OVERLAY_DIR_MAX: usize = 32;
 /// The longest name the overlay takes: an 8.3 name.
 pub const OVERLAY_NAME_MAX: usize = 12;
-pub const OVERLAY_NAMES_MAX: usize = 32;
+pub const OVERLAY_NAMES_MAX: usize = 64;
 /// Where the overlay applies: a file directly under `/fat`.
 const OVERLAY_ROOT: &[u8] = b"/fat/";
 pub(super) const OVERLAY_PATH_MAX: usize = OVERLAY_DIR_MAX + 1 + OVERLAY_NAME_MAX;

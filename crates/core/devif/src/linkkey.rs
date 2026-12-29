@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::azos_interface;
 
-/// Interface id, ASCII "LKEY".
 pub const LINK_KEY_ID: u32 = 0x4C4B_4559;
 /// Four little-endian words. 32 bytes.
 pub const KEY_WORDS: usize = 4;

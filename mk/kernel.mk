@@ -24,6 +24,7 @@ build-configured:
 	@$(if $(and $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(filter y,$(call QEMU_CONFIG,BOOT_SLOTS))),$(MAKE) --no-print-directory efi-slot-a,:)
 	@$(if $(filter y,$(call QEMU_CONFIG,KEYSTORE_TPM_NV_AUTHORIZE)),$(MAKE) --no-print-directory tpm-approval,:)
 	@$(if $(filter y,$(call QEMU_CONFIG,SECURE_BOOT_ENFORCED)),$(MAKE) --no-print-directory recovery-slot,:)
+	@$(if $(filter y,$(call QEMU_CONFIG,BOOT_SLOTS)),$(MAKE) --no-print-directory system-set,:)
 	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(MAKE) --no-print-directory efi-disk,$(if $(PKG_VOLUME_ON),$(MAKE) --no-print-directory system-disk,:))
 	@$(MAKE) --no-print-directory prune
 	@echo "[BUILD] $(KCONFIG_ISA), from $(KCONFIG_CONFIG) ($(SYSTEM_KCONFIG)):"
@@ -74,6 +75,15 @@ recovery-slot: $(filter %/KERN_R.BIN,$(RECOVERY_FLAT))
 	$(if $(filter $(RECOVERY_FLAT_riscv64),$(RECOVERY_FLAT)),riscv64-unknown-elf-objcopy -O binary $(KERNEL_ELF) $(RECOVERY_FLAT))
 	@$(call recovery_slot,$(SYSTEM_KCONFIG),$(RECOVERY_FLAT),$(SYSTEM_VOLUME))
 
+# The signed set of the volume's own system, so that slot A starts with a known epoch (tools/sign/delivered_set.py).
+# SYSTEM_SET=<file> brings one of `make sign-update`; a development image signs with the TEST key, at SYSTEM_EPOCH.
+SYSTEM_SET ?=
+SYSTEM_EPOCH ?= 1
+.PHONY: system-set
+system-set:
+	@$(PYTHON) tools/sign/delivered_set.py --kconfig $(SYSTEM_KCONFIG) --kernel $(RECOVERY_FLAT) --medium $(SYSTEM_VOLUME) \
+	    --pub "$(or $(PROD_PUBKEY_PATH),tools/keys/prod_pub.bin)" --request $(OUT_BUILD)/system-to-sign --epoch $(SYSTEM_EPOCH) --set '$(SYSTEM_SET)'
+
 # The disk a UEFI machine boots: one GPT, whose EFI system partition is the system volume with the application on it.
 # The kernel mounts the partition its loader was read from and no other, so the files it needs have to be there.
 .PHONY: efi-disk
@@ -96,7 +106,8 @@ recovery-medium:
 	@$(call recovery_slot,$(SYSTEM_KCONFIG),$(X86_EFI_PAYLOAD),$(RECOVERY_MEDIUM).vol) --starts
 	mmd -i $(RECOVERY_MEDIUM).vol ::EFI ::EFI/BOOT
 	mcopy -i $(RECOVERY_MEDIUM).vol $(X86_EFI_IMG) ::EFI/BOOT/BOOTX64.EFI
-	@$(PYTHON) tools/sign/repair_set.py --kconfig $(SYSTEM_KCONFIG) --kernel $(X86_EFI_PAYLOAD) --loader $(X86_EFI_IMG) --medium $(RECOVERY_MEDIUM).vol --set '$(REPAIR_SET)'
+	@$(PYTHON) tools/sign/repair_set.py --kconfig $(SYSTEM_KCONFIG) --kernel $(X86_EFI_PAYLOAD) --loader $(X86_EFI_IMG) --medium $(RECOVERY_MEDIUM).vol \
+	    --epoch $(SYSTEM_EPOCH) --set '$(REPAIR_SET)'
 	python3 tools/image/make_parted_disk.py --gpt --esp $(RECOVERY_MEDIUM).vol $(RECOVERY_MEDIUM)
 
 # The disk of a system with a package volume (Kconfig PKG_VOLUME) that no firmware boots: the system volume and that one.

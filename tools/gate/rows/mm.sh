@@ -713,7 +713,6 @@ host_job mutant_row "vmm: refused teardown free names nobody canary" teardown-na
 host_job mutant_row "vmm: refused munmap free names nobody canary" munmap-names-nobody
 host_job mutant_row "vmm: refused module free names nobody canary" abort-names-nobody
 host_job host_feature_row "mm: refused free names owner" mm-tests page-owner refused_free_names_its_owner
-host_job host_value_row "mmap: freed addresses wait out a full space (MM_VA_EARLY_REUSE=n)" syscall-tests MM_VA_EARLY_REUSE=n
 host_job mutant_row "mmap: early reuse against the level canary" va-early-ignores-level
 host_job host_feature_row "mmap: warm rounds need no page table" syscall-tests "" warm_rounds_need_no_table
 host_job mutant_row "mmap: a full quarantine loses ranges canary" va-full-list-loses-ranges

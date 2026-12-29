@@ -785,8 +785,8 @@ config X86_ACPI_SERVICE
     bool "AML for a ring-3 ACPI service"
     default y if HWCLASS_DESKTOP || HWCLASS_SERVER
     help
-      Batteries, lids, thermal zones and legacy interrupt routing are
-      described by AML, code the firmware ships and nobody checked. The
+      A PC's firmware starts its devices, serves its own events and says
+      who handles PCI Express errors in AML, code nobody checked. The
       kernel never runs it: `ACPID.ELF` does, in ring 3, with a budget. y:
       the kernel copies the DSDT and the SSDTs into a read-only object
       (`acpi.tables`), names the memory the firmware map calls ACPI NVS

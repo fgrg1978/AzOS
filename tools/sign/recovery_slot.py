@@ -39,6 +39,8 @@ import sigalg  # noqa: E402
 KEYS = Path(azos_tools.TOOLS) / "keys"
 SLOT = ("KERN_R.BIN", "KERN_R.SIG")
 OTHER_SLOTS = tuple(f"KERN_{s}.{e}" for s in "AB" for e in ("BIN", "SIG", "TPL"))
+# Slot A's signed system set (tools/sign/delivered_set.py).
+SET_DIR = "PKG/SYS_A"
 # What a start wrote: the medium begins as a new volume.
 RECORDS = ("BOOTMETA", "BOOTMETA.A", "BOOTMETA.B", "FLOORS.A", "FLOORS.B")
 STARTS_R = b"format=1\nfactory=1\nactive_slot=r\nboot_count=0\nlast_good=r\nfw_version_a=0\nfw_version_b=0\n"
@@ -105,6 +107,10 @@ def clear(medium, names=SLOT):
             subprocess.run(["mdel", "-i", medium, f"::{name}"], capture_output=True, check=False)
 
 
+def clear_set(medium):
+    subprocess.run(["mdeltree", "-i", medium, f"::{SET_DIR}"], capture_output=True, check=False)
+
+
 def put(medium, files, names=SLOT):
     """All of `files` on the medium, or none."""
     for name, data in zip(names, files):
@@ -142,6 +148,7 @@ def main(argv):
             if image != read(a.kernel, "no kernel"):
                 raise Refused("the EFI application carries another kernel than the signed one")
             clear(a.medium, OTHER_SLOTS + RECORDS)
+            clear_set(a.medium)
             put(a.medium, (STARTS_R,), RECORDS)
         put(a.medium, (image, sig))
     except Refused as e:

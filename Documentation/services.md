@@ -95,7 +95,7 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `TRACECTL.ELF` | `userspace/services/tracectl` | by the shell | nothing | `trace` | RW `trace` log, `/fat` `racw` (its own directory: a path it is given must be beneath it) |
 | `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | `userspace/services/famtools` | by the shell | nothing | `flight`, `behavior`, `config`, `ota` | see [famtools](#famtools); `FLIGHT.ELF` and `BEHAVIOR.ELF` exist only in the robot domain (Kconfig `USE_ROBOT`) |
 | `DECISD.ELF` | `userspace/services/decisd` | with Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV` | `endpoint.decisions` (`Decisions`) | | R `endpoint.decisions`; with Kconfig `INSPECT` and an admin region: `tasks` view, R+M `MemObj inspect.public`, R+M `MemObj inspect.admin`; with `DECISD_SEAL_MARK`: R+M `MemObj klog.sec` |
-| `ACPID.ELF` | `userspace/services/acpid` | with Kconfig `X86_ACPI_SERVICE` | `endpoint.acpi` (`Acpi`) | | R `endpoint.acpi`, R+M `MemObj acpi.tables`, RW+M `MemObj acpi.answers`, RW `mmio.acpi:nvs`, RW `ioport.acpi:gpe0`, R `irq.acpi:gpe0`, R `mmio.acpi:pci1f0`, R `mmio.acpi:pci143` |
+| `ACPID.ELF` | `userspace/services/acpid` | with Kconfig `X86_ACPI_SERVICE` | nothing | | R+M `MemObj acpi.tables`, RW+M `MemObj acpi.answers`, RW `mmio.acpi:nvs`, RW `ioport.acpi:gpe0`, R `irq.acpi:gpe0`, R `mmio.acpi:pci1f0`, R `mmio.acpi:pci143` |
 | `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), `/fat/LOG` `racw` (its own directory, which the volume carries) |
 | `AUDREF.ELF` | `userspace/services/audref` | with Kconfig `USERSPACE_AUDREF` | nothing | | the auditor role; R+M `MemObj klog.sec`, `/fat/AUDIT` `racw` (its own directory) |
 | `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.focus` |
@@ -126,7 +126,6 @@ The interfaces the services share, from `userspace/lib/`:
 | `Login` | `0x4C4F_474E` | `userspace/lib/login` | `state`, `login`, `end`, `first` |
 | `Packages` | `0x504B_4753` | `userspace/lib/packages` | `admit`, `install`, `remove`, `installed`, `update`, `fetch`, `fetch_update`, `refresh`, `outdated`, `upgrade` |
 | `Input` | `0x494E_5054` | `crates/core/devif/src/input.rs` | `take_focus`, `release`, `trusted`, `status` |
-| `Acpi` | `0x4143_5049` | `crates/core/devif/src/acpi.rs` | `next`, `read`, `eval`, `piece`, `notice` |
 | `Compositor` | `0x434D_5053` | `userspace/lib/compositor` | `attach`, `detach`, `status` |
 
 ## compmgr
@@ -366,7 +365,7 @@ the kernel verifies it again and flips one boot record.
 ## acpid
 
 Source: `userspace/services/acpid/src/{main,firmware,events,service}.rs`, `userspace/lib/aml`,
-`crates/core/devif/src/{acpi,acpi_answers,acpi_tables}.rs`, `kernel/src/entry/x86_64/ext/{acpi_service,power_key}.rs`.
+`crates/core/devif/src/{acpi_answers,acpi_tables}.rs`, `kernel/src/entry/x86_64/ext/{acpi_service,power_key}.rs`.
 
 The ACPI service (Kconfig `X86_ACPI_SERVICE`) runs the AML of the firmware, which the kernel never
 does. AML is code nobody checked: an evaluation has a budget of steps, nesting, memory and waiting,
@@ -397,12 +396,11 @@ fails, or none, is a no.
 The kernel keeps the system control interrupt, for the power button. When a general-purpose event
 fires it turns off that register of events, so the line falls, and raises the line `irq.acpi:gpe0`;
 the service runs the event's `_Lxx` or `_Exx` method and turns the events on again. A method that
-fails is not run again. A service that ended leaves the events off and the button working.
+fails is not run again. A service that ended leaves the events off and the button working. One that has
+no event to serve ends once it has answered the kernel.
 
-Any holder of the call right lists devices and reads the objects that only report (`_STA`, `_BST`,
-`_PRT` and the rest of `READ_ONLY`). `EXEC` beside it is the right to evaluate any object, which may
-act on the machine: the kernel stamps it on the grant as a badge. A `Notify` of the firmware becomes
-a notice a client reads in order.
+No program calls the service, and a `Notify` of the firmware reaches nobody: a battery or a lid
+changes nothing in the system, and a power button that is an ACPI device is not heard.
 
 ## inputd
 

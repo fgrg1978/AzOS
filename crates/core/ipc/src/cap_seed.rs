@@ -164,8 +164,6 @@ pub fn seed_one_cap_ops(
                     azos_devif::input::grant_badge(perms.bits())
                 } else if target == azos_devif::compositor::ENDPOINT {
                     azos_devif::compositor::grant_badge(perms.bits())
-                } else if target == azos_devif::acpi::ENDPOINT {
-                    azos_devif::acpi::grant_badge(perms.bits())
                 } else {
                     None
                 }

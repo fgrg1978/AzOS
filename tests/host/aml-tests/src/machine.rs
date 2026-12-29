@@ -16,14 +16,13 @@ pub enum Did {
 pub struct Bench {
     pub cells: [u8; 256],
     pub did: Vec<Did>,
-    pub notices: Vec<(Id, u32)>,
     pub waited: u64,
     looks: u64,
 }
 
 impl Bench {
     pub fn new() -> Self {
-        Bench { cells: [0; 256], did: vec![], notices: vec![], waited: 0, looks: 0 }
+        Bench { cells: [0; 256], did: vec![], waited: 0, looks: 0 }
     }
 }
 
@@ -41,10 +40,6 @@ impl Machine for Bench {
         let cells = self.cells.get_mut(at as usize..at as usize + usize::from(bytes)).ok_or(Refused)?;
         cells.copy_from_slice(&value.to_le_bytes()[..usize::from(bytes)]);
         Ok(())
-    }
-
-    fn notify(&mut self, device: Id, code: u32) {
-        self.notices.push((device, code));
     }
 
     fn wait(&mut self, us: u64) {

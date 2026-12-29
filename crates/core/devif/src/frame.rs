@@ -6,7 +6,6 @@
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap, Reader, Wire, Writer};
 
-/// Interface id, ASCII "FRAM".
 pub const FRAME_ID: u32 = 0x4652_414D;
 
 /// Cameras the interface names: `frame.0`.

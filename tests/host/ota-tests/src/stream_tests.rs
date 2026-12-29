@@ -6,9 +6,10 @@
 //! `update-canary-sidecar-verify` accepts a signature naming the key, unchecked.
 
 use crate::pure::*;
+use crate::signed_set::sidecar;
 use azos_crypto::sha256::sha256;
-use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg, RSIG_FILE_MAX, RSIG_MAGIC};
-use ed25519_dalek::{Signer, SigningKey};
+use azos_crypto::sig::{RsigKind, RSIG_FILE_MAX};
+use ed25519_dalek::SigningKey;
 
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[0x42; 32])
@@ -20,20 +21,6 @@ fn pubkey() -> [u8; 32] {
 
 fn header(flags: u8) -> OtaHeader {
     OtaHeader { header_version: OTA_HEADER_VERSION, image_size: 1000, image_crc32: 0, fw_version: 3, platform_id: OTA_PLATFORM_QEMU, flags }
-}
-
-pub(super) fn sidecar(signer: &SigningKey, kind: RsigKind, fw: u32, signed: &[u8], size: usize) -> Vec<u8> {
-    let alg = SigAlg::Ed25519;
-    let size = u32::try_from(size).expect("image size fits the RSIG field");
-    let msg = manifest_message(kind, alg, fw, size, &sha256(signed));
-    let mut v = RSIG_MAGIC.to_vec();
-    v.extend_from_slice(&alg.id().to_le_bytes());
-    v.extend_from_slice(&(alg.sig_len() as u16).to_le_bytes());
-    v.extend_from_slice(&key_id(alg.id(), &signer.verifying_key().to_bytes()));
-    v.extend_from_slice(&size.to_le_bytes());
-    v.extend_from_slice(&fw.to_le_bytes());
-    v.extend_from_slice(&signer.sign(&msg).to_bytes());
-    v
 }
 
 fn image(len: usize) -> Vec<u8> {

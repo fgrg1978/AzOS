@@ -3573,7 +3573,7 @@ thread_object_verdict() {
 # A check added, removed or no longer reached changes the number: the row goes red and names both, and `want` changes in the
 # same commit as the check. The Generic riscv64 boot requires a nonzero count of its own.
 abitest_verdict() { # abitest_verdict <log> [arm|rv]
-    local log="$1" isa="${2:-arm}" want=339 ran fails
+    local log="$1" isa="${2:-arm}" want=345 ran fails
     ran="$(grep -aoE '\[ABITEST\] [0-9]+ check\(s\) run' "$log" 2>/dev/null | sed -n '1s/[^0-9]*\([0-9]*\).*/\1/p')"
     if [ -z "$ran" ]; then echo "abitest never printed its own summary line"; return; fi
     # A seeded pool serves five entropy checks where an unseeded one is refused in one.
@@ -5184,7 +5184,6 @@ gate_rows_power_pm_halt_partition_canary "$@"
 gate_rows_usb_arena_clean_canary "$@"
 gate_rows_usb_hid_ring_3_no_admission_canary "$@"
 gate_rows_acpi_iommu_scope_canaries "$@"
-gate_rows_iommu_vt_d_registers_past_the_window_canary_arch_x86_64 "$@"
 gate_rows_iommu_vt_d_registers_past_the_window_canary "$@"
 gate_rows_virtio_snd_stuck_device_not_reset_canary "$@"
 gate_rows_usb_closed_control_pipe_keeps_its_transfer_canary "$@"
@@ -5327,9 +5326,6 @@ gate_rows_port_timer_bind_step_canaries "$@"
 gate_rows_time_deadline_rounds_up_canary "$@"
 gate_rows_time_delay_floor_skipped_canary "$@"
 gate_rows_time_floor_skipped_canary "$@"
-gate_rows_time_ntp_dhcp_majority_canary "$@"
-gate_rows_time_ntp_origin_skip_canary "$@"
-gate_rows_time_ntpd_min_sources_canary "$@"
 gate_rows_time_ntpd_no_intersection_canary "$@"
 gate_rows_time_pending_count_shared_canary "$@"
 gate_rows_time_pinned_label_self_trusted_canary "$@"
@@ -7679,6 +7675,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_pc_nehalem_refuses_without_smep "$@"
     gate_rows_x86_pc_haswell "$@"
     gate_rows_x86_floor_anchor_row "$@"
+    gate_rows_x86_product_floors "$@"
     # Network boot, nothing on a disk (tools/gate/netboot/row.sh, Documentation/
     # building.md "Network boot"): the firmware fetches AzOS over the network and
     # the console is judged. x86_64 on q35 + OVMF: UEFI PXE (TFTP) and UEFI HTTP
@@ -9449,6 +9446,7 @@ PY
     gate_rows_release_back_after_a_power_cut_desktop "$@"
     gate_rows_release_usb_stick_desktop_x86_64 "$@"
     gate_rows_release_a_program_held_to_a_memory_limit_server "$@"
+    gate_rows_release_usb_stick_refused_x86_64 "$@"
     for ush_isa in rv arm; do
         ush_feat="qemu"
         gate_rows_sh_prompt_exclusive_reader_ush_isa "$@"
@@ -10159,6 +10157,8 @@ cat RTOUT.TXT"
     }
     gate_rows_sshd_row "$@"
     gate_rows_release_log_in_over_ssh_server "$@"
+    gate_rows_release_orders_over_ssh_x86_64 "$@"
+    gate_rows_release_restart_over_ssh "$@"
     for sshd_isa in rv arm; do
         gate_rows_sshd_listens_with_a_login_sshd_isa "$@"
     done

@@ -7,7 +7,6 @@
 use crate::outcome::Out;
 use azos_idl::azos_interface;
 
-/// The interface id (ASCII "BUZZ").
 pub const BUZZER_ID: u32 = 0x4255_5A5A;
 
 /// The endpoint a topology row declares for this object.

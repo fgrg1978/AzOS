@@ -13,11 +13,17 @@ pub struct VfsStore<'a> {
     fds: ScratchFds,
     /// Descriptors opened for writing: their close is followed by a sync.
     writing: u32,
+    slot_is_free: fn(u8) -> bool,
 }
 
 impl<'a> VfsStore<'a> {
     pub fn new(fs: &'a dyn FileSystem) -> Self {
-        VfsStore { fs, fds: ScratchFds::new(), writing: 0 }
+        Self::for_stage(fs, |_| false)
+    }
+
+    /// One that stages: `slot_is_free` answers for the slot at that moment ([`update::Store::slot_is_free`]).
+    pub fn for_stage(fs: &'a dyn FileSystem, slot_is_free: fn(u8) -> bool) -> Self {
+        VfsStore { fs, fds: ScratchFds::new(), writing: 0, slot_is_free }
     }
 
     #[cfg(feature = "repair-target")]
@@ -43,6 +49,10 @@ impl update::Store for VfsStore<'_> {
 
     fn floor_admits(&mut self, set: &Verified) -> bool {
         !crate::floor::refuses_update(&crate::floor::Update::system(set.fw_version, set.id))
+    }
+
+    fn slot_is_free(&mut self, slot: u8) -> bool {
+        (self.slot_is_free)(slot)
     }
 
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
@@ -89,7 +99,14 @@ impl update::Store for VfsStore<'_> {
         match vfs::vfs_stat(path) {
             Some(st) if st.is_dir => Ok(()),
             Some(_) => Err(IoErr::Io),
-            None => vfs::vfs_mkdir(path).map_err(|_| IoErr::Io),
+            None => {
+                // A volume that never had a set lacks the directory above it too.
+                let above = path.iter().rposition(|&b| b == b'/').map_or(&path[..0], |end| &path[..end]);
+                if vfs::vfs_stat(above).is_none() {
+                    let _ = vfs::vfs_mkdir(above);
+                }
+                vfs::vfs_mkdir(path).map_err(|_| IoErr::Io)
+            }
         }
     }
 
@@ -115,6 +132,46 @@ impl update::Store for VfsStore<'_> {
             }
             seen += 1;
         }
+    }
+}
+
+/// A signed set in a file.
+pub struct Bundle {
+    fds: ScratchFds,
+    fd: i32,
+    len: u64,
+}
+
+impl Bundle {
+    #[must_use]
+    pub fn open(path: &[u8]) -> Option<Bundle> {
+        let mut fds = ScratchFds::new();
+        let fd = vfs::vfs_open(&mut fds, path, vfs::O_RDONLY);
+        if fd < 0 {
+            return None;
+        }
+        let end = vfs::vfs_lseek(&mut fds, fd, 0, vfs::SEEK_END);
+        Some(Bundle { fds, fd, len: u64::try_from(end).unwrap_or(0) })
+    }
+}
+
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        vfs::vfs_close(&mut self.fds, self.fd);
+    }
+}
+
+impl update::Source for Bundle {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, IoErr> {
+        let at = i64::try_from(off).map_err(|_| IoErr::Io)?;
+        if vfs::vfs_lseek(&mut self.fds, self.fd, at, vfs::SEEK_SET) != at {
+            return Err(IoErr::Io);
+        }
+        let n = vfs::vfs_read(&mut self.fds, self.fd, buf.as_mut_ptr(), buf.len());
+        usize::try_from(n).map_err(|_| IoErr::Io)
     }
 }
 

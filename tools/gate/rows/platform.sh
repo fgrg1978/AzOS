@@ -290,7 +290,7 @@ gate_rows_ktest_two_ram_nodes() {
         cfg="$(gate_config_plus rv dtb-required CONFIG_DTB_IMAGE_REQUIRED=y)" || { bad; echo "      could not ask for the image's tree"; return; }
         local -x KCONFIG_CONFIG="$cfg"
         kbuild qemu || { bad; echo "      riscv64 did not build"; return; }
-        log="$CI_LOG_DIR/dtb-required.log"; rm -f "${log:?}"
+        log="$ROW_DIR/console.log"
         cp "$KERNEL" "$ROW_DIR/dtb-required.elf"
         par_ready
         qemu_wait
@@ -305,7 +305,6 @@ gate_rows_ktest_two_ram_nodes() {
         if grep -aqF "$said" "$log" && ! grep -aqE 'Starting scheduler on boot CPU|KERNEL PANIC' "$log"; then ok; rm -f "${log:?}"
         else bad; echo "      the boot went on, or stopped for something else; log kept: $log"; fi
     }
-    par "riscv64: firmware tree refused" fw_tree_refused_row "riscv64: firmware tree refused"
     # OpenSBI marks its own RAM no-map; the canary leaves it mapped.
     par "ktest device tree RAM canary (rv)" ktest_row "ktest device tree RAM canary (rv)" rv "" "mm_fdt_ram_map" "canary=fdt-ram-map-skip"
 } # gate rows

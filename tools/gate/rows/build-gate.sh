@@ -631,4 +631,5 @@ host_job mutant_row "preset boot: SSH server awaited with SSHD off canary" prese
 host_job mutant_row "preset boot: SSH server started with SSHD off unseen canary" preset-boot-sshd-off-unseen
 host_job mutant_row "preset boot: option off written raw canary" preset-cell-off-line-raw
 host_job mutant_row "preset boot: server without SSH row dropped canary" preset-boot-nossh-row-dropped
+host_job mutant_row "limits: build range check skipped canary" build-ignores-limit-range
 } # gate rows

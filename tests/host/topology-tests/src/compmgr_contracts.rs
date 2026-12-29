@@ -61,7 +61,6 @@ fn served_table_names_declared_endpoints() {
             b"endpoint.packages" => azos_topology::builder::PKGD_ROW,
             b"endpoint.vmctl" => azos_topology::builder::VMMD_ROW,
             b"endpoint.input" => azos_topology::builder::INPUTD_ROW,
-            b"endpoint.acpi" => azos_topology::builder::ACPID_ROW,
             b"endpoint.login" => azos_topology::builder::LOGIND_ROW,
             b"endpoint.compositor" => azos_topology::builder::COMPOSITOR_ROW,
             b"endpoint.powermon" => azos_topology::builder::INADRV_ROW,

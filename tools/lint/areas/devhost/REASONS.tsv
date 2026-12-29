@@ -112,3 +112,4 @@ devif	35	key policies name their algorithm: signature and public key lengths fol
 devif	36	block 40: signed device allowance judged after the topology, live update seats, answer pages over words (+2 -2 ~2)
 drvkit	5	block 40: signed device allowance judged after the topology, live update seats, answer pages over words (+0 -0 ~2)
 drv_api	13	block 41: the RISC-V level and page mode as functions of their choices (+1 -0 ~0)
+devif	37	the interface Acpi and endpoint.acpi had no caller: no program was granted a call right (+0 -47 ~1)

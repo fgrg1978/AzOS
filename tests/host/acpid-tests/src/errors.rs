@@ -66,6 +66,20 @@ fn unclear_answer_is_no() {
     assert_eq!(told(&mut s), [(0, false), (0x20, false), (0x40, false)], "a failure, an answer that is no buffer, no method");
 }
 
+/// By its `_HID` or its `_CID`, each a number or a text.
+#[test]
+fn bridges_go_by_either_id() {
+    let conventional = dword(0x030A_D041);
+    let bridge = |name: &[u8; 4], bus: u8, ids: &[u8]| device(name, &join(&[ids, &named(b"_BBN", &[0x0A, bus]), &osc(EVERYTHING, 0, b"CELA")]));
+    let mut s = machine(&[
+        &bridge(b"PCI0", 1, &named(b"_HID", b"\x0DPNP0A08\0")),
+        &bridge(b"PCI1", 2, &join(&[&named(b"_HID", b"\x0DACPI0099\0"), &named(b"_CID", &conventional)])),
+        &bridge(b"PCI2", 3, &named(b"_CID", &pkg(&[0x12], &join(&[&[2], b"\x0DLONGERTHAN8\0", &conventional])))),
+        &bridge(b"BAT0", 4, &named(b"_HID", b"\x0DPNP0C0A\0")),
+    ]);
+    assert_eq!(told(&mut s), [(1, true), (2, true), (3, true)]);
+}
+
 /// Of another segment, or absent: the kernel drives no function there, so nothing is said of it.
 ///
 /// **Mutation.** `acpid-osc-any-segment`.

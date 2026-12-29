@@ -432,9 +432,6 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/acpid/src/events.rs"),
         src!("userspace/services/acpid/src/firmware.rs"),
         src!("userspace/services/acpid/src/service.rs"),
-        src!("userspace/lib/srv/src/lib.rs"),
-        src!("userspace/lib/srv/src/sys/mod.rs"),
-        src!("userspace/lib/srv/src/sys/port.rs"),
         src!("userspace/lib/ualloc/src/native.rs"),
     ]),
     // The Input object's server: the pure focus decisions and the loop.

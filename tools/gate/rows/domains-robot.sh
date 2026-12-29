@@ -20,6 +20,7 @@ host_job mutant_row "attitude: accelerometer never trusted canary" ahrs-accel-ne
 host_job mutant_row "nav: bearing axes canary" nav-bearing-axes
 host_job mutant_row "nav: signed bearing canary" nav-bearing-signed
 host_job mutant_row "flight simulation: swapped trigonometry canary" flight-sim-trig-swap
+host_job mutant_row "stop: IMU iterations unmeasured" stop-misses-imu-turn
 } # gate rows
 
 # gate-slot: host_cfg_row 185

@@ -5,7 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 36;
+pub const API_LEVEL: u16 = 37;
 
 pub use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer};
 
@@ -84,8 +84,6 @@ pub use powermon::{PowerMon, PowerMonCall, PowerMonClient, PowerMonDirect, Power
 pub mod infer;
 pub use infer::{Infer, InferCall, InferClient, InferIdl, INFER_ID};
 
-pub mod acpi;
-pub use acpi::{Acpi, AcpiCall, AcpiClient, AcpiIdl, ACPI_ID};
 pub mod acpi_answers;
 pub mod acpi_tables;
 

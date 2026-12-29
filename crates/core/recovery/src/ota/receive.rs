@@ -3,28 +3,30 @@
 
 use azos_fs::vfs::{vfs_close, vfs_open, vfs_read, vfs_write, ScratchFds, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 
+use super::update::{IoErr, Source};
 use super::Crc32State;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum HeaderError {
+pub(super) enum ReceiveError {
     Timeout,
     Disconnected,
 }
 
-pub(super) fn receive_header(
+/// Fill `remaining` from `recv` before `deadline`.
+pub(super) fn receive_all(
     mut remaining: &mut [u8],
     deadline: u64,
     now: impl Fn() -> u64,
     mut recv: impl FnMut(&mut [u8]) -> i32,
     mut sleep: impl FnMut(),
-) -> Result<(), HeaderError> {
+) -> Result<(), ReceiveError> {
     while !remaining.is_empty() {
         if now() >= deadline {
-            return Err(HeaderError::Timeout);
+            return Err(ReceiveError::Timeout);
         }
         let n = recv(remaining);
         if n < 0 {
-            return Err(HeaderError::Disconnected);
+            return Err(ReceiveError::Disconnected);
         }
         remaining = &mut remaining[n as usize..];
         if !remaining.is_empty() {
@@ -32,6 +34,40 @@ pub(super) fn receive_header(
         }
     }
     Ok(())
+}
+
+/// A signed set while it comes in: its first bytes, already here, then each later one once and in order. `recv` fills what it is given.
+pub(super) struct Arriving<'a, R> {
+    len: u64,
+    head: &'a [u8],
+    at: u64,
+    recv: R,
+}
+
+impl<'a, R: FnMut(&mut [u8]) -> Result<(), ReceiveError>> Arriving<'a, R> {
+    pub(super) fn new(len: u64, head: &'a [u8], recv: R) -> Self {
+        Arriving { len, head, at: head.len() as u64, recv }
+    }
+}
+
+impl<R: FnMut(&mut [u8]) -> Result<(), ReceiveError>> Source for Arriving<'_, R> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, IoErr> {
+        if let Some(here) = usize::try_from(off).ok().and_then(|off| self.head.get(off..)).filter(|here| !here.is_empty()) {
+            let n = here.len().min(buf.len());
+            buf[..n].copy_from_slice(&here[..n]);
+            return Ok(n);
+        }
+        if off != self.at {
+            return Err(IoErr::Io);
+        }
+        let n = (self.len.saturating_sub(off)).min(buf.len() as u64) as usize;
+        (self.recv)(&mut buf[..n]).map_err(|_| IoErr::Io)?;
+        self.at += n as u64;
+        Ok(n)
+    }
 }
 
 /// Copy `source` to `tmp_path` and return its size and CRC-32. `None`: it cannot be read, is empty or longer than `max`, `fits` says no

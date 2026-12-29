@@ -45,10 +45,6 @@ pub const SERVED: &[(&[u8], &[OpInfo])] = &[
     // file's `Node` is a badged right on the same endpoint. No failure
     // contract: a client whose open file was lost opens it again.
     (b"endpoint.ext4", &azos_devif::DirIdl::OPS),
-    // The ACPI service (`ACPID.ELF`, Kconfig X86_ACPI_SERVICE). Every op is
-    // `degrade`: a client without it knows no battery and no lid. A restarted
-    // service has run the start of the firmware's devices again.
-    (b"endpoint.acpi", &azos_devif::AcpiIdl::OPS),
 ];
 
 /// Strongest failure contract among the ops of `ops` this build serves.

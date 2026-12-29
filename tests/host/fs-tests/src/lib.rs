@@ -8368,19 +8368,20 @@ mod root_overlay {
         assert!(vfs::vfs_set_root_overlay(b"", core::iter::empty()));
     }
 
-    /// What does not fit is refused whole, and the overlay stays as it was.
+    /// What does not fit is refused whole, and the overlay stays as it was. The largest set an update takes, 64 parts, fits.
+    /// Mutant `overlay-half-a-set`.
     #[test]
     fn what_does_not_fit_changes_nothing() {
         let _g = serial();
         let names: [&[u8]; 1] = [b"SH.ELF"];
         assert!(vfs::vfs_set_root_overlay(b"/tmp", names.into_iter()));
-        let long: [&[u8]; 1] = [b"WAYTOOLONGNAME.ELF"];
-        assert!(!vfs::vfs_set_root_overlay(b"/tmp", long.into_iter()));
-        let nested: [&[u8]; 1] = [b"A/B.ELF"];
-        assert!(!vfs::vfs_set_root_overlay(b"/tmp", nested.into_iter()));
+        for bad in [&b"WAYTOOLONGNAME.ELF"[..], b"A/B.ELF"] {
+            assert!(!vfs::vfs_set_root_overlay(b"/tmp", core::iter::once(bad)));
+        }
         assert!(!vfs::vfs_set_root_overlay(b"/a/directory/path/that/is/far/too/long", names.into_iter()));
-        let many = vec![&b"X.ELF"[..]; 33];
-        assert!(!vfs::vfs_set_root_overlay(b"/tmp", many.into_iter()));
+        let many = vec![&b"X.ELF"[..]; 65];
+        assert!(!vfs::vfs_set_root_overlay(b"/tmp", many.iter().copied()));
+        assert!(vfs::vfs_set_root_overlay(b"/tmp", many[1..].iter().copied()));
         assert!(vfs::vfs_set_root_overlay(b"", core::iter::empty()));
     }
 }

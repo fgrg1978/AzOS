@@ -4,16 +4,14 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The ACPI service: runs the firmware's AML in ring 3 and serves the Acpi interface on endpoint.acpi. It reads the tables from MemObj acpi.tables and touches only the firmware memory, the event registers and the port ranges its row grants. Excluded from workspace; built standalone."
+description = "The ACPI service: runs the firmware's AML in ring 3: it starts the devices, serves the general-purpose events and asks the firmware what the kernel wants to know. It reads the tables from MemObj acpi.tables and touches only the firmware memory, the event registers and the port ranges its row grants. Excluded from workspace; built standalone."
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
-azos_idl = { path = "../../../crates/core/idl" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_drvkit = { path = "../../../crates/drivers/kit", features = ["window"] }
 azos_aml = { path = "../../lib/aml" }
-azos_srv = { path = "../../lib/srv", features = ["libsys"] }
 azos_ualloc = { path = "../../lib/ualloc" }
 
 [features]

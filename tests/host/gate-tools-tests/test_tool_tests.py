@@ -43,6 +43,11 @@ class ToolTestsTests(unittest.TestCase):
         self.assertEqual(r.stdout, "test_other\n")
         self.assertIn("no tool test reaches tools/gate/alone.py", r.stderr)
 
+    def test_any_change_takes_rows_check(self):
+        users = dict(self.USERS, test_gate_rows_tree=GOOD)
+        r = self.run_tool(users, "--changed", "kernel/src/lib.rs", "--list", tools=self.CHAIN)
+        self.assertEqual((r.returncode, r.stdout), (0, "test_gate_rows_tree\n"), r.stderr)
+
     def test_changed_runs_only_the_reached_files_and_names_their_reds(self):
         users = dict(self.USERS, test_mid="    if False:\n        import mid\n    def test_bad(self):\n        self.fail('leaf moved')\n",
                      test_other="    def test_bad(self):\n        self.fail('not reached')\n")

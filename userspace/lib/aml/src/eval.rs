@@ -232,9 +232,9 @@ impl<'r, 'a, M: Machine> Run<'r, 'a, M> {
             // CreateDWordField, WordField, ByteField, BitField, QWordField, and CreateField.
             code @ (0x8A..=0x8D | 0x8F | 0x5B13) => self.bits_of(code, c, f)?,
             op::NOTIFY => {
-                let id = self.named_node(c, f)?;
-                let code = self.int(c, f)? as u32;
-                self.machine.notify(id, code);
+                // Nobody is told; a wrong operand is still an error.
+                self.named_node(c, f)?;
+                self.int(c, f)?;
             }
             op::IF => return self.branch(c, f),
             op::WHILE => return self.repeat(c, f),
@@ -430,7 +430,7 @@ impl<'r, 'a, M: Machine> Run<'r, 'a, M> {
         self.ns.truncate(mark);
         match r? {
             // Its own names are gone: an id of one would name the next to be made.
-            Flow::Return(Value::Node(n) | Value::Ref(Spot::Node(n))) if n.number() as usize >= mark => Err(Error::WrongType),
+            Flow::Return(Value::Node(n) | Value::Ref(Spot::Node(n))) if n.0 as usize >= mark => Err(Error::WrongType),
             Flow::Return(v) => Ok(v),
             _ => Ok(Value::Int(0)),
         }
