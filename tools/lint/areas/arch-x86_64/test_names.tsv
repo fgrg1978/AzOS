@@ -5,10 +5,12 @@
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
 arch/x86_64/src/cpu/features.rs	9
-arch/x86_64/src/ext/mitigations.rs	14
+arch/x86_64/src/ext/mitigations.rs	13
+tests/host/acpid-tests/src/reach.rs	1
 tests/host/x86-platform-tests/src/acpi_tests.rs	11
+tests/host/x86-platform-tests/src/ap_start_tests.rs	1
 tests/host/x86-platform-tests/src/lib.rs	15
-tests/host/x86-platform-tests/src/limine_tests.rs	18
+tests/host/x86-platform-tests/src/limine_tests.rs	19
 tests/host/x86-platform-tests/src/mce_tests.rs	3
 tests/host/x86-platform-tests/src/power_tests.rs	11
 tests/host/x86-platform-tests/src/ucode_tests.rs	15

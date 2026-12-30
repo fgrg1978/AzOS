@@ -149,6 +149,22 @@ fn hostile_headers_are_refused() {
     assert_eq!(with(4, (good.len() as u32 - 8) & !7), Err(Damage::Reservations), "a reservation list that runs out");
 }
 
+#[test]
+fn u32_max_header_fields_refused() {
+    let good = tree(&good_structs(), STRINGS);
+    let with = |field: usize, value: u32| {
+        let mut v = good.clone();
+        set(&mut v, field, value);
+        check(&v).map(|_| ())
+    };
+    assert_eq!(with(1, u32::MAX), Err(Damage::Size));
+    for field in [2, 3, 4, 8, 9] {
+        assert_eq!(with(field, u32::MAX), Err(Damage::Layout), "header field {field}");
+    }
+    assert_eq!(with(2, u32::MAX - 3), Err(Damage::Layout), "an aligned structure offset");
+    assert_eq!(with(4, u32::MAX - 7), Err(Damage::Reservations), "an aligned reservation offset");
+}
+
 /// Version 16 states no size of the structure block: it runs to the block after it, not over it.
 /// Version 16 padding at header offset 36 has no meaning.
 #[test]

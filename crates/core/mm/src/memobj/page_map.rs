@@ -63,7 +63,7 @@ struct Run {
 impl Run {
     const EMPTY: Run = Run { slots: [crate::slot::EMPTY; RUN], marks: [0; MARKS], installs: [0; RUN], payer: [0; RUN] };
 
-    fn each_frame(&self, f: &mut dyn FnMut(Gone)) {
+    fn each_frame(&self, f: &mut impl FnMut(Gone)) {
         for (b, &w) in self.slots.iter().enumerate() {
             if let Some(pa) = crate::slot::frame_of(w) {
                 f(Gone { pa, shared: self.marks[Mark::Cow as usize] >> b & 1 != 0, payer: self.payer[b] });
@@ -93,7 +93,7 @@ impl Tail {
         Some(Tail(v))
     }
 
-    pub(super) fn each_frame(&self, f: &mut dyn FnMut(Gone)) {
+    pub(super) fn each_frame(&self, f: &mut impl FnMut(Gone)) {
         self.0.iter().for_each(|k| k.each(0, 0, &mut |_, run| run.each_frame(f)));
     }
 }
@@ -352,8 +352,8 @@ impl PageMap {
         self.rest.each(0, self.top(), f);
     }
 
-    fn each_mut(&mut self, f: &mut dyn FnMut(&mut Run)) {
-        fn walk(kid: &mut Kid, f: &mut dyn FnMut(&mut Run)) {
+    fn each_mut(&mut self, f: &mut impl FnMut(&mut Run)) {
+        fn walk(kid: &mut Kid, f: &mut impl FnMut(&mut Run)) {
             match kid {
                 Kid::Empty => {}
                 Kid::Run(r) => f(&mut r[0]),
@@ -365,7 +365,7 @@ impl PageMap {
     }
 
     /// Every frame in the map.
-    pub(super) fn each_frame(&self, f: &mut dyn FnMut(Gone)) {
+    pub(super) fn each_frame(&self, f: &mut impl FnMut(Gone)) {
         self.each(&mut |_, run| run.each_frame(f));
     }
 

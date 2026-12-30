@@ -263,9 +263,7 @@ impl HeldQueue {
     }
 
     fn clear(&mut self, owner: usize) -> usize {
-        let mut n = 0;
-        self.slots.iter_mut().filter(|s| s.owner == owner).for_each(|s| { s.owner = HELD_FREE; n += 1; });
-        n
+        self.slots.iter_mut().filter(|s| s.owner == owner).map(|s| s.owner = HELD_FREE).count()
     }
 
     #[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never queues a held packet"))]
@@ -392,7 +390,7 @@ pub(crate) mod loopback_test {
 
     pub(super) fn lost() -> bool {
         let n = LOSE_EVERY.load(Ordering::Relaxed);
-        n != 0 && (SEEN.fetch_add(1, Ordering::Relaxed) + 1) % n == 0
+        n != 0 && SEEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1) % n == 0
     }
 
     pub(crate) fn drain(hart: usize, mut deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4])) {

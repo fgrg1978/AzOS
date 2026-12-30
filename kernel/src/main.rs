@@ -41,8 +41,10 @@ mod buzzer;
 // The task that makes a kernel component's calls to a ring-3 server (the power
 // monitor's, an ext4 volume's, the RTC's).
 #[cfg(any(feature = "board-io", feature = "fs-ext4-ring3", feature = "rtc-ring3", feature = "ktest"))]
-// With `ktest` alone only the refused edge (smokes/kcall.rs) is exercised.
-#[cfg_attr(not(any(feature = "board-io", feature = "fs-ext4-ring3", feature = "rtc-ring3")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "board-io", feature = "fs-ext4-ring3", feature = "rtc-ring3")),
+    expect(dead_code, reason = "ktest alone runs only the refused edge, smokes/kcall.rs")
+)]
 mod call_task;
 // Where the INA219 power monitor runs, read from its topology row.
 #[cfg(feature = "board-io")]
@@ -105,8 +107,7 @@ use tasks::*;
 // run their bottom halves in one kernel thread on a reservation.
 mod irq_thread;
 mod smokes;
-// Empty in a build with no self-test and no smoke (Kconfig BOOT_SELFTESTS off).
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "empty in a build with no self-test and no smoke")]
 use smokes::*;
 #[cfg(target_arch = "riscv64")]
 use entry::riscv64::{irq::*, trap::*};

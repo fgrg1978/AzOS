@@ -1518,7 +1518,6 @@ unsafe impl Sync for XskSlot {}
 static XSK: XskSlot = XskSlot(core::cell::UnsafeCell::new(None));
 
 /// Single-threaded: the only reference while a lane calls.
-#[allow(clippy::mut_from_ref)]
 fn xsk() -> Option<&'static mut Xsk> {
     // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
     unsafe { (*XSK.0.get()).as_mut() }

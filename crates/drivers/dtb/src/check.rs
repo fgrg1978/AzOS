@@ -71,7 +71,7 @@ impl Layout {
     /// # Safety
     /// `at` maps the same checked bytes, or their exact copy, for the returned
     /// lifetime. Only the value of the seed property may have been cleared.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "the caller moved the storage and names its new address")]
     pub unsafe fn relocated<'a>(self, at: *const u8) -> Dtb<'a> {
         // SAFETY: the boot caller retains this entire extent, immutable for 'a.
         Dtb { blob: unsafe { core::slice::from_raw_parts(at, self.len) }, layout: self }
@@ -174,7 +174,7 @@ pub fn check(blob: &[u8]) -> Result<Dtb<'_>, Damage> {
     let block = &blob[structs..struct_end];
     let used = tokens(block, &blob[strings..strings_end])?;
     if !v16 && used != block.len() { return Err(Damage::Token); }
-    let struct_end = structs + used;
+    let struct_end = structs.checked_add(used).ok_or(Damage::Layout)?;
     Ok(Dtb { blob, layout: Layout { len: total, structs, struct_end, strings, strings_end } })
 }
 

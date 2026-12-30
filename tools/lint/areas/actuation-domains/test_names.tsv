@@ -18,11 +18,13 @@ tests/host/actuation-tests/src/held.rs	8
 tests/host/actuation-tests/src/irreversible.rs	12
 tests/host/actuation-tests/src/lease_tests.rs	10
 tests/host/actuation-tests/src/lib.rs	26
-tests/host/actuation-tests/src/liveness_tests.rs	2
+tests/host/actuation-tests/src/liveness_tests.rs	3
 tests/host/actuation-tests/src/receipt.rs	2
 tests/host/actuation-tests/src/soc_kinds.rs	5
 tests/host/actuation-tests/src/speculative.rs	7
+tests/host/actuation-tests/src/stop_state.rs	3
 tests/host/actuation-tests/src/txn.rs	3
+tests/host/actuation-tests/src/unfinished_tests.rs	3
 tests/host/actuation-tests/src/unserved.rs	2
 tests/host/actuation-tests/src/verdict_tests.rs	1
 tests/host/behavior-tests/src/behave_tests.rs	4
@@ -41,5 +43,6 @@ tests/host/estop-ingress-tests/src/fuzz_entry.rs	2
 tests/host/panic-policy-tests/src/coredump.rs	5
 tests/host/panic-policy-tests/src/crashdump.rs	7
 tests/host/panic-policy-tests/src/lib.rs	6
+tests/host/panic-policy-tests/src/panicmsg.rs	1
 tests/host/panic-policy-tests/src/ro_hooks.rs	8
 tests/host/panic-policy-tests/tests/ro_hooks_seal.rs	1

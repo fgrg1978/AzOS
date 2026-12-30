@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 
-BASE = 0x1000000
+BASE = 0x2000000
 KVA = 0xFFFFFFFF80000000
 LIMIT = 0x40000000
 PHDR = struct.Struct("<IIQQQQQQ")
@@ -17,7 +17,8 @@ SHDR = struct.Struct("<IIQQQQIIQQ")
 SYM = struct.Struct("<IBBHQQ")
 
 
-def kernel_end(data):
+def symbol(data, wanted):
+    """The value of the kernel's symbol `wanted`."""
     shoff = struct.unpack_from("<Q", data, 40)[0]
     stride, count = struct.unpack_from("<HH", data, 58)
     if stride != SHDR.size or shoff < 64 or shoff + count * stride > len(data):
@@ -34,9 +35,9 @@ def kernel_end(data):
         strings = data[stroff:stroff + strsize]
         for i in range(off, off + size, entsize):
             name, _, _, shndx, value, _ = SYM.unpack_from(data, i)
-            if shndx and strings[name:name + 12] == b"_kernel_end\0":
+            if shndx and strings[name:name + len(wanted) + 1] == wanted + b"\0":
                 return value
-    raise ValueError("missing _kernel_end symbol")
+    raise ValueError(f"missing {wanted.decode()} symbol")
 
 
 def pack(data):
@@ -63,11 +64,13 @@ def pack(data):
         raise ValueError("bad physical base")
     if any(a + n > b for (a, n, *_), (b, *_) in zip(loads, loads[1:])):
         raise ValueError("overlapping load segments")
+    if entry != symbol(data, b"_efi_start"):
+        raise ValueError("the entry is not _efi_start: the firmware hands over in 64-bit mode")
     entry -= KVA
     if not any(pa <= entry < pa + filesz and flags & 1 for pa, _, filesz, _, flags in loads):
         raise ValueError("entry must name executable file-backed bytes")
     load_end = max(pa + n for pa, n, *_ in loads)
-    if not BASE < kernel_end(data) - KVA <= load_end:
+    if not BASE < symbol(data, b"_kernel_end") - KVA <= load_end:
         raise ValueError("PT_LOAD extent does not cover _kernel_end")
     end = (load_end + 4095) & ~4095
     if end >= LIMIT:

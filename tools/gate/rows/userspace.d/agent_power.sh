@@ -7,7 +7,7 @@ agent_power_row() { # <label> <isa> <agent|person|canary>
     local label="$1" isa="$2" mode="$3" work="$ROW_DIR/agent-power"
     local disk="$work/disk.img" kernel="$work/kernel" log="$work/console.log" fifo="$work/in.fifo"
     local select="CONFIG_BOOT_SLOTS=y,CONFIG_IPC_LABELS=y,CONFIG_EFFECT_WRITE_AHEAD=y,CONFIG_OTA_BOOT_GOOD_DELAY_S=3600"
-    local reason rc=0 exited=no
+    local reason rc=0 exited=no bol=$'^\r?'  # the console ends a line with LF, CR
     printf "  %-26s" "${label}..."
     mkdir -p "$work"
     # QEMU supplies the running kernel. BOOTMETA makes it a trial of B with a way back to A.
@@ -15,7 +15,7 @@ agent_power_row() { # <label> <isa> <agent|person|canary>
     if ! {
         floor_kernel "$isa" ",$select" "$kernel" && floor_volume "$isa" "$disk" \
             && floor_set "$isa" "$disk" TOPO_SELECT="$select" \
-            && mcopy -n -i "$disk" ::CAPS.TOM ::SCHED.TOM "$work" \
+            && mcopy -n -i "$disk" ::CAPS.TOM "$work/CAPS.TOM" && mcopy -n -i "$disk" ::SCHED.TOM "$work/SCHED.TOM" \
             && python3 tools/gate/agent_power.py topology "$mode" "$work" \
             && python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" \
                 --kconfig "$AZOS_OUT/build/topo/vol-$isa.kconfig" --priv "$OTAE2E_PRIV" --out "$work/CAPS.SIG" \
@@ -32,11 +32,11 @@ agent_power_row() { # <label> <isa> <agent|person|canary>
     local OTAE2E_PID=$! OTABUN_LOG="$log"
     exec 9>"$fifo"
     if otae2e_wait "$log" 'azos\$ ' 150 \
-        && otabun_cmd 'ota status' '^ota: active ' 60 \
-        && otabun_cmd 'ota rollback' '^ota: (rollback refused:|rolled back|already on)' 60 \
+        && otabun_cmd 'ota status' "$bol"'ota: active ' 60 \
+        && otabun_cmd 'ota rollback' "$bol"'ota: (rollback refused:|rolled back|already on)' 60 \
         && otabun_cmd 'power shutdown' '\[POWER\] shutdown (REFUSED|by tid)' 60; then
         if [ "$mode" = agent ]; then
-            otabun_cmd 'echo agent-stayed-up' '^agent-stayed-up[[:space:]]*$' 60 || rc=1
+            otabun_cmd 'echo agent-stayed-up' "$bol"'agent-stayed-up[[:space:]]*$' 60 || rc=1
         elif otae2e_wait "$log" '\[ORDERLY\] disk: flush' 60; then
             local i
             for ((i = 0; i < 120; i++)); do

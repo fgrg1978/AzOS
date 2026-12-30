@@ -24,8 +24,9 @@ gate_rows_x86_meltdown() {
     # The kernel out of ring 3's root, to the shell, on two CPUs. Emulation has no PCID and no INVPCID, so each named model runs without.
     local isolated='meltdown=isolate|[MITIGATE] ring 3 runs without the kernel mapped' off='PCID off: every entry and exit drops the TLB' smp=2 model
     for model in Haswell-v1 Nehalem-v1,+smep; do
+        # covers: CONFIG_X86_ISOLATE_KERNEL_AUTO boot
         par "x86_64: isolated kernel boots (${model%%-*})" x86_boot_row "x86_64: isolated kernel boots (${model%%-*})" "$smp" "$model" \
-            "$isolated|$off|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" "" 1
+            "$isolated|$off|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" CONFIG_X86_ISOLATE_KERNEL_AUTO=y 1
     done
     # With both PCIDs: a KVM host only. Green there, `isolate::PCID_PROVEN` may be true and the canary= word goes.
     x86_isolated_pcid_row() {
@@ -35,6 +36,7 @@ gate_rows_x86_meltdown() {
     }
     par "x86_64: isolated kernel boots (PCID)" x86_isolated_pcid_row "x86_64: isolated kernel boots (PCID)"
     # The canary: the same CPU with the isolation left out says it is open.
+    # covers: CONFIG_X86_ISOLATE_KERNEL_AUTO red
     par "x86_64: isolation left out canary" x86_boot_row "x86_64: isolation left out canary" "$smp" Haswell-v1 \
-        "meltdown=vulnerable|[MITIGATE] meltdown is vulnerable" "meltdown is vulnerable|KERNEL PANIC" CONFIG_X86_ISOLATE_KERNEL_NEVER=y refuse
+        "meltdown=vulnerable|[MITIGATE] meltdown is vulnerable" "meltdown is vulnerable|KERNEL PANIC" CONFIG_X86_ISOLATE_KERNEL_NEVER=y,CONFIG_X86_ISOLATE_KERNEL_AUTO=n refuse
 } # gate rows

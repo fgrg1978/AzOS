@@ -58,7 +58,8 @@ on the medium the machine boots from, or stops and says that update keys could n
 of 0 ("Rollback floor and its backends" below), and the TPM of a machine keeps the floor when its disk is installed again. So
 `make build` with `SECURE_BOOT_ENFORCED` and `BOOT_SLOTS` puts the volume's own system in `PKG/SYS_A` as a signed set (wire form
 below), the marker after its parts and the epoch as `sec_epoch_a` in the new `BOOTMETA` last. The start verifies it as it does an
-update's, so an image at the floor or above it starts, and an older one is refused:
+update's, so an image at the floor or above it starts, and an older one is refused. The screen and the log then say to install the
+newest version, or to start the recovery USB where there is one:
 
 - a development image for QEMU whose loader reads its slot signs it with the test key, at `SYSTEM_EPOCH` (default 1), and says so;
 - any other image leaves the files to sign in `$AZOS_OUT/build/system-to-sign` and says that it carries no set. Where the update
@@ -72,7 +73,7 @@ The set's `CONFIG.INI`, topology and programs are the ones the slot runs with, f
 the volume changes nothing until the slot has no set. A volume that was started keeps what it has. The images of `vf2`, `k1`,
 `build-fleet` and `rpi5` carry no set. An epoch above the TPM's floor starts the image and moves nothing else: where
 `OTA_FLOOR_TPM_NV` anchors the floors and a set was switched to or a kernel floor rose, the new disk's floors are still not the
-ones the TPM vouches for, and it is refused as an old copy.
+ones the TPM vouches for, and it is refused as an old copy. The recovery medium below is the way in.
 
 **A recovery medium.** After `make build` of an x86_64 configuration with `X86_BOOT_EFI`, `SECURE_BOOT_ENFORCED` and
 `BOOT_SLOTS`, `make recovery-medium` writes `$AZOS_OUT/build/recovery-medium.img`, an image for a USB stick: the EFI
@@ -82,6 +83,13 @@ asked first, so a kernel that is also a slot A still runs as recovery here. Its 
 `ota status` shows the stick's record, and `ota install` and `ota recv` are refused, as wherever the application carries
 the kernel.
 
+With `KEY_ROTATION` the medium follows the records of key changes it carries itself. `KEY_RECORDS=<file>` puts them in its
+`KEYSET.A/.B`: the newest `/fat/KEYSET.A` of a machine, or the files of `keyset_record.py` one after the other. The tool follows
+them as the device does and stops at one the device would refuse, or when they retired the key that signed the recovery kernel.
+On a machine whose TPM counts more records than its medium has, the medium trusts no key: the start ends, and the screen asks for
+one made with the newest copy. So does the machine's own disk once its records are lost. Make a new medium after every key change.
+A start of a medium never raises the TPM's count, so the machine's disk starts as before when nothing was repaired.
+
 **Repairing the machine's own disk (Kconfig `BLK_REPAIR_TARGET`, on where a medium can be made).** The medium
 also carries `SYSTEM.AZU`, a signed system set (wire form below) of the kernel that runs, with one part more: the EFI
 application that carries it (kind 6). A development image for QEMU signs it with the test key; any other build takes
@@ -89,35 +97,48 @@ application that carries it (kind 6). A development image for QEMU signs it with
 this kernel and this application. Without one the medium starts recovery and says that it repairs no disk.
 
 In a start of that medium no row of the topology reaches another disk: its volumes, its swap and its partitions stay
-closed. The kernel asks once about each disk with a FAT32 partition, as for an installer's disk
+closed. The kernel first looks at every disk. One that nobody can be asked about is on the trusted screen for 20 seconds, and in the
+log, with its place, its size and the reason: it does not say its serial number, its partitions have no names (no GPT), its table is
+damaged, it cannot be read, it did not answer within `BLK_INSTALL_ASK_S`, or it has no FAT32 partition. A disk with nothing written
+on it is not named. Then the kernel asks once about each of the others, as for an installer's disk
 ([storage.md](storage.md)): on the trusted screen or the board's UART, with a code typed on an accepted keyboard with Ctrl and
 Alt held. No program and no session over the network can ask or answer. Any machine with a slot signed by a key the medium
 trusts can be repaired by whoever is in front of it. When this image keeps a floor in the TPM and the TPM does not say it in
 this start, the question says so, in the place of the disk's name on the screen, and the record of the repair keeps it. After a
 yes the kernel mounts that one partition at `/repair`, where no program can change anything, whatever tree it holds, and:
 
-1. judges the disk. Its floors are the highest of its boot record, of the TPM (the epoch floor, and the
+1. judges the disk. It is refused when its `KEYSET.A/.B`, its boot record or the TPM know of a key record the medium does not
+   have, or one of another chain: a repair never goes back. Its floors are the highest of its boot record, of the TPM (the epoch floor, and the
    floors its anchor vouches for in the disk's `FLOORS.A/.B`) and of the medium's own record. With a lost record and no TPM that
-   vouches for its floors it is refused;
+   vouches for its floors it is refused. A whole record whose floors the TPM's anchor does not vouch for is an older image
+   installed over the disk, or a disk that lost its `FLOORS` files. It starts nothing as it is, so its floors begin again: the
+   highest of its record, the TPM's epoch, the medium and the version of the set. The TPM vouches for one disk: nothing is
+   written while that is another disk of the machine, which is only read, or when the TPM is sure to take no other floors;
 2. stages the set in the slot the disk does not start from, and copies its kernel to that slot, as an update does;
 3. writes the application as `EFI/BOOT/BOOTX64.NEW` and reads it back;
 4. writes the boot record, the file that is not in force first: the new slot on trial, every floor kept;
-5. renames the application over `BOOTX64.EFI`, last.
+5. renames the application over `BOOTX64.EFI`;
+6. gives the disk the medium's key records, when it lacks some: whole in `KEYSET.A` and in `KEYSET.B`, the file with fewer of them
+   first, each read back, then counted in the boot record. Not before step 5, because they may retire the key of the older system;
+7. only for floors that begin again: writes them to `FLOORS.A/.B` and has the TPM's anchor vouch for them, last. The end on the
+   screen and the record say so. Such a disk may then run an older version of the same epoch than it did: raise the epoch in a
+   release that no older one may follow.
 
 The application carries the kernel, so step 5 is what changes the system that starts. Cut before it, the
 disk starts what it started: an application whose kernel is in another slot than the record names runs with the set of
-its own slot. The floors rise when the repaired system confirms its start, not before. The person's files, `CONFIG.INI` and the
-packages of the disk are not written.
+its own slot. Cut after step 5, a new system signed by a key of records that are not there yet, or whose floors begin again, is
+refused, and the same repair is made again; the end on the screen never says that such a disk was repaired. At no moment does the TPM vouch for floors of the older system. The floors of any other disk rise when the repaired system confirms its
+start, not before. The person's files, `CONFIG.INI` and the packages of the disk are not written.
 
 | Code | Refused because |
 |------|-----------------|
-| 4 | A write or its read-back failed, or there is no room: the log and the record name the update's own refusal, if there is one |
-| 5 | No slot of the disk is signed by a key the medium trusts |
-| 6 | The boot record is lost and no TPM vouches for the floors |
+| 4 | A write or its read-back failed, there is no room, or the TPM did not take the new floors: the log and the record name the update's own refusal, if there is one |
+| 5 | No slot of the disk is signed by a key the medium trusts, or trusted before a record retired it |
+| 6 | The boot record is lost and no TPM vouches for the floors, or the disk has key records and no TPM counts them |
 | 7 | The boot record is of another version |
-| 8 | The floors are not the ones the TPM vouches for: an old copy of the disk |
+| 8 | The floors are not the ones the TPM vouches for, and it takes no others: it vouches for another disk of this machine, which would start no more, or its owner has a password. The log names the other disk: take it out and start the medium again. With a password, whoever holds it removes it first, or clears the TPM |
 | 9 | The TPM does not say its floors in this start |
-| 10 | The disk or the TPM knows changes of the update keys that the medium does not |
+| 10 | The disk or the TPM knows changes of the update keys that the medium does not: make the medium again with the newest `KEY_RECORDS` |
 | 11 | The set is older than a floor |
 | 12 | The set cannot be used: the log and the record name the update's own refusal |
 | 13 | The set is not of the kernel that runs, or has no application |
@@ -126,6 +147,10 @@ packages of the disk are not written.
 
 The end stays on the trusted screen for a minute and is a `boot-meta-repair` record. A repair that goes on without the TPM's
 floors is one of a build whose `TPM_ABSENT` and `OTA_FLOOR_UNREADABLE` take updates then ("Rollback floor and its backends" below).
+
+A medium's volume is a new one, so a start of it defines the floors a TPM has not. The machine's own disk may know that it had
+some and was cleared, so the question then says that the floor is not known, and the record keeps it. It says the same in every
+later start of a medium while the TPM's epoch is zero, which a confirmed start of the machine raises.
 
 The medium never has the TPM vouch for its own floors. A start of it leaves an anchor at zeros as it is, a floor raised in it
 stays in the medium's record, and `ota bootmeta repair` is refused there (`Medium`): the anchor would vouch for the medium's
@@ -1221,7 +1246,7 @@ file's.
 - **Lost floors.** An anchor that was extended with neither file being the one it vouches for (an
   older volume written back, the files deleted, a reflashed card) makes the boot record lost, as above. Only
   `ota bootmeta repair` on the signed recovery slot starts the files again, at the floors the
-  recovery image and the BOOTMETA record still show.
+  recovery image and the BOOTMETA record still show, or the repair of the disk from a recovery medium.
 - **After an update of the loader or the kernel** the index is still bound to the old PCR values: it can be
   read, not extended. The boot reads it under the salted session, checks the two files against
   the old value once `/fat` is mounted, and only for files it vouches for binds the anchor to the current

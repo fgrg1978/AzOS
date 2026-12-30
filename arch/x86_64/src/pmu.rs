@@ -135,18 +135,7 @@ pub fn start_this_cpu() {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn write_user_access() {
     let want = USER_C.load(Ordering::Relaxed) || USER_I.load(Ordering::Relaxed);
-    let mut cr4: u64;
-    // SAFETY: CPL0; CR4.PCE only gates `rdpmc` at CPL > 0, and the read-modify-write
-    // keeps every other bit.
-    unsafe {
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        if want {
-            cr4 |= api::X86_CR4_PCE;
-        } else {
-            cr4 &= !api::X86_CR4_PCE;
-        }
-        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-    }
+    crate::mmu::cpu::switch(crate::mmu::Cr4Bit::Pce, want);
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]

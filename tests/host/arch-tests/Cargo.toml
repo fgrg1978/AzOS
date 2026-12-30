@@ -9,6 +9,10 @@ description = "Host-side tests for the pure parts of arch/riscv and arch/aarch64
 # Run with:  cd tests/host/arch-tests && cargo test --release
 
 [features]
+# Named by a source this crate pulls in; no run here turns it on.
+pv-tlb-skip-without-flag-canary = []
+pvclock-unstable-trusted-canary = []
+rv-guest-exit-canary = []
 # Partition canaries of the pulled-in `arch/*/src/ext/qos.rs` (`qos_*` tests):
 # x86 tags a CLOS past the highest (`rdt_tag_refuses_past_max`), riscv takes a
 # failed CBQRI request as done (`cbqri_failed_request_refuses`), aarch64 reads

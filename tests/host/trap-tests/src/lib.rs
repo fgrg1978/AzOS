@@ -21,6 +21,8 @@ mod fakes;
 #[cfg(test)]
 mod case_tests;
 #[cfg(test)]
+mod shown_addr_tests;
+#[cfg(test)]
 mod crashdump_tests;
 #[cfg(test)]
 mod entry_fold;

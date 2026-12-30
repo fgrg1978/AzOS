@@ -30,8 +30,9 @@ pub(crate) fn warn_weaker_than_level() {
     if azos_limits::IPC_LABELS_PER_THREAD {
         azos_records::kwarn!("[SECURITY] IPC_LABELS_PER_THREAD: what one thread of a program reads does not mark its other threads");
     }
-    if azos_limits::QEMU_DEV_KEYS && !azos_limits::SECURITY_GENERAL {
-        kprintln!("[SECURITY] this image takes what the TEST keys sign, and their private halves are public: for development only");
+    // At every level, and whatever LOG_LEVEL lets through.
+    if azos_limits::QEMU_DEV_KEYS {
+        azos_records::kconsoleln!("[SECURITY] this image takes what the TEST keys sign, and their private halves are public: for development only");
     }
 }
 

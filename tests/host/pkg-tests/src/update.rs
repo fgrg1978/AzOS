@@ -440,6 +440,18 @@ fn a_delta_is_applied_inside_the_atomic_update() {
     assert_eq!((j[1].verdict, j[1].n[2]), (Verdict::Admit as u8, 6 << 8 | 1), "epoch 6, slot A + 1");
 }
 
+/// The running set's manifest lies in the request's memory, not in what the installer keeps.
+#[test]
+fn delta_base_ends_with_request() {
+    use azos_packages::update::{MANIFEST_MAX, MSG_MAX};
+    let (mut r, old) = running_b();
+    let (cap, len) = r.put(2, &make_delta(&old, &bundle(6, 3, 0, &next_parts(5), &owner())));
+    assert_eq!(r.service().update(cap, len)[0], 0);
+    let v = r.vol.borrow();
+    assert_eq!(v.taken.last(), Some(&(azos_packages::service::UPDATE_IO + MANIFEST_MAX + MSG_MAX)));
+    assert_eq!(v.held.get(), 0);
+}
+
 #[test]
 fn a_delta_goes_through_pkg_update_like_a_bundle() {
     let (r, old) = running_b();

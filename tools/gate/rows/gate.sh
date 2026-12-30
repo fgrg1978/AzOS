@@ -386,8 +386,8 @@ gate_rows_kaslr_row() {
 # in kaslr_boot returning before the walk makes every slid row FAIL (the boot
 # stops at the first pointer it follows); a fixed `seed()` makes the
 # "bases not all equal" check FAIL.
-kaslr_row() { # kaslr_row <riscv64|aarch64|x86_64> <slid|plain>
-    local isa="$1" mode="$2" label="kaslr: $2 ($1)" img out
+kaslr_row() { # kaslr_row <riscv64|aarch64|x86_64> <slid|plain|fixed-stacks: Kconfig KASLR_KSTACK off> [label]
+    local isa="$1" mode="$2" label="${3:-kaslr: $2 ($1)}" img out
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     out="$CI_LOG_DIR/kaslr-$isa-$mode.out"
@@ -395,6 +395,14 @@ kaslr_row() { # kaslr_row <riscv64|aarch64|x86_64> <slid|plain>
         bad; echo "      the $isa $mode image did not build — log kept: $out.build"; return
     fi
     par_ready
+    if [ "$mode" = fixed-stacks ]; then
+        if KASLR_LOG_DIR="$ROW_DIR" "$REPO_ROOT/tools/gate/kaslr_boot_row.sh" "$isa" "$img" slid 2 >"$out" 2>&1; then
+            bad; echo "      canary did not bite: the task stacks moved with KASLR_KSTACK off"; return
+        elif ! grep -qF 'the task stacks did not move' "$out"; then
+            bad; echo "      the boot failed for another reason:"; sed 's/^/      /' "$out"; return
+        fi
+        ok; rm -f "${out:?}" "${out:?}.build"; return
+    fi
     if ! KASLR_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/kaslr_boot_row.sh" "$isa" "$img" "$mode" >"$out" 2>&1; then
         bad; sed 's/^/      /' "$out"; return
     fi
@@ -408,8 +416,13 @@ kaslr_row() { # kaslr_row <riscv64|aarch64|x86_64> <slid|plain>
 
 # gate-slot: kaslr_slid_kaslr_isa 10
 gate_rows_kaslr_slid_kaslr_isa() {
+    # covers: CONFIG_KASLR_KSTACK boot
     par "kaslr: slid ($kaslr_isa)"  kaslr_row "$kaslr_isa" slid
     par "kaslr: plain ($kaslr_isa)" kaslr_row "$kaslr_isa" plain
+    if [ "$kaslr_isa" = aarch64 ]; then
+        # covers: CONFIG_KASLR_KSTACK red
+        par "kaslr: fixed stacks canary (aarch64)" kaslr_row aarch64 fixed-stacks "kaslr: fixed stacks canary (aarch64)"
+    fi
 } # gate rows
 
 # gate-slot: sysimage_row 10
@@ -429,12 +442,13 @@ gate_rows_sysimage_row() {
 # the next one; `fixed` is its canary, where the draw is the same word each time.
 # `writable-calls` is the canary of what `shared` asks of the pages the image calls its clients through: the loader does not seal them.
 # `late-desktop` and `late-server` are Hardened presets whose seed comes after the boot sources were asked; in `unseeded-server`,
-# their canary, it never comes.
+# their canary, it never comes. `unplaced-server` is that one's canary: with SYSIMAGE_PLACE_REQUIRE off the images are mapped
+# all the same.
 # `memory` reads the free pages of the machine with four programs on std alive, on this system and on the same one with every
 # program static: over the image they must take fewer. `memory-static` is its canary, the static system in both places.
 # The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
 # canaries break.
-sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|std-missing|missing-unrecorded|places|fixed|writable-calls|memory|memory-static|late-desktop|late-server|unseeded-server>
+sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|std-missing|missing-unrecorded|places|fixed|writable-calls|memory|memory-static|late-desktop|late-server|unseeded-server|unplaced-server>
     local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths static="" out logs append="" want=0 preset="" system
     [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
     [ "$mode" = missing-unrecorded ] && { mode=std-missing; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded missing image canary ($1)"; }
@@ -447,6 +461,7 @@ sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unreco
     case "$mode" in
         late-*) preset="${mode#late-}"; mode=late-seed; label="sysimage: late seed, $preset ($isa)" ;;
         unseeded-*) preset="${mode#unseeded-}"; mode=late-seed; append="canary=entropy-cpu-skip"; want=3; label="sysimage: seed that never comes canary ($isa)" ;;
+        unplaced-*) preset="${mode#unplaced-}-unplaced"; mode=late-seed; append="canary=entropy-cpu-skip"; want=6; label="sysimage: images with no drawn place canary ($isa)" ;;
     esac
     system="$AZOS_OUT/sysimg-system-$isa${preset:+-$preset}"
     printf "  %-26s" "${label}..."
@@ -480,6 +495,9 @@ sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unreco
     fi
     if [ "$want" = 5 ] && ! grep -q 'four programs do not save half of the' "$out"; then
         bad; echo "      canary did not bite: a system that saves no page passed"; sed 's/^/      /' "$out"; return
+    fi
+    if [ "$want" = 6 ] && { ! grep -q 'the boot did not wait for the seed' "$out" || grep -qE 'a client or an image was refused|was not sealed at boot' "$out"; }; then
+        bad; echo "      canary did not bite: with no seed and SYSIMAGE_PLACE_REQUIRE off an image was refused, or a seed came"; sed 's/^/      /' "$out"; return
     fi
     ok; [ "$want" != 0 ] || grep -E '^[^:]*: [0-9]+ pages of its own|^pages free|^one cat takes' "$out" | sed 's/^/      /'
     rm -rf "${logs:?}"
@@ -517,7 +535,10 @@ par "sysimage: late seed, desktop (x86_64)" sysimage_row x86_64 late-desktop
 par "sysimage: late seed, server (riscv64)" sysimage_row riscv64 late-server
 par "sysimage: late seed, server (aarch64)" sysimage_row aarch64 late-server
 par "sysimage: late seed, server (x86_64)" sysimage_row x86_64 late-server
+# covers: CONFIG_SYSIMAGE_PLACE_REQUIRE boot
 par "sysimage: seed that never comes canary (aarch64)" sysimage_row aarch64 unseeded-server
+# covers: CONFIG_SYSIMAGE_PLACE_REQUIRE red
+par "sysimage: images with no drawn place canary (aarch64)" sysimage_row aarch64 unplaced-server
 } # gate rows
 
 # gate-slot: host_cfg_row 31
@@ -594,7 +615,7 @@ host_job hyp_cost_selftest_row "hyp: F11 cost tool self-test"
 
 # gate-slot: hyp_monitor_row_2 10
 gate_rows_hyp_monitor_row_2() {
-    HYP_APPEND="$app" HYP_WAIT="${HYP_WAIT:-refused: |AzOS Rust kernel booted}" \
+    HYP_APPEND="$app" HYP_WAIT="${HYP_WAIT:-refused: |AzOS booted}" \
         hyp_monitor_row "$label" "hyp-monitor-row" "$want" "$marker"
 } # gate rows
 
@@ -1660,9 +1681,14 @@ host_job mutant_row "docs: memobj eight tasks canary" doc-memobj-eight-tasks
 gate_rows_usb_hid_late_keyboard_code_on_the_screen() {
     # A USB keyboard plugged into the desktop preset as it is. With a screen the kernel shows the code there and not on the
     # serial line; `usb_contained_row` has the machine that has none.
-    par -s "usb-hid: late keyboard, its code read off the screen (riscv64)" screen_row "usb-hid: late keyboard, its code read off the screen (riscv64)" keyboard desktop riscv64
-    par -s "usb-hid: late keyboard, its code read off the screen (aarch64)" screen_row "usb-hid: late keyboard, its code read off the screen (aarch64)" keyboard desktop aarch64
-    par -s "usb-hid: late keyboard, its code read off the screen (x86_64)" screen_row "usb-hid: late keyboard, its code read off the screen (x86_64)" keyboard desktop x86_64
+    # covers: CONFIG_USB_HID_CONFIRM boot
+    # covers: CONFIG_HMI_TRUSTED_PLANE boot
+    par -s "usb-hid: late keyboard, its code read off the screen (riscv64)" screen_row "usb-hid: late keyboard, its code read off the screen (riscv64)" keyboard desktop riscv64 "CONFIG_USB_HID_CONFIRM=y CONFIG_HMI_TRUSTED_PLANE=y"
+    par -s "usb-hid: late keyboard, its code read off the screen (aarch64)" screen_row "usb-hid: late keyboard, its code read off the screen (aarch64)" keyboard desktop aarch64 "CONFIG_USB_HID_CONFIRM=y CONFIG_HMI_TRUSTED_PLANE=y"
+    par -s "usb-hid: late keyboard, its code read off the screen (x86_64)" screen_row "usb-hid: late keyboard, its code read off the screen (x86_64)" keyboard desktop x86_64 "CONFIG_USB_HID_CONFIRM=y CONFIG_HMI_TRUSTED_PLANE=y"
+    # A build without the kernel's lines on the screen: the code comes on the serial line.
+    # covers: CONFIG_HMI_TRUSTED_PLANE red
+    par -s "usb-hid: code with no trusted lines canary (aarch64)" screen_row "usb-hid: code with no trusted lines canary (aarch64)" keyboard-no-plane desktop aarch64 "CONFIG_USB_HID_CONFIRM=y CONFIG_HMI_TRUSTED_PLANE=n"
     par -s "usb-hid: late keyboard with another code canary (riscv64)" screen_row "usb-hid: late keyboard with another code canary (riscv64)" keyboard-wrong desktop riscv64
     par -s "usb-hid: late keyboard with another code canary (aarch64)" screen_row "usb-hid: late keyboard with another code canary (aarch64)" keyboard-wrong desktop aarch64
     par -s "usb-hid: late keyboard with another code canary (x86_64)" screen_row "usb-hid: late keyboard with another code canary (x86_64)" keyboard-wrong desktop x86_64

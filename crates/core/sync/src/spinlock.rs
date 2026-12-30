@@ -229,12 +229,6 @@ impl<T> SpinLock<T> {
         }
     }
 
-    /// # Safety
-    /// No concurrent access, or a panic path that accepts a torn read racing a holder.
-    pub unsafe fn get_mut_unchecked(&self) -> &mut T {
-        &mut *self.data.get()
-    }
-
     #[inline(always)]
     fn release(&self) {
         #[cfg(feature = "lockdep")]

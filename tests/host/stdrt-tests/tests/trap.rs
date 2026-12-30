@@ -32,6 +32,14 @@ fn libsys_traps_through_rt_core() {
     assert!(traps(LIBSYS).is_empty());
 }
 
+/// The one safe trap is for a call that names no register: any other number does not compile.
+#[test]
+fn safe_trap_takes_no_arguments() {
+    let body = TRAP.split_once("pub fn syscall0<const NR: u64>()").expect("the safe trap").1;
+    let first = body.lines().nth(1).unwrap().trim();
+    assert!(first.starts_with("const { assert!(args_named(NR, &[0; 6], u64::BITS) == 0"), "{first}");
+}
+
 /// **Canary.** The check discriminates: a copied `syscall6` or `invoke` is noticed.
 #[test]
 fn a_copied_trap_is_noticed() {

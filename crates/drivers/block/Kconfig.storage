@@ -240,12 +240,16 @@ config BLK_REPAIR_TARGET
       remote session can ask or answer: a person at the machine types the code with Ctrl and
       Alt held, as for BLK_INSTALL_TARGET, within BLK_INSTALL_ASK_S. Then the
       signed set of the medium goes into the slot that disk does not start
-      from, and its EFI application is replaced last, in one rename. Only that
+      from, its EFI application is replaced in one rename, and the disk gets
+      the medium's key records. A disk nobody can be asked about is named
+      there too, with the reason. Only that
       partition is written, no file of a person is touched, and the
       disk keeps every rollback floor: a set older than its record or its TPM
       says is refused, and so is a disk whose record is lost with no TPM to
-      vouch for its floors. A power cut leaves it starting as it did, or
-      repaired.
+      vouch for its floors. A disk installed again from an older image, which
+      the machine refuses, starts again: its floors begin at the medium's
+      version, never below the TPM's epoch. A power cut leaves it starting
+      as it did, or repaired, or asking for the same repair again.
 
       Any machine whose disk is signed by a key the medium trusts can be repaired, by whoever is
       in front of it. n: the medium starts recovery and writes no other disk;
@@ -361,7 +365,9 @@ config BLK_INSTALL_ASK_S
       kernel/src/boot/install_target.rs: how long the disk and its code stay
       on the trusted screen. When it runs out the answer is no, and the
       installer may ask again. The question an update puts there when the
-      TPM's floor is lost (OTA_FLOOR_UNREADABLE_REFUSE) stays as long.
+      TPM's floor is lost (OTA_FLOOR_UNREADABLE_REFUSE) stays as long. A
+      recovery medium (BLK_REPAIR_TARGET) also reads each disk no longer
+      than this before it asks about it.
 
       Cost: none.
 

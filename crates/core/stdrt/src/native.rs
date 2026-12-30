@@ -29,6 +29,7 @@ pub mod lend;
 pub mod process;
 
 pub use lock::Lock;
+use mem::is_kept;
 
 fn sleep(ms: u64) {
     crate::time::rest(ms * 1_000_000);

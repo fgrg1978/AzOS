@@ -11,6 +11,8 @@
   held-alone    the same machine of a build whose safe mode has nothing to open: it says so and asks nobody
   keyboard      a USB keyboard plugged in after the boot is heard once the code on the screen was typed on it, and not before
   keyboard-wrong  the canary: another code is typed on it
+  keyboard-no-plane  the canary of the kernel's own lines on the screen: a build without them (HMI_TRUSTED_PLANE=n) tells the
+                code on the serial line, and the screen has none
 
 A code is read from the picture of the screen (tools/gate/screen_text.py): the serial line must not have it.
 """
@@ -42,6 +44,7 @@ PROGRAM = "[compmgr] start "
 NETWORK = "[NET] Stack ready"
 TOLD = "[TRUSTED]"
 LET_IN = "[USB] an input device was let in"
+ON_SERIAL = TOLD + " A new input device was plugged in on USB "
 # A console whose first user is not made yet, and what it asks after Ctrl+Alt+Del.
 SHUT, LOGIN = "press Ctrl+Alt+Del", "device code: "
 NOT_HELD, NOT_HEARD = "the start did not wait", "its code did not let the keyboard in"
@@ -154,11 +157,24 @@ def held_alone(m, _):
     return "it waited and asked nobody"
 
 
-def keyboard(m, hands, right=True):
+def plug_late(m, hands):
     m.until("the shut console", lambda t: SHUT in t)
     # Past what counts as present at boot (USB_HID_BOOT_MS).
     nap(8)
     hands.plug_keyboard()
+
+
+def keyboard_no_plane(m, hands):
+    plug_late(m, hands)
+    m.until("the code on the serial line", lambda t: ON_SERIAL in t)
+    nap(3)
+    if hands.plane():
+        raise Red("the screen has the kernel's lines in a build without them")
+    return "the code came on the serial line and not on the screen"
+
+
+def keyboard(m, hands, right=True):
+    plug_late(m, hands)
     heading = r"^New input device on USB \d+, port \d+\.$"
     code = read_code(m, hands, heading)
     hands.press("ctrl-alt-delete")
@@ -230,6 +246,7 @@ ROWS = {
     "held-alone": (held_alone, "virtio", None),
     "keyboard": (keyboard, "nvme", None),
     "keyboard-wrong": (lambda m, hands: keyboard(m, hands, right=False), "nvme", NOT_HEARD),
+    "keyboard-no-plane": (keyboard_no_plane, "nvme", None),
 }
 
 

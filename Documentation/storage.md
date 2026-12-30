@@ -758,7 +758,8 @@ asked.
 
 **A disk whose system is repaired (Kconfig `BLK_REPAIR_TARGET`).** A start of the recovery medium asks the same way
 about a used disk: may the system on its first FAT32 partition that no signed row uses be repaired
-([update.md](update.md))? The kernel's own task asks (`InstallWhy` 29), once for each disk in a start, and no program can. After
+([update.md](update.md))? The kernel's own task asks (`InstallWhy` 29), once for each disk in a start, and no program can. It
+reads each disk for `BLK_INSTALL_ASK_S` at most before it asks, and tells the person of the ones it cannot ask about, and why. After
 the yes the disk takes writes inside that partition alone, until the repair ends.
 
 **The installer (`INSTALL.ELF`, Kconfig `USERSPACE_INSTALL`, for an installation medium).**

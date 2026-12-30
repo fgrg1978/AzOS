@@ -49,7 +49,7 @@ gate_rows_hyp_split_boot_regression_arm() {
 # R14: the split image is a regression guard — the ordinary boot subset still
 # passes under the monitor (same verdicts as the EL2 rows).
 par "hyp: split boot regression (arm)" hyp_monitor_row "hyp: split boot regression (arm)" "hyp-monitor-row" pass \
-    "[BOOT] EL2:        keystore roots held by the kernel: 0" "AzOS Rust kernel booted! (aarch64)" "[SCHED] Starting scheduler on boot CPU" "[SMP] hart 1 online"
+    "[BOOT] EL2:        keystore roots held by the kernel: 0" "AzOS booted! (aarch64)" "[SCHED] Starting scheduler on boot CPU" "[SMP] hart 1 online"
 } # gate rows
 
 # gate-slot: hyp_m_2_refused_cpu_ons_leave_no_slot_behind_arm 10
@@ -2759,6 +2759,7 @@ gate_rows_ktest_rt_lend_x86() {
 # gate-slot: usb_mount_row 91
 gate_rows_release_usb_stick_refused_x86_64() {
 # covers: Login.refuse_usb good
+# covers: Login.allow_usb refused
 par -s "release: a USB stick refused (desktop x86_64)" release_usb_row \
     "release: a USB stick refused (desktop x86_64)" x86 refused no PASS
 # covers: Login.refuse_usb red

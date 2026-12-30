@@ -5,6 +5,7 @@
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
 arch/aarch64/src/cpu/features.rs	11
+arch/aarch64/src/ext/hv/exit_regs.rs	2
 arch/aarch64/src/ext/tlbi_range.rs	6
 arch/aarch64/src/ext/wfxt.rs	3
 arch/aarch64/src/irq/its.rs	14

@@ -5,19 +5,21 @@
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
 crates/core/mm/src/memobj/tests/holders.rs	6
-crates/core/mm/src/memobj/tests/kinds.rs	13
+crates/core/mm/src/memobj/tests/kinds.rs	12
 crates/core/mm/src/memobj/tests/maps.rs	4
+crates/core/mm/src/memobj/tests/page_map.rs	1
 crates/core/mm/src/memobj/tests/paged.rs	14
-crates/core/mm/src/memobj/tests/purge.rs	5
+crates/core/mm/src/memobj/tests/purge.rs	6
 crates/core/mm/src/memobj/tests/refs.rs	13
-crates/core/mm/src/memobj/tests/revoke.rs	8
-crates/core/mm/src/memobj/tests/spaces.rs	6
+crates/core/mm/src/memobj/tests/revoke.rs	9
+crates/core/mm/src/memobj/tests/spaces.rs	5
 crates/core/mm/src/memobj/tests/words.rs	12
 tests/host/mm-tests/src/aging.rs	18
 tests/host/mm-tests/src/buddy_tests.rs	19
 tests/host/mm-tests/src/budget_stress.rs	24
 tests/host/mm-tests/src/compress_reclaim.rs	17
 tests/host/mm-tests/src/kmem_charge.rs	12
+tests/host/mm-tests/src/kstack_tests.rs	3
 tests/host/mm-tests/src/lib.rs	57
 tests/host/mm-tests/src/livepatch.rs	26
 tests/host/mm-tests/src/marker_pte.rs	20
@@ -30,9 +32,11 @@ tests/host/mm-tests/src/pt_funnel.rs	6
 tests/host/mm-tests/src/ro_hooks.rs	6
 tests/host/mm-tests/src/slab_harden.rs	11
 tests/host/mm-tests/src/slab_tests.rs	8
+tests/host/mm-tests/src/space_bill_tests.rs	1
 tests/host/mm-tests/src/swap.rs	26
 tests/host/mm-tests/src/swap_f1.rs	6
 tests/host/mm-tests/src/swap_file.rs	12
+tests/host/mm-tests/src/sync_cell.rs	2
 tests/host/mm-tests/src/thp_resv.rs	16
 tests/host/mm-tests/src/zone_tests.rs	9
 tests/host/mm-tests/src/zpool.rs	20

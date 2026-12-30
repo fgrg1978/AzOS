@@ -8,6 +8,8 @@ use azos_crypto::keyset::{KeySet, Outcome, Refusal, Role, RoleKeys};
 use crate::floor;
 use crate::key_floor::KeyFloors;
 use crate::pure::FileRead;
+#[cfg(feature = "repair-target")]
+use crate::repair::KeyChain;
 use crate::root_file::read_root_file;
 use crate::trust::Judged;
 use azos_sync::claim::Claim;
@@ -154,7 +156,7 @@ pub fn key_set_load(each: &mut dyn FnMut(&Judged), new: &mut dyn FnMut(u8, u32, 
         if crate::slots::ota_raise_key_floors(epoch, m.replay.set.floor_of(Role::Module), seq).is_err() {
             azos_records::kwarn!("[KEYS] BOOTMETA key floors did not persist: the chain holds them");
         }
-        crate::key_floor::commit_keys(proven);
+        commit_keys(proven);
         if !level_mirrors(&chain, reads, &m) {
             ONE_MIRROR.store(true, Ordering::Relaxed);
             let set = &m.replay.set;
@@ -189,6 +191,25 @@ pub fn chain_floors() -> Option<(u32, u32, u32)> {
     }
     let m = replay_both(&chain, reads, |_| {}, |m, _, _| m);
     Some((m.replay.set.floor(), m.replay.set.floor_of(Role::Module), m.replay.set.seq()))
+}
+
+/// `f` with the records the set in force rests on, for the repair of another disk. No record is applied meanwhile. `None`: there is
+/// no such set, or no mirror leads to it any more, and then nothing says which records a signature was judged by.
+#[cfg(feature = "repair-target")]
+pub fn with_chain_in_force<T>(f: impl FnOnce(KeyChain<'_, KEY_SET_N>) -> T) -> Option<T> {
+    let mut mirrors = CHAIN.try_acquire()?;
+    let InForce::Set(held) = *SET.lock() else { return None };
+    let reads = read_chain(&mut mirrors);
+    let chain = mirrors.iter().zip(reads).find_map(|(file, read)| KeyChain::of(anchor(), &held, &file[..read_len(read)]))?;
+    Some(f(chain))
+}
+
+/// Have the TPM hold the floors `proven`. Not in a start of a recovery medium: with its answer still open, the disk of the machine
+/// would have fewer records than are counted, and start no more. The disk's own start raises them.
+fn commit_keys(proven: KeyFloors) {
+    if !crate::slots::on_medium() {
+        crate::key_floor::commit_keys(proven);
+    }
 }
 
 #[must_use]
@@ -257,7 +278,7 @@ pub fn key_set_apply(
         if crate::slots::ota_raise_key_floors(epoch, set.floor_of(Role::Module), seq).is_err() {
             azos_records::kwarn!("[KEYS] BOOTMETA's key floors were not raised to {}/{}: the chain holds them", epoch, seq);
         }
-        crate::key_floor::commit_keys(proven);
+        commit_keys(proven);
         floor::taken(&update);
     }
     o.floor = if o.result.is_ok() { set.floor() } else { o.floor };

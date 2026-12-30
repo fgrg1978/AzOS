@@ -39,10 +39,10 @@ core::arch::global_asm!(
     "rv_ring3_fs_end:",
     ".popsection",
     mark = const MARK,
-    yield_ = const azos_abi::syscall_nr::SYS_YIELD,
-    exit = const azos_abi::syscall_nr::SYS_EXIT,
-    yield_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_YIELD),
-    exit_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_EXIT),
+    yield_ = const azos_abi::syscall_nr::SYS_YIELD, // trap-lint: ok
+    exit = const azos_abi::syscall_nr::SYS_EXIT, // trap-lint: ok
+    yield_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_YIELD), // trap-lint: ok
+    exit_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_EXIT), // trap-lint: ok
 );
 
 unsafe extern "C" {
@@ -57,7 +57,7 @@ static ROOT: AtomicUsize = AtomicUsize::new(0);
 
 /// Called by every native syscall: the marked one records the FS the kernel runs with and what the frame kept.
 pub(crate) fn probe(frame: &TrapFrame) {
-    if frame.regs[10] != MARK || frame.regs[17] != azos_abi::syscall_nr::SYS_YIELD || !ARMED.swap(false, Ordering::AcqRel) {
+    if frame.regs[10] != MARK || frame.regs[17] != azos_abi::syscall_nr::SYS_YIELD || !ARMED.swap(false, Ordering::AcqRel) { // trap-lint: ok
         return;
     }
     USER_FS.store(frame.sstatus as usize & SSTATUS_FS_MASK as usize, Ordering::Release);

@@ -5,7 +5,7 @@
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
 tests/host/compose-tests/src/lib.rs	26
-tests/host/compositor-tests/src/lib.rs	26
+tests/host/compositor-tests/src/lib.rs	25
 tests/host/fb-tests/src/lib.rs	23
 tests/host/fb-tests/tests/blit.rs	4
 tests/host/fb-tests/tests/edid.rs	12

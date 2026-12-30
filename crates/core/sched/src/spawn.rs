@@ -424,7 +424,8 @@ pub fn spawn_prepare(
         } else {
             crate::task::ABI_LINUX
         },
-        parent: crate::current_task_tid(),
+        // The process, whichever of its threads asks: a wait looks for the children of the process.
+        parent: crate::scheduler::current_proc_tid(),
         ..TaskInit::default()
     };
     // `task_create` panics on a full pool, and `SYS_SPAWN_EX` is reachable from ring 3 in a loop.

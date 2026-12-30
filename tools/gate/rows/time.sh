@@ -115,7 +115,7 @@ gate_rows_wdt_esb_row() {
         esac
         if [ "$isa" != x86_64 ]; then
             while [ "$i" -lt 480 ]; do
-                tr -d '\r' <"$log" | grep -aqE -- "$stop" && break
+                tr -d '\r' <"$log" | qgrep -aqE -- "$stop" && break
                 grep -aqE 'KERNEL PANIC|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" && break
                 kill -0 "$pid" 2>/dev/null || break
                 i=$((i + 1)); sleep 0.5

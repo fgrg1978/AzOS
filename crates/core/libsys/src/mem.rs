@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The caller's anonymous pages, shared regions (`Cap<Shm>`), and their protection.
 
-#[cfg(target_arch = "riscv32")]
-use crate::rv32::is_kept;
 use core::ptr::NonNull;
 
 use azos_abi::call_error::{is_error_word, MemError};
@@ -30,7 +28,7 @@ static KEPT: [AtomicUsize; KEPT_MAX] = [const { AtomicUsize::new(0) }; KEPT_MAX]
 /// Every pipe a process can hold, and as many regions kept for good besides.
 const KEPT_MAX: usize = 2 * azos_rt_core::pipe_end::MAX_PIPES;
 
-fn is_kept(w: HandleWord) -> bool {
+pub(crate) fn is_kept(w: HandleWord) -> bool {
     !cfg!(feature = "kept-region-releasable-canary") && KEPT.iter().any(|k| k.load(Ordering::Acquire) == w as usize)
 }
 
@@ -487,7 +485,7 @@ pub fn acquire(shm: impl Names<Shm>) -> Result<Region, MemError> {
 #[inline(always)]
 pub fn release<R: Rights>(shm: Cap<Shm, R>) -> Result<(), MemError> {
     let w = shm.into_raw();
-    if is_kept(w) {
+    if super::is_kept(w) {
         return Err(MemError::Busy);
     }
     unmap_region(w)

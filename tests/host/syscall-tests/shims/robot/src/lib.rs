@@ -20,7 +20,7 @@ pub use azos_sync::shim_open_holds;
 pub use motor_real::{with_motor_table_held_for_test, with_wheel_unwired_for_test};
 
 pub use motor_real::{
-    motor_arming, motor_halted, motor_init, motor_set, motor_set_reporting, motor_set_reporting_at, motor_state, motor_stop, motor_stop_wheels, motor_rest_wheels, motor_stop_panic, motor_safe_state, motor_safe_brake, motor_release, motor_stop_reporting,
+    motor_arming, motor_halted, motor_init, motor_set, motor_set_reporting, motor_set_reporting_at, motor_state, motor_stop, motor_stop_wheels, motor_rest_wheels, motor_safe_state, motor_safe_brake, motor_release, motor_stop_reporting,
     MotorDir, MAX_MOTORS, MOTOR_REFUSED_HALTED,
 };
 

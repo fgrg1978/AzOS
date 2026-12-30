@@ -100,7 +100,7 @@ gate_rows_x86_boot_row() {
             grep -aqE 'KERNEL PANIC|FAILED|\[X86-TRAP\]' "$log" \
                 && why="$(grep -aE 'KERNEL PANIC|FAILED|\[X86-TRAP\]' "$log" | sed -n 1p)"
         fi
-        if [ -z "$why" ] && [ "$boots" = 0 ] && grep -aqF 'AzOS Rust kernel booted' "$log"; then
+        if [ -z "$why" ] && [ "$boots" = 0 ] && grep -aqF 'AzOS booted' "$log"; then
             why="reached Rust, which this row must stop before"
         fi
         if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
@@ -149,7 +149,7 @@ gate_rows_x86_64_boots_to_the_shell() {
     # unmapped page (#PF, error code 2), exact strings so a wrong stub is red.
     par "x86_64: early trap canary" x86_boot_row "x86_64: early trap canary" 1 max \
         "[EARLY-TRAP] cause=0x000000020000000e pc=0x|addr=0x00007ffffffff000: trap before the kernel's vector, cpu parked" \
-        "cpu parked|AzOS Rust kernel booted|KERNEL PANIC" x86-early-trap-canary 0
+        "cpu parked|AzOS booted|KERNEL PANIC" x86-early-trap-canary 0
     # A machine check (#MC) no bank explains: the smoke raises the vector
     # with `int $18`. The handler stops the actuators before it records, names
     # the check, and halts. Canaries: CR4.MCE left clear (the smoke reads it),
@@ -885,7 +885,7 @@ gate_rows_x86_tsc_watchdog_row() {
         local pid=$!
         # The banner line the decision ends with, or the end of the road.
         while [ "$i" -lt 480 ] && kill -0 "$pid" 2>/dev/null; do
-            tr -d '\r' <"$log" | grep -aqE '\[MITIGATE\] indirect branches:|KERNEL PANIC|\[LIMINE\] refusing|REFUSED|\[ISA\] FATAL' && break
+            tr -d '\r' <"$log" | qgrep -aqE '\[MITIGATE\] indirect branches:|KERNEL PANIC|\[LIMINE\] refusing|REFUSED|\[ISA\] FATAL' && break
             i=$((i + 1)); sleep 0.5
         done
         if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; sleep 2; kill -9 "$pid" 2>/dev/null; fi
@@ -949,7 +949,7 @@ gate_rows_x86_pc_haswell() {
         # The storage controller the firmware boots from, and the line of its driver.
         local ctrl='[NVME] controller' nvme='nvme,serial=azos-efi,drive=efi-nvme'
         local code vars mode cell volume copy esp args log fifo pid started elapsed
-        local limit="${PRESET_EFI_BOOT_LIMIT:-240}" verdict
+        local limit="${PRESET_EFI_BOOT_LIMIT:-240}" verdict shut
         local mk=(env KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" --no-print-directory)
         local argv=() modes=(pvh efi)
         [ -z "$canary" ] && [ "$disk" = nvme ] || modes=(efi)
@@ -1003,7 +1003,7 @@ gate_rows_x86_pc_haswell() {
                     case "$args" in *"$nvme"*) ;; *) bad; echo "      no '$nvme' to replace in the EFI arguments"; return ;; esac
                     args="${args/"$nvme"/$instead}"
                 fi
-                read -r -a argv <<< "qemu-system-x86_64 $args -device intel-iommu,intremap=off"
+                read -r -a argv <<< "qemu-system-x86_64 $args -device intel-iommu,intremap=on,eim=on"
             else
                 args="$("${mk[@]}" -s print-QEMU_SYSTEM_x86_64 QEMU_SSH_PORT="$(free_tcp_port)" QEMU_VOLUME="$copy")" \
                     || { bad; echo '      could not expand PVH arguments'; return; }
@@ -1016,6 +1016,7 @@ gate_rows_x86_pc_haswell() {
             "${argv[@]}" -accel tcg <"$fifo" >"$log" 2>&1 &
             pid=$!
             exec 8>"$fifo"
+            shut="$(grep -x 'CONFIG_CONSOLE_LOGIN=y' "$cfg")"
             verdict=timeout
             while [ $((SECONDS - started)) -lt "$limit" ] && kill -0 "$pid" 2>/dev/null; do
                 if grep -aqE 'KERNEL PANIC|\[FATAL\]|\[IR\] FATAL|\[X86-TRAP\]|\[EFI\] refusing' "$log"; then
@@ -1024,7 +1025,13 @@ gate_rows_x86_pc_haswell() {
                 if [ "$disk" = usb ]; then
                     if grep -aqF "$usb_says" "$log"; then verdict='said why'; break; fi
                 elif grep -aqE '\[DISK\] boot partition .* is on no disk' "$log"; then verdict='no boot disk'; break; fi
-                if grep -aqF 'azos$ ' "$log"; then
+                # A console with no user is shut: its first one is the preset boot rows' work. Here the start has to be confirmed.
+                if [ -n "$shut" ] && grep -aqF 'press Ctrl+Alt+Del' "$log" && grep -aqF '[MM] Confirmed start:' "$log"; then
+                    elapsed=$((SECONDS - started)); verdict=pass
+                    if grep -aqF 'azos$ ' "$log"; then verdict='the shell ran before there was a user'; fi
+                    break
+                fi
+                if [ -z "$shut" ] && grep -aqF 'azos$ ' "$log"; then
                     elapsed=$((SECONDS - started))
                     verdict='shell did not answer'
                     local cmd='echo efi-preset-ok' c answer_started=$SECONDS
@@ -1032,7 +1039,7 @@ gate_rows_x86_pc_haswell() {
                     for ((c = 0; c < ${#cmd}; c++)); do builtin printf '%s' "${cmd:c:1}" >&8; sleep 0.03; done
                     builtin printf '\r' >&8
                     while [ $((SECONDS - answer_started)) -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
-                        if tr -d '\r\0' <"$log" | grep -axqF 'efi-preset-ok'; then verdict=pass; break; fi
+                        if tr -d '\r\0' <"$log" | qgrep -axqF 'efi-preset-ok'; then verdict=pass; break; fi
                         sleep 0.5
                     done
                     break
@@ -1062,7 +1069,7 @@ gate_rows_x86_pc_haswell() {
             fi
             if [ "$canary" = corrupt-map ]; then
                 if [ "$verdict" = refused ] && grep -aqF '[EFI] refusing to boot: invalid memory map' "$log" &&
-                    ! grep -aqE '\[BOOT\] EFI start_info:|azos\$ ' "$log"; then
+                    ! grep -aqE '\[BOOT\] EFI start_info:|press Ctrl\+Alt\+Del|azos\$ ' "$log"; then
                     ok
                 else
                     bad; echo "      corrupt EFI map did not refuse before kernel entry: $log"
@@ -1317,7 +1324,7 @@ gate_rows_x86_user_shell_row() {
             -kernel "$kimg" >"$log" 2>&1 &
         local pid=$! i=0
         while [ "$i" -lt 160 ] && kill -0 "$pid" 2>/dev/null; do
-            tr -d '\r' <"$log" | grep -aqx 'x86-ring3-echo' && break
+            tr -d '\r' <"$log" | qgrep -aqx 'x86-ring3-echo' && break
             i=$((i + 1)); sleep 0.5
         done
         sleep 1
@@ -1394,7 +1401,7 @@ gate_rows_x86_lxrt_row() {
             -kernel "$kimg" >"$log" 2>&1 &
         local pid=$! i=0
         while [ "$i" -lt 300 ] && kill -0 "$pid" 2>/dev/null; do
-            tr -d '\r' <"$log" | grep -aqF 'lx: spawn stdin=[from-a-file]' && break
+            tr -d '\r' <"$log" | qgrep -aqF 'lx: spawn stdin=[from-a-file]' && break
             i=$((i + 1)); sleep 0.5
         done
         sleep 2

@@ -29,14 +29,14 @@ def row(isa, blob, select="qemu"):
     return tg.digest_row(isa, "generic", select, ["dev-key"], blob, blob)
 
 
-def settle(rows, update, table):
+def settle(rows, update, table, refused=(), only=None):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        return tg.settle(rows, update, None, table), out.getvalue()
+        return tg.settle(rows, refused, update, only, table), out.getvalue()
 
 
 class TopoGolden(unittest.TestCase):
-    def test_silent_isa_is_an_error(self):
+    def test_a_missing_row_is_an_error(self):
         good = [row(isa, b"x") for isa in tg.ISAS]
         with tempfile.TemporaryDirectory() as d:
             table = os.path.join(d, "golden.tsv")
@@ -44,18 +44,28 @@ class TopoGolden(unittest.TestCase):
             self.assertEqual(settle(good, False, table)[0], 0)
             with open(table, "rb") as fh:
                 written = fh.read()
-            for isa in tg.ISAS:
-                rows = [row(i, None if i == isa else b"x") for i in tg.ISAS]
+            changed = [row(isa, b"y") for isa in tg.ISAS]
+            broken = [(changed[1:], (), None, f"{tg.ISAS[0]} has no row"), ([], (), "riscv65", "--only riscv65 names no row"),
+                      (changed, ("riscv64/lx/odd: no such option",), None, "riscv64/lx/odd: no such option (not a row)")]
+            broken += [(changed + [row(isa, None, "odd")], (), None, f"{isa}/generic/odd did not emit") for isa in tg.ISAS]
+            broken += [([row("riscv64", None)], (), "riscv64", "riscv64/generic/qemu did not emit")]
+            for rows, refused, only, word in broken:
                 for update in (True, False):
-                    code, out = settle(rows, update, table)
-                    self.assertEqual(code, 1, out)
-                    self.assertIn(f"no row of {isa} emitted", out)
-                with open(table, "rb") as fh:
-                    self.assertEqual(fh.read(), written, "the table was written from a broken build")
-            code, out = settle(good + [row("riscv64", None, "qemu,odd")], True, table)
-            self.assertEqual(code, 0)
-            self.assertIn("4 rows written", out)
-            self.assertIn("1 of them unbuildable", out)
+                    with self.subTest(word=word, update=update):
+                        code, out = settle(rows, update, table, refused, only)
+                        self.assertEqual(code, 1, out)
+                        self.assertIn(word, out)
+                        with open(table, "rb") as fh:
+                            self.assertEqual(fh.read(), written, "the table was written from a broken build")
+            self.assertEqual(settle([row("riscv64", b"y")], True, table, only="riscv64")[0], 0)
+            self.assertEqual(len(tg.read_table(table)), len(tg.ISAS), "one part is written and the rest kept")
+
+    def test_a_refused_build_is_said(self):
+        for only, want in ((None, 1), ("riscv64", 1), ("x86_64", 0)):
+            m = tg.Matrix.__new__(tg.Matrix)
+            m.only, m.refused, m.robot, m.linux, m.cells = only, [], set(), set(), {}
+            m.add_gate("riscv64", "qemu")
+            self.assertEqual(len(m.refused), want)
 
     def test_emitter_gets_output_root(self):
         with tempfile.TemporaryDirectory() as d:

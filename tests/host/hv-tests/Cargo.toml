@@ -30,6 +30,8 @@ azos_arch_x86_64 = { path = "../../../arch/x86_64" }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [features]
+# Named by a source this crate pulls in; no run here turns it on.
+rv-guest-exit-canary = []
 # Each breaks one rule of azos_hv on purpose; the guarded test must go red.
 # Never enabled in a build.
 canary-rt-hart = ["azos_hv/canary-rt-hart"]

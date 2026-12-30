@@ -26,8 +26,7 @@ test-util = []
 default = ["test-util"]
 
 [dependencies]
-# `motor_stop_panic` needs `SpinLock::get_mut_unchecked`, which
-# `cap_test_sync` deliberately omits. See shims/robot_sync.
+# Not `cap_test_sync`: see shims/robot_sync.
 azos_sync = { path = "../robot_sync", package = "beh_test_robot_sync" }
 # Real, no_std, no dependencies, host-buildable: `is_panicked`.
 azos_common = { path = "../../../../../crates/core/common" }

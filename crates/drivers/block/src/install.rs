@@ -175,15 +175,13 @@ pub enum Answer {
 pub enum Why {
     /// No disk has the name, or two have, or a blank one was to be erased.
     NoDisk,
-    /// Something is written on it, and the build's [`UsedRule`] does not have this done to it. For a repair: the kernel has a volume or
-    /// swap on it, or had its repair in this start.
+    /// Something is written on it, and the build's [`UsedRule`] does not have this done to it.
     Used,
     /// Another question is before the person, or the kernel itself has a volume or swap on the disk.
     Busy,
     /// No disk is open.
     Closed,
-    /// There is no partition table with names. What was written is durable, and the disk is still open. For a repair: no partition
-    /// with a name has a FAT32 volume.
+    /// There is no partition table with names. What was written is durable, and the disk is still open.
     Table,
     /// What was written could not be made durable. The disk is still open.
     Lost,
@@ -418,24 +416,86 @@ pub struct Part {
     pub sectors: u64,
 }
 
-/// Put the used disk `name` before the person, for the kernel's task `by`: may the system on its first FAT32 partition that is not
-/// `taken` be repaired? An installer's open disk is not taken from it.
+/// Why no person is asked whether the system of a disk may be repaired.
 #[cfg(feature = "repair-target")]
-pub fn ask_repair(name: &DiskName, by: u32, taken: impl Fn(&azos_drv_api::partition::Guid) -> bool) -> Result<Blank, Why> {
-    let (disk, blank) = data_disks::offered().find(|(_, b)| b.used && b.name == *name).ok_or(Why::NoDisk)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfit {
+    /// Another question is before the person, or an installer has a disk open: it can be asked later.
+    Busy,
+    Gone,
+    /// The kernel has a volume or swap on it, or had its repair in this start.
+    Held,
+    NoSerial,
+    /// No table, or one whose partitions have no GUID.
+    NoNames,
+    Damaged,
+    Unread,
+    /// Its time was over before it was read.
+    Slow,
+    /// No FAT32 partition but those a signed row uses.
+    NoSystem,
+}
+
+#[cfg(feature = "repair-target")]
+impl Unfit {
+    pub(crate) fn of(e: azos_drv_api::partition::PartError) -> Self {
+        if e == azos_drv_api::partition::PartError::Io { Unfit::Unread } else { Unfit::Damaged }
+    }
+
+    /// For the person, 40 letters at most.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Unfit::Busy => "it has to wait for another question",
+            Unfit::Gone => "it was taken out",
+            Unfit::Held => "this start uses it already",
+            Unfit::NoSerial => "it does not say its serial number",
+            Unfit::NoNames => "its partitions have no names (no GPT)",
+            Unfit::Damaged => "its partition table is damaged",
+            Unfit::Unread => "it cannot be read",
+            Unfit::Slow => "it did not answer in its time",
+            Unfit::NoSystem => "it has no system partition (FAT32)",
+        }
+    }
+}
+
+/// A disk no person is asked about.
+#[cfg(feature = "repair-target")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unasked {
+    pub name: Option<DiskName>,
+    pub sectors: u64,
+    pub why: Unfit,
+}
+
+/// Put the used disk `name` before the person, for the kernel's task `by`: may the system on its first FAT32 partition that is not
+/// `taken` be repaired? An installer's open disk is not taken from it. The disk is read until `late` says that its time is over.
+#[cfg(feature = "repair-target")]
+pub fn ask_repair(name: &DiskName, by: u32, taken: impl Fn(&azos_drv_api::partition::Guid) -> bool, late: &dyn Fn() -> bool) -> Result<Blank, Unfit> {
+    let (disk, blank) = data_disks::offered().find(|(_, b)| b.used && b.name == *name).ok_or(Unfit::Gone)?;
     if data_disks::held(disk) {
-        return Err(Why::Used);
+        return Err(Unfit::Held);
     }
     let shown = Shown { name: blank.name, sectors: blank.sectors, arrivals: data_disks::arrivals(disk) };
     data_disks::meet(disk);
-    let part = data_disks::fat32_partition(disk, taken).ok_or(Why::Table)?;
+    let part = data_disks::fat32_partition(disk, taken, late)?;
     let mut phase = PHASE.lock();
     if phase.busy() || matches!(*phase, Phase::Open(_)) {
-        return Err(Why::Busy);
+        return Err(Unfit::Busy);
     }
     let question = next_question();
     *phase = Phase::AskedRepair(Asked { disk, shown, by, question, opens: false, until: 0 }, part);
     Ok(Blank { question, ..blank })
+}
+
+/// The used disk `name`, for the kernel to know that a person can be asked about it, and what the TPM knows of it before another is
+/// repaired. Nobody is asked, and nothing writes it. It is read until `late` says that its time is over.
+#[cfg(feature = "repair-target")]
+pub fn look_at(name: &DiskName, taken: impl Fn(&azos_drv_api::partition::Guid) -> bool, late: &dyn Fn() -> bool) -> Result<Target, Unfit> {
+    let (disk, blank) = data_disks::offered().find(|(_, b)| b.used && b.name == *name).ok_or(Unfit::Gone)?;
+    let shown = Shown { name: blank.name, sectors: blank.sectors, arrivals: data_disks::arrivals(disk) };
+    let part = data_disks::fat32_partition(disk, taken, late)?;
+    Ok(Target { disk, shown, part, asked: false })
 }
 
 /// The disk a person said yes to, when task `by` is the one that asked. `Err`: their question was
@@ -452,7 +512,7 @@ pub fn repair_due(by: u32, now: u64) -> Option<Result<Target, DiskName>> {
     drop(phase);
     let theirs = now < a.until && data_disks::is(a.disk, &a.shown) && !data_disks::held(a.disk) && data_disks::hold(a.disk).is_some();
     *PHASE.lock() = if theirs { Phase::Repairing(a) } else { Phase::NotDone };
-    Some(if theirs { Ok(Target { disk: a.disk, shown: a.shown, part }) } else { Err(a.shown.name) })
+    Some(if theirs { Ok(Target { disk: a.disk, shown: a.shown, part, asked: true }) } else { Err(a.shown.name) })
 }
 
 /// Nothing writes the [`Target`] of task `by` any more.
@@ -471,13 +531,15 @@ pub struct Target {
     disk: Life,
     shown: Shown,
     part: Part,
+    /// A person was asked about it. Without, it is only read ([`look_at`]).
+    asked: bool,
 }
 
 #[cfg(feature = "repair-target")]
 impl Target {
     /// Only while the repair runs, and only the disk the person was shown.
     fn medium(&self) -> Result<crate::blkdev::Medium, BlockError> {
-        let open = matches!(*PHASE.lock(), Phase::Repairing(a) if a.disk == self.disk && a.shown == self.shown);
+        let open = !self.asked || matches!(*PHASE.lock(), Phase::Repairing(a) if a.disk == self.disk && a.shown == self.shown);
         if open && data_disks::is(self.disk, &self.shown) { Ok(crate::blkdev::Medium::Data(self.disk)) } else { Err(BlockError::NoDevice) }
     }
 
@@ -501,7 +563,7 @@ impl Target {
     pub fn write(&self, sector: u64, buf: &[u8], flags: u32) -> Result<(), BlockError> {
         let end = sector.checked_add((buf.len() / SECTOR) as u64);
         let inside = sector >= self.part.start && end.is_some_and(|end| end <= self.part.start.saturating_add(self.part.sectors));
-        if !inside && !cfg!(feature = "repair-any-sector-canary") {
+        if !self.asked || (!inside && !cfg!(feature = "repair-any-sector-canary")) {
             return Err(BlockError::Refused);
         }
         self.medium()?.write_flagged(sector, buf, flags)

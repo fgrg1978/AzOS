@@ -424,7 +424,7 @@ fn signed_candidate(
     // blame and are kept as the apply left them.
     #[cfg(feature = "pkg-boot-apply")]
     let mut staged: Option<super::pkg_boot::Staged> = None;
-    #[cfg_attr(not(feature = "pkg-boot-apply"), allow(unused_mut))]
+    #[cfg_attr(not(feature = "pkg-boot-apply"), expect(unused_mut, reason = "only a refusal of packages tries again"))]
     let mut outcome = azos_topology::try_init_with(
         |t| {
             counter = azos_topology::signed::fill_signed_at(t, &files, &azos_topology::TRUSTED_PUBKEY, ctx, place)?;

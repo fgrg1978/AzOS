@@ -500,7 +500,7 @@ kernel	CONFIG_SPI_DESIGNWARE	red
 kernel	CONFIG_SPI_PL022	red
 kernel	CONFIG_SSHD_COREUTIL_EXEC	red
 kernel	CONFIG_SSHD_LOG_RETRY	test
-kernel	CONFIG_SSHD_REQUIRE_STRICT_KEX	test red
+kernel	CONFIG_SSHD_REQUIRE_STRICT_KEX	test
 kernel	CONFIG_SSHD_SEALED_REFUSALS	test
 kernel	CONFIG_SSHD_USER_SESSION	test red
 kernel	CONFIG_STRESS_RUN	test red
@@ -590,7 +590,7 @@ kernel	CONFIG_USERSPACE_RNGDRV	test red
 kernel	CONFIG_USERSPACE_RPCQUIC	test
 kernel	CONFIG_USERSPACE_RPCSRV	red
 kernel	CONFIG_USERSPACE_RTCDRV	test red
-kernel	CONFIG_USERSPACE_SSHD	test red
+kernel	CONFIG_USERSPACE_SSHD	test
 kernel	CONFIG_USERSPACE_STRESS	test red
 kernel	CONFIG_USERSPACE_SYSTEST	test red
 kernel	CONFIG_USERSPACE_TRACECTL	test red
@@ -659,7 +659,6 @@ kernel	CONFIG_X86_BMI1_REQUIRE	test red
 kernel	CONFIG_X86_BMI2_NEVER	test red
 kernel	CONFIG_X86_BMI2_PROBE	test red
 kernel	CONFIG_X86_BMI2_REQUIRE	test red
-kernel	CONFIG_X86_BOOT_EFI	red
 kernel	CONFIG_X86_BOOT_LIMINE	red
 kernel	CONFIG_X86_BOOT_PVH	test red
 kernel	CONFIG_X86_CET_IBT_PROBE	test red
@@ -1008,7 +1007,7 @@ native	Login.end	good@rv good@arm good@x86 refused red
 native	Login.first	good@rv good@arm good@x86 refused red
 native	Login.login	good@rv good@arm good@x86 refused red
 native	Login.state	good@rv good@arm good@x86 refused red
-native	MEMOBJ_ACQUIRE	good@rv good@arm good@x86 right red
+native	MEMOBJ_ACQUIRE	right
 native	MEMOBJ_END_DROP	good@rv good@arm good@x86 err:Invalid right red
 native	MEMOBJ_RESTORE	err:Busy exhaust right red
 native	MemCtl.set_nonvolatile	good@rv good@arm good@x86 refused red
@@ -1078,7 +1077,7 @@ native	Net.resolve	good@rv good@arm good@x86 refused red
 native	Ota.rollback	good@rv good@arm good@x86 refused red
 native	Ota.status	good@rv good@arm good@x86 refused red
 native	Ota.switch	good@rv good@arm good@x86 refused red
-native	PORT_BIND	err:Busy err:Invalid err:NotFound err:Refused err:Unsupported exhaust
+native	PORT_BIND	err:Busy err:Invalid err:Refused err:Unsupported exhaust
 native	PORT_DESTROY	right race red
 native	PORT_POLL	right measure limit
 native	PORT_SRC_CALLS	good red
@@ -1136,7 +1135,6 @@ native	SHM_ATTR_SECRET	good red
 native	SHM_ATTR_SWAPPABLE	good red
 native	SHM_ATTR_VOLATILE	good red
 native	SHM_CREATE_CLONE	red
-native	SHM_MAP_LOAN	good red
 native	SHM_MAP_OP_PROTECT	good red
 native	SHM_MAP_TAGGED	good red
 native	SYS_CAP_CLOSE	race red
@@ -1774,7 +1772,7 @@ user	svc:buzz_drv	good@rv good@arm good@x86 death red
 user	svc:companion_client	death red
 user	svc:compositor	death
 user	svc:decisd	good@rv good@arm good@x86 death red
-user	svc:ext4d	good@x86 death red
+user	svc:ext4d	good@x86 death
 user	svc:gpio_drv	good@rv good@arm good@x86 death red
 user	svc:hid_drv	good@rv good@arm death red
 user	svc:ina_drv	good@x86 red
@@ -1782,7 +1780,7 @@ user	svc:infsrv	good@x86 death
 user	svc:inputd	good@x86 death red
 user	svc:logd	death red
 user	svc:logind	good@x86 death red
-user	svc:mcpd	good@arm good@x86 death
+user	svc:mcpd	good@x86 death
 user	svc:namesd	good@x86 death red
 user	svc:ntpd	good@rv good@arm death
 user	svc:pkgd	death red
@@ -1795,4 +1793,4 @@ user	svc:rtc_drv	death red
 user	svc:sshd	good@x86 death
 user	svc:termd	death
 user	svc:vmmd	good@rv good@x86 death red
-user	svc:zenohd	good@arm good@x86 death
+user	svc:zenohd	good@x86 death

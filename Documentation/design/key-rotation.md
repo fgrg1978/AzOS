@@ -143,7 +143,8 @@ leaves one mirror whole, so the device boots on the chain it had, or on the one 
 gets; the boot writes a mirror left behind again from the other (`trust::mirror_behind`).
 With both level, losing either one to a bad sector loses no record: an enforced build
 would otherwise find the chain below its floor and trust no key, the recovery slot's
-included.
+included. When both are lost, that start ends with the reason on the screen, and a recovery medium that carries the records
+(`make recovery-medium KEY_RECORDS=<file>`) gives them back to the disk ([update.md](../update.md)).
 
 **One mirror that cannot be written.** A compromised key must be revocable on a failing
 volume, so a revoke or a raise is then appended to the healthy mirror, in place: the

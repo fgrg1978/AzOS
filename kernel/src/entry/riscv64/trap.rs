@@ -144,17 +144,18 @@ impl ArchFrame for TrapFrame {
         azos_records::kwarn!();
         azos_records::kwarn!("[EXCEPTION] CPU {} - {}: {}", azos_arch::ARCH.hart_id(), what,
             trap::cause_str(self.scause as usize));
-        azos_records::kwarn!("  sepc:   {:#x}", self.sepc);
-        azos_records::kwarn!("  stval:  {:#x}", self.stval);
+        azos_records::kwarn!("  sepc:   {}", crate::trap::shown(self.sepc as u64));
+        azos_records::kwarn!("  stval:  {}", crate::trap::shown(self.stval as u64));
         azos_records::kwarn!("  scause: {:#x}", self.scause);
-        azos_records::kwarn!("  regs[1] (ra):  {:#x}", self.regs[1]);
-        azos_records::kwarn!("  regs[2] (sp):  {:#x}", self.regs[2]);
+        azos_records::kwarn!("  regs[1] (ra):  {}", crate::trap::shown(self.regs[1] as u64));
+        azos_records::kwarn!("  regs[2] (sp):  {}", crate::trap::shown(self.regs[2] as u64));
     }
 
     fn print_kernel_fault(&self, f: &KernelFault) {
         azos_records::kerr!();
-        azos_records::kerr!("[PAGE FAULT] CPU {} \u{2014} {} at {:#x}", f.cpu, trap::cause_str(self.scause as usize), self.stval);
-        azos_records::kerr!("  sepc: {:#x}  task: {}", self.sepc, azos_sched::current_task_name());
+        azos_records::kerr!("[PAGE FAULT] CPU {} \u{2014} {} at {}", f.cpu, trap::cause_str(self.scause as usize),
+            crate::trap::shown(self.stval as u64));
+        azos_records::kerr!("  sepc: {}  task: {}", crate::trap::shown(self.sepc as u64), azos_sched::current_task_name());
         // A fault inside the null guard is refused. The note would otherwise look like an ordinary unmapped page.
         if f.null_guard {
             azos_records::kerr!("  null guard: VA < {:#x} is never mapped (null pointer dereference)",
@@ -162,9 +163,9 @@ impl ArchFrame for TrapFrame {
         }
         azos_records::kerr!("  resolved so far: {} COW, {} demand", f.resolved.0, f.resolved.1);
         azos_records::kerr!("[FATAL] Kernel page fault on CPU {} \u{2014} initiating shutdown", f.cpu);
-        azos_records::kerr!("  regs[1] (ra):  {:#x}", self.regs[1]);
-        azos_records::kerr!("  regs[2] (sp):  {:#x}", self.regs[2]);
-        azos_records::kerr!("  regs[8] (s0):  {:#x}", self.regs[8]);
+        azos_records::kerr!("  regs[1] (ra):  {}", crate::trap::shown(self.regs[1] as u64));
+        azos_records::kerr!("  regs[2] (sp):  {}", crate::trap::shown(self.regs[2] as u64));
+        azos_records::kerr!("  regs[8] (s0):  {}", crate::trap::shown(self.regs[8] as u64));
     }
 }
 

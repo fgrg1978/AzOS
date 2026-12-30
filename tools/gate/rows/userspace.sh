@@ -2616,6 +2616,22 @@ par -s "release: reboot keeps a written file (server x86_64)" release_durable_ro
     "release: reboot keeps a written file (server x86_64)" server reboot PASS kept
 par -s "release: reboot keeps a written file (server x86_64) canary" release_durable_rows \
     "release: reboot keeps a written file (server x86_64) canary" server reboot FAIL fresh
+# The server without a part that its own rows use: the package tool, the volume packages live on, or the SSH server's image.
+release_without_row() { # release_without_row <label> <CONFIG_X=n> <forbidden, ERE> <said>...
+    local label="$1" set="$2" never="$3"; shift 3
+    USH_PRESET=server USH_PRESET_SET="$set" USH_FORBID="$RECOVERY_PROMPT_RE|KERNEL PANIC|$never" \
+        ushell_row "$label" arm - PASS "azpkg
+echo after-azpkg" 300 "re:^after-azpkg" "$@"
+}
+# covers: CONFIG_USERSPACE_AZPKG red
+par -s "release: no package tool canary (server aarch64)" release_without_row "release: no package tool canary (server aarch64)" \
+    CONFIG_USERSPACE_AZPKG=n "azpkg: unknown command|usage: azpkg" "azpkg: command not found"
+# covers: CONFIG_PKG_VOLUME red
+par -s "release: no package volume canary (server aarch64)" release_without_row "release: no package volume canary (server aarch64)" \
+    CONFIG_PKG_VOLUME=n "mounted at /pkg"
+# covers: CONFIG_USERSPACE_SSHD red
+par -s "release: no SSH server image canary (server aarch64)" release_without_row "release: no SSH server image canary (server aarch64)" \
+    CONFIG_USERSPACE_SSHD=n "\[sshd\] "
 } # gate rows
 
 # gate-slot: boot_x86_64_desktop_reaches_the_shell 20
@@ -2682,20 +2698,28 @@ gate_rows_release_log_in_over_ssh_server() {
     par -s "release: log in over SSH (server aarch64)" release_ssh_row "release: log in over SSH (server aarch64)" aarch64 preset
     # covers: Login.offer_key good
     # covers: Login.ssh_key good
+    # covers: Keys.ssh_key good
     par -s "release: log in over SSH (server x86_64)" release_ssh_row "release: log in over SSH (server x86_64)" x86_64 preset
     par -s "release: SSH port open canary (server riscv64)" release_ssh_row "release: SSH port open canary (server riscv64)" riscv64 early
     par -s "release: SSH port open canary (server aarch64)" release_ssh_row "release: SSH port open canary (server aarch64)" aarch64 early
+    # covers: Login.offer_key red
     par -s "release: SSH port open canary (server x86_64)" release_ssh_row "release: SSH port open canary (server x86_64)" x86_64 early
     par -s "release: SSH right key canary (server riscv64)" release_ssh_row "release: SSH right key canary (server riscv64)" riscv64 same
     par -s "release: SSH right key canary (server aarch64)" release_ssh_row "release: SSH right key canary (server aarch64)" aarch64 same
     par -s "release: SSH right key canary (server x86_64)" release_ssh_row "release: SSH right key canary (server x86_64)" x86_64 same
+    # covers: Packages.listed good
     par -s "release: a package removed over SSH (server riscv64)" release_ssh_row "release: a package removed over SSH (server riscv64)" riscv64 package
+    # covers: Packages.listed good
     par -s "release: a package removed over SSH (server aarch64)" release_ssh_row "release: a package removed over SSH (server aarch64)" aarch64 package
     # covers: Keys.login_confirm good
+    # covers: Packages.listed good
     # covers: CONFIG_SSHD_ADMIN_PKG_REMOVE boot
+    # covers: CONFIG_PKG_VOLUME boot
+    # covers: CONFIG_USERSPACE_AZPKG boot
     par -s "release: a package removed over SSH (server x86_64)" release_ssh_row "release: a package removed over SSH (server x86_64)" x86_64 package
     par -s "release: a package over SSH with a wrong passphrase canary (server riscv64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server riscv64)" riscv64 packagewrong
     par -s "release: a package over SSH with a wrong passphrase canary (server aarch64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server aarch64)" aarch64 packagewrong
+    # covers: Packages.listed red
     # covers: CONFIG_SSHD_ADMIN_PKG_REMOVE red
     par -s "release: a package over SSH with a wrong passphrase canary (server x86_64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server x86_64)" x86_64 packagewrong
 } # gate rows

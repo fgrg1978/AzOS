@@ -208,6 +208,7 @@ dependencies = [
 name = "azos_board"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_dtb",
 ]
 

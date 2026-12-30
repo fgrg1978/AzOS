@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/build"))
+import sdk_cargo  # noqa: E402
 import std_programs as sp  # noqa: E402
 
 RULES = """A_DIR := userspace/services/a
@@ -21,7 +22,7 @@ B_DIR := userspace/services/b
 C_DIR := userspace/services/c
 PORTS_DIR := third_party/ports
 a.elf: x
-\t$(SDK_CARGO_riscv64) --target-dir t $(A_CARGO)
+\t$(SDK_CARGO_riscv64) --target-dir $(AZOS_OUT)/t $(A_CARGO)
 b.elf: x
 \t$(SDK_BUILD_riscv64) \\
 \t    --manifest-path $(B_DIR)/Cargo.toml
@@ -77,6 +78,12 @@ class StdPrograms(unittest.TestCase):
         self.assertEqual(plain[plain.index("--") + 1], "check")
         self.assertIn("--vendored", sp.command("userspace/services/sshd", True, "x86_64", "k", "t"))
         self.assertIn("--sdk", sp.command("userspace/services/why", False, "x86_64", "k", "t", "s"))
+
+    def test_a_program_keeps_its_symbols(self):
+        for sdk, shared, env in ((None, False, {}), (None, True, {}), ("s", False, {}), ("s", True, {"AZOS_SYSIMG_RECORD": "r"})):
+            with self.subTest(sdk=sdk, shared=shared):
+                self.assertEqual(sdk_cargo.profile_env(sdk, shared, env)[0]["CARGO_PROFILE_RELEASE_STRIP"], "none")
+        self.assertIn("    env.update(profile_vars)\n", (ROOT / "tools/build/sdk_cargo.py").read_text())
 
     def test_a_planted_error_is_red(self):
         ok, said = checked("src/main.rs:3:5: error[E0425]: cannot find value `x`\n", 101)

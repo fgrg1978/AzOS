@@ -116,7 +116,7 @@ pub(crate) fn sys_invoke(
     // A machine without port space dispatches this refusal by the visible type alone.
     let no_ports = azos_arch_api::ioport::PORTS == 0 && op_of(opw) == DEVICE_IOPORT_ENABLE
         && crate::caps::wire_kind(word) == Some(ty::IOPORT.raw());
-    let opened = if no_ports { CapHandle::from_wire(word) } else { open_invoke_handle(word) };
+    let opened = if no_ports { crate::caps::unopened_handle(word) } else { open_invoke_handle(word) };
     let Some(handle) = opened else {
         return Status::CapStale.to_syscall_ret();
     };

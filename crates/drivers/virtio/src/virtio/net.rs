@@ -341,6 +341,18 @@ pub fn msi_tokens(mut each: impl FnMut(u32)) {
     }
 }
 
+/// [`msi_irq`] answers for these vectors from here. The device has had its receive buffers for a while: the interrupt of a frame that came
+/// first found no token and was dropped, and with EVENT_IDX there is no second one before a pass reads the ring. So the gate opens, and the
+/// next pass looks.
+#[cfg(any(test, all(feature = "pci", target_os = "none")))]
+fn arm_vectors(tokens: [u32; NUM_VECTORS]) {
+    for (slot, token) in MSI_TOKEN.iter().zip(tokens) {
+        slot.store(token, Ordering::Relaxed);
+    }
+    MSI_ARMED.store(true, Ordering::Release);
+    RX_PENDING.store(true, Ordering::Release);
+}
+
 /// Interrupt-path hook: `token` is the number the interrupt controller
 /// reported (riscv64: the IMSIC identity `irqchip::claim` returned;
 /// aarch64: `intid - LPI_INTID_BASE`). Returns `true` when it is one of
@@ -1365,8 +1377,7 @@ where
         net.mac[i] = cfg_bar.read8(dev.device_cfg + i);
     }
 
-    // IRQ mode: the ring is empty right now, so the gate starts closed and
-    // the first RX read waits for the first RX MSI.
+    // IRQ mode: the gate stays closed until [`arm_vectors`].
     if irq {
         RX_PENDING.store(false, Ordering::SeqCst);
     }
@@ -1384,10 +1395,7 @@ where
     net.pci = Some(dev);
     net.ready = true;
     if irq {
-        for v in 0..NUM_VECTORS {
-            MSI_TOKEN[v].store(route.isr_token(v as u16), Ordering::Relaxed);
-        }
-        MSI_ARMED.store(true, Ordering::Release);
+        arm_vectors(core::array::from_fn(|v| route.isr_token(v as u16)));
         IRQ_MODE.store(true, Ordering::Relaxed);
         route.running();
     }
@@ -1607,6 +1615,20 @@ mod tests {
         assert_eq!(reap_tx(), None);
         assert!(!NET.lock().ready && RECOVERY.dead(), "the poller did not apply the verdict");
         assert!(!TX_RESET_DUE.load(Ordering::Relaxed));
+    }
+
+    /// A frame that comes between the buffers and the tokens is read by the next pass.
+    ///
+    /// Mutant `net-frame-before-tokens-lost`: the gate stays closed, and the ring is read by nobody.
+    #[test]
+    fn early_frame_opens_the_gate() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        MSI_ARMED.store(false, Ordering::Release);
+        RX_PENDING.store(false, Ordering::SeqCst);
+        assert!(!msi_irq(20 + VEC_RX as u32), "no token yet: the interrupt is dropped");
+        arm_vectors(core::array::from_fn(|v| 20 + v as u32));
+        assert!(RX_PENDING.load(Ordering::Acquire), "nobody reads the frame that came first");
+        disarm(20);
     }
 
     /// A NIC that gave its vectors back answers for none of them.

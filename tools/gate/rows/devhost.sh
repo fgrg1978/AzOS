@@ -37,7 +37,7 @@ ramfb_slid_row() { # ramfb_slid_row <pass|canary>
     "$QEMU_RV" -machine virt -nographic -bios default -m 256M -smp 2 -kernel "$img" -device ramfb </dev/null >"$log" 2>&1 &
     pid=$!
     while [ "$i" -lt 180 ] && kill -0 "$pid" 2>/dev/null; do
-        tr -d '\r' <"$log" | grep -aqE '^\[FB\] (ramfb|no framebuffer)|^\[RAMFB\] .*(failed|no DMA|not found)|KERNEL PANIC|\[FATAL\]' && break
+        tr -d '\r' <"$log" | qgrep -aqE '^\[FB\] (ramfb|no framebuffer)|^\[RAMFB\] .*(failed|no DMA|not found)|KERNEL PANIC|\[FATAL\]' && break
         i=$((i + 1)); sleep 0.5
     done
     kill "$pid" 2>/dev/null; sleep 0.2; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -1397,7 +1397,7 @@ gate_rows_irq_order_row() {
         printf "  %-26s" "${label}..."
         if [ "$isa" = rv ]; then
             kbuild "$feats" || { bad; echo "      riscv64 --features $feats did not build"; return; }
-            elf="$KERNEL"; mask='csrrci[[:space:]]+[a-z0-9]+,[[:space:]]*sstatus'
+            elf="$KERNEL"; mask='csrrci[[:space:]]+[^,]+,[[:space:]]*sstatus'
         elif [ "$isa" = x86 ]; then
             local kimg="$CI_LOG_DIR/kernel-irq-order-$want-x86"
             x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 X86_64_SELECT=$feats did not build"; return; }
@@ -2182,6 +2182,8 @@ gate_rows_usb_contained_row() {
         bad; echo "      $why"; echo "      log kept: $log"
     }
     par "usb-hid: contained machine asks a late keyboard (riscv64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (riscv64)" riscv64 PASS
+    # USB_HID_CONFIRM is off in both: with the containment unsaid nothing else asks, and the keyboard is heard at once.
+    # covers: CONFIG_USB_HID_CONFIRM red
     par "usb-hid: contained machine asks a late keyboard canary (riscv64)" usb_contained_row "usb-hid: contained machine asks a late keyboard canary (riscv64)" riscv64 CANARY
     par "usb-hid: contained machine asks a late keyboard (aarch64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (aarch64)" aarch64 PASS
 } # gate rows

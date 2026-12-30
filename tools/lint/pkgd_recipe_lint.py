@@ -234,7 +234,7 @@ def class_faults(label, defconfig, where, extra, variables, seen):
     """A board's make builds each image twice with a riscv64 .config, QEMU's and its own; each follows its configuration."""
     out = tempfile.mkdtemp(prefix="pkgd-recipe-")
     try:
-        build, key = os.path.join(out, "build"), os.path.join(out, "fleet_pub.bin")
+        build, key = os.path.join(out, "build"), os.path.join(out, "fleet_pub.bin")  # out-dir-lint: ok (a scratch tree)
         os.mkdir(build)
         with open(key, "wb") as f:
             f.write(os.urandom(32))
@@ -281,7 +281,7 @@ def signer_faults():
     out = tempfile.mkdtemp(prefix="pkgd-signers-")
     try:
         env = clean_env(AZOS_OUT=out, KCONFIG_CONFIG=os.path.join(out, "k.config"))
-        build = os.path.join(out, "build")
+        build = os.path.join(out, "build")  # out-dir-lint: ok (a scratch tree)
         os.mkdir(build)
         run(["make", "-s", os.path.join(build, "micro.config")], env=env)
         x86, pc = os.path.join(build, "x86.config"), os.path.join(build, "pc.config")

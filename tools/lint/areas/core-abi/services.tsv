@@ -154,6 +154,7 @@ crate	azos_safety_core	outside
 path	kernel/src/boot/blk_irq.rs	irq-time
 path	kernel/src/boot/boot_disk.rs	io
 path	kernel/src/boot/dtb_placement.rs	memory
+path	kernel/src/boot/dt_handoff.rs	io
 root	kernel/src/boot/ahci.rs	ahci queue selftest: binds io,fs
 root	kernel/src/boot/board.rs	board composition: binds boot-security,io
 root	kernel/src/boot/config_auth.rs	boot config authority: binds diagnostics,io; names reserved_tail, boot/topology, boot/measure
@@ -194,6 +195,7 @@ path	kernel/src/reserved_tail.rs	memory
 path	kernel/src/tasks/reclaim.rs	memory
 path	kernel/src/trap/foreign.rs	outside
 path	kernel/src/trap/mod.rs	syscall
+path	kernel/src/trap/shown_addr.rs	diagnostics
 root	kernel/src/az_ring0.rs	driver glue: binds arch,boot-security,irq-time,memory,scheduler,syscall
 root	kernel/src/boot/accounts.rs	account record beside the counter floor: binds boot-security,diagnostics,io,syscall
 root	kernel/src/boot/identity.rs	an installed machine makes its own keys and device id: binds boot-security,diagnostics,io,memory,syscall
@@ -203,6 +205,7 @@ root	kernel/src/boot/line_handlers.rs	driver glue: binds arch,diagnostics,io,irq
 root	kernel/src/boot/azvol.rs	driver glue: binds boot-security,irq-time,memory,scheduler,syscall
 root	kernel/src/boot/boot_part.rs	boot disk by the partition the loader names: binds arch,diagnostics,io
 root	kernel/src/boot/install_target.rs	a person's word for an installer's disk: binds boot-security,diagnostics,io,irq-time,syscall
+root	kernel/src/boot/repair_disk.rs	a person's word for a repair from the recovery medium: binds boot-security,diagnostics,io,irq-time,scheduler,syscall
 root	kernel/src/boot/floor_loss.rs	a start without the TPM's rollback floor: binds arch,boot-security,diagnostics,io,irq-time,scheduler
 root	kernel/src/boot/trusted_screen.rs	the screen only a person reads: binds io,syscall
 root	kernel/src/boot/caches.rs	boot cache registration: binds caps-ipc,io,memory,scheduler,syscall
@@ -212,6 +215,7 @@ root	kernel/src/boot/chaos.rs	diagnostics glue: binds arch,boot-security,caps-ip
 root	kernel/src/boot/dma.rs	driver glue: binds arch,caps-ipc,irq-time,memory,scheduler
 root	kernel/src/boot/dma/hw/ir.rs	VT-d interrupt remapping router: binds arch,diagnostics,io
 path	kernel/src/boot/dma/hw/cost.rs	test
+path	kernel/src/boot/dma/hw/ir/routes.rs	io
 root	kernel/src/boot/driver_records.rs	driver glue: binds caps-ipc,irq-time,memory
 root	kernel/src/boot/dt_ram.rs	early boot, RAM map of a device tree: binds arch,diagnostics,io,memory
 root	kernel/src/boot/dt_source.rs	early boot, whose device tree the machine runs on: binds boot-security,diagnostics,io,memory

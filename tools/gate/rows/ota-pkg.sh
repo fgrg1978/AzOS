@@ -169,7 +169,13 @@ ota_two_kernels_row() { # ota_two_kernels_row <riscv64|aarch64>
     if cmp -s "$work/kern_a.bin" "$work/kern_b.bin"; then
         bad; echo "      the two kernels are the same image: the row proves nothing"; return
     fi
-    floor_volume "$isa" "$disk" || { bad; echo "      the volume did not build"; return; }
+    # 96 MiB: an update keeps the running image, the staged one and the slot's own, and the shared volume has room for two.
+    if ! floor_volume "$isa" "$work/small.img" || ! mkdir -p "$work/files" \
+       || ! mcopy -s -n -i "$work/small.img" '::*' "$work/files/" </dev/null \
+       || ! mkfs.fat -C -F 32 -n ROBTOS "$disk" 98304 >/dev/null || ! mcopy -s -i "$disk" "$work/files"/* :: \
+       || ! dd if="$work/small.img" bs=512 skip=65536 2>/dev/null >>"$disk"; then  # the reserved tail: the device's record
+        bad; echo "      the volume did not build"; return
+    fi
     if ! python3 tools/sign/sign_ota.py "$work/kern_a.bin" --fw-version 1 --priv "$OTAE2E_PRIV" --out "$work/KERN_A.SIG" >/dev/null 2>&1 \
        || ! python3 tools/sign/sign_ota.py "$work/kern_b.bin" --fw-version 2 --priv "$OTAE2E_PRIV" --out "$work/KERN_B.SIG" >/dev/null 2>&1 \
        || ! mcopy -o -i "$disk" "$work/kern_a.bin" ::KERN_A.BIN 2>/dev/null \
@@ -728,6 +734,13 @@ gate_rows_x86_floor_anchor_row() {
         if [ -z "$why" ]; then ok; rm -f "${ROW_DIR:?}"/boot?.log.bus; return; fi
         bad; echo "      $why"; echo "      logs kept in $ROW_DIR"
     }
+    # Both FLOORS files of disk.img hold the kernel floor <n>.
+    efi_floor_files() { # efi_floor_files <n>
+        local vol="$ROW_DIR/disk.img@@1M"
+        mcopy -o -i "$vol" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
+            && mcopy -o -i "$vol" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
+            && cmp -s "$ROW_DIR/floors.a" "$ROW_DIR/floors.b" && grep -aqF "min_fw_version=$1" "$ROW_DIR/floors.a"
+    }
     # The counter floors of the volume a PC is delivered with (tests of the refusal itself: topology.sh). `make build` signs its
     # CONFIG.INI and its topology at counter 1, and the kernel holds both floors until the boot is confirmed: then, and not
     # before, both rise to 1, in the log and on the disk. The canary confirms after an hour, so in its boot both stay at 0.
@@ -788,26 +801,36 @@ gate_rows_x86_floor_anchor_row() {
     }
     par -s "recovery: stick beside the machine's disk (x86)" x86_recovery_medium_row "recovery: stick beside the machine's disk (x86)" PASS
     par -s "recovery: stick signed as slot A canary (x86)" x86_recovery_medium_row "recovery: stick signed as slot A canary (x86)" FAIL
-    # The same stick, and a machine whose EFI application was destroyed (kernel/src/boot/repair_disk.rs), in three boots:
-    #   1: the machine alone, until its floors rise, so that its record and the TPM hold some; then its application is junk;
-    #   2: the stick beside it. The code of the question is typed on the keyboard, and the kernel repairs the disk;
-    #   3: the machine alone again. It starts from the slot it did not use, with a verified signature.
+    # The same stick, and a machine whose disk was installed again from an older image (kernel/src/boot/repair_disk.rs), in three boots:
+    #   1: the machine alone, with the image of epoch 2, until its start is confirmed: the TPM holds epoch 2 and its anchor
+    #      vouches for FLOORS.A/.B. Then the disk is the image of epoch 1 with a person's file, and its application is junk;
+    #   2: the stick, of epoch 2, beside it. The code of the question is typed on the keyboard, and the kernel repairs the disk;
+    #   3: the machine alone again. It starts from the slot it did not use, over the TPM's epoch and floors the anchor vouches
+    #      for, and the start is confirmed.
     # Outside its system partition the machine's disk has the bytes it had, and a person's file is still there. In the canary the code
     # typed is another one: the kernel hears a no, and the whole disk has the bytes it had. First boot: not run when this was written.
     x86_recovery_repair_row() { # x86_recovery_repair_row <label> <PASS|FAIL>
         local label="$1" expect="$2" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk log="$ROW_DIR/boot2.log" sock="$ROW_DIR/mon" typist
         local -a second_disk=()
         local ended='\[REPAIR\] .*(its system was repaired|NOT repaired)|left alone, nobody said yes'
-        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_BLK_REPAIR_TARGET=y || return
-        "${mk[@]}" recovery-medium >>"$ROW_DIR/make.log" 2>&1 && cp "$("${mk[@]}" -s print-RECOVERY_MEDIUM)" "$ROW_DIR/stick.img" \
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_BLK_REPAIR_TARGET=y CONFIG_OTA_FLOOR_TPM_NV=y \
+            CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
+        # With the version its signature binds, as an update records it: the confirmation makes it the floor.
+        "${mk[@]}" SYSTEM_EPOCH=2 system-set efi-disk >>"$ROW_DIR/make.log" 2>&1 && cp "$volume" "$ROW_DIR/disk.img" \
+            && mcopy -n -i "$ROW_DIR/disk.img@@1M" ::BOOTMETA "$ROW_DIR/BOOTMETA" \
+            && printf 'fw_version_a=1\nauth_fw_version_a=1\n' >>"$ROW_DIR/BOOTMETA" \
+            && mcopy -o -i "$ROW_DIR/disk.img@@1M" "$ROW_DIR/BOOTMETA" ::BOOTMETA \
+            || { bad; echo "      no image of epoch 2: $ROW_DIR/make.log"; return; }
+        "${mk[@]}" SYSTEM_EPOCH=2 recovery-medium >>"$ROW_DIR/make.log" 2>&1 && cp "$("${mk[@]}" -s print-RECOVERY_MEDIUM)" "$ROW_DIR/stick.img" \
             && mdir -i "$ROW_DIR/stick.img@@1M" ::SYSTEM.AZU >/dev/null 2>&1 || { bad; echo "      no medium that repairs: $ROW_DIR/make.log"; return; }
         echo "a file of a person" >"$ROW_DIR/mine.txt"
-        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img" && mcopy -i "$ROW_DIR/disk.img@@1M" "$ROW_DIR/mine.txt" ::MINE.TXT \
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/machine.img" && mcopy -i "$ROW_DIR/machine.img@@1M" "$ROW_DIR/mine.txt" ::MINE.TXT \
             || { bad; echo "      the machine's disk takes no file"; return; }
         par_ready
-        efi_tpm_boot 1 'counter floor (raised|NOT raised)|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 10 || return
-        grep -aqF "counter floor raised" "$ROW_DIR/boot1.log" || why="${why:-boot 1: the machine confirmed no floor}"
-        mv "$ROW_DIR/disk.img" "$ROW_DIR/machine.img" && mcopy -o -i "$ROW_DIR/machine.img@@1M" "$ROW_DIR/mine.txt" ::EFI/BOOT/BOOTX64.EFI \
+        efi_tpm_boot 1 '\[OTA\] Boot marked good|\[SECURE-BOOT\] FATAL|KERNEL PANIC|\[X86-TRAP\]|no NV index is defined' 10 || return
+        grep -aqF "[OTA] Boot marked good (slot=A)" "$ROW_DIR/boot1.log" || why="${why:-boot 1 was not confirmed}"
+        [ -n "$why" ] || efi_floor_files 1 || why="boot 1 left no floor of 1 in both files, so the TPM vouches for nothing"
+        mcopy -o -i "$ROW_DIR/machine.img@@1M" "$ROW_DIR/mine.txt" ::EFI/BOOT/BOOTX64.EFI \
             && cp "$ROW_DIR/machine.img" "$ROW_DIR/before.img" && mv "$ROW_DIR/stick.img" "$ROW_DIR/disk.img" \
             || why="${why:-the application on the machine could not be destroyed}"
         if [ -z "$why" ]; then
@@ -835,8 +858,9 @@ gate_rows_x86_floor_anchor_row() {
             grep -aqF "left alone, nobody said yes" "$log" || why="another code was no answer"
             cmp -s "$ROW_DIR/before.img" "$ROW_DIR/machine.img" || why="${why:-a no wrote the disk of the machine}"
         elif [ -z "$why" ]; then
-            grep -aqF ": its system was repaired, epoch 1." "$log" || why="$(grep -a "NOT repaired" "$log" | sed -n 1p)"
+            grep -aqF ": its system was repaired, epoch 2." "$log" || why="$(grep -a "NOT repaired" "$log" | sed -n 1p)"
             [ -n "$why" ] || grep -aqF "its system was repaired" "$log" || why="nothing was repaired"
+            [ -n "$why" ] || grep -aqF "[REPAIR] the TPM knew other floors than that disk's" "$log" || why="the older image was not told from the machine's own"
             [ -n "$why" ] || why="$(python3 - "$ROW_DIR/before.img" "$ROW_DIR/machine.img" <<'PY'
 import struct
 import sys
@@ -852,9 +876,14 @@ PY
         if [ -z "$why" ] && [ "$expect" = PASS ]; then
             second_disk=()
             mv "$ROW_DIR/machine.img" "$ROW_DIR/disk.img"
-            efi_tpm_boot 3 '\[SECURE-BOOT\] Slot|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 30 || return
+            efi_tpm_boot 3 '\[OTA\] Boot marked good|\[SECURE-BOOT\] FATAL|KERNEL PANIC|\[X86-TRAP\]|no NV index is defined' 10 || return
+            grep -aqF "that are not the ones the TPM's anchor vouches for" "$ROW_DIR/boot3.log" && why="${why:-the TPM does not vouch for the floors of the repaired disk}"
             grep -aqF "[OTA] Boot: slot=B " "$ROW_DIR/boot3.log" || why="${why:-the repaired disk did not start from slot B}"
             grep -aqF "[SECURE-BOOT] Slot B signature: verified (" "$ROW_DIR/boot3.log" || why="${why:-slot B of the repaired disk did not verify}"
+            grep -aqF "[OTA] System set of slot B (epoch 2) in force" "$ROW_DIR/boot3.log" || why="${why:-slot B does not run the set of the stick}"
+            grep -aqF "holds epoch 2" "$ROW_DIR/boot3.log" || why="${why:-the TPM does not hold a floor of 2}"
+            grep -aqF "[OTA] Boot marked good (slot=B)" "$ROW_DIR/boot3.log" || why="${why:-the repaired system was not confirmed}"
+            efi_floor_files 1 || why="${why:-the repaired disk has no floor of 1 in both files}"
         fi
         rm -f "${ROW_DIR:?}/machine.img" "${ROW_DIR:?}/before.img" "${ROW_DIR:?}/stick.img" "${ROW_DIR:?}/mon"
         efi_tpm_verdict
@@ -947,13 +976,6 @@ PY
             && mcopy -o -i "$vol" "$ROW_DIR/second.bin" ::KERN_A.BIN 2>/dev/null \
             && mcopy -o -i "$vol" "$ROW_DIR/second.sig" ::KERN_A.SIG 2>/dev/null \
             && mcopy -o -i "$vol" "$ROW_DIR/second.efi" ::EFI/BOOT/BOOTX64.EFI 2>/dev/null
-    }
-    # Both FLOORS files of disk.img hold the kernel floor <n>.
-    efi_floor_files() { # efi_floor_files <n>
-        local vol="$ROW_DIR/disk.img@@1M"
-        mcopy -o -i "$vol" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
-            && mcopy -o -i "$vol" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
-            && cmp -s "$ROW_DIR/floors.a" "$ROW_DIR/floors.b" && grep -aqF "min_fw_version=$1" "$ROW_DIR/floors.a"
     }
     x86_floor_update_row() {
         local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n want
@@ -1081,12 +1103,15 @@ PY
     #   2: the same disk, the TPM's state deleted: the index is named as gone, updates are refused, it is not defined again;
     #   3: the canary: the state deleted again, under the factory disk. That is a new machine, so the check of boot 2 must
     #      fail on it, and the index is defined.
+    # `VOLUME` is boots 1 and 2 of a build that starts and goes by the volume's floor (OTA_FLOOR_UNREADABLE_VOLUME): the loss is
+    # named, no update is refused for it, and the index is defined again.
     # By hand, the mutant floor-gone-unsettled (every volume counts as new) must turn boot 2 red.
     # First boot: not run when this was written.
-    x86_floor_gone_row() {
-        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n
+    x86_floor_gone_row() { # x86_floor_gone_row <label> [VOLUME]
+        local label="$1" choice=CONFIG_OTA_FLOOR_UNREADABLE_REFUSE=y tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n
+        [ "${2:-}" != VOLUME ] || choice=CONFIG_OTA_FLOOR_UNREADABLE_VOLUME=y
         efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
-            CONFIG_OTA_FLOOR_UNREADABLE_REFUSE=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
+            "$choice" CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
         index="$(sed -n 's/^pub const FLOOR_ANCHOR_INDEX: u32 = \(0x[0-9A-Fa-f_]*\);.*/\1/p' "$REPO_ROOT/crates/drivers/tpm/src/tpm.rs" | tr -d _)"
         [ -n "$index" ] || { bad; echo "      no FLOOR_ANCHOR_INDEX in crates/drivers/tpm/src/tpm.rs"; return; }
         floor_gone_seen() { # floor_gone_seen <log>: the loss is named, costs the updates, and nothing defined the index
@@ -1101,6 +1126,13 @@ PY
             [ "$n" = 3 ] && cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
             efi_tpm_boot "$n" '\[OTA\] Boot marked good|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 || return
             [ -z "$why" ] || break
+            if [ "$n" = 2 ] && [ "${2:-}" = VOLUME ]; then
+                floor_gone_seen "$log" && { why="boot 2: updates are refused in a build that goes by the volume's floor"; break; }
+                grep -aqF "[TPM] floor index $index is gone, and this volume is not a new one" "$log" || { why="boot 2: the loss was not named"; break; }
+                grep -aqF 'and takes no update' "$log" && { why="boot 2: updates are refused in a build that goes by the volume's floor"; break; }
+                grep -aqF "[TPM] OTA floor anchor: NV index $index" "$log" || why="boot 2: the index was not defined again"
+                break
+            fi
             if [ "$n" = 2 ]; then
                 floor_gone_seen "$log" || { why="boot 2: the deleted TPM state was not taken for a lost floor"; break; }
                 continue
@@ -1112,7 +1144,11 @@ PY
         done
         efi_tpm_verdict
     }
+    # covers: CONFIG_OTA_FLOOR_UNREADABLE_REFUSE boot
     par -s "x86_64: TPM state deleted under a started volume" x86_floor_gone_row "x86_64: TPM state deleted under a started volume"
+    # covers: CONFIG_OTA_FLOOR_UNREADABLE_VOLUME boot
+    # covers: CONFIG_OTA_FLOOR_UNREADABLE_REFUSE red
+    par -s "x86_64: TPM state deleted, updates go on canary" x86_floor_gone_row "x86_64: TPM state deleted, updates go on canary" VOLUME
     # A disk installed again from a delivered image (tools/sign/delivered_set.py) on a machine whose TPM holds the epoch floor, in
     # three boots, each over an image written whole:
     #   1: the image of epoch 2 is confirmed, and the TPM's floor is 2;
@@ -1135,6 +1171,7 @@ PY
             [ "$n" = 1 ] || grep -aqF "holds epoch 2" "$log" || { why="boot $n: the TPM does not hold a floor of 2"; break; }
             if [ "$n" = 3 ]; then
                 grep -aqF "below the anti-rollback floor" "$log" || why="boot 3: the older image was not refused for its epoch"
+                grep -aqF "[SECURE-BOOT] START ENDED: this system is too old." "$log" || why="${why:-boot 3: nobody is told what to do}"
                 grep -aqF '[OTA] Boot marked good' "$log" && why="boot 3: the older image was confirmed"
                 break
             fi

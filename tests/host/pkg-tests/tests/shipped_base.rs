@@ -5,7 +5,7 @@ use azos_pkg::{admit, verify, Device};
 use azos_topology::{parse_caps, parse_sched, Topology};
 use ed25519_dalek::SigningKey;
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "this test builds a package and no index")]
 #[path = "../src/build.rs"]
 mod build;
 

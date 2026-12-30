@@ -128,7 +128,7 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
 
     kprintln!();
     kprintln!("========================================");
-    kprintln!("  AzOS Rust kernel booted! (aarch64)");
+    kprintln!("  AzOS booted! (aarch64)");
     kprintln!("========================================");
     kprintln!();
     kprintln!("[BOOT] Hart ID:    {}", hart_id);

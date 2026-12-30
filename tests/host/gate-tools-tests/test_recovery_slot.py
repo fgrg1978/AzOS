@@ -5,6 +5,7 @@
 it. Nothing is built: the volumes are small FAT images and the targets are read from make's plan.
 Run: python3 tests/host/gate-tools-tests/test_recovery_slot.py"""
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -15,12 +16,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/sign"))
+import keyset_record as ks  # noqa: E402
 import recovery_slot  # noqa: E402
 import sigalg  # noqa: E402
 
 ENFORCED = "CONFIG_SECURE_BOOT_ENFORCED=y\nCONFIG_BOOT_SLOTS=y\n"
 EMULATED = ENFORCED + "CONFIG_BUILD_TYPE_DEV=y\nCONFIG_BOARD_QEMU=y\n"
 RELEASE = ENFORCED + "CONFIG_BUILD_TYPE_RELEASE=y\nCONFIG_BOARD_QEMU=y\n"
+ROTATES = "CONFIG_KEY_ROTATION=y\nCONFIG_KEY_SET_MAX=3\n"
 KERNEL = b"this build's kernel" * 200
 RECOVERY = b"a kernel kept for recovery" * 200
 STOP = "update keys could not be retired on this machine"
@@ -140,13 +143,20 @@ class Slot(Case):
         return medium
 
     def test_a_medium_starts_recovery_alone(self):
+        self.starts_alone(KERNEL, EMULATED)
+
+    def test_signed_medium_starts_alone(self):
+        """The same with a key of its own: a mutant's copy of the tree holds no private key."""
+        self.starts_alone(RECOVERY, RELEASE, *self.signed(), "--kernel", self.recovery)
+
+    def starts_alone(self, kernel, config, *more):
         medium = self.used_medium()
-        code, text = self.run_tool(EMULATED, medium, "--starts")
+        code, text = self.run_tool(config, medium, "--starts", *more)
         self.assertEqual(code, 0, text)
         self.assertEqual(self.files(medium), {"KERN_R.BIN", "KERN_R.SIG", "BOOTMETA", "CONFIG.INI"})
         record = (medium / "BOOTMETA").read_text().splitlines()
         self.assertLessEqual({"factory=1", "active_slot=r", "last_good=r"}, set(record))
-        self.assertEqual((medium / "KERN_R.BIN").read_bytes(), KERNEL)
+        self.assertEqual((medium / "KERN_R.BIN").read_bytes(), kernel)
 
     def test_a_medium_of_another_kernel_stops(self):
         medium = self.used_medium()
@@ -155,6 +165,79 @@ class Slot(Case):
         self.assertEqual(self.slot(medium), (None, None))
         code, text = self.run_tool(RELEASE, medium, "--starts", *self.signed(), "--kernel", self.recovery)
         self.assertEqual(code, 0, text)
+
+    def records(self, *changes, update=None, module=ks.NO_KEY):
+        """A chain of (operation, epoch, operand), and what the tool is told of it."""
+        root = sigalg.Signer(b"\x52" * 32)
+        (self.work / "root").write_bytes(root.public)
+        prev, chain = ks.genesis(sigalg.info()[0], update or self.key.public, module, root.public), []
+        for seq, (op, epoch, operand) in enumerate(changes, 1):
+            chain.append(ks.record(root, seq, op, epoch, operand, prev))
+            prev = hashlib.sha256(chain[-1]).digest()
+        (self.work / "records").write_bytes(b"".join(chain))
+        return chain
+
+    def make_medium(self, config, signer=None):
+        """A medium of the kernel that `signer` signed, None for the TEST key, with the records of `records`."""
+        medium = self.work / "stick"
+        medium.mkdir(exist_ok=True)
+        signed = (*self.signed(signer), "--kernel", self.recovery) if signer else ()
+        code, text = self.run_tool(config, medium, "--starts", "--records", self.work / "records", "--root", self.work / "root", *signed)
+        return medium, code, text
+
+    def test_medium_gets_key_records(self):
+        new, last = sigalg.Signer(b"\x33" * 32), sigalg.Signer(b"\x44" * 32)
+        module = (ROOT / "tools/keys/test_module_pub.bin").read_bytes()
+        mine = sigalg.key_id(1, self.key.public)
+        for changes, embeds, signers, retired in (
+                ([("add", 0, new.public)], ks.NO_KEY, (self.key, new), (last,)),
+                ([("add", 0, new.public), ("revoke", 0, mine)], ks.NO_KEY, (new,), (self.key,)),
+                ([("add", 1, new.public), ("raise", 1, b"")], ks.NO_KEY, (new,), (self.key,)),
+                ([("rotate", 1, new.public), ("rotate", 2, last.public)], module, (last,), (self.key, new))):
+            with self.subTest(changes=[c[0] for c in changes]):
+                chain = b"".join(self.records(*changes, module=embeds))
+                for signer in signers:
+                    medium, code, text = self.make_medium(RELEASE + ROTATES, signer)
+                    self.assertEqual((code, f"{len(chain)} bytes of key records" in text), (0, True), text)
+                    self.assertEqual([(medium / f"KEYSET.{m}").read_bytes() for m in "AB"], [chain, chain])
+                for signer in retired:
+                    _, code, text = self.make_medium(RELEASE + ROTATES, signer)
+                    self.assertEqual((code, "another key signed it" in text), (1, True), text)
+
+    def test_bad_key_records_stop(self):
+        new, last = sigalg.Signer(b"\x33" * 32), sigalg.Signer(b"\x44" * 32)
+        mine = sigalg.key_id(1, self.key.public)
+
+        def told(why, config=RELEASE + ROTATES):
+            medium, code, text = self.make_medium(config, self.key)
+            self.assertEqual((code, why in text), (1, True), text)
+            self.assertEqual(self.slot(medium), (None, None))
+
+        first, second = self.records(("add", 0, new.public), ("add", 0, last.public))
+        told("follows no key records", RELEASE)
+        for chain, why in ((b"", "0 bytes"), (first + second[:-1], "record 2 is cut"), (second, "record 1 does not follow"),
+                           (first + first, "record 2 does not follow"), (first[:-1] + bytes([first[-1] ^ 1]), "not signed by the root"),
+                           (first * 25, "a machine keeps")):
+            with self.subTest(why=why):
+                (self.work / "records").write_bytes(chain)
+                told(why)
+        for changes in ([("rotate", 0, new.public)], [("add", 0, self.key.public)], [("revoke", 0, mine)], [("raise", 1, b"")],
+                        [("revoke", 0, sigalg.key_id(1, new.public))],
+                        [("add", 0, sigalg.Signer(bytes([n]) * 32).public) for n in (0x61, 0x62, 0x63)]):
+            with self.subTest(changes=[c[0] for c in changes]):
+                self.records(*changes)
+                told(f"key record {len(changes)} is one the device refuses")
+        self.records(("add", 0, new.public), module=b"\x07" * 32)
+        told("does not follow the keys of this build")
+        test_key = (ROOT / "tools/keys/test_pub.bin").read_bytes()
+        self.records(("rotate", 1, new.public), update=test_key)
+        self.assertIn("retired the TEST key", self.make_medium(EMULATED + ROTATES)[2])
+
+    def test_medium_without_records_says_so(self):
+        for config, said in ((EMULATED + ROTATES, True), (EMULATED, False)):
+            with self.subTest(config=config):
+                code, text = self.run_tool(config, self.volume(), "--starts")
+                self.assertEqual((code, "has no key records" in text), (0, said), text)
 
     def test_a_medium_needs_the_recovery_role(self):
         for config in ("CONFIG_BOOT_SLOTS=y\n", "CONFIG_SECURE_BOOT_ENFORCED=y\n"):
@@ -207,6 +290,11 @@ class Targets(Case):
         self.assertIn("make_parted_disk.py --gpt --esp $(RECOVERY_MEDIUM).vol $(RECOVERY_MEDIUM)", recipe)
         steps = [recipe.index(step) for step in ("--starts", "::EFI/BOOT/BOOTX64.EFI", "repair_set.py", "make_parted_disk.py")]
         self.assertEqual(steps, sorted(steps))
+
+    def test_recipe_passes_key_records(self):
+        recipe = (ROOT / "mk/kernel.mk").read_text().split("\nrecovery-medium:\n")[1].split("\n\n")[0]
+        self.assertIn("--starts \\\n\t    --records '$(KEY_RECORDS)' --root \"$(or $(ROOT_PUBKEY_PATH),tools/keys/root_pub.bin)\" "
+                      "--module '$(MODULE_PUBKEY_PATH)'\n", recipe)
 
     def test_a_volume_that_holds_three_kernels_is_larger(self):
         base = "CONFIG_ARCH_X86_64=y\nCONFIG_X86_BOOT_EFI=y\n"

@@ -31,6 +31,8 @@ pub(crate) const NAMES: &[&str] = &[
     "ext4-absent-starts",
     // ACPID.ELF starts on a machine with no DSDT, and its grant of the tables is refused (gate row `x86_64: no DSDT, the ACPI service is not needed`).
     "acpi-absent-starts",
+    // The ACPI service is told of the first firmware event only; every later one is turned off and nobody hears of it (gate row `x86_64: two firmware events served in turn (q35)`).
+    "acpi-event-told-once",
     // HIDDRV.ELF starts on a machine with no USB controller, and its hello is never answered (gate row `x86_64: no USB controller, the HID driver is not needed`).
     "usb-hid-absent-starts",
     // Every USB controller's slice of the HID driver's window is refused, as a controller that cannot reach it would (gate row `x86_64: no HID window, nothing to serve`).

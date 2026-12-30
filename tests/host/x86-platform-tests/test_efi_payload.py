@@ -14,7 +14,7 @@ BASE, KVA, PHDR, SHDR, SYM, pack = (packer[n] for n in ("BASE", "KVA", "PHDR", "
 write = packer["write"]
 
 
-def elf(segments, entry=BASE, end=None):
+def elf(segments, entry=BASE, end=None, firmware_entry=None):
     data = bytearray(4096)
     data[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<H", data, 18, 62)
@@ -27,10 +27,12 @@ def elf(segments, entry=BASE, end=None):
         end = max(pa + memsz for pa, _, _, memsz, _ in segments)
     struct.pack_into("<Q", data, 40, 2048)
     struct.pack_into("<HH", data, 58, SHDR.size, 3)
-    SHDR.pack_into(data, 2048 + SHDR.size, 0, 2, 0, 0, 2304, SYM.size, 2, 0, 8, SYM.size)
-    SHDR.pack_into(data, 2048 + 2 * SHDR.size, 0, 3, 0, 0, 2400, 13, 0, 0, 1, 0)
+    SHDR.pack_into(data, 2048 + SHDR.size, 0, 2, 0, 0, 2304, 2 * SYM.size, 2, 0, 8, SYM.size)
+    SHDR.pack_into(data, 2048 + 2 * SHDR.size, 0, 3, 0, 0, 2400, 25, 0, 0, 1, 0)
     SYM.pack_into(data, 2304, 1, 0, 0, 1, KVA + end, 0)
-    data[2400:2413] = b"\0_kernel_end\0"
+    SYM.pack_into(data, 2304 + SYM.size, 13, 0, 0, 1, KVA + (entry if firmware_entry is None else firmware_entry), 0)
+    data[2400:2424] = b"\0_kernel_end\0_efi_start"
+    data[2424] = 0
     data[512:516] = b"CODE"
     return data
 
@@ -58,6 +60,10 @@ class EfiPayload(unittest.TestCase):
         data[2401] = ord("X")
         with self.assertRaisesRegex(ValueError, "missing _kernel_end"):
             pack(data)
+
+    def test_another_entry_refused(self):
+        with self.assertRaisesRegex(ValueError, "not _efi_start"):
+            pack(elf([(BASE, 512, 4, 4096, 5)], firmware_entry=BASE + 1))
 
     def test_bad_segments_refused(self):
         cases = [

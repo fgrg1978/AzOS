@@ -11,5 +11,9 @@ publish = false
 # not the node's `reg-shift`.
 board-field-falls-to-literal = []
 
+[lints]
+workspace = true
+
 [dependencies]
+azos_common = { workspace = true }
 azos_dtb = { workspace = true }

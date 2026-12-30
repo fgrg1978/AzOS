@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/energy	0	0	0	0	1	0
-crates/drivers/board	2	0	1	0	0	55
+crates/drivers/board	0	0	0	0	1	0
 crates/drivers/dtb	1	1	0	0	0	4
 crates/drivers/firmware	0	1	0	0	0	100
 crates/drivers/power	0	0	0	0	1	0

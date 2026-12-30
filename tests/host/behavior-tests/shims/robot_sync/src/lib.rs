@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `motor_stop_panic` needs `get_mut_unchecked`, which `cap_test_sync` does not provide. No test calls it: that path is compiled, not run.
-//! No `lock` or `try_lock`: a motor table taken with interrupts on does not compile here.
+//! The motor table's lock, with no `lock` or `try_lock`: a table taken with interrupts on does not compile here.
 
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
@@ -12,7 +11,7 @@ pub struct SpinLock<T> {
     data: UnsafeCell<T>,
 }
 
-// Same bounds as the real `SpinLock`: access to `data` is serialised by `held`, except through `get_mut_unchecked`, whose caller takes that on.
+// Same bounds as the real `SpinLock`: access to `data` is serialised by `held`.
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 unsafe impl<T: Send> Send for SpinLock<T> {}
 
@@ -54,11 +53,5 @@ impl<T> SpinLock<T> {
             Err(TryLockError::WouldBlock) => return None,
         };
         Some(Guard { _held: held, data: &self.data })
-    }
-
-    /// # Safety
-    /// As the real one: the caller must ensure no concurrent access.
-    pub unsafe fn get_mut_unchecked(&self) -> &mut T {
-        &mut *self.data.get()
     }
 }

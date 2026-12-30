@@ -123,7 +123,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
 
     // Before any task runs. Until then `rvv_ctx_switch` is a no-op, so a refusal is only this print.
     #[cfg(all(target_arch = "riscv64", feature = "rvv"))]
-    #[cfg_attr(not(feature = "boot-selftests"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "boot-selftests"), expect(unused_variables, reason = "only the self-test asks"))]
     let rvv_state_saved = if azos_arch::fp::usable() {
         match azos_arch::fp::init_vector_state() {
             Ok(vlenb) => {
@@ -144,14 +144,14 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
 
     #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "boot-selftests"))]
     if rvv_state_saved {
-        azos_sched::task_create("rvv-bench", crate::entry::riscv64::rvv_selftest::rvv_bench_task, 0, azos_sched::DEFAULT_PRIORITY);
+        azos_sched::task_create("rvv-bench", crate::entry::riscv64::ext::rvv_selftest::rvv_bench_task, 0, azos_sched::DEFAULT_PRIORITY);
         kprintln!("[SCHED] Created rvv-bench task");
     }
 
     // Same hart. A switch keyed by hart id would alias both tasks onto one record.
     #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "rvv-isolation-probe"))]
     {
-        use crate::entry::riscv64::rvv_selftest::rvv_isolation_probe_task;
+        use crate::entry::riscv64::ext::rvv_selftest::rvv_isolation_probe_task;
         azos_sched::task_create_affinity(
             "rvv-iso-0", rvv_isolation_probe_task, 0,
             azos_sched::DEFAULT_PRIORITY, 0);

@@ -15,8 +15,8 @@ use core::fmt::Write;
 
 use super::trusted_screen;
 
-/// How long the question stays up.
-const ASK_MS: u64 = azos_limits::BLK_INSTALL_ASK_S as u64 * 1000;
+/// How long the question stays up. The kernel reads each disk of a repair as long, before and after it.
+pub(super) const ASK_MS: u64 = azos_limits::BLK_INSTALL_ASK_S as u64 * 1000;
 
 /// What a person is asked about.
 #[derive(Clone, Copy)]

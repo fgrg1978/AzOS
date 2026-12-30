@@ -39,7 +39,7 @@ import sys
 ADDR2LINE = ["llvm-addr2line", "addr2line", "riscv64-unknown-elf-addr2line", "riscv64-elf-addr2line",
              "aarch64-elf-addr2line", "aarch64-none-elf-addr2line", "x86_64-elf-addr2line"]
 
-BACKTRACE = re.compile(r"\[PANIC\] backtrace:((?: 0x[0-9a-fA-F]+)*) \(stopped: ([^)]*)\)")
+BACKTRACE = re.compile(r"\[PANIC\] backtrace:((?: (?:image\+)?0x[0-9a-fA-F]+)*) \(stopped: ([^)]*)\)")
 SLID = re.compile(r"\[KASLR\] image slid to (0x[0-9a-fA-F]+),")
 
 
@@ -98,7 +98,8 @@ def symbolize(elf, text, addr2line, slide=None):
         if not m:
             continue
         found += 1
-        addrs = [int(a, 16) for a in m.group(1).split()]
+        # `image+0x..` (KASLR_PRINT_SLIDE off) counts from the start of the image and needs no slide.
+        addrs = [int(a[6:], 16) + (link_base or 0) + pending if a.startswith("image+") else int(a, 16) for a in m.group(1).split()]
         print("[PANIC] backtrace, %d frames, slide %#x, stopped: %s" % (len(addrs), pending, m.group(2)))
         for n, ret in enumerate(addrs):
             frames = lookup(addr2line, elf, ret - pending - 1)

@@ -8,11 +8,16 @@ tests/host/usb-tests/src/abort.rs	6
 tests/host/usb-tests/src/admission.rs	6
 tests/host/usb-tests/src/dwc2.rs	16
 tests/host/usb-tests/src/fuzz_entry.rs	2
-tests/host/usb-tests/src/msc.rs	40
+tests/host/usb-tests/src/job.rs	1
+tests/host/usb-tests/src/msc.rs	41
 tests/host/usb-tests/src/ports.rs	14
 tests/host/usb-tests/src/reset.rs	5
+tests/host/usb-tests/src/rest.rs	1
+tests/host/usb-tests/src/ring3.rs	1
 tests/host/usb-tests/src/tests.rs	48
+tests/host/usb-tests/src/uas.rs	4
 tests/host/usb-tests/tests/chaos.rs	1
+tests/host/usb-tests/tests/uas_chaos.rs	1
 tests/host/usb-uvc-tests/src/isoch.rs	11
 tests/host/usb-uvc-tests/src/stream.rs	43
 tests/host/usb-uvc-tests/src/survey.rs	18

@@ -954,6 +954,23 @@ fn floor_broken(index: u32, proven: u32) {
         index, proven, updates_note(), receipt);
 }
 
+/// This start defined floors the TPM had not, because its volume is a new one, as a recovery medium's is.
+#[cfg(feature = "blk-repair-target")]
+static FLOORS_MADE: AtomicBool = AtomicBool::new(false);
+
+/// Did the TPM have no floors before this start? The machine's own disk may know some.
+#[cfg(feature = "blk-repair-target")]
+pub(super) fn floors_made() -> bool {
+    FLOORS_MADE.load(Ordering::Acquire)
+}
+
+/// The TPM's epoch is at zero, as in one that was cleared and whose floors an earlier start of a medium defined. A confirmed
+/// start raises it.
+#[cfg(feature = "blk-repair-target")]
+pub(super) fn floor_at_zero() -> bool {
+    floor::active() && floor::lift(0) == 0
+}
+
 /// Decide about the indexes the TPM does not have, once the volume says whether it is a new one and before its first record
 /// is written: a new one has them defined. On any other the TPM was cleared or exchanged, or somebody undefined them: an
 /// index made without a word would read as a floor of zero.
@@ -964,6 +981,8 @@ pub(super) fn settle_floors(new_volume: impl FnOnce() -> bool) {
         return;
     }
     let new = new_volume();
+    #[cfg(feature = "blk-repair-target")]
+    FLOORS_MADE.store(new, Ordering::Release);
     if !new {
         for index in members(absent) {
             let receipt = floor_gone(index, 3);

@@ -26,7 +26,7 @@ class Cells(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name, "out")  # out-dir-lint: ok (a scratch tree)
-        self.build = self.out / "build"
+        self.build = self.out / "build"  # out-dir-lint: ok (a scratch tree)
         self.build.mkdir(parents=True)
         self.runs = Path(tmp.name, "runs")
         self.cfg = {}

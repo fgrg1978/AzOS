@@ -124,10 +124,12 @@ pub(crate) fn ps2_line(line: u32) -> Option<bool> {
     azos_drv_input::ps2::irq(line).map(|pushed| pushed && crate::console_rx_wake())
 }
 
+#[cfg(feature = "pci")]
 fn net_vector(token: u32) -> Option<bool> {
     azos_drv_virtio::virtio::net::msi_irq(token).then(crate::net_msi_wake)
 }
 
+#[cfg(feature = "pci")]
 fn net_pci_vector(token: u32) -> Option<bool> {
     azos_drv_net::net_queue::pci_msi_irq(token).map(crate::net_queue_wake)
 }
@@ -144,7 +146,15 @@ pub(crate) fn enable_gpio_line(line: u32) -> bool {
     false
 }
 
-/// The vectors the devices that signal by message armed, once their drivers are up.
+/// The vectors of the PCI NICs, right after their drivers are up: the boot itself waits for frames, and one whose interrupt found no handler
+/// is not told again.
+#[cfg(feature = "pci")]
+pub(crate) fn register_net_vectors() {
+    azos_drv_virtio::virtio::net::msi_tokens(|t| bind_vector(t, net_vector));
+    azos_drv_net::net_queue::pci_msi_tokens(|t| bind_vector(t, net_pci_vector));
+}
+
+/// The vectors the other devices that signal by message armed, once their drivers are up.
 pub(crate) fn register_vectors() {
     #[cfg(feature = "nvme")]
     azos_drv_block::nvme::msi_tokens(|t| bind_vector(t, azos_drv_block::nvme::msi_irq));
@@ -163,6 +173,4 @@ pub(crate) fn register_vectors() {
     if let Some(t) = azos_drv_virtio::virtio::snd::msi_token() {
         bind_vector(t, super::snd_irq::msi);
     }
-    azos_drv_virtio::virtio::net::msi_tokens(|t| bind_vector(t, net_vector));
-    azos_drv_net::net_queue::pci_msi_tokens(|t| bind_vector(t, net_pci_vector));
 }

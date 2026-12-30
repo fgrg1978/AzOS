@@ -2952,17 +2952,18 @@ fn write_fat_entries_claimed(v: &'static Vol, first: u32, n: u32, value: impl Fn
 
     // Both come from the BPB. Checked, so a bogus geometry errors instead of wrapping.
     let copies = num_fats.max(1) as u32;
-    for i in 0..copies {
+    let wrote = (0..copies).try_for_each(|i| {
         let sec = i
             .checked_mul(fat_sz32)
             .and_then(|off| fat_start.checked_add(off))
             .and_then(|base| base.checked_add(fat_sector_off))
             .ok_or(())?;
-        write_sector(v, sec, &buf)?;
-    }
-    // Again after. A scan that read the sector before the write must not keep its generation.
+        write_sector(v, sec, &buf)
+    });
+    // Again after, and after a failure too: one copy may be written. A scan or a read that saw the sector before must not keep its
+    // generation.
     free_count_invalidate(v);
-    Ok(())
+    wrote
 }
 
 /// `cluster`'s whole entry in its FAT sector.
@@ -4324,6 +4325,15 @@ pub struct Fat32DirIter {
     walk: ChainWalk,
 }
 
+/// Cluster `index` of the chain that starts at `first`. True only while `free_gen` is still `gen`: every FAT write moves it.
+#[derive(Copy, Clone)]
+struct ChainPlace {
+    first: u32,
+    index: u32,
+    cluster: u32,
+    gen: u32,
+}
+
 #[derive(Copy, Clone)]
 struct OpenFileEntry {
     in_use: bool,
@@ -4335,6 +4345,8 @@ struct OpenFileEntry {
     first_cluster: u32,
     size: u32,
     pos: u32,
+    /// Where the last read stopped, so a file read in small pieces is not walked from its start each time.
+    near: Option<ChainPlace>,
     flags: u32,
     /// Bytes written since the last confirmed sync.
     dirty: bool,
@@ -4354,6 +4366,7 @@ const EMPTY_OPEN_FILE: OpenFileEntry = OpenFileEntry {
     first_cluster: 0,
     size: 0,
     pos: 0,
+    near: None,
     flags: 0,
     dirty: false,
     entry_behind: false,
@@ -4720,6 +4733,9 @@ fn dir_update_meta_in(
     Ok(())
 }
 
+/// Walks from a file's first cluster to a later one.
+pub static CHAIN_WALKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Cluster at position `n`. `NotFound` when the chain ends first.
 fn chain_nth(v: &'static Vol, first_cluster: u32, n: u32) -> Result<u32, FsError> {
     if first_cluster < FAT32_FIRST_DATA_CLUSTER { return Err(FsError::NotFound); }
@@ -4727,6 +4743,7 @@ fn chain_nth(v: &'static Vol, first_cluster: u32, n: u32) -> Result<u32, FsError
     let (fat_sz32, data_clusters) = { let fv = v.fat32.lock(); (fv.fat_sz32, fv.data_clusters) };
     if n >= chain_walk_limit(fat_sz32, data_clusters) { return Err(FsError::Io); }
 
+    if n > 0 { CHAIN_WALKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
     let mut walk = ChainWalk::for_volume(fat_sz32, data_clusters);
     walk.visit(first_cluster);
     let mut cur = first_cluster;
@@ -4973,6 +4990,7 @@ fn open_at(v: &'static Vol, found: &Found, flags: u32, cache_name: Option<crate:
         first_cluster,
         size,
         pos: 0,
+        near: None,
         flags,
         dirty: false,
         entry_behind: false,
@@ -5033,19 +5051,24 @@ pub fn fat32_read_on(v: &'static Vol, file: Fat32File, buf: &mut [u8]) -> Result
 
 /// `retain: false` does not install the data sectors.
 fn fat32_read_with(v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: bool) -> Result<usize, FsError> {
-    let (pos, n) = settled(v, FsError::Io, || read_handle_at_pos(v, file, buf, retain))?;
+    let (pos, n, near) = settled(v, FsError::Io, || read_handle_at_pos(v, file, buf, retain))?;
     with_handle(v, file, |slot| {
         slot.pos = pos;
+        slot.near = near;
         Ok(n)
     })
 }
 
-/// The position after the bytes, and how many.
-fn read_handle_at_pos(v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: bool) -> Result<(u32, usize), FsError> {
+/// The position after the bytes, how many, and the last cluster they came from.
+fn read_handle_at_pos(
+    v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: bool,
+) -> Result<(u32, usize, Option<ChainPlace>), FsError> {
     let mut e = snapshot_handle(v, file)?;
     if e.flags & open_flags::READ == 0 { return Err(FsError::InvalidArg); }
-    if e.pos >= e.size || buf.is_empty() { return Ok((e.pos, 0)); }
+    if e.pos >= e.size || buf.is_empty() { return Ok((e.pos, 0, e.near)); }
 
+    // Read before the first step: a FAT write during this read leaves the place it finds out of date.
+    let gen = v.free_gen.load(core::sync::atomic::Ordering::Acquire);
     // One lock. `sector_index < spc` needs `bytes_per_clus == spc * 512` from the same mount.
     let (bytes_per_clus, spc, data_start) = {
         let fv = v.fat32.lock();
@@ -5057,7 +5080,7 @@ fn read_handle_at_pos(v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: 
     let mut remaining = buf.len().min(max);
     let mut written = 0usize;
     // Next sector is this cluster or the next. A walk from the first per sector is quadratic.
-    let mut at: Option<(u32, u32)> = None;
+    let mut at = e.near.filter(|p| p.gen == gen && p.first == e.first_cluster).map(|p| (p.index, p.cluster));
 
     while remaining > 0 {
         let cluster_index = e.pos / bytes_per_clus;
@@ -5088,7 +5111,8 @@ fn read_handle_at_pos(v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: 
         remaining -= chunk;
         e.pos += chunk as u32;
     }
-    Ok((e.pos, written))
+    let near = at.map(|(index, cluster)| ChainPlace { first: e.first_cluster, index, cluster, gen });
+    Ok((e.pos, written, near))
 }
 
 #[inline]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Real `motor.rs` and `pid.rs` via `#[path]`. `beh_test_drivers` supplies the crates they import; `get_mut_unchecked` needs `robot_sync` because `cap_test_sync` omits it.
+//! Real `motor.rs` and `pid.rs` via `#[path]`. `beh_test_drivers` supplies the crates they import, and `robot_sync` their lock.
 
 extern crate beh_test_drivers as azos_drv_actuator;
 extern crate beh_test_drivers as azos_drv_gpio;

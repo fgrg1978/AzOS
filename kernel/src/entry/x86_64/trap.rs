@@ -261,8 +261,9 @@ impl ArchFrame for TrapFrame {
     }
 
     fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_records::kerr!("[FATAL] x86_64 kernel page fault: {} at {:#x} (rip={:#x}, error={:#x})",
-            if f.write { "write" } else { "read/exec" }, f.va, self.rip, self.error_code);
+        azos_records::kerr!("[FATAL] x86_64 kernel page fault: {} at {} (rip={}, error={:#x})",
+            if f.write { "write" } else { "read/exec" }, crate::trap::shown(f.va as u64), crate::trap::shown(self.rip),
+            self.error_code);
     }
 }
 
@@ -674,17 +675,17 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
         azos_decision::record(azos_decision::Rule::SplitLock, azos_decision::Verdict::Refuse, tid,
                               [frame.rip, cpu, 0]);
         if crate::trap::kernel::user_fault_report() {
-            azos_records::kwarn!("[SPLIT-LOCK] task '{}' (tid {}) split-locked an atomic at rip {:#x} on cpu {}: killed",
-                azos_sched::current_task_name(), tid, frame.rip, cpu);
+            azos_records::kwarn!("[SPLIT-LOCK] task '{}' (tid {}) split-locked an atomic at rip {} on cpu {}: killed",
+                azos_sched::current_task_name(), tid, crate::trap::shown(frame.rip), cpu);
         }
         return Disposition::Kill(ExitNote::Faulted(FaultKind::Alignment));
     }
     if azos_limits::X86_SPLIT_LOCK_KERNEL_PANIC {
-        panic!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}", frame.rip, cpu);
+        panic!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {} on cpu {}", crate::trap::shown(frame.rip), cpu);
     }
     if crate::trap::kernel::user_fault_report() {
-        azos_records::kwarn!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}: \
-                              detection off on this CPU", frame.rip, cpu);
+        azos_records::kwarn!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {} on cpu {}: \
+                              detection off on this CPU", crate::trap::shown(frame.rip), cpu);
     }
     azos_arch::ext::splitlock::disable_this_cpu();
     Disposition::Resume
@@ -693,8 +694,8 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
 fn print_trap(frame: &TrapFrame, what: &str) {
     azos_records::kwarn!("[X86-TRAP] {}: vector {} ({}), error code {:#x}", what, frame.vector,
         idt::vector_name(frame.vector as usize), frame.error_code);
-    azos_records::kwarn!("[X86-TRAP]   rip {:#x} cs {:#x} rflags {:#x} rsp {:#x} ss {:#x}",
-        frame.rip, frame.cs, frame.rflags, frame.rsp, frame.ss);
+    azos_records::kwarn!("[X86-TRAP]   rip {} cs {:#x} rflags {:#x} rsp {} ss {:#x}",
+        crate::trap::shown(frame.rip), frame.cs, frame.rflags, crate::trap::shown(frame.rsp), frame.ss);
 }
 
 

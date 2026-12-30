@@ -36,7 +36,7 @@ CANDIDATE = re.compile(r"#!?\[[^\]]*?\b(?:allow|expect)\s*\(", re.S)
 ATTRIBUTE = re.compile(r"#!?\[([^\]]*)\]", re.S)
 SUPPRESSION = re.compile(r"\b(?:allow|expect)\s*\(([^)]*)\)", re.S)
 REASON = re.compile(r',\s*reason\s*=\s*""\s*,?\s*$')
-STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+STRING = re.compile(r"""'"'|"(?:\\.|[^"\\])*\"""", re.S)
 
 
 def violations(src):
@@ -121,6 +121,8 @@ def self_test():
     eq("a neighboring reason cannot cover a bare allow",
        violations('#[cfg_attr(test, expect(dead_code, reason = "fixture"), allow(unused_imports))]'), 1)
     eq("comment and string", violations('// #[allow(dead_code)]\nlet s = "#[allow(x)]";\n/* #[allow(y)] */\n'), 0)
+    eq("a string over two lines hides nothing", violations('const A: &str = "a \\\n b";\n#[allow(x)]\nconst B: &str = "b";\n'), 1)
+    eq("a quote character hides nothing", violations("const Q: char = '\"';\n#[allow(x)]\nconst B: &str = \"b\";\n"), 1)
     eq("a fn named allow", violations("fn allow(x: u8) {}\nlet r = allow(1);\n"), 0)
     eq("deny and warn", violations("#[deny(x)]\n#[warn(y)]\n"), 0)
     eq("two sites", violations("#[allow(a)]\nfn f() {}\n#[allow(b)]\nfn g() {}\n"), 2)

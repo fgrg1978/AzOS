@@ -44,8 +44,7 @@ use super::queue::{Claim, Failure, HwCmd, HwDone, HwOp, HwQueue, HwStatus, ReqQu
 use azos_devif::block::FLAG_FUA;
 use azos_drv_api::recovery::{Action, Class, Latch};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
 
 // AHCI 1.3.1 register offsets (the model's own copy).
 const R_CAP: usize = 0x00;
@@ -1812,6 +1811,8 @@ fn an_hba_without_64bit_addressing_is_given_memory_below_4gib() {
 
 /// A read in every slot at once, each checked against the disk. Returns how many slots ran.
 fn read_every_slot(hw: &Ahci<Mock>, m: &Mock) -> usize {
+    // The 40 ms of a command are this thread's own: on the shared clock another test's sleeps end them on a busy host.
+    let _own = crate::clint::VirtualTime::start();
     let reads: Vec<(u64, u32)> = (0..hw.queue_counts().0 as u64).map(|i| (i * 16, 8)).collect();
     let tags: Vec<u8> = reads.iter().map(|&(lba, n)| start_read(hw, lba, n)).collect();
     assert_eq!(finish(hw, &tags), vec![HwStatus::Ok; tags.len()]);
@@ -2770,7 +2771,7 @@ fn a_port_restart_does_not_hold_the_lock_of_the_other_callers() {
             let _ = tx.send(());
             t
         }));
-        *b2.lock().unwrap() = Some(rx.recv_timeout(std::time::Duration::from_millis(150)).is_err());
+        *b2.lock().unwrap() = Some(crate::clint::recv_timeout(&rx, std::time::Duration::from_millis(150)).is_err());
     }));
     assert_eq!(finish(hw, &first), vec![HwStatus::Reset; 2]);
     let other = spawned.lock().unwrap().take().expect("the other caller never ran").join().unwrap();

@@ -98,7 +98,7 @@ pub fn trap_init() {
 pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
     kprintln!();
     kprintln!("========================================");
-    kprintln!("  AzOS Rust kernel booted!");
+    kprintln!("  AzOS booted!");
     kprintln!("========================================");
     kprintln!();
     kprintln!("[BOOT] Hart ID:  {}", hart_id);
@@ -221,12 +221,12 @@ pub fn irqchip_probe(fw: &Firmware) {
     let Some(info) = &fw.info else { return };
     // Kconfig RV_AIA = n: the PLIC, even when the DTB has an APLIC.
     if policy::AIA.allowed() && info.aplic_base != 0 && info.imsic_base != 0 {
-        let layout = azos_arch::irq::imsic::GroupLayout {
-            base: info.imsic_base,
-            num_ids: info.imsic_num_ids,
-            hart_stride: azos_arch::irq::imsic::GroupLayout::stride_for_guest_bits(
-                info.imsic_guest_index_bits),
+        let bits = info.imsic_guest_index_bits;
+        let Some(hart_stride) = azos_arch::irq::imsic::GroupLayout::stride_for_guest_bits(bits) else {
+            azos_records::kerr!("[DTB] IMSIC {:#x}: guest index bits {}: not used, the PLIC stays", info.imsic_base, bits);
+            return;
         };
+        let layout = azos_arch::irq::imsic::GroupLayout { base: info.imsic_base, num_ids: info.imsic_num_ids, hart_stride };
         azos_irq::irqchip::select_aia(info.aplic_base, info.aplic_num_sources, layout);
         kprintln!("[DTB] AIA: APLIC={:#x} sources={} IMSIC={:#x} ids={} stride={:#x}",
             info.aplic_base, info.aplic_num_sources, info.imsic_base,

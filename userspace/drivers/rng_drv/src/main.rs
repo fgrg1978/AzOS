@@ -179,7 +179,9 @@ fn serve_calls(pm: &mut sys::dev::power::runtime::RuntimePm, host: &mut Host) {
 fn acknowledge(rng: &mut Rng<Regs, Window>, line: Option<Line<'_>>) {
     rng.ack_interrupt();
     if let Some(line) = line {
-        let _ = sys::device::irq_ack(line);
+        if sys::device::irq_ack(line).is_err() {
+            sys::println(b"[rngdrv] FAIL: the kernel refused the acknowledgement of the interrupt");
+        }
     }
 }
 

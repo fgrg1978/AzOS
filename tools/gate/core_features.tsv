@@ -43,7 +43,7 @@ nvme	the volume on an NVMe disk, found on the PCI bus and driven by interrupt	DR
 -	what a driver asks of its device or a poller of its ring, judged on the host with a model of the device: `ahci: link sleep assumed canary`, `ahci: urgent command not marked canary`, `nvme: ordinary commands on the urgent queue canary`, `nicq: loaded ring not handed over canary`	AHCI_LINK_SLEEP BLK_DEVICE_PRIORITY NET_NICQ_NEED_WAKEUP
 -	a NIC with no address of its own; QEMU gives each of its cards one, so the host judges it: `nic mac: constant canary`, `nic mac: one per board canary`	NET_MAC_DEVICE
 -	a CONFIG.INI with no dhcp line asks for a lease: `net: a lease with no dhcp line (server aarch64)`, `net: a lease with no dhcp line (server riscv64)`, `net: a lease with no dhcp line (server x86_64)`	NET_DHCP_DEFAULT
--	the reports of PCI Express functions are judged on the host only (pci-tests, aer_test.rs): no row makes a function report an error	PCIE_ERRORS
+-	a card that reports a bus error, made to by QEMU: `pci: a card's malformed packet is told (arm)`	PCIE_ERRORS
 -	a start from UEFI firmware has rows of its own: `aarch64: UEFI boot (EL1)`, `aarch64: UEFI random frames`, `riscv64: UEFI boot`	A64_EFI_ENTRY KASLR_PHYSICAL RV_EFI_ENTRY
 -	where the kernel lies, read over four boots: `kaslr: slid (aarch64)`, `kaslr: slid (riscv64)`, `kaslr: slid (x86_64)`	KASLR_KSTACK
 -	a source of the seed on its own, and an image that waits for a late one: `entropy: virtio-rng seeds the pool`, `aarch64: entropy firmware alone seeds the pool`, `sysimage: late seed, desktop (aarch64)`, `sysimage: seed that never comes canary (aarch64)`	ENTROPY_OUTSIDE_CREDIT SYSIMAGE_PLACE_REQUIRE

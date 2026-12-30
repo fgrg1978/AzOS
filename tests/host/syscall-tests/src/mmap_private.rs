@@ -362,21 +362,31 @@ fn lease_sizes_follow_config() {
     assert_eq!(reserve, all * azos_limits::FILE_LEASE_RESERVE_PCT / 100);
     let a = task(7236, 51);
     let _h = hooked(&a);
-    let (mut left, mut dom) = (all - 1, 100);
-    while left > 0 {
-        let n = left.min(share);
-        crate::file_lease::__fill_for_tests(dom, n);
-        left -= n;
-        dom += 1;
-    }
+    let mut dom = 100;
+    let mut fill = |mut left: usize| {
+        while left > 0 {
+            let n = left.min(share);
+            crate::file_lease::__fill_for_tests(dom, n);
+            left -= n;
+            dom += 1;
+        }
+    };
+    // An index one bit short gives these two places one id.
+    fill(all / 2 - 1);
+    let m = open_as(&a, b'A', READ_WRITE);
+    let middle = enter_private(&a, 1, m).expect("the last place of the first half");
+    fill(all / 2 - 1);
     let f = open_as(&a, b'A', READ_WRITE);
-    let last = enter_private(&a, 1, f).expect("the last place is for a Domain with none");
+    let last = enter_private(&a, 1, f).expect("the last place is for a Domain with one group");
+    assert_ne!(middle, last, "two places, two ids");
     assert_eq!(crate::file_lease::__live_for_tests(), all);
     assert!(crate::file_lease::alive(last));
     cap_store::revoke_confirmed(a.tid as u32, table_handle(a.tid, f as u64)).expect("revoke");
     assert!(!crate::file_lease::alive(last), "the revoke reached the group in the last place");
+    assert!(crate::file_lease::alive(middle), "and no other");
     crate::file_lease::forget_private(last);
-    assert_eq!(crate::file_lease::__live_for_tests(), all - 1, "and its last mapping gave it back");
+    crate::file_lease::forget_private(middle);
+    assert_eq!(crate::file_lease::__live_for_tests(), all - 2, "their last mappings gave them back");
     crate::file_lease::release_owner(u32::MAX);
     drop(a);
     clean();

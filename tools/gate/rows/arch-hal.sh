@@ -354,15 +354,15 @@ gate_rows_asym_build_row() {
     # The last of four CPUs is not listed to the kernel, which boots on three with nothing to warn of: only the count of
     # QEMU's own CPUs shows it. The console judge must say so to a row that does not expect it.
     cpus_seen_row() { # cpus_seen_row <label> <rv|arm|x86>
-        local label="$1" isa="$2" log out
+        local label="$1" isa="$2" log out listed=3
         printf "  %-26s" "${label}..."
         log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"
         canary_boot_4cpu "$isa" "$log" smp-last-cpu-unlisted 'Starting scheduler on boot CPU|KERNEL PANIC|\[FATAL\]' || return 0
         cp "$CI_QTAP_REG" "$log.reg"
         out="$(python3 tools/gate/console_judge.py judge --row "a boot on four CPUs" --reg "$log.reg")"
         rm -f "${log:?}.reg"
-        case "$out" in *"[few-cpus] 3 of 4 CPUs online"*) out=seen ;; esac
-        if [ "$out" = seen ] && grep -aq '^\[SMP\] 3 CPU(s) online' "$log" && ! grep -aqF '[SMP] WARNING: only' "$log"; then
+        case "$out" in *"[few-cpus] $listed of 4 CPUs online"*) out=seen ;; esac
+        if [ "$out" = seen ] && grep -aq "^\[SMP\] $listed CPU(s) online" "$log" && ! grep -aqF '[SMP] WARNING: only' "$log"; then
             ok; rm -f "${log:?}"
         else
             bad; echo "      a boot on 3 of 4 CPUs was not seen: ${out:-the judge found nothing}"; echo "      log kept: $log"
@@ -778,7 +778,7 @@ ram_sweep_log() { # <log> <firmware markers> <managed MiB> <page shift> <refusal
             ! grep -aqE 'azos\$ |\[MM\] PMM:' "$log"
     else
         local pmm="^\[MM\] PMM: $pages total pages, [0-9]+ free, [0-9]+ used, $mib MiB of RAM, [0-9]+ KiB of frame descriptors$"
-        tr -d '\r\0' <"$log" | grep -aqE 'azos\$ ' || { echo "      missing native shell prompt"; return 1; }
+        tr -d '\r\0' <"$log" | qgrep -aqE 'azos\$ ' || { echo "      missing native shell prompt"; return 1; }
         tr -d '\r\0' <"$log" | grep -aE "$pmm" | awk '$6 + $8 == $3 { found = 1 } END { exit !found }' || {
             echo "      expected $pages PMM pages ($mib MiB) with balanced accounting"; return 1; }
     fi
@@ -789,6 +789,12 @@ ram_sweep_log() { # <log> <firmware markers> <managed MiB> <page shift> <refusal
 # too: a skip would leave its disks unproven for good.
 preset_disk_row() { # preset_disk_row <preset> <isa> <nvme|sata> [off]
     local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}" PRESET_BOOT_ALL=1 PRESET_BOOT_NEEDS=CONFIG_DMA_MASTER_NEEDS_IOMMU=y
+    preset_boot_row "$1" "$2"
+}
+# The other side of the rule: the same machine with no unit, in a build that asks for none, runs its disk.
+preset_master_free_row() { # preset_master_free_row <preset> <isa>
+    local PRESET_BOOT_DISK=nvme PRESET_BOOT_IOMMU=off PRESET_BOOT_ALL=1 PRESET_BOOT_TAG="masters free canary"
+    local PRESET_BOOT_LINES="CONFIG_DMA_MASTER_NEEDS_IOMMU=n" PRESET_BOOT_NEEDS="# CONFIG_DMA_MASTER_NEEDS_IOMMU is not set"
     preset_boot_row "$1" "$2"
 }
 preset_cell_kconfig_line() { # CONFIG_X=n is Kconfig's `# CONFIG_X is not set`
@@ -899,7 +905,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     preset_boot_wait() { # preset_boot_wait <regex> <seconds>: the console prints it, or the boot ends
         local n=0
         while [ "$n" -lt "$(($2 * 2))" ]; do
-            tr -d '\r\0' <"$log" | grep -aqE -- "$1" && return 0
+            tr -d '\r\0' <"$log" | qgrep -aqE -- "$1" && return 0
             kill -0 "$pid" 2>/dev/null || { verdict=exited; return 1; }
             grep -aqiE 'panic|FATAL|AARCH64-TRAP\] unhandled' "$log" && { verdict=crash; return 1; }
             n=$((n + 1)); sleep 0.5
@@ -912,7 +918,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     preset_boot_first_user() { # a console with no user is shut: its first one needs the code of the device's label
         local code
         preset_boot_wait 'press Ctrl\+Alt\+Del' "$limit" || return 1
-        if tr -d '\r\0' <"$log" | grep -aqE -- "$prompt"; then verdict="the shell ran before there was a user"; return 1; fi
+        if tr -d '\r\0' <"$log" | qgrep -aqE -- "$prompt"; then verdict="the shell ran before there was a user"; return 1; fi
         code="$(sed -n "s/^\[QEMU\] this device's label, asked of its first user: //p" "$log" | tr -d '\r')"
         [ -n "$code" ] || { verdict="no label was printed"; return 1; }
         printf '\035' >&8
@@ -924,6 +930,11 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         if preset_boot_wait 'boot refused: .* RAM below minimum' "$limit"; then
             sleep 1
             verdict=pass
+        fi
+    elif [ "$unit" = off ] && [ -n "$disk" ] && [ "$PRESET_BOOT_NEEDS" != CONFIG_DMA_MASTER_NEEDS_IOMMU=y ]; then
+        if preset_boot_wait "$drv_said" "$limit"; then
+            verdict=pass
+            ! grep -aqF 'no IOMMU unit confines its DMA' "$log" || verdict="a controller was left out in a build that asks for no unit"
         fi
     elif [ "$unit" = off ] && [ -n "$disk" ]; then
         if preset_boot_wait 'not probed: no IOMMU unit confines its DMA \(DMA_MASTER_NEEDS_IOMMU\)' "$limit"; then
@@ -939,7 +950,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         sleep 2
         preset_boot_type "$cmd"
         preset_boot_wait "$want" 30 || true
-        tr -d '\r\0' <"$log" | grep -aqE -- "$want" && verdict=pass
+        tr -d '\r\0' <"$log" | qgrep -aqE -- "$want" && verdict=pass
     fi
     # The shell answers whether or not the services came up. One the kernel refused is a warning of its own (`not-started`).
     if [ "$verdict" = pass ] && [ -z "$sweep" ] && [ "$unit" = on ] && [ "${4:-}" != canary ]; then
@@ -951,7 +962,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         done
         [ -z "$services" ] || [ "$verdict" != pass ] || preset_boot_wait '\[compmgr\] settled ' 60 ||
             verdict="the component manager did not settle"
-        if [ "$verdict" = pass ] && ! grep -qx 'CONFIG_SSHD=y' "$cfg" && tr -d '\r\0' <"$log" | grep -aqE '\[compmgr\] start SSHD\.ELF '; then
+        if [ "$verdict" = pass ] && ! grep -qx 'CONFIG_SSHD=y' "$cfg" && tr -d '\r\0' <"$log" | qgrep -aqE '\[compmgr\] start SSHD\.ELF '; then
             verdict="SSHD.ELF started with CONFIG_SSHD off"
         fi
     fi
@@ -966,7 +977,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     fi
     if [ -n "$disk" ] && [ "$unit" = on ] && [ "$verdict" = pass ]; then
         if ! grep -aqF "$drv_said" "$log"; then verdict="the shell answered but the volume is not on $disk"
-        elif ! tr -d '\r\0' <"$log" | grep -aqE "^\[IOMMU\] [^ ]+ $drv: translating(,|$)"; then verdict="$drv is not translated by the IOMMU"; fi
+        elif ! tr -d '\r\0' <"$log" | qgrep -aqE "^\[IOMMU\] [^ ]+ $drv: translating(,|$)"; then verdict="$drv is not translated by the IOMMU"; fi
     fi
     local wrong="booted under another accelerator than $accel"
     if [ "$verdict" = pass ] && [ "$isa" = aarch64 ] && ! grep -aq -- "-accel $accel " "$log"; then verdict="$wrong"; fi
@@ -985,11 +996,8 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
 # tools/gate/prompt_memory.tsv (tools/gate/prompt_memory.py). The canary judges the same boot against a copy
 # whose number is 4 % lower, past the 3 % line: it must turn red.
 prompt_memory_after() { # the PRESET_BOOT_AFTER hook of preset_boot_row: prints pass, or why not
-    local cell="$isa/$preset" out table="$REPO_ROOT/tools/gate/prompt_memory.tsv" leaf
-    for leaf in page_size pages_used; do
-        preset_boot_type "inspect memory/$leaf"
-        preset_boot_wait "^memory/$leaf = [0-9]+" 30 || { echo "no answer to inspect memory/$leaf ($verdict)"; return 1; }
-    done
+    local cell="$isa/$preset" out table="$REPO_ROOT/tools/gate/prompt_memory.tsv"
+    preset_boot_wait '^\[MM\] Confirmed start: [0-9]+ of ' 180 || { echo "the start was not confirmed ($verdict)"; return 1; }
     if [ "${PROMPT_MEMORY_CANARY:-}" = 1 ]; then
         table="$log.tsv"; cp "$REPO_ROOT/tools/gate/prompt_memory.tsv" "$table"
         out="$(python3 "$REPO_ROOT/tools/gate/prompt_memory.py" "$cell" --lowered 4 --table "$table" 2>&1)" || { echo "$out"; return 1; }
@@ -1041,6 +1049,10 @@ gate_rows_preset_disk_pd_preset_pd_isa() {
 gate_rows_preset_disk_desktop_pd_isa_canary() {
         # covers: CONFIG_DMA_MASTER_NEEDS_IOMMU boot
         par -s "preset boot: desktop $pd_isa (nvme, no IOMMU)" preset_disk_row desktop "$pd_isa" nvme off
+        if [ "$pd_isa" = aarch64 ]; then
+            # covers: CONFIG_DMA_MASTER_NEEDS_IOMMU red
+            par -s "preset boot: desktop $pd_isa (nvme, no IOMMU) (masters free canary)" preset_master_free_row desktop "$pd_isa"
+        fi
 } # gate rows
 
 # gate-slot: hvf_writeback_canary_row 10

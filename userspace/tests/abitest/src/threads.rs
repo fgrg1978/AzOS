@@ -512,11 +512,11 @@ fn check_pi_names() {
 
     let named = rc(azos_lx_sys::futex_pi_name(77));
     let fw = AtomicU32::new(0);
-    let at = fw.as_ptr() as usize;
     // SAFETY: `fw` outlives the lock, which this thread takes and gives back here.
-    let (took, seen, freed) = unsafe {
-        (rc(azos_lx_sys::futex_lock_pi_foreign_addr(at, 0, true)), fw.load(AO::Acquire), rc(azos_lx_sys::futex_unlock_pi_foreign_addr(at)))
-    };
+    let word = unsafe { azos_lx_sys::ForeignWord::new(fw.as_ptr() as u64) };
+    let took = rc(azos_lx_sys::futex_lock_pi_foreign_addr(word, 0, true));
+    let seen = fw.load(AO::Acquire);
+    let freed = rc(azos_lx_sys::futex_unlock_pi_foreign_addr(word));
     let _ = azos_lx_sys::futex_pi_name(0);
     report(b"pi lock: a foreign name is the caller's own", named == 0 && took == 0 && seen == 77 && freed == 0, seen as isize);
 }

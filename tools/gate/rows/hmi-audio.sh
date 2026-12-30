@@ -91,6 +91,7 @@ par -s "release: sound played to the host (desktop riscv64)" release_sound_row \
     "release: sound played to the host (desktop riscv64)" rv with
 par -s "release: sound played to the host (desktop riscv64) canary" release_sound_row \
     "release: sound played to the host (desktop riscv64) canary" rv without
-par -s "release: no sound with its option off (desktop x86_64)" release_sound_row \
-    "release: no sound with its option off (desktop x86_64)" x86 off
+# covers: CONFIG_CONSOLE_LOGIN_SOUND red
+par -s "release: no sound with its option off (desktop x86_64) canary" release_sound_row \
+    "release: no sound with its option off (desktop x86_64) canary" x86 off
 } # gate rows

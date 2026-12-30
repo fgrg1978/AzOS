@@ -25,3 +25,5 @@ mod ipi;
 mod hv_exit_ktest;
 #[cfg(all(feature = "ktest", feature = "rvv"))]
 mod rvv_matmul_ktest;
+#[cfg(all(feature = "rvv", any(feature = "boot-selftests", feature = "rvv-isolation-probe")))]
+pub(crate) mod rvv_selftest;

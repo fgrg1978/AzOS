@@ -18,6 +18,9 @@ azos_decision = { path = "../../../../../crates/core/decision", optional = true 
 azos_mm = { path = "../../../sched-wake-tests/shims/mm", package = "sched_wake_test_mm", optional = true }
 
 [features]
+# Named by a source this crate pulls in; no run here turns it on.
+personality-foreign = []
+personality-linux = []
 driver-swap = ["dep:azos_abi", "dep:azos_common", "dep:azos_decision", "dep:azos_mm"]
 # Declared for the real Domain table pulled in by the swap tests.
 ktest = []

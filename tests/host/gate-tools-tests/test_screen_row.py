@@ -56,9 +56,9 @@ class Kernel:
 
     def ask(self, *lines):
         self.code = next(self.codes)
-        self.shown = [*lines, " ".join(self.code)]
-        if "code on the serial line" in self.bugs:
-            self.say("[TRUSTED] type %s" % self.code)
+        self.shown = [*lines, " ".join(self.code)] if "no plane" not in self.bugs else None
+        if self.bugs & {"code on the serial line", "no plane"}:
+            self.say("[TRUSTED] A new input device was plugged in on USB 1, port 5. Type %s on it" % self.code)
 
     # The row's view of it.
     def text(self):
@@ -201,6 +201,11 @@ class Rows(unittest.TestCase):
         k = Usb()
         with self.assertRaisesRegex(row.Red, "^%s$" % row.NOT_HEARD):
             row.keyboard(k, k, right=False)
+
+    def test_no_plane_code_on_serial(self):
+        k = Usb("no plane")
+        self.assertIn("on the serial line and not on the screen", row.keyboard_no_plane(k, k))
+        self.red(row.keyboard_no_plane, Usb, ("code on the serial line", "in a build without them"), ("", "no the code on the serial line"))
 
     def test_the_plane_is_read_at_every_scale_and_not_half_drawn(self):
         lines = ["START WAITS: no random numbers", "", "~!@# {|} \\ `'\"", "Yes: type this with Ctrl+Alt held", "1 2 3 4 5 6"]

@@ -1556,8 +1556,8 @@ impl Dtb<'_> {
 
     fn chosen_range(self, name: &[u8]) -> Option<core::ops::Range<usize>> {
         let value = dtb_root_child_prop(self, b"chosen", name)?;
-        let start = value.as_ptr() as usize - self.blob().as_ptr() as usize;
-        Some(start..start + value.len())
+        let start = (value.as_ptr() as usize).checked_sub(self.blob().as_ptr() as usize)?;
+        Some(start..start.checked_add(value.len())?)
     }
 }
 

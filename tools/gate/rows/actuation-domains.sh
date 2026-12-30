@@ -326,7 +326,7 @@ rt_io_canary_row() { # <label> <isa: rv|arm>
     done
     kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
     rm -f "$img" "$kimg"
-    if LC_ALL=C tr -d '\r' <"$log" | grep -aqE "$refused" && ! grep -aq 'KERNEL PANIC' "$log"; then
+    if LC_ALL=C tr -d '\r' <"$log" | qgrep -aqE "$refused" && ! grep -aq 'KERNEL PANIC' "$log"; then
         ok; echo "      rt-motor's own flush was refused at the block layer, no panic (canary)"; rm -f "$log"
     else
         bad; echo "      no [RT-IO] refusal naming rt-motor, or the kernel panicked:"

@@ -235,10 +235,8 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 beh_test_drivers = { path = "shims/drivers" }
 # The real `crates/domains/robot/robot/src/motor.rs` (+ `pid.rs`), pulled in by its own
 # small shim crate the same way `tests/host/syscall-tests/shims/robot` already
-# does — it needs a `SpinLock::get_mut_unchecked` this crate's own
-# `cap_test_sync` (line above) deliberately omits, so it cannot share the
-# `azos_sync` alias this crate uses for everything else. See
-# `shims/robot`'s own doc. Motor-gate/record suite.
+# does: its lock is `shims/robot_sync`, not the `azos_sync` this crate
+# uses for everything else. Motor-gate/record suite.
 azos_robot = { path = "shims/robot", package = "beh_test_robot" }
 azos_robot_sensors = { path = "shims/robot_sensors", package = "beh_test_robot_sensors" }
 azos_limits = { path = "shims/limits", package = "beh_test_limits" }

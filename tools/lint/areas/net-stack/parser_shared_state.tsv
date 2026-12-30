@@ -5,6 +5,7 @@
 crates/net/stack/src/arp.rs::ARP_PENDING	unreviewed
 crates/net/stack/src/arp.rs::ARP_TABLES	unreviewed
 crates/net/stack/src/dhcp.rs::LEASE	unreviewed
+crates/net/stack/src/dhcp.rs::RETRY	one client for the machine: a tick and a wait it computes itself, no byte of a frame and nothing a program chooses
 crates/net/stack/src/dns.rs::DNS_CACHE	unreviewed
 crates/net/stack/src/dns.rs::DNS_QUERY	unreviewed
 crates/net/stack/src/dns.rs::DNS_SERVER_TX	unreviewed

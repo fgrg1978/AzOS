@@ -4,4 +4,6 @@
 # per file. A file may not have more; tools/dev/rename_tests.py shortens them
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
+tests/host/tpm-tests/src/keyroot.rs	1
 tests/host/tpm-tests/src/proto.rs	1
+tests/host/tpm-tests/src/wire.rs	1

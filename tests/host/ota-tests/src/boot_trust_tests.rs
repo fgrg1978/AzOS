@@ -270,3 +270,39 @@ fn dev_boot_takes_unsigned() {
     assert!(BootTrust::Unverified.is_bootable());
     assert!(!BootTrust::Failed.is_bootable());
 }
+
+/// A machine whose disk was installed again from an older image says what to do, on the screen and in the log, before it stops.
+/// **Mutant** `too-old-says-nothing`: red.
+#[test]
+fn old_start_names_the_way() {
+    let gate = include_str!("../../../../kernel/src/boot/ota.rs");
+    let text = gate.split("const TOO_OLD: [&str; 5] = [").nth(1).and_then(|t| t.split("];").next()).unwrap();
+    let lines: Vec<&str> = text.split('"').skip(1).step_by(2).collect();
+    assert_eq!(lines.len(), 5);
+    assert!(lines.iter().all(|l| l.len() <= 40), "{lines:?}: a line is cut on the screen");
+    let all = lines.join(" ");
+    assert!(all.contains("Install the newest version, or start its recovery USB if it has one, choose the disk and type the code."), "{all}");
+    let said = gate.find("BelowFloor {\n                say_ended(TOO_OLD);").expect("nobody is told");
+    let steered = gate.rfind("secure_boot_steer_to_recovery(").unwrap();
+    assert!(steered < said, "a machine with a recovery system starts it instead");
+    let say = gate.split("fn say_ended(lines: [&str; 5]) {").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    let steps = ["fb::init();", "trusted_screen::notice(&lines", "kerr!("].map(|step| say.find(step).expect(step));
+    assert!(steps.is_sorted());
+}
+
+/// A volume with fewer key records than the machine counted trusts no key, that of a recovery medium as well: the start ends, and
+/// says what to bring. **Mutants** `keys-missing-says-nothing`, `keys-missing-unseen`: red.
+#[test]
+fn missing_records_say_how() {
+    let gate = include_str!("../../../../kernel/src/boot/ota.rs");
+    let text = gate.split("const KEYS_MISSING: [&str; 5] = [").nth(1).and_then(|t| t.split("];").next()).unwrap();
+    let lines: Vec<&str> = text.split('"').skip(1).step_by(2).collect();
+    assert!(lines.len() == 5 && lines.iter().all(|l| l.len() <= 40), "{lines:?}: a line is cut on the screen");
+    let all = lines.join(" ");
+    assert!(all.contains("Start a recovery USB made with the newest copy of KEYSET.A, choose the disk and type the code."), "{all}");
+    let load = gate.find("azos_ota::key_set_load(").unwrap();
+    let seen = gate.find("    KEYS_CUT.store(s.cut, ").expect("nobody knows");
+    let said = gate.find("if KEYS_CUT.load(core::sync::atomic::Ordering::Acquire) {\n                say_ended(KEYS_MISSING);").expect("nobody is told");
+    let halt = said + gate[said..].find("wait_for_interrupt(").unwrap();
+    assert!(load < seen && gate.rfind("secure_boot_steer_to_recovery(").unwrap() < said && !gate[said..halt].contains("return"));
+}

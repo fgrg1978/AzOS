@@ -1205,9 +1205,7 @@ mod can_driver_lifecycle {
 // same habit as `rc_frame_is_fresh_input` / `fd_access_allowed` /
 // `irq_wait_ret`.
 //
-// `pwm_domain.rs` is pulled on its own rather than via `pwm.rs`: `pwm.rs`
-// calls `SpinLock::get_mut_unchecked` on its panic path and the host sync
-// shim deliberately does not provide it.
+// `pwm_domain.rs` is pulled on its own rather than via `pwm.rs`, which writes registers.
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/actuator/src/pwm_domain.rs"]
 mod pwm_domain;

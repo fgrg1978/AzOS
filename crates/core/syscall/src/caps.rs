@@ -35,9 +35,14 @@ fn no_handle(tid: u32, w: u64) -> i64 {
     Status::CapStale.to_syscall_ret()
 }
 
+/// The handle a word names, not opened: of a sealed one only the kind says something.
+pub(crate) fn unopened_handle(w: u64) -> Option<CapHandle> {
+    CapHandle::from_wire(w)
+}
+
 /// The visible type tag, with the register width checked before dispatch.
 pub(crate) fn wire_kind(w: u64) -> Option<u8> {
-    CapHandle::from_wire(w).map(|h| h.kind())
+    unopened_handle(w).map(|h| h.kind())
 }
 
 pub use azos_caps::cap_store::seal_handle;

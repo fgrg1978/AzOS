@@ -4,7 +4,7 @@
 crates/core/ipc/src/cap_seed.rs	NIC_BY_PLACE	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/cap_seed.rs	NIC_GENERATION	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/cap_seed.rs	SHM_MINTER	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/ipc/src/dma_bind.rs	set_hooks	crates/core/caps/src/senders.rs,crates/core/caps/src/serving.rs,crates/core/ipc/src/lend.rs,kernel/src/boot/dma.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/ipc/src/dma_bind.rs	set_hooks	kernel/src/boot/dma.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/endpoint.rs	CLAIM_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/endpoint.rs	set_claim_hook	kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/endpoint.rs	VIEW_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
@@ -15,6 +15,6 @@ crates/core/ipc/src/msi_bind.rs	set_table_hooks	crates/core/ipc/src/irq_bind.rs,
 crates/core/ipc/src/lend.rs	PUBLISHER_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/lend.rs	LEND_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/lend.rs	UNLEND_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/ipc/src/lend.rs	set_hooks	crates/core/caps/src/senders.rs,crates/core/caps/src/serving.rs,crates/core/ipc/src/dma_bind.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/ipc/src/lend.rs	set_hooks	kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/lend.rs	URGE_OF_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/irq_shared.rs	PCI	kernel/src/boot/intx_pci.rs	const	boot selects a provider of the existing Pci2 contract once

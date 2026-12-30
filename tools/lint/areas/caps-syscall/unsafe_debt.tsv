@@ -21,7 +21,7 @@ userspace/tests/abichild/src/x86_64_linux_fork.rs	1
 userspace/tests/abitest/src/fpu.rs	2
 userspace/tests/abitest/src/main.rs	3
 userspace/tests/abitest/src/memory.rs	3
-userspace/tests/abitest/src/process.rs	2
+userspace/tests/abitest/src/process.rs	1
 userspace/tests/abitest/src/riscv64_fregs.rs	2
 userspace/tests/abitest/src/syscall_entry.rs	5
 userspace/tests/abitest/src/threads.rs	7

@@ -313,6 +313,10 @@ fn reset() -> MutexGuard<'static, ()> {
     for path in META_FILES.into_iter().chain(OTA_FLOOR_PATHS) {
         let _ = vfs_unlink(path);
     }
+    // A set another test staged would be taken by the next switch.
+    for slot in [SLOT_A, SLOT_B] {
+        let _ = vfs_unlink(&marker_of(slot));
+    }
     *NV.lock().unwrap() = None;
     BOUND.store(KERNEL.load(SeqCst), SeqCst);
     OWNED.store(false, SeqCst);
@@ -1814,7 +1818,9 @@ fn medium_never_moves_the_anchor() {
     assert_eq!(*NV.lock().unwrap(), Some([0; 32]), "the machine's disk would count as an old copy");
     assert_eq!(slots::ota_repair_boot_meta(), Err(RepairRefusal::Medium));
 
+    assert!(slots::on_medium());
     slots::fs_replace_file(OTA_SLOT_A_PATH, b"the machine's own").unwrap();
+    assert!(!slots::on_medium(), "the machine's own disk would never raise the count of its key records");
     assert!(slots::ota_raise_mod_floor(b"ADC", 5));
     let anchor = *NV.lock().unwrap();
     assert_ne!(anchor, Some([0; 32]));
@@ -2049,7 +2055,6 @@ fn nothing_installed(before: &[(&'static [u8], Option<Vec<u8>>)]) {
 
 /// A machine with an epoch floor, slot A confirmed and a kernel in slot B. Its record and its floor.
 fn machine_with_floor() -> (Vec<(&'static [u8], Option<Vec<u8>>)>, u32) {
-    let _ = vfs_unlink(&marker_of(SLOT_B));
     slots::fs_replace_file(OTA_SLOT_B_PATH, b"the kernel before").unwrap();
     let floor = slots::ota_read_boot_meta().min_sec_epoch;
     assert_ne!(floor, 0);

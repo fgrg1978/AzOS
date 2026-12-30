@@ -218,9 +218,7 @@ pub mod gpio {
     pub fn gpio_set_direction(pin: u32, dir: GpioDir) -> i32 {
         enter(GpioOp::SetDirection, pin, dir as u32)
     }
-    /// `motor_stop_panic` (real, `shims/robot`) calls it, and so does the
-    /// kernel's safe-state drive of a wheel (`motor_host::drive_safe`): the
-    /// probe sees the write, as it sees the locked variant's, and the pin is
+    /// `motor_safe_state` (real, `shims/robot`) calls it: the probe sees the write, as it sees the locked variant's, and the pin is
     /// held as the real backends hold it.
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
         if (pin as usize) < GPIO_MAX_PINS {

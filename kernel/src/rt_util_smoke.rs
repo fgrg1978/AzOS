@@ -606,7 +606,7 @@ fn hog_ppm(span: u64) -> u64 {
 fn start_hogs(end: u64) {
     HOG_END.store(end + ms(COLLECT_MS), Ordering::Relaxed);
     for slot in 0..2 {
-        azos_sched::task_create_affinity("rtu-fair", fair_hog, slot, HOG_PRIO, 0);
+        azos_sched::task_create_affinity("rtu-fair", fair_hog, slot, HOG_PRIO, azos_sched::place::boot());
     }
 }
 

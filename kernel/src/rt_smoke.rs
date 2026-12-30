@@ -273,7 +273,7 @@ fn ctl_task(_: usize) {
     let t0 = now() + ms(10);
     let end = t0 + ms(BAND_MS);
     azos_sched::task_create_affinity("rt-be", be_task, end as usize, BE_PRIO, HART);
-    let probe = azos_sched::task_create_affinity("rt-stop-probe", probe_task, end as usize, PROBE_PRIO, HART);
+    let probe = azos_sched::task_create_affinity("rt-stop-probe", probe_task, end as usize, PROBE_PRIO, azos_sched::place::boot());
     rt::exempt_from_band_cap(probe);
     azos_sched::task_create_affinity("rt-runaway", runaway_task, end as usize, RUNAWAY_PRIO, HART);
     block_until(end + ms(20));

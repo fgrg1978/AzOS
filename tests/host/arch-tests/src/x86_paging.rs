@@ -59,6 +59,14 @@ mod tests {
     }
 
     #[test]
+    fn cr4_bit_leaves_others() {
+        for (bit, at) in [(Cr4Bit::Mce, 6), (Cr4Bit::Pce, 8), (Cr4Bit::Cet, 23)] {
+            assert_eq!((bit.put(0, true), bit.put(u64::MAX, false)), (1 << at, !(1 << at)));
+            assert_eq!((bit.put(u64::MAX, true), bit.put(0, false)), (u64::MAX, 0));
+        }
+    }
+
+    #[test]
     fn far_tables_run_out() {
         let mut pdpt = [0u64; PT_ENTRIES];
         let mut pds = [[0u64; PT_ENTRIES]; BOOT_FAR_GIB];
@@ -542,6 +550,19 @@ mod tests {
                                   KERNEL_VA_OFFSET + IMAGE_WINDOW, 0x4000), Ok(1));
         assert_eq!(pd[511], pa(0) | P | RW);
         assert_eq!(pts[0][511], 0x4000 + IMAGE_WINDOW - 0x1000 | P | RW);
+    }
+
+    #[test]
+    fn loader_leaves_ring3_no_cr4() {
+        const PAE: u64 = 1 << 5;
+        let none = PagingCaps::default();
+        assert_eq!((CR4_PGE, CR4_FSGSBASE, CR4_PCIDE, CR4_PKE), (1 << 7, 1 << 16, 1 << 17, 1 << 22));
+        assert_eq!(paging_cr4(PAE | CR4_FSGSBASE, &none, 0), PAE, "ring 3 would write a GS base no switch saves");
+        assert_eq!(paging_cr4(PAE | CR4_PKE, &none, 0), PAE, "ring 3 would write a PKRU no switch saves");
+        assert_eq!(paging_cr4(PAE | CR4_PGE, &none, 0), PAE);
+        let all = PagingCaps { global: true, pcid: true, ..none };
+        assert_eq!(paging_cr4(PAE, &all, 0x1000), PAE | CR4_PGE | CR4_PCIDE);
+        assert_eq!(paging_cr4(PAE, &all, 0x1001), PAE | CR4_PGE, "PCIDE on a tagged root is a #GP");
     }
 
     /// Canary: shift the key field by one (58) and `tag` lands in a neighbour bit.

@@ -4,10 +4,9 @@
 //! What the firmware does not describe is a Kconfig symbol, never a constant here.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU8, Ordering};
+use azos_common::cell::SetOnce;
 
 pub mod dtb;
 
@@ -141,37 +140,15 @@ pub trait BoardSource {
     fn probe(&self) -> Result<Board, BoardError>;
 }
 
-const EMPTY: u8 = 0;
-const WRITING: u8 = 1;
-const PUBLISHED: u8 = 2;
+static BOARD: SetOnce<Board> = SetOnce::new();
 
-struct Cell(UnsafeCell<MaybeUninit<Board>>);
-// SAFETY: written once, by the one caller that moves STATE from EMPTY to
-// WRITING, and read only after STATE is PUBLISHED (Release/Acquire).
-unsafe impl Sync for Cell {}
-
-/// Zeroed (no initialised image in the kernel's data) until [`publish`].
-static BOARD: Cell = Cell(UnsafeCell::new(MaybeUninit::zeroed()));
-static STATE: AtomicU8 = AtomicU8::new(EMPTY);
-
-/// Publish once, on the boot CPU, before any driver binds; a second call is refused and the first board stays.
+/// Publish once, on the boot CPU, before any driver binds. A second call is refused with the first board, which stays.
 pub fn publish(b: Board) -> Result<&'static Board, Board> {
-    if STATE.compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        return Err(b);
-    }
-    // SAFETY: this caller alone moved STATE out of EMPTY; no reader looks
-    // before PUBLISHED.
-    unsafe { (*BOARD.0.get()).write(b) };
-    STATE.store(PUBLISHED, Ordering::Release);
-    Ok(board())
+    BOARD.try_put(b).map(|()| board())
 }
 
 /// The published board, [`Board::NONE`] before [`publish`].
 #[inline]
 pub fn board() -> &'static Board {
-    if STATE.load(Ordering::Acquire) != PUBLISHED {
-        return &Board::NONE;
-    }
-    // SAFETY: PUBLISHED: written once, initialised, and never again.
-    unsafe { (*BOARD.0.get()).assume_init_ref() }
+    BOARD.get_ref().unwrap_or(&Board::NONE)
 }

@@ -240,6 +240,7 @@ gate_rows_nic_msi_row_aarch64() {
     par "nic: e1000e no MSI canary (aarch64)" nic_msi_row "nic: e1000e no MSI canary (aarch64)" aarch64 e1000e CANARY 47132
     # covers: CONFIG_NET_HW_TIMESTAMP test
     # covers: CONFIG_NET_HW_TIMESTAMP boot
+    # covers: CONFIG_NET_NICQ_ETH_NAMES boot
     par "nicq: ptpd measures on an igb queue (aarch64)" nicq_ptp_row "nicq: ptpd measures on an igb queue (aarch64)" aarch64 PASS
     par "nicq: ptpd on a card with no clock canary (aarch64)" nicq_ptp_row "nicq: ptpd on a card with no clock canary (aarch64)" aarch64 CLOCKLESS
     par "nic: e1000e translates, closed boot (aarch64)" nic_iommu_row "nic: e1000e translates, closed boot (aarch64)" aarch64 e1000e PASS
@@ -252,6 +253,7 @@ gate_rows_nic_msi_row_riscv64() {
     par "nic: e1000e takes an RX MSI (riscv64)" nic_msi_row "nic: e1000e takes an RX MSI (riscv64)" riscv64 e1000e PASS 47133
     par "nic: igb takes an RX MSI (riscv64)" nic_msi_row "nic: igb takes an RX MSI (riscv64)" riscv64 igb PASS 47134
     par "nic: e1000e no MSI canary (riscv64)" nic_msi_row "nic: e1000e no MSI canary (riscv64)" riscv64 e1000e CANARY 47135
+    # covers: CONFIG_NET_NICQ_ETH_NAMES boot
     par "nicq: ptpd measures on an igb queue (riscv64)" nicq_ptp_row "nicq: ptpd measures on an igb queue (riscv64)" riscv64 PASS
     par "nicq: ptpd on a card with no clock canary (riscv64)" nicq_ptp_row "nicq: ptpd on a card with no clock canary (riscv64)" riscv64 CLOCKLESS
     par "nicq: deaf grandmaster canary (riscv64)" nicq_ptp_row "nicq: deaf grandmaster canary (riscv64)" riscv64 CANARY
@@ -262,6 +264,7 @@ gate_rows_nic_msi_row_riscv64() {
 
 # gate-slot: x86_blk_idle_row
 gate_rows_nicq_ptp_row_x86_64() {
+    # covers: CONFIG_NET_NICQ_ETH_NAMES boot
     par "nicq: ptpd measures on an igb queue (x86_64)" nicq_ptp_row "nicq: ptpd measures on an igb queue (x86_64)" x86_64 PASS
     par "nicq: ptpd on a card with no clock canary (x86_64)" nicq_ptp_row "nicq: ptpd on a card with no clock canary (x86_64)" x86_64 CLOCKLESS
     par "nic: e1000e translates, closed boot (x86_64)" nic_iommu_row "nic: e1000e translates, closed boot (x86_64)" x86_64 e1000e PASS

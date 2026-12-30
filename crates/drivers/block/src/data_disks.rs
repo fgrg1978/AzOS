@@ -29,9 +29,22 @@ struct Place {
     held: bool,
     /// It is being erased: no volume and no swap comes to be on it meanwhile.
     erasing: bool,
+    /// Why no person can be asked about the disk that came here last, until they were told ([`untold`]).
+    #[cfg(feature = "repair-target")]
+    untold: Option<install::Unasked>,
 }
 
-const EMPTY: Place = Place { dev: None, gone: false, lives: 0, name: None, used: false, held: false, erasing: false };
+const EMPTY: Place = Place {
+    dev: None,
+    gone: false,
+    lives: 0,
+    name: None,
+    used: false,
+    held: false,
+    erasing: false,
+    #[cfg(feature = "repair-target")]
+    untold: None,
+};
 
 static PLACES: SpinLock<[Place; DATA_DISKS]> = SpinLock::new([EMPTY; DATA_DISKS]);
 static QUEUES: [ReqQueue; DATA_DISKS] = [const { ReqQueue::new() }; DATA_DISKS];
@@ -45,6 +58,23 @@ pub(crate) fn queue(n: usize) -> &'static ReqQueue {
 
 fn free(p: &Place, n: usize) -> bool {
     p.dev.is_none() || (p.gone && queue(n).idle() && USERS[n].load(Ordering::Acquire) == 0)
+}
+
+/// Nothing is left to say of the disk that was at `p`.
+#[cfg(feature = "repair-target")]
+fn told(p: &Place) -> bool {
+    p.untold.is_none()
+}
+
+#[cfg(not(feature = "repair-target"))]
+fn told(_p: &Place) -> bool {
+    true
+}
+
+/// A disk that came and that no person can be asked about, once. The place of one that nobody was told of is given away last.
+#[cfg(feature = "repair-target")]
+pub fn untold() -> Option<install::Unasked> {
+    PLACES.lock().iter_mut().find_map(|p| p.untold.take())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +166,8 @@ pub fn room() -> bool {
 pub fn add(dev: Bound) -> Result<(), AddError> {
     let (n, l) = {
         let mut places = PLACES.lock();
-        let n = (0..DATA_DISKS).find(|&n| free(&places[n], n));
+        let free = |n: &usize| free(&places[*n], *n);
+        let n = (0..DATA_DISKS).filter(free).find(|&n| told(&places[n])).or_else(|| (0..DATA_DISKS).find(free));
         let n = n.ok_or_else(|| if places.iter().any(|p| p.gone) { AddError::Held } else { AddError::Full })?;
         places[n] = Place { dev: Some(dev), lives: places[n].lives.wrapping_add(1), ..EMPTY };
         (n, Life { n: n as u8, life: places[n].lives })
@@ -145,16 +176,28 @@ pub fn add(dev: Bound) -> Result<(), AddError> {
     q.reopen();
     // It does not read meanwhile, and what it held is lost.
     let unfinished = own_erase::unfinished(hw);
-    let table = if unfinished { Err(PartError::Io) } else { table_of(hw, q) };
+    let table = if unfinished { Err(PartError::Io) } else { table_of(hw, q, &|| false) };
     // Before the names: with one out the queue has users, and the device is asked on it.
     let name = if install::ASKS { hw.name() } else { None };
     // One nothing on it has a name of is an installer's alone.
     let nameless = name.filter(|_| install::ON);
     let named = table.as_ref().map_or(0, |t| registry::publish(Disk::Data(l), t));
     let used = !matches!(&table, Ok(t) if t.scheme == Scheme::None) || !install::ON || !empty(hw, q);
-    if named != 0 || (nameless.is_some() && (unfinished || table != Err(PartError::Io))) {
+    let kept = named != 0 || (nameless.is_some() && (unfinished || table != Err(PartError::Io)));
+    if kept {
         let mut places = PLACES.lock();
         (places[n].name, places[n].used) = (name, used);
+    }
+    #[cfg(feature = "repair-target")]
+    if name.is_none() || !kept {
+        use install::Unfit;
+        let why = match &table {
+            Err(e) => Unfit::of(*e),
+            Ok(_) if named == 0 => Unfit::NoNames,
+            Ok(_) => Unfit::NoSerial,
+        };
+        let untold = Some(install::Unasked { name, sectors: hw.caps().sectors, why });
+        in_place(l, |p| p.untold = untold);
     }
     match (&table, nameless) {
         (Ok(t), _) if named != 0 => {
@@ -183,23 +226,41 @@ pub fn add_waiting(dev: Bound, looks: u32, mut nap: impl FnMut()) -> Result<(), 
     add(dev)
 }
 
-fn table_of(hw: &dyn HwQueue, q: &ReqQueue) -> Result<Table, PartError> {
+/// Nothing more is read once `late` says so.
+fn table_of(hw: &dyn HwQueue, q: &ReqQueue, late: &dyn Fn() -> bool) -> Result<Table, PartError> {
     let caps = hw.caps();
-    parse(caps.sectors, caps.block_shift, &mut |lba, buf: &mut [u8; SECTOR]| q.read(hw, OWNER_KERNEL, lba, 1, buf).map_err(|_| ()))
+    parse(caps.sectors, caps.block_shift, &mut |lba, buf: &mut [u8; SECTOR]| {
+        if late() { Err(()) } else { q.read(hw, OWNER_KERNEL, lba, 1, buf).map_err(|_| ()) }
+    })
 }
 
-/// The first partition of the disk with a GUID that is not `taken` and a FAT32 volume on it.
+/// The first partition of the disk with a GUID that is not `taken` and a FAT32 volume on it, read before `late` says so.
 #[cfg(feature = "repair-target")]
-pub(crate) fn fat32_partition(l: Life, taken: impl Fn(&azos_drv_api::partition::Guid) -> bool) -> Option<crate::install::Part> {
-    let d = of(l)?;
-    let t = table_of(d.hw, d.q).ok()?;
+pub(crate) fn fat32_partition(l: Life, taken: impl Fn(&azos_drv_api::partition::Guid) -> bool, late: &dyn Fn() -> bool) -> Result<install::Part, install::Unfit> {
+    use install::Unfit;
+    let d = of(l).ok_or(Unfit::Gone)?;
+    let t = table_of(d.hw, d.q, late).map_err(|e| if late() { Unfit::Slow } else { Unfit::of(e) })?;
+    let mut why = Unfit::NoNames;
     let mut head = [0u8; SECTOR];
-    t.parts[..t.count].iter().zip(t.guids).find_map(|(p, guid)| {
-        let named = guid != [0; 16] && !taken(&guid);
-        let read = named && d.q.read(d.hw, OWNER_KERNEL, p.start, 1, &mut head).is_ok();
-        (read && head[510..] == [0x55, 0xAA] && head[82..87] == *b"FAT32")
-            .then_some(crate::install::Part { guid, start: p.start, sectors: p.sectors })
-    })
+    for (p, guid) in t.parts[..t.count].iter().zip(t.guids).filter(|(_, guid)| *guid != [0; 16]) {
+        if late() {
+            return Err(Unfit::Slow);
+        }
+        if why == Unfit::NoNames {
+            why = Unfit::NoSystem;
+        }
+        if taken(&guid) {
+            continue;
+        }
+        match d.q.read(d.hw, OWNER_KERNEL, p.start, 1, &mut head) {
+            Ok(()) if head[510..] == [0x55, 0xAA] && head[82..87] == *b"FAT32" => {
+                return Ok(install::Part { guid, start: p.start, sectors: p.sectors });
+            }
+            Ok(()) => {}
+            Err(_) => why = Unfit::Unread,
+        }
+    }
+    Err(why)
 }
 
 /// Sectors read or written at a time over the edges.
@@ -362,7 +423,7 @@ pub(crate) fn name_again(l: Life) -> Result<usize, Why> {
     if !durable(hw, q) {
         return Err(Why::Lost);
     }
-    let t = table_of(hw, q).map_err(|_| Why::Table)?;
+    let t = table_of(hw, q, &|| false).map_err(|_| Why::Table)?;
     if registry::has_twin(&t) {
         return Err(Why::Twin);
     }

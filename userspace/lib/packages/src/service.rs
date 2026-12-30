@@ -55,7 +55,9 @@ const LISTED_BYTES: usize = HEAD_BUF + CAPS_BUF + azos_topology::SIDECAR_MAX + S
 const JUDGE_BYTES: usize = LISTED_BYTES + MAX_STAGED * META_MAX + SUPERSEDE_FILE_MAX + azos_pkg::index::FILE_MAX;
 /// The most memory one request takes.
 pub const REQUEST_MAX: usize = JUDGE_BYTES + PKG_BUF;
-const _: () = assert!(HEAD_BUF + UPDATE_IO + PKG_BUF <= REQUEST_MAX, "an update takes no more than a package");
+/// Memory an update works in, without its bundle: the copy buffer, and the running slot's manifest for a delta.
+const UPDATE_BYTES: usize = UPDATE_IO + update::MANIFEST_MAX + update::MSG_MAX;
+const _: () = assert!(HEAD_BUF + UPDATE_BYTES + PKG_BUF <= REQUEST_MAX, "an update takes no more than a package");
 /// Directory entries one scan reads before it stops.
 const SCAN_MAX: usize = 4 * MAX_STAGED + 8;
 
@@ -304,12 +306,9 @@ enum Input {
     Loaded(usize),
 }
 
-/// What the installer keeps between requests, and an update's manifests. All zero: place it in a static.
+/// What the installer keeps between requests, and an update's manifest. All zero: place it in a static.
 pub struct Work {
     upd: update::Work,
-    /// The running slot's manifest, for the base of a delta update.
-    base_mb: [u8; update::MANIFEST_MAX],
-    base_msg: [u8; update::MSG_MAX],
     report: Report,
 }
 
@@ -318,8 +317,6 @@ impl Work {
     pub const fn new() -> Self {
         Self {
             upd: update::Work::new(),
-            base_mb: [0; update::MANIFEST_MAX],
-            base_msg: [0; update::MSG_MAX],
             report: Report::new(),
         }
     }
@@ -638,13 +635,12 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     fn update(&mut self, bundle: Cap<PkgMem>, len: u32) -> [u64; 4] {
         let now = self.vol.now_ns();
         let Self { vol, work, key, .. } = self;
-        let Some(mut io) = vol.memory(UPDATE_IO) else { return NO_MEMORY };
+        let Some(mut mem) = vol.memory(UPDATE_BYTES) else { return NO_MEMORY };
         let src = match vol.open_bundle(bundle, len as usize) {
             Ok(s) => s,
             Err(_) => return [status(step::IO, io::READ_PACKAGE), 0, 0, 0],
         };
-        let Work { upd, base_mb, base_msg, .. } = &mut **work;
-        stage_update(vol, StageBufs { upd, io: io.as_mut(), base_mb, base_msg }, key, src, now)
+        stage_update(vol, StageBufs::of(&mut work.upd, mem.as_mut()), key, src, now)
     }
 
     /// Fetch an update from [`SOURCE`] into the package buffer and stage it.
@@ -652,10 +648,9 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
         let now = self.vol.now_ns();
         let failed = |e: FetchErr| [status(step::FETCH, e.code()), 0, 0, 0];
         let Self { vol, remote, work, key, .. } = self;
-        let Work { upd, base_mb, base_msg, .. } = &mut **work;
-        let Some(mut mem) = vol.memory(HEAD_BUF + UPDATE_IO + PKG_BUF) else { return NO_MEMORY };
+        let Some(mut mem) = vol.memory(HEAD_BUF + UPDATE_BYTES + PKG_BUF) else { return NO_MEMORY };
         let mut pkg = mem.as_mut();
-        let (head, io) = (cut(&mut pkg, HEAD_BUF), cut(&mut pkg, UPDATE_IO));
+        let (head, bufs) = (cut(&mut pkg, HEAD_BUF), cut(&mut pkg, UPDATE_BYTES));
         let rows = match source_rows(vol, head) {
             Ok(rows) => rows,
             Err(e) => return failed(e),
@@ -671,7 +666,7 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             }
             Err(e) => return failed(e),
         };
-        stage_update(vol, StageBufs { upd, io, base_mb, base_msg }, key, Loaded(&pkg[..n]), now)
+        stage_update(vol, StageBufs::of(&mut work.upd, bufs), key, Loaded(&pkg[..n]), now)
     }
 
     fn installed(&mut self, index: u32) -> [u64; 4] {
@@ -1274,8 +1269,14 @@ impl Source for Loaded<'_> {
 struct StageBufs<'w> {
     upd: &'w mut update::Work,
     io: &'w mut [u8],
-    base_mb: &'w mut [u8; update::MANIFEST_MAX],
-    base_msg: &'w mut [u8; update::MSG_MAX],
+    base: &'w mut [u8],
+}
+
+impl<'w> StageBufs<'w> {
+    /// `mem` is [`UPDATE_BYTES`] of a request's memory.
+    fn of(upd: &'w mut update::Work, mut mem: &'w mut [u8]) -> Self {
+        Self { upd, io: cut(&mut mem, UPDATE_IO), base: mem }
+    }
 }
 
 /// The manifest ID identifies the refused update only after manifest verification.
@@ -1299,8 +1300,11 @@ fn stage_delta<V: Volume, S: Source>(
     dev: &update::Device,
     w: StageBufs<'_>,
 ) -> Result<update::Verified, Refused> {
-    let StageBufs { upd, io: buf, base_mb, base_msg } = w;
+    let StageBufs { upd, io: buf, base } = w;
     let refused = |code| Refused { code, manifest_seen: false };
+    let no_memory = || refused(status(step::NO_MEMORY, 0));
+    let (base_mb, rest) = base.split_first_chunk_mut().ok_or_else(no_memory)?;
+    let base_msg = rest.first_chunk_mut().ok_or_else(no_memory)?;
     let base = SetBase::open(vol.reader(), active, key, base_mb, base_msg).map_err(|r| refused(r.code()))?;
     // Bound the result by the request length word; the stager checks the kernel size and part hashes.
     let mut src = DeltaSource::open(base, patch, u32::MAX, buf).map_err(|e| refused(status(step::DELTA, e.code())))?;
@@ -1331,7 +1335,7 @@ fn stage_update<V: Volume, S: Source>(
     let staged = if let Err(r) = update::free_slot(active, running) {
         Err(Refused { code: r.code(), manifest_seen: false })
     } else if is_delta(&mut src) {
-        stage_delta(vol, src, active, key, &dev, StageBufs { upd: &mut *work.upd, io: &mut *work.io, base_mb: &mut *work.base_mb, base_msg: &mut *work.base_msg })
+        stage_delta(vol, src, active, key, &dev, StageBufs { upd: &mut *work.upd, io: &mut *work.io, base: &mut *work.base })
     } else {
         update::stage(vol, &mut src, &dev, key, &mut *work.upd, &mut *work.io).map_err(|r| Refused { code: r.code(), manifest_seen: true })
     };

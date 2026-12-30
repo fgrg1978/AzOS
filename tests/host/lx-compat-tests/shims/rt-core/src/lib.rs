@@ -61,8 +61,9 @@ fn trap(nr: u64, a: [u64; 6]) -> isize {
     })
 }
 
-pub unsafe fn syscall0(nr: u64) -> isize {
-    trap(nr, [0; 6])
+pub fn syscall0<const NR: u64>() -> isize {
+    const { assert!(azos_abi::syscall_nr::args_named(NR, &[0; 6], 64) == 0) };
+    trap(NR, [0; 6])
 }
 pub unsafe fn syscall1(nr: u64, a0: u64) -> isize {
     trap(nr, [a0, 0, 0, 0, 0, 0])

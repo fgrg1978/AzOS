@@ -1372,7 +1372,7 @@ pub fn pressure_port(key: Key) -> Option<PressureBind> {
 
 /// The binding in `slot` of the domain `key` names. The key is checked under the slot's lock, as in [`set_pressure_observer_in`]: the
 /// readers are kernel tasks, and the Domain can end under them. `window` runs before the lock (host tests).
-fn bound_in(key: Key, slot: fn(&Domain) -> &SpinLock<Option<PressureBind>>, window: impl FnOnce()) -> Option<PressureBind> {
+fn bound_in(key: Key, slot: impl Fn(&Domain) -> &SpinLock<Option<PressureBind>>, window: impl FnOnce()) -> Option<PressureBind> {
     let d = DOMAINS.get(index(key))?;
     window();
     let bind = slot(d).lock();

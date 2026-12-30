@@ -1187,7 +1187,7 @@ pub fn fill_runs(
             if ph.checked_add(56).map_or(true, |end| end > hdr.len()) || rd32(hdr, ph) != PT_LOAD {
                 continue;
             }
-            if !seg_runs(rd64(hdr, ph + 16) as usize, rd64(hdr, ph + 8) as usize, rd64(hdr, ph + 32) as usize, rd32(hdr, ph + 4)) {
+            if !seg_runs(rd64(hdr, ph + 16) as usize, rd64(hdr, ph + 8) as usize, rd64(hdr, ph + 32) as usize, rd32(hdr, ph.saturating_add(4))) {
                 return false;
             }
         }

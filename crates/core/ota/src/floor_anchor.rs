@@ -9,7 +9,7 @@
 //! checks the files against it, and has the index bound again to the same floors ([`Home::moved`]).
 //! No I/O of its own; `tests/host/ota-tests` includes this file.
 
-use crate::pure::{parse_u32_simple, write_kv_u32};
+use crate::pure::{parse_u32_simple, write_kv_u32, BootMeta};
 pub use azos_crypto::sha256::chained as extended;
 use azos_crypto::sha256::{sha256, Digest};
 
@@ -49,10 +49,10 @@ pub fn anchor() -> Option<Digest> {
     ANCHOR.get().and_then(|b| (b.read)())
 }
 
-/// There is an anchor and the TPM does not say it now.
-#[must_use]
-pub fn silent() -> bool {
-    ANCHOR.get().is_some_and(|b| (b.read)().is_none())
+/// The TPM's side as this start has it, for [`crate::repair`].
+#[cfg(feature = "repair-target")]
+pub fn backend() -> Option<&'static Backend> {
+    ANCHOR.get()
 }
 
 pub fn extend(data: &Digest) -> bool {
@@ -80,6 +80,18 @@ pub struct FloorSet {
 
 impl FloorSet {
     pub const EMPTY: FloorSet = FloorSet { text: [0; LINES_MAX], len: 0 };
+
+    /// The floors of `meta` that go by a name here. `None` when they do not fit.
+    #[must_use]
+    pub fn of_record(meta: &BootMeta) -> Option<Self> {
+        let mut set = Self::EMPTY;
+        set.raise(b"min_fw_version", meta.min_fw_version)?;
+        set.raise(b"min_issued", meta.min_issued)?;
+        for f in meta.mod_floors.iter().filter(|f| !f.name().is_empty()) {
+            module_key(f.name(), |key| set.raise(key, f.epoch))?;
+        }
+        Some(set)
+    }
 
     fn of(lines: &[u8]) -> Option<Self> {
         let mut set = Self::EMPTY;
@@ -134,6 +146,16 @@ impl FloorSet {
         *self = new;
         Some(true)
     }
+}
+
+/// `f` of the name module `name`'s floor goes by, at most [`crate::pure::MOD_FLOOR_NAME_MAX`] bytes.
+pub fn module_key<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    const PREFIX: &[u8] = b"azfloor.";
+    let mut key = [0u8; PREFIX.len() + crate::pure::MOD_FLOOR_NAME_MAX];
+    let len = PREFIX.len() + name.len();
+    key[..PREFIX.len()].copy_from_slice(PREFIX);
+    key[PREFIX.len()..len].copy_from_slice(name);
+    f(&key[..len])
 }
 
 /// The floors `file` holds, with the anchor value it was made over, when `anchor` vouches for them.

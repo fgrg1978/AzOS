@@ -94,8 +94,10 @@ gate_rows_toposign_row() {
             bad; echo "      the cell needs Hardened with early floor and boot slots"; return
         fi
         [ "$mode" != canary ] || extra=",early-floor-ignored-canary"
-        topo_kernel arm "$extra" "$kimg" &&
-            floor_volume arm "$disk" TOPO_COUNTER=1 TOPO_FLOOR_NOW=0 &&
+        # Hardened verifies its slot before anything else: a key to verify with, and a slot it signed.
+        PROD_PUBKEY_PATH="$OTAE2E_KEY" topo_kernel arm "$extra" "$kimg" &&
+            floor_volume arm "$disk" signed &&
+            floor_set arm "$disk" TOPO_COUNTER=1 TOPO_FLOOR_NOW=0 &&
             mcopy -n -i "$disk" ::CAPS.TOM "$ROW_DIR/CAPS.OLD" &&
             mcopy -n -i "$disk" ::CAPS.SIG "$ROW_DIR/SIG.OLD" &&
             mcopy -n -i "$disk" ::NAMESD.ELF "$ROW_DIR/NAMESD.ELF" &&
@@ -109,7 +111,7 @@ gate_rows_toposign_row() {
            ! grep -aqF "$missing" "$log" || grep -aqF '[OTA] Boot marked good' "$log"; then
             why="boot 1 did not install set 2 and stay unconfirmed for NAMESD"
         elif [ "$mode" = canary ]; then
-            if [ "$floor" != 0 ] || ! grep -aqF '[TOPO] early-floor mark ignored:' "$log"; then
+            if [ "$floor" != 0 ] || ! grep -aqF '[TOPO] topology early-floor mark ignored:' "$log"; then
                 why="boot 1 did not leave the early mark pending"
             fi
         elif [ "$floor" != 2 ] || ! grep -aqF 'raised at admission by the signed early-floor mark' "$log"; then
@@ -127,9 +129,10 @@ gate_rows_toposign_row() {
                     why="boot 2 did not accept the older set when the early mark was ignored"
                 fi
             else
+                local want="Replay { counter: 1, floor: 2 }"
                 topo_boot arm "$kimg" "$disk" "$ROW_DIR/boot2.log" '[TOPO] HALTED: no capability topology installed'
                 if [ -n "$crashed" ] || [ "$floor" != 2 ] ||
-                   ! grep -aqF '[TOPO] REFUSED: the signed topology on the volume: Replay { counter: 1, floor: 2 }' "$log" ||
+                   ! grep -aqF "[TOPO] REFUSED: the signed topology on the volume: $want" "$log" ||
                    ! grep -aqF '[TOPO] HALTED: no capability topology installed' "$log" ||
                    [ -n "$installed" ]; then
                     why="boot 2 did not halt on replay of set 1"
@@ -241,7 +244,7 @@ gate_rows_toposign_row() {
             want="FloorUnreadable|1 2 0xf0000000"
             if ! topo_prep "$isa" "$dir/vol.img"; then bad; echo "      make topo-volume failed"; return; fi
             if ! python3 "$REPO_ROOT/tools/sign/device_provision.py" "$dir/vol.img" --set-topo-floor 1 >/dev/null \
-                || ! python3 -c "import sys; f = open(sys.argv[1], 'r+b'); f.seek(-5 * 512, 2); assert f.read(4) == b'KTPF'; f.seek(-5 * 512, 2); f.write(b'X')" "$dir/vol.img"; then
+                || ! python3 -c "import sys; f = open(sys.argv[1], 'r+b'); t = [-(16 - s) * 512 for s in (int(sys.argv[2]), 11)]; assert [f.seek(o, 2) and f.read(4) for o in t] == [b'KTPF'] * 2, t; [f.seek(o, 2) and f.write(b'X') for o in t]" "$dir/vol.img" 3; then
                 bad; echo "      could not damage the floor record"; return
             fi
             topo_boot "$isa" "$kimg" "$dir/vol.img" "$ROW_DIR/boot2.log" ;;

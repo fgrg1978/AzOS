@@ -73,23 +73,19 @@ pub fn load_user_words([word, ssp]: [u64; 2]) {
     let _ = (word, ssp);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn enable_ibt_this_cpu(allowed: bool) -> bool {
     if !allowed {
         return false;
     }
     // Write the whole MSR before CR4.CET. Firmware may have left NO_TRACK_EN or a shadow-stack bit set.
     super::wrmsr(IA32_S_CET, S_CET_KERNEL);
-    let cr4: u64;
-    // SAFETY: CPL 0 reads and writes of CR4; the caller ran `mmu::cpu::setup_paging_regs` (CR0.WP set), and `allowed` means CPUID reported IBT, so CR4.CET and IA32_S_CET exist.
-    unsafe {
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        core::arch::asm!("mov cr4, {}", in(reg) cr4 | CR4_CET, options(nostack, preserves_flags));
-    }
+    // `allowed` means CPUID reported IBT. CR4.CET needs CR0.WP: the caller ran `mmu::cpu::setup_paging_regs`.
+    crate::mmu::cpu::switch(crate::mmu::Cr4Bit::Cet, true);
     super::rdmsr(IA32_S_CET) == S_CET_KERNEL
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 pub fn enable_ibt_this_cpu(_allowed: bool) -> bool {
     false
 }

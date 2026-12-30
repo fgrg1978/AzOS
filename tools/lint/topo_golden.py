@@ -35,9 +35,10 @@ makes) are emitted once.
     python3 tools/lint/topo_golden.py --self-test
 
 --update writes the table, --check compares and exits 1 on any difference (a
-row added, removed, changed, or one that stopped building). An ISA with no row that
-emitted is an error in both, and --update then leaves the table as it was: the
-build is broken, which says nothing about a topology. --dump keeps the
+row added, removed or changed). A row that did not emit, a gate build the
+configuration refuses, an ISA with no row and an --only that names none are errors in
+both, and --update then leaves the table as it was: a broken build says nothing
+about a topology. --dump keeps the
 emitted files, one directory per emission, to diff two checkouts byte by byte.
 Both build topo_emit with cargo: run them through tools/build/build_slot.sh, after
 `make ARCH=<isa> check-inputs` of each ISA. The rows' budgets come from the image
@@ -170,9 +171,13 @@ def diff_rows(golden, now):
     return out
 
 
-def isas_not_emitted(rows):
-    """The ISAs of which no row emitted."""
-    return [isa for isa in ISAS if {r[4] for r in rows if r[0] == isa} == {UNBUILDABLE}]
+def holes(rows, refused, only):
+    """What a table of `rows` would leave out, one line each."""
+    out = [f"{line} (not a row)" for line in refused]
+    out += [f"{'/'.join(row_key(r))} did not emit" for r in rows if r[4] == UNBUILDABLE]
+    if only:
+        return out + ([] if rows else [f"--only {only} names no row"])
+    return out + [f"{isa} has no row" for isa in ISAS if isa not in {r[0] for r in rows}]
 
 
 def read_table(path):
@@ -213,7 +218,8 @@ class Matrix:
         self.configs = {}
         self.rows = []
         self.names = set()
-        self.skipped = []
+        self.refused = []
+        self.skipped = 0
         self.table = cn.kernel_table()
         self.limit_names = cn.limits_read_by_topology()
         os.makedirs(os.path.join(WORK, "cells"), exist_ok=True)
@@ -239,11 +245,15 @@ class Matrix:
         key = (isa, tuple(features), tuple((n, cfg.get("CONFIG_" + n, "n")) for n in self.limit_names))
         self.rows.append((isa, cell, select, features, cfg_path, key))
 
+    def refuse(self, isa, cell, select, reason):
+        if not self.only or self.only in f"{isa}/{cell}/{select}":
+            self.refused.append(f"{isa}/{cell}/{select}: {reason}")
+
     def add_gate(self, isa, select):
         toks = [t for t in select.split(",") if t]
         cell = cell_of(toks, self.robot, self.linux)
         if (isa, cell) not in self.cells:
-            self.skipped.append(f"{isa}/{cell}/{select}: the gate names no defconfig for the cell")
+            self.refuse(isa, cell, select, "the gate names no defconfig for the cell")
             return
         base, _ = self.cell_config(isa, cell)
         name = re.sub(r"[^A-Za-z0-9_.+-]", "_", f"{isa}-{cell}-{select or 'plain'}")[:150]
@@ -252,7 +262,7 @@ class Matrix:
         cmd += ["--select", select, "--out", sel_path, base] if toks else [base]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
-            self.skipped.append(f"{isa}/{cell}/{select}: {(r.stderr.strip().splitlines() or ['no message'])[-1][:140]}")
+            self.refuse(isa, cell, select, (r.stderr.strip().splitlines() or ["no message"])[-1][:140])
             return
         m = re.search(r"--features (\S+)", r.stdout)
         kernel = m.group(1).split(",") if m else []
@@ -269,8 +279,7 @@ class Matrix:
         self.add(isa, cell, "topology:" + feature, sorted({feature, "dev-key"}), path, cfg)
 
     def build(self):
-        gate, skipped = gate_selections()
-        self.skipped += [f"{skipped} gate strings name a shell variable and are not rows"] if skipped else []
+        gate, self.skipped = gate_selections()
         for isa in ISAS:
             if (isa, "generic") not in self.cells:
                 raise SystemExit(f"topo_golden: no generic defconfig for {isa} in tools/gate/ci/ci_check.sh.in")
@@ -345,8 +354,6 @@ def self_test():
     assert "CAPS.TOM and SCHED.TOM" in diff_rows([base], [both])[0]
     other = digest_row("aarch64", "generic", "qemu", ["a", "dev-key"], b"caps", b"sched")
     assert diff_rows([base], [other]) == ["row gone: riscv64/generic/qemu", "row new: aarch64/generic/qemu"]
-    fails = digest_row("riscv64", "generic", "qemu", ["a", "dev-key"], None, None)
-    assert diff_rows([base], [fails]) and diff_rows([fails], [fails]) == []
     moved = digest_row("riscv64", "generic", "qemu", ["b", "dev-key"], b"caps", b"sched")
     assert "topology features" in diff_rows([base], [moved])[0]
     assert split_tokens("qemu,a-b c") == (["qemu", "a-b", "c"], False)
@@ -371,33 +378,33 @@ def main():
         print(__doc__)
         return 2
     matrix = Matrix(only).build()
-    for line in matrix.skipped:
-        print(f"topo_golden: not a row: {line}")
+    print(f"topo_golden: {matrix.skipped} gate strings name a shell variable and are not rows")
     emissions = len({r[5] for r in matrix.rows})
     if "--list" in argv:
         for isa, cell, select, features, _, _ in matrix.rows:
             print(f"{isa}/{cell}/{select or 'plain'}: {','.join(features)}")
+        for line in matrix.refused:
+            print(f"topo_golden: FAIL {line} (not a row)")
         print(f"topo_golden: {len(matrix.rows)} rows, {emissions} emissions")
-        return 0
-    return settle(table_of(matrix, dump), "--update" in argv, only, TABLE)
+        return 1 if matrix.refused else 0
+    return settle(table_of(matrix, dump), matrix.refused, "--update" in argv, only, TABLE)
 
 
-def settle(rows, update, only, table):
-    """Write `rows` to `table`, or hold them to it: the exit code."""
-    broken = [r for r in rows if r[4] == UNBUILDABLE]
-    for r in broken:
-        print(f"topo_golden: {'/'.join(row_key(r))} did not emit (recorded as {UNBUILDABLE})")
+def settle(rows, refused, update, only, table):
+    """Write `rows` to `table`, or hold them to it: the exit code. `refused`: the gate builds that are not among them."""
     name = os.path.relpath(table, ROOT)
-    missing = isas_not_emitted(rows)
-    if missing:
-        print(f"topo_golden: FAIL no row of {', '.join(missing)} emitted: {name} is not {'written' if update else 'compared'}")
+    lost = holes(rows, refused, only)
+    if lost:
+        for line in lost:
+            print(f"topo_golden: FAIL {line}")
+        print(f"topo_golden: {len(lost)} missing: {name} is not {'written' if update else 'compared'}")
         return 1
     if update:
         if only:
             keep = [r for r in read_table(table) if only not in "/".join(row_key(r))] if os.path.exists(table) else []
             rows = keep + rows
         write_table(table, rows)
-        print(f"topo_golden: {len(rows)} rows written to {name}, {len(broken)} of them {UNBUILDABLE}")
+        print(f"topo_golden: {len(rows)} rows written to {name}")
         return 0
     if not os.path.exists(table):
         print(f"topo_golden: FAIL {name} does not exist: run --update on the checkout whose topology is the reference")

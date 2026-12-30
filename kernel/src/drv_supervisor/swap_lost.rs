@@ -15,7 +15,8 @@ const STEP_MS: u64 = 60_000;
 static KILLED: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn start() {
-    azos_sched::task_create_affinity("swap-flip-smoke", run, 0, azos_sched::DEFAULT_PRIORITY, 1);
+    let cpu = i8::from(azos_percpu::cpu_online(1));
+    azos_sched::task_create_affinity("swap-flip-smoke", run, 0, azos_sched::DEFAULT_PRIORITY, cpu);
 }
 
 /// Between the flip's mark and the rebind: stop `new` and wait until it is gone, so its death lands in the flip.

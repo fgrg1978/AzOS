@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SoC PCIe host bring-up for boards whose firmware leaves the controller
-//! unprogrammed, so [`crate::enumerate_tree`] has a link to walk.
-//! [`plda`] is the StarFive JH7110 (PLDA XpressRICH, VisionFive 2).
-//! [`brcmstb`] is the BCM2712 root complex in front of the RP1 (Raspberry Pi 5).
-//!
-//! A refusal touches no register. PERST# stays asserted while the windows are
-//! programmed. Clocks, resets, the PHY and regulators belong to platform glue
-//! and are already done. Sequences follow Linux `pcie-brcmstb.c` and
-//! `plda/pcie-plda*` / `plda/pcie-starfive.c`. Gaps those sources leave open
-//! are marked `[verify]`.
+//! PCIe host bring-up where the firmware leaves the controller unprogrammed: [`plda`] on the JH7110 (VisionFive 2),
+//! [`brcmstb`] on the BCM2712 (Raspberry Pi 5). Clocks, resets, the PHY and regulators are the platform's and already done.
+//! A refusal touches no register, and PERST# stays asserted while the windows are programmed. The sequences follow Linux
+//! `pcie-brcmstb.c`, `plda/pcie-plda*` and `plda/pcie-starfive.c`; `[verify]` marks what those leave open.
 
 use core::cell::Cell;
 
@@ -30,10 +24,7 @@ pub enum Region {
     Stg,
 }
 
-/// MMIO and delays, supplied by the kernel. Host tests check the sequence
-/// against a trace of reads, writes and delays. Methods take `&self`: volatile
-/// MMIO needs no exclusive borrow, and [`ConfigSpace::read32`] is shaped the
-/// same way, so [`ConfigPort`] can implement that trait.
+/// MMIO and delays, supplied by the kernel. `&self`, as [`ConfigSpace::read32`], so [`ConfigPort`] can implement that trait.
 pub trait Bus {
     fn read32(&self, region: Region, off: u32) -> u32;
     fn write32(&self, region: Region, off: u32, val: u32);

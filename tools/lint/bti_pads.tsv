@@ -21,3 +21,4 @@ userspace/services/lxrt/src/main.rs	lxrt_successor_entry	exception: the kernel r
 userspace/services/lxrt/src/main.rs	lxrt_trap_entry	exception: the kernel returns to it (`eret`), never branched to
 userspace/tests/abichild/src/main.rs	foreign_probe_entry	exception: the kernel returns to it (`eret`), never branched to
 userspace/tests/abichild/src/main.rs	foreign_probe_prog	exception: the kernel returns to it (`eret`), never branched to
+kernel/src/entry/aarch64/ext/hv_exit_ktest.rs	a64_hv_exit_guest	exception: a guest entry reached by `eret` from EL2, never branched to

@@ -88,7 +88,7 @@ pub use pure::{
     serialize_boot_meta_record,
 };
 
-/// Largest payload the receiver accepts (`OTA_MAX_IMAGE_SIZE_MB`, 1 to 64, default 8 MiB).
+/// Largest payload the receiver accepts (`OTA_MAX_IMAGE_SIZE_MB`, 1 to 64, default 64 MiB).
 /// It lives here so [`pure`] stays free of `azos_limits`. Signature checks hash in chunks, so this is the only size
 /// ceiling.
 pub const OTA_MAX_IMAGE_SIZE: usize = azos_limits::OTA_MAX_IMAGE_SIZE_BYTES;

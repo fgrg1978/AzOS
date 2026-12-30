@@ -382,7 +382,7 @@ mod decision_ktests {
             let Some(forged) = azos_abi::cap::CapHandle::pack_checked(azos_abi::cap::ty::PORT, 7, 0xff0) else {
                 return Err("the forged handle does not fit the word");
             };
-            let rc = azos_syscall::ipc_handlers::sys_port_destroy_typed(forged.to_wire());
+            let rc = azos_syscall::ipc_handlers::sys_port_destroy_typed(forged.to_word() as u64);
             if rc >= 0 {
                 return Err("a forged port handle was not refused");
             }

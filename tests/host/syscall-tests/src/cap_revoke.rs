@@ -132,9 +132,9 @@ fn phase_w_notifies_borrower() {
     host_needs!(mo::WRITE_REVOKE_NOTICE_MS > 0, "CONFIG_MM_WRITE_REVOKE_NOTICE_MS=20");
     let _g = serial();
     let _scene = Scene::new(recording);
-    azos_sched::shim_caps_see_domains();
     let pt_b = ring3(TID_B, SLOT_B);
     let pt_a = ring3(TID_A, SLOT_A);
+    azos_sched::shim_caps_see_domains();
     let topo = azos_topology::default_minimal();
     let azos_topology::RowSched::Apply { class_name, priority, .. } = topo.row_sched(b"IPCTEST.ELF") else {
         panic!("no IPCTEST row");

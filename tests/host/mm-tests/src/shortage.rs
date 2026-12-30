@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! How long a program goes on trying for a frame, who is ended for it, and that nobody else pays while the machine has frames.
 
-use super::budget::{PageBudget, OVER_MARGIN};
+use super::budget::{PageBudget, Pressure, OVER_MARGIN};
 use super::shortage_rule::{note_starved, starved, tries_in, Call, Holder, Holders, Lack, Relief, Rules, Shortage, Turn, Waiter, Waits, Who};
 
 /// Sleeps of 150 ms, and looks 300 ms apart.
@@ -281,6 +281,22 @@ fn short_restore_counts_once() {
     assert!(b.charge_request(1, false).is_ok(), "one of the stored pages is back, and gone");
     b.note_short(0);
     assert!(b.charge_request(1, false).is_ok());
+}
+
+/// Mutant `pressure-stored-uncounted`.
+#[test]
+fn refused_while_short_is_critical() {
+    let b = PageBudget::new();
+    b.set_limit(100);
+    b.set_watermarks(60, 80);
+    assert!(b.charge(90));
+    assert_eq!(b.pressure_change().map(|(_, to)| to), Some(Pressure::Warning));
+    b.note_short(10);
+    assert!(b.charge_request(1, false).is_err(), "90 pages are its own and 10 more are stored");
+    assert_eq!(b.pressure_change().map(|(_, to)| to), Some(Pressure::Critical), "the refusal and the level count the same pages");
+    b.note_short(0);
+    b.discharge(50);
+    assert_eq!(b.pressure_change().map(|(_, to)| to), Some(Pressure::Normal));
 }
 
 #[test]

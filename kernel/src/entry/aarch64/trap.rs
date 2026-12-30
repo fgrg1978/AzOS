@@ -396,8 +396,9 @@ impl ArchFrame for TrapFrame {
     /// migration were located this way in one boot each.
     fn print_kernel_fault(&self, f: &KernelFault) {
         azos_records::kerr!();
-        azos_records::kerr!("[FATAL] aarch64 kernel page fault: {} at {:#x} (elr={:#x} lr={:#x})",
-            if f.write { "write" } else { "read/exec" }, f.va, self.elr_el1, self.regs[30]);
+        azos_records::kerr!("[FATAL] aarch64 kernel page fault: {} at {} (elr={} lr={})",
+            if f.write { "write" } else { "read/exec" }, crate::trap::shown(f.va as u64), crate::trap::shown(self.elr_el1),
+            crate::trap::shown(self.regs[30]));
     }
 }
 
@@ -647,11 +648,11 @@ fn print_trap(frame: &TrapFrame, what: &str) {
         what, frame.vector, frame.class());
     azos_records::kwarn!("[AARCH64-TRAP]   esr_el1:  {:#x} (ec={:#x})",
         frame.esr_el1, (frame.esr_el1 >> ESR_EC_SHIFT) & ESR_EC_MASK);
-    azos_records::kwarn!("[AARCH64-TRAP]   elr_el1:  {:#x}", frame.elr_el1);
-    azos_records::kwarn!("[AARCH64-TRAP]   far_el1:  {:#x}", frame.far_el1);
+    azos_records::kwarn!("[AARCH64-TRAP]   elr_el1:  {}", crate::trap::shown(frame.elr_el1));
+    azos_records::kwarn!("[AARCH64-TRAP]   far_el1:  {}", crate::trap::shown(frame.far_el1));
     azos_records::kwarn!("[AARCH64-TRAP]   spsr_el1: {:#x} (from_user={})",
         frame.spsr_el1, frame.came_from_user());
-    azos_records::kwarn!("[AARCH64-TRAP]   sp_el0:   {:#x}", frame.sp_el0);
+    azos_records::kwarn!("[AARCH64-TRAP]   sp_el0:   {}", crate::trap::shown(frame.sp_el0));
 }
 
 

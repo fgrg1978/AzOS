@@ -57,6 +57,11 @@ fn private_buffer(len: usize, use_buf: &mut dyn FnMut(&mut [u8]) -> i64) -> Resu
     Ok(use_buf(pages.slice().ok_or(())?))
 }
 
+fn program_word(addr: u64) -> azos_lx_sys::ForeignWord {
+    // SAFETY: as `mprotect`: the hosted program names its own word and answers for it.
+    unsafe { azos_lx_sys::ForeignWord::new(addr) }
+}
+
 /// The pipe end a descriptor's word names.
 fn pipe_end(h: azos_abi::cap::HandleWord) -> Option<sys::pipe::PipeEnd> {
     sys::pipe::PipeEnd::from_word(h)
@@ -258,12 +263,10 @@ impl Native for Sys {
         sys::call_error::word_of(sys::futex::wake(addr as usize, n)) as i64
     }
     fn futex_lock_pi(&self, addr: u64, timeout_ns: u64, try_only: bool) -> i64 {
-        // SAFETY: as `mprotect`: the word is the program's.
-        status_word(unsafe { azos_lx_sys::futex_lock_pi_foreign_addr(addr as usize, timeout_ns, try_only) })
+        status_word(azos_lx_sys::futex_lock_pi_foreign_addr(program_word(addr), timeout_ns, try_only))
     }
     fn futex_unlock_pi(&self, addr: u64) -> i64 {
-        // SAFETY: as `mprotect`: the word is the program's.
-        status_word(unsafe { azos_lx_sys::futex_unlock_pi_foreign_addr(addr as usize) })
+        status_word(azos_lx_sys::futex_unlock_pi_foreign_addr(program_word(addr)))
     }
     fn pi_name(&self, name: u32) -> i64 {
         status_word(azos_lx_sys::futex_pi_name(name))
@@ -306,8 +309,7 @@ impl Native for Sys {
         sys::thread_exit(code)
     }
     fn set_clear_tid(&self, addr: u64) -> i64 {
-        // SAFETY: as `mprotect`: the word is the program's.
-        unsafe { azos_lx_sys::foreign_set_clear_tid(addr) as i64 }
+        azos_lx_sys::foreign_set_clear_tid(program_word(addr)) as i64
     }
     fn thread_pointer(&self) -> u64 {
         let tp: u64;
@@ -693,14 +695,12 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
     // Image name for `/proc/self/exe`: what the kernel put in `AT_EXECFN` (the first argument).
     let mut name = [0u8; 64];
     let mut n = 0;
-    if execfn != 0 {
-        // SAFETY: a NUL-terminated string on the initial stack.
-        unsafe {
-            while n < name.len() && *((execfn + n as u64) as *const u8) != 0 {
-                name[n] = *((execfn + n as u64) as *const u8);
-                n += 1;
-            }
+    while execfn != 0 && n < name.len() {
+        Sys.copy_in(execfn + n as u64, &mut name[n..=n]);
+        if name[n] == 0 {
+            break;
         }
+        n += 1;
     }
     // The spawn request's descriptors and working directory. A block this ABI did not write is the kernel's bug, not a reason to run the program on descriptors it did not ask for.
     let mut entries = [azos_abi::ushell::RoleEntry::EMPTY; azos_abi::ushell::STARTUP_ROLES];

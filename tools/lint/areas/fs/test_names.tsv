@@ -12,7 +12,8 @@ tests/host/fs-tests/src/dir_claim.rs	5
 tests/host/fs-tests/src/durability_table.rs	10
 tests/host/fs-tests/src/endpoint_fs.rs	9
 tests/host/fs-tests/src/envelope_delete.rs	5
-tests/host/fs-tests/src/fat_lows.rs	6
+tests/host/fs-tests/src/fat_lows.rs	5
+tests/host/fs-tests/src/fat_read_errors.rs	1
 tests/host/fs-tests/src/hole_write.rs	2
 tests/host/fs-tests/src/l11b.rs	28
 tests/host/fs-tests/src/lib.rs	207
@@ -29,6 +30,6 @@ tests/host/fs-tests/src/truncate_grow.rs	3
 tests/host/fs-tests/src/usb_volume.rs	7
 tests/host/fs-tests/src/vfs_open_close.rs	21
 tests/host/fs-tests/src/writeback.rs	18
-tests/host/term-tests/src/input_tests.rs	40
+tests/host/term-tests/src/input_tests.rs	39
 tests/host/term-tests/src/lib.rs	51
-tests/host/term-tests/src/login_tests.rs	21
+tests/host/term-tests/src/login_tests.rs	31

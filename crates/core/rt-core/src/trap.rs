@@ -7,18 +7,15 @@
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("rt-core trap: no trap sequence for this ISA: a new ISA names its `syscall0`..`syscall6`, `invoke` and `trap` here");
 
-use azos_abi::syscall_nr::SYS_INVOKE;
+use azos_abi::syscall_nr::{args_named, SYS_INVOKE};
 use core::arch::asm;
 
-/// Trap with no argument word; the first reply register comes back as the signed result. Every form loads all six argument registers: the kernel refuses a call that leaves anything but zero in a register it does not name.
-///
-/// Every form loads all six argument registers: the kernel refuses a call that leaves anything but zero in a register it does not name.
-///
-/// # Safety
-/// The arguments meet the contract of syscall `nr`: pointers are valid for what the call reads and writes.
+/// Trap of a call the ABI gives no argument, which any code may make.
 #[inline(always)]
-pub unsafe fn syscall0(nr: u64) -> isize {
-    unsafe { syscall6(nr, 0, 0, 0, 0, 0, 0) }
+pub fn syscall0<const NR: u64>() -> isize {
+    const { assert!(args_named(NR, &[0; 6], u64::BITS) == 0, "this call takes arguments") };
+    // SAFETY: a call without arguments names no memory.
+    unsafe { syscall6(NR, 0, 0, 0, 0, 0, 0) }
 }
 
 /// Trap with one argument word; the first reply register comes back as the signed result. Every form loads all six argument registers: the kernel refuses a call that leaves anything but zero in a register it does not name.

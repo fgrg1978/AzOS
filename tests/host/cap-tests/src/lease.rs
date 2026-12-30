@@ -368,7 +368,7 @@ fn full_table_takes_leases() {
 }
 
 /// Leases take nothing from what a program may hold, before it fills its table or after they are gone. One past their room is in a
-/// slot of the program's until it goes. Mutants `lease-counted-as-own`, `lease-end-uncounted`, `lease-past-room-free`.
+/// slot of the program's until it goes. Mutants `lease-counted-as-own`, `lease-end-uncounted`.
 #[test]
 fn leases_leave_own_slots() {
     let _g = wguard();

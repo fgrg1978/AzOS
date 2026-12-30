@@ -10,6 +10,7 @@ version = "0.1.0"
 name = "azos_board"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_dtb",
 ]
 
@@ -20,6 +21,10 @@ dependencies = [
  "azos_board",
  "azos_dtb",
 ]
+
+[[package]]
+name = "azos_common"
+version = "0.1.0"
 
 [[package]]
 name = "azos_dtb"

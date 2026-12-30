@@ -406,9 +406,14 @@ pub fn log_boot_info() {
     use azos_records::{kprintln, kwarn};
     let h = handoff();
     let s = &h.snap;
-    kprintln!("[LIMINE] base revision {} (asked {}), HHDM {:#x}", s.loaded_revision, lm::BASE_REVISION, s.hhdm);
-    kprintln!("[LIMINE] image linked at {:#x}, loaded at {:#x} (slide {:#x}), running in place: no copy",
-              addr_of!(_text_start) as u64, s.image_phys, azos_arch::mmu::image_slide());
+    if azos_limits::KASLR_PRINT_SLIDE {
+        kprintln!("[LIMINE] base revision {} (asked {}), HHDM {:#x}", s.loaded_revision, lm::BASE_REVISION, s.hhdm);
+        kprintln!("[LIMINE] image linked at {:#x}, loaded at {:#x} (slide {:#x}), running in place: no copy",
+                  addr_of!(_text_start) as u64, s.image_phys, azos_arch::mmu::image_slide());
+    } else {
+        kprintln!("[LIMINE] base revision {} (asked {})", s.loaded_revision, lm::BASE_REVISION);
+        kprintln!("[LIMINE] image linked at a slid address, running in place: no copy");
+    }
     if h.e820_dropped != 0 {
         kwarn!("[LIMINE] {} memory-map entries did not fit the platform's {}", h.e820_dropped, MAX_MEM_ENTRIES);
     }

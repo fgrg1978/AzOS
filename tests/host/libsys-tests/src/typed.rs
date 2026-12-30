@@ -74,6 +74,7 @@ pub mod swap;
 #[path = "../../../../crates/core/libsys/src/pi_word.rs"]
 mod pi_word;
 use super::status_of;
+use mem::is_kept;
 
 /// The safe forms of the trap, over this file's `invoke`.
 #[allow(dead_code, reason = "the fixture exercises selected forms through a fake syscall")]
@@ -151,9 +152,6 @@ fn trap(nr: u64, a: [u64; 6]) -> isize {
     })
 }
 
-pub(crate) unsafe fn syscall0(nr: u64) -> isize {
-    trap(nr, [0; 6])
-}
 pub(crate) unsafe fn syscall1(nr: u64, a0: u64) -> isize {
     trap(nr, [a0, 0, 0, 0, 0, 0])
 }

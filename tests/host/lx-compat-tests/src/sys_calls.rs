@@ -30,9 +30,9 @@ fn process_id_one_bare_call() {
 fn clear_word_to_own_domain() {
     kernel(&[0, -(Status::Unsupported as isize)]);
     // SAFETY: the recorder uses no word it is given.
-    let clear = |word| unsafe { lx_sys::foreign_set_clear_tid(word) };
-    assert_eq!(clear(0x2000), 0);
-    assert_eq!(clear(0), -(Status::Unsupported as isize));
+    let word = unsafe { lx_sys::ForeignWord::new(0x2000) };
+    assert_eq!(lx_sys::foreign_set_clear_tid(word), 0);
+    assert_eq!(lx_sys::foreign_set_clear_tid(lx_sys::ForeignWord::NONE), -(Status::Unsupported as isize));
     let op = u64::from(DOMAIN_CLEAR_THREAD_ON_EXIT) | INVOKE_REGS;
     assert_eq!(calls(), vec![(SYS_INVOKE, [own_domain(), op, 0x2000, 0, 0, 0]), (SYS_INVOKE, [own_domain(), op, 0, 0, 0, 0])]);
 }
@@ -62,22 +62,22 @@ fn pi_words_carry_foreign_flag() {
     kernel(&[0, 0, 0, 0, -(Status::Denied as isize)]);
     assert_eq!(lx_sys::futex_pi_name(77), Ok(()));
     // SAFETY: the recorder uses no word it is given.
-    let lock = |ns, try_only| unsafe { lx_sys::futex_lock_pi_foreign_addr(0x3000, ns, try_only) };
-    // SAFETY: as `lock`.
-    let unlock = || unsafe { lx_sys::futex_unlock_pi_foreign_addr(0x3000) };
+    let word = unsafe { lx_sys::ForeignWord::new(0x3000) };
+    let lock = |ns, try_only| lx_sys::futex_lock_pi_foreign_addr(word, ns, try_only);
+    let unlock = || lx_sys::futex_unlock_pi_foreign_addr(word);
     assert_eq!(lock(5, false), Ok(()));
     assert_eq!(lock(0, true), Ok(()));
     assert_eq!(unlock(), Ok(()));
     assert_eq!(unlock(), Err(Status::Denied));
-    let word = |op| futex_a1(op, FUTEX_PI_FOREIGN);
+    let named = |op| futex_a1(op, FUTEX_PI_FOREIGN);
     assert_eq!(
         calls(),
         vec![
             (SYS_FUTEX_WAKE, [0, futex_a1(FUTEX_OP_PI_NAME, 77), 0, 0, 0, 0]),
-            (SYS_FUTEX_WAIT, [0x3000, word(FUTEX_OP_PI_LOCK), 5, 0, 0, 0]),
-            (SYS_FUTEX_WAIT, [0x3000, word(FUTEX_OP_PI_TRYLOCK), 0, 0, 0, 0]),
-            (SYS_FUTEX_WAKE, [0x3000, word(FUTEX_OP_PI_UNLOCK), 0, 0, 0, 0]),
-            (SYS_FUTEX_WAKE, [0x3000, word(FUTEX_OP_PI_UNLOCK), 0, 0, 0, 0]),
+            (SYS_FUTEX_WAIT, [0x3000, named(FUTEX_OP_PI_LOCK), 5, 0, 0, 0]),
+            (SYS_FUTEX_WAIT, [0x3000, named(FUTEX_OP_PI_TRYLOCK), 0, 0, 0, 0]),
+            (SYS_FUTEX_WAKE, [0x3000, named(FUTEX_OP_PI_UNLOCK), 0, 0, 0, 0]),
+            (SYS_FUTEX_WAKE, [0x3000, named(FUTEX_OP_PI_UNLOCK), 0, 0, 0, 0]),
         ]
     );
 }

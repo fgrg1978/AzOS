@@ -182,7 +182,7 @@ aarch64_kernel_row() { # aarch64_kernel_row <label> <machine-extra> <expected en
         echo "      log kept: $log"; return
     fi
     local missing=""
-    for m in "AzOS Rust kernel booted! (aarch64)" "[BOOT] Hart ID:    0" \
+    for m in "AzOS booted! (aarch64)" "[BOOT] Hart ID:    0" \
              "[BOOT] Entered at: EL$el" \
              "[MM] SCTLR_EL1.M before first spinlock: ON" \
              "[BOOT] FDT at x0: magic=0xd00dfeed" \
@@ -646,9 +646,9 @@ par "hyp: F9 confidential refuses a DMA hole (arm)" hyp_halt_row "hyp: F9 confid
     "[BOOT] EL2:        refused: DMA masters outside any IOMMU"
 par "hyp: F9 confidential halt canary (arm)" hyp_halt_row "hyp: F9 confidential halt canary (arm)" hyp-fake-confidential canary \
     "[BOOT] EL2:        refused: DMA masters outside any IOMMU"
-HYP_APPEND="canary=hyp-fake-confidential,hyp-fake-accept" HYP_WAIT='refused: |AzOS Rust kernel booted' \
+HYP_APPEND="canary=hyp-fake-confidential,hyp-fake-accept" HYP_WAIT='refused: |AzOS booted' \
 par "hyp: F9 accepted hole boots (arm)" hyp_monitor_row "hyp: F9 accepted hole boots (arm)" "hyp-monitor-row" pass \
-    "[BOOT] EL2:        DMA hole accepted (HYP_ACCEPT_DMA_HOLE)" "AzOS Rust kernel booted! (aarch64)"
+    "[BOOT] EL2:        DMA hole accepted (HYP_ACCEPT_DMA_HOLE)" "AzOS booted! (aarch64)"
 } # gate rows
 
 # gate-slot: aarch64_kernel_boots_on_cortex_a53_8_0 10
@@ -1562,7 +1562,7 @@ gate_rows_iommu_a_second_nvme_is_blocked_aarch64() {
 gate_rows_iommu_pool_row_aarch64() {
     iommu_pool_row_aarch64() { # iommu_pool_row_aarch64 <label> <PASS|CANARY> [virtio: a virtio-iommu, not the SMMU]
         local label="$1" expect="$2" feats="qemu,pci,dhcp-smoke" cfg machine=iommu=smmuv3 flavour=smmuv3 UNIT_DEV=""
-        [ "${3:-}" != virtio ] || { machine=highmem=on; flavour=virtio-iommu; UNIT_DEV=virtio-iommu-pci; feats="$feats,iommu-virtio"; }
+        [ "${3:-}" != virtio ] || { machine=highmem=on; flavour=virtio-iommu; UNIT_DEV=virtio-iommu-pci,granule=4k; feats="$feats,iommu-virtio"; }
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         cfg="$(gate_config_plus a64 iommu-pool-aarch64-$expect CONFIG_DEVICE_FAIL_CLOSED=y CONFIG_IOMMU_DOMAINS=1)" \

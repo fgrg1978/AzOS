@@ -14,6 +14,8 @@ const SEL_EIE0: usize = 0xc0;
 
 /// One interrupt file is one 4 KiB page.
 pub const IMSIC_MMIO_PAGE_SHIFT: u32 = 12;
+/// The most `riscv,guest-index-bits` may say.
+pub const GUEST_INDEX_BITS_MAX: u32 = 7;
 
 /// S-level files of one IMSIC group. The node is the `riscv,imsics` whose
 /// `interrupts-extended` names cause 9.
@@ -27,8 +29,12 @@ pub struct GroupLayout {
 }
 
 impl GroupLayout {
-    pub const fn stride_for_guest_bits(guest_index_bits: u32) -> usize {
-        1usize << (IMSIC_MMIO_PAGE_SHIFT + guest_index_bits)
+    /// `None`: the binding stops at [`GUEST_INDEX_BITS_MAX`], and the word is the device tree's.
+    pub const fn stride_for_guest_bits(guest_index_bits: u32) -> Option<usize> {
+        if guest_index_bits > GUEST_INDEX_BITS_MAX {
+            return None;
+        }
+        Some(1usize << (IMSIC_MMIO_PAGE_SHIFT + guest_index_bits))
     }
 
     /// Guest files that follow the supervisor file in this hart's block.

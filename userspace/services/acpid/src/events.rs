@@ -33,6 +33,25 @@ struct Event {
     method: Id,
 }
 
+/// What one look at the events did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Looked {
+    pub served: u32,
+    /// Turned off: the method failed.
+    pub lost: u32,
+}
+
+/// Whether a count that went from `before` to `now` is told: at 1, 2, 4, 8 and so on, for an event may fire for ever.
+pub fn told(before: u32, now: u32) -> bool {
+    now.checked_ilog2() > before.checked_ilog2()
+}
+
+/// Acknowledge the events' line with the handle its binding answered, or the line's own when it answered none: the kernel
+/// refuses any other. The refusal is the caller's to tell.
+pub fn acknowledge<H: Copy, E>(bound: Option<H>, line: H, ack: impl FnOnce(H) -> Result<(), E>) -> Result<(), E> {
+    ack(bound.unwrap_or(line))
+}
+
 pub struct Events<P> {
     regs: Registers<P>,
     served: Vec<Event>,
@@ -80,9 +99,9 @@ impl<P: PortIo> Events<P> {
         }
     }
 
-    /// Serve what fired. A method that fails is not run again: its event would fire for ever. How many failed.
-    pub fn serve<H: Hardware>(&mut self, ns: &mut Namespace<'_>, fw: &mut Firmware<H>) -> usize {
-        let before = self.served.len();
+    /// Serve what fired. A method that fails is not run again: its event would fire for ever.
+    pub fn serve<H: Hardware>(&mut self, ns: &mut Namespace<'_>, fw: &mut Firmware<H>) -> Looked {
+        let mut did = Looked::default();
         for i in 0..self.regs.half {
             let fired = self.regs.status(i);
             let regs = &self.regs;
@@ -98,11 +117,12 @@ impl<P: PortIo> Events<P> {
                 if e.level {
                     regs.clear(i, bit);
                 }
+                *(if ran { &mut did.served } else { &mut did.lost }) += 1;
                 ran
             });
         }
         self.enable_all();
-        before - self.served.len()
+        did
     }
 }
 

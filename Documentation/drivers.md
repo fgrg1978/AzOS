@@ -574,7 +574,8 @@ For each interface, a driver to copy from. The gate runs every one of them. The 
 | `powermon` | `userspace/drivers/ina_drv/src/main.rs` | gate row `drivers: INA219 power monitor` |
 | `rtc` | `userspace/drivers/rtc_drv/src/main.rs` | gate row `aarch64 ring-3 RTC` |
 | `linkkey` | no device: the board's link key | |
-| `power` | no device: the power family and the energy policy | |
+| `power` | no device: the power family: off, reboot, suspend, CPUs online and the tick rate | |
+| `energypolicy` | no device: the governor and the clock limits of the CPUs, served by the kernel | |
 | `powerassert` | no device: who keeps the machine awake | |
 | `flight` | no device: the flight controller | |
 | `behavior` | no device: the behavior engine | |

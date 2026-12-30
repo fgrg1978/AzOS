@@ -5,7 +5,7 @@
 # Build one QEMU development kernel for virtual KASLR (Kconfig KASLR) and print
 # the path of the image to boot:
 #
-#   tools/image/kaslr_image.sh <riscv64|aarch64|x86_64> <slid|plain> [outdir]
+#   tools/image/kaslr_image.sh <riscv64|aarch64|x86_64> <slid|plain|fixed-stacks> [outdir]
 #
 # slid:  the ISA's QEMU defconfig with CONFIG_KASLR_PROBE=y (the position-
 #        independent link: kernel/build.rs, with the codegen half from
@@ -13,6 +13,8 @@
 # plain: the same with CONFIG_KASLR_NEVER=y, the canary of tools/
 #        kaslr_boot_row.sh (a judge that reads "slid" here passes an image
 #        that does nothing).
+# fixed-stacks: slid, with CONFIG_KASLR_KSTACK off: the image moves and the
+#        task stacks do not.
 #
 # KASLR_EXTRA_FEATURES (comma-separated) adds kernel features to the riscv64
 # build (the `display: ramfb on a slid kernel` rows: `ramfb`, and its canary);
@@ -32,8 +34,9 @@
 set -eu
 
 isa="${1:-}"; mode="${2:-}"
-case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <slid|plain> [outdir]" >&2; exit 2 ;; esac
-case "$mode" in slid|plain) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <slid|plain> [outdir]" >&2; exit 2 ;; esac
+case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <slid|plain|fixed-stacks> [outdir]" >&2; exit 2 ;; esac
+stacks=y
+case "$mode" in slid|plain) ;; fixed-stacks) stacks=n ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <slid|plain|fixed-stacks> [outdir]" >&2; exit 2 ;; esac
 
 here="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$here/tools/lib/kconfiglib.sh"
@@ -41,6 +44,7 @@ cd "$here"
 export AZOS_OUT="${AZOS_OUT:-$(python3 tools/lib/out_dir.py)}"
 out="${3:-$AZOS_OUT/build/kaslr-$isa-$mode}"
 mkdir -p "$out"
+[ "$mode" = plain ] || mode=slid
 cfg="$out/$isa.config"
 tdir="$out/target"
 cargo="${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}"
@@ -52,10 +56,15 @@ case "$isa" in
 esac
 cp "$defcfg" "$cfg"
 if [ "$mode" = slid ]; then echo "CONFIG_KASLR_PROBE=y" >>"$cfg"; else echo "CONFIG_KASLR_NEVER=y" >>"$cfg"; fi
+[ "$stacks" = y ] || echo "# CONFIG_KASLR_KSTACK is not set" >>"$cfg"
 KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null
 want=$([ "$mode" = slid ] && echo CONFIG_KASLR_PROBE || echo CONFIG_KASLR_NEVER)
 if ! grep -qx "$want=y" "$cfg"; then
     echo "kaslr_image: $cfg lost $want=y (is KASLR available on $isa under $defcfg?)" >&2
+    exit 1
+fi
+if [ "$mode" = slid ] && [ "$(grep -qx CONFIG_KASLR_KSTACK=y "$cfg" && echo y || echo n)" != "$stacks" ]; then
+    echo "kaslr_image: $cfg does not have CONFIG_KASLR_KSTACK=$stacks" >&2
     exit 1
 fi
 

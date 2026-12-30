@@ -223,6 +223,7 @@ mod dir_gone;
 // A write's hole is bounded and cleaned up on failure: `hole_write.rs`.
 #[cfg(test)]
 mod hole_write;
+mod read_place;
 // Every device read of the volume passes the F1 probe: `pi_probe.rs`.
 #[cfg(test)]
 mod pi_probe;

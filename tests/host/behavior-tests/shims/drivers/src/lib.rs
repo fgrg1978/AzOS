@@ -166,7 +166,7 @@ pub mod gpio {
         LEVEL[pin as usize].load(Ordering::Acquire) as i32
     }
 
-    /// `motor_stop_panic`'s lock-free write. No interrupts here, so the store matches `gpio_write`.
+    /// `motor_safe_state`'s lock-free write. No interrupts here, so the store matches `gpio_write`.
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
         if (pin as usize) >= PINS { return -1; }
         LEVEL[pin as usize].store(val & 1, Ordering::Release);
@@ -257,7 +257,7 @@ pub mod pwm {
         fn drop(&mut self) { DEAD_CH.store(u32::MAX, Ordering::SeqCst); }
     }
 
-    /// Lock-free duty write for `motor_stop_panic`. Same store as `pwm_set_duty_pct_reporting`.
+    /// Lock-free duty write for `motor_safe_state`. Same store as `pwm_set_duty_pct_reporting`.
     pub fn pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32 {
         if DEAD_CH.load(Ordering::SeqCst) == ch { return -1; }
         if store_pct(ch, pct).is_none() { return -1; }

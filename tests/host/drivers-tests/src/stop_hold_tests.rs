@@ -182,22 +182,11 @@ fn panic_disable_takes_no_lock() {
     const C: u32 = 7;
     assert_eq!(pwm::pwm_enable(C), 0);
     let stalled = pwm::config_lock_for_test(C);
-    let done = Arc::new(AtomicBool::new(false));
-    let t = {
-        let done = done.clone();
-        std::thread::spawn(move || {
-            assert_eq!(pwm::pwm_disable_panic(C), 0);
-            done.store(true, SeqCst);
-        })
-    };
-    let mut spins = 0u64;
-    while !done.load(SeqCst) && spins < 200_000 {
-        std::thread::yield_now();
-        spins += 1;
-    }
-    let finished = done.load(SeqCst);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || tx.send(pwm::pwm_disable_panic(C)));
+    let finished = crate::clint::recv_timeout(&rx, std::time::Duration::from_secs(2)) == Ok(0);
     drop(stalled);
-    t.join().unwrap();
+    t.join().unwrap().unwrap();
     assert!(finished, "the panic disable waited on the configuration lock");
     assert_eq!(pwm::pwm_get(C).map(|c| c.enabled), Some(false));
 }

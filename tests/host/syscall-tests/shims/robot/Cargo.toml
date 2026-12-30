@@ -12,8 +12,7 @@ description = "Host stand-in for azos_robot, used only by tests/host/syscall-tes
 # paths into one compiled crate -- so the GPIO and PWM probes a test installs
 # see the motor layer's writes.
 syscall_test_drivers = { path = "../drivers" }
-# `motor_stop_panic` needs `SpinLock::get_mut_unchecked`, which
-# `cap_test_sync` deliberately omits. See shims/robot_sync.
+# Not `cap_test_sync`: see shims/robot_sync.
 azos_sync = { path = "../robot_sync", package = "syscall_test_robot_sync" }
 # Real, no_std, no dependencies, host-buildable: `is_panicked`.
 azos_common = { path = "../../../../../crates/core/common" }

@@ -204,9 +204,9 @@ azos_ktest::ktest_late! {
         if !fastpath::ENABLED || azos_ipc::fastcall::V2_WORDS < 5 {
             return Ok(());
         }
-        azos_sched::task_create_affinity("fpd-srv", server, 0, PRIO, 0);
+        azos_sched::task_create_affinity("fpd-srv", server, 0, PRIO, azos_sched::place::boot());
         crate::ktest::wait("the server never claimed its endpoint", || READY.load(Ordering::Acquire))?;
-        azos_sched::task_create_affinity("fpd-cli", client, 0, PRIO, 0);
+        azos_sched::task_create_affinity("fpd-cli", client, 0, PRIO, azos_sched::place::boot());
         crate::ktest::wait("the client did not finish its calls",
             || DONE.load(Ordering::Acquire) && SERVED.load(Ordering::Acquire))?;
         match FAILED.load(Ordering::Acquire) {

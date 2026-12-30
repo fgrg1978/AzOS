@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Memory in use at the prompt of a freshly booted cell (tools/gate/prompt_memory.py): the kernel, every program, the
-# shared library and page tables, from the console's `inspect memory/pages_used`. A raise keeps its reason.
+# shared library and page tables, from the kernel's line at the confirmed start. A raise keeps its reason.
 # isa/preset	KiB[	why it was raised]

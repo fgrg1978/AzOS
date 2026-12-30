@@ -67,6 +67,8 @@ LATE_FNS = ("arch_map_late_mmio", "arch_wake_secondaries", "arch_enter_scheduler
             "its", "its_ready")
 
 CALL_RE = re.compile(r"((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)\s*(?:::<[^>]*>)?\s*\(")
+# A step handed to an adapter runs there: `tree.and_then(azos_dtb::dtb_parse)`.
+VALUE_RE = re.compile(r"\.(?:and_then|map)\s*\(\s*((?:[A-Za-z_]\w*::)+[A-Za-z_]\w*)\s*\)")
 FN_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+(\w+)")
 
 
@@ -108,7 +110,8 @@ def scan(text, skip_fns=()):
         if any(MARK in c for c in comment_block):
             stmt_justified = True
         justified = fn_justified or stmt_justified or MARK in trailing
-        for cm in CALL_RE.finditer(strip_strings(code)):
+        bare = strip_strings(code)
+        for cm in sorted([*CALL_RE.finditer(bare), *VALUE_RE.finditer(bare)], key=lambda m: m.start(1)):
             s = step_of(cm.group(1))
             if s:
                 out.append((i, s, justified))
@@ -255,6 +258,10 @@ def self_test():
          tree(full, "pub fn arch_wake_secondaries() { azos_mm::pmm::init(); }", ""), True),
         ("a step inside a string is not a call",
          tree(full, '    kprintln!("vmm::init(x)");', ""), True),
+        ("a step handed to an adapter counts",
+         tree(full.replace("dtb_parse(x);", "let d = tree.and_then(azos_dtb::dtb_parse);"), "", ""), True),
+        ("a step only named is lost",
+         tree(full.replace("dtb_parse(x);", "let d = azos_dtb::dtb_parse;"), "", ""), False),
         ("baseline covers the count",
          tree(full, "    azos_mm::vmm::init(a, b);", "",
               f"1\t{HOOKS.format('riscv64')}\n"), True),

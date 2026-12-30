@@ -17,6 +17,6 @@ Documentation/time.md	is not served and the Linux	crates/core/linux-abi/src/lib.
 Documentation/update.md	references to data are not supported	crates/core/mm/src/livepatch_fmt.rs
 Documentation/virtualization.md	`Vcpu::inject_msi` is unsupported	crates/core/syscall/src/vm.rs
 sdk/README.md	Not served yet: `TcpListener`	crates/core/stdrt/src/net.rs
-sdk/README.md	Not served, and `Unsupported` rather than faked	sdk/std/sys/fs/azos.rs
+sdk/README.md	Not served, and `Unsupported`:	sdk/std/sys/fs/azos.rs
 Documentation/building.md	Initrd and firmware command-line loading are unsupported.	mk/qemu.mk arch/x86_64/boot/efi_main.rs
 Documentation/network.md	not provided.	crates/net/stack/src/nic_queue.rs

@@ -82,7 +82,7 @@ fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|
     if [ -n "$b" ] && [ "$n" -ge 150 ]; then
         nb="$(sed -n "1,$((b - 1))p" "$log" | grep -avc '^$')"
         sed -n "1,$((b - 1))p" "$log" | grep -av '^$' | sed -n "$((nb > 6 ? nb - 6 : 1)),\$p" \
-            | qgrep -aq '\[FLOOD\]\|\[PANIC-SPLICE\] culprit faulting' && fl=live
+            | qgrep -aq '\[FLOOD\]' && fl=live
     fi
     echo "$rep $pk $fl $rec"
 }

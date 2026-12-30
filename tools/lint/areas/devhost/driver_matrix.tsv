@@ -22,7 +22,8 @@ buzzer	userspace/drivers/buzz_drv/src/main.rs	row:drivers: buzzer
 powermon	userspace/drivers/ina_drv/src/main.rs	row:drivers: INA219 power monitor
 rtc	userspace/drivers/rtc_drv/src/main.rs	row:aarch64 ring-3 RTC
 linkkey	service	the board's link key
-power	service	the power family and the energy policy
+power	service	the power family: off, reboot, suspend, CPUs online and the tick rate
+energypolicy	service	the governor and the clock limits of the CPUs, served by the kernel
 powerassert	service	who keeps the machine awake
 flight	service	the flight controller
 behavior	service	the behavior engine

@@ -114,7 +114,7 @@ raspi3b_row() { # raspi3b_row <label> <shell|usb|reboot>
             shell) grep -aqF "help              - this message" "$log" 2>/dev/null && { done=1; break; } ;;
             usb) grep -aqE '\[USB\] slot [0-9]+ on root port [0-9]+: 0525:a4a2 class 02:00:00 attached' "$log" 2>/dev/null \
                      && { done=1; break; } ;;
-            reboot) [ "$(grep -acF 'AzOS Rust kernel booted! (aarch64)' "$log")" -ge 2 ] && { done=1; break; } ;;
+            reboot) [ "$(grep -acF 'AzOS booted! (aarch64)' "$log")" -ge 2 ] && { done=1; break; } ;;
         esac
         if [ "$sent" -eq 0 ] && grep -aqE "$RECOVERY_PROMPT_RE" "$log" 2>/dev/null; then
             local cmd=help
@@ -140,7 +140,7 @@ raspi3b_row() { # raspi3b_row <label> <shell|usb|reboot>
         echo "      log kept: $log"; return
     fi
     local missing="" m
-    for m in "AzOS Rust kernel booted! (aarch64)" \
+    for m in "AzOS booted! (aarch64)" \
              "[BOOT] Entered at: EL2" \
              "[BOOT] Console:    BCM2835 mini UART at 0x3f215040 (device tree stdout-path)" \
              "[DTB] Parsed FDT — mem=$(printf '0x%x+0x%x' "$ram_base" "$ram_bytes") ($cpus CPUs)" \
@@ -176,7 +176,7 @@ raspi3b_row() { # raspi3b_row <label> <shell|usb|reboot>
                 || missing="$missing\n        [USB] ... 0525:a4a2 class 02:00:00 attached (usb-net)" ;;
         reboot)
             grep -aqF "[RECOVERY] System reboot..." "$log" || missing="$missing\n        [RECOVERY] System reboot..."
-            [ "$(grep -acF 'AzOS Rust kernel booted! (aarch64)' "$log")" -ge 2 ] \
+            [ "$(grep -acF 'AzOS booted! (aarch64)' "$log")" -ge 2 ] \
                 || missing="$missing\n        a second banner (the PM block's reset)" ;;
     esac
     if [ -n "$missing" ] || [ -z "$done" ]; then

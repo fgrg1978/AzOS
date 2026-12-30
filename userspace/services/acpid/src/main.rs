@@ -21,6 +21,7 @@ mod service;
 use alloc::format;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicU32;
+use azos_abi::call_error::DeviceError;
 use azos_abi::cap::CapPerms;
 use azos_devif::acpi_answers;
 use azos_devif::acpi_tables::Tables;
@@ -146,13 +147,11 @@ impl Line {
         Some(Line { line, port, bound })
     }
 
-    /// Acknowledged before the events are looked at: one that fires meanwhile is told again. `false` when the wait was refused.
-    fn wait(&self) -> bool {
-        let told = sys::port::wait(self.port.as_ref(), u64::MAX).is_ok();
-        if told {
-            let _ = sys::device::irq_ack(self.bound.as_ref().map_or(self.line, |b| b.as_ref()));
-        }
-        told
+    /// Acknowledged before the events are looked at: one that fires meanwhile is told again. What the acknowledgement answered, or
+    /// `None` when the wait was refused.
+    fn wait(&self) -> Option<Result<(), DeviceError>> {
+        sys::port::wait(self.port.as_ref(), u64::MAX).ok()?;
+        Some(events::acknowledge(self.bound.as_ref().map(|b| b.as_ref()), self.line, |line| sys::device::irq_ack(line).map(drop)))
     }
 }
 
@@ -243,13 +242,27 @@ fn main() -> ! {
     if events == 0 {
         sys::exit(0);
     }
+    let (mut served, mut refused) = (0u32, 0u32);
     loop {
-        if !line.as_ref().is_some_and(Line::wait) {
-            sys::sleep(LOOK_MS);
+        match line.as_ref().and_then(Line::wait) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                let before = refused;
+                refused = refused.saturating_add(1);
+                if events::told(before, refused) {
+                    put(&format!("[acpid] the kernel refused {refused} acknowledgement(s) of the event line: {e:?}\n"));
+                }
+            }
+            None => sys::sleep(LOOK_MS),
         }
-        let lost = svc.fired();
-        if lost != 0 {
-            put(&format!("[acpid] {lost} event(s) turned off: the method failed\n"));
+        let did = svc.fired();
+        let before = served;
+        served = served.saturating_add(did.served);
+        if events::told(before, served) {
+            put(&format!("[acpid] {served} event(s) served\n"));
+        }
+        if did.lost != 0 {
+            put(&format!("[acpid] {} event(s) turned off: the method failed\n", did.lost));
         }
     }
 }

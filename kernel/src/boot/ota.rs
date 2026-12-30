@@ -51,6 +51,8 @@ fn load_key_set() {
     if let Some((at, why)) = s.stopped {
         azos_records::kwarn!("[KEYS] the record chain stops at byte {}: {:?}", at, why);
     }
+    #[cfg(feature = "secure-boot-enforced")]
+    KEYS_CUT.store(s.cut, core::sync::atomic::Ordering::Release);
     if s.cut {
         azos_records::kwarn!("[KEYS] the record chain is shorter than BOOTMETA remembers: no record is applied until it is restored");
     }
@@ -136,6 +138,29 @@ fn boot_count_loaded(v: &azos_ota::BootValidation) {
     if v.fresh {
         panic!("boot-count-smoke: deliberate crash before the boot is confirmed clean");
     }
+}
+
+/// For whoever stands at a machine whose system is older than the one it ran, as after its disk was installed again.
+#[cfg(feature = "secure-boot-enforced")]
+const TOO_OLD: [&str; 5] = ["START ENDED: this system is too old", "This machine already ran a newer one.", "Install the newest version, or start its",
+    "recovery USB if it has one, choose the", "disk and type the code."];
+
+/// As well for one whose volume has fewer key records than were counted: a disk that lost them, or a recovery USB made without them.
+#[cfg(all(feature = "secure-boot-enforced", feature = "key-rotation"))]
+const KEYS_MISSING: [&str; 5] = ["START ENDED: its key records are missing", "This machine counted more of them. Start",
+    "a recovery USB made with the newest copy", "of KEYSET.A, choose the disk and type", "the code."];
+/// The boot replayed fewer key records than are counted.
+#[cfg(all(feature = "secure-boot-enforced", feature = "key-rotation"))]
+static KEYS_CUT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The boot brings the screen up after this point.
+#[cfg(feature = "secure-boot-enforced")]
+fn say_ended(lines: [&str; 5]) {
+    #[cfg(feature = "fb-generic")]
+    super::fb::init();
+    super::trusted_screen::notice(&lines.map(str::as_bytes), true);
+    let [what, why, a, b, c] = lines;
+    azos_records::kerr!("[SECURE-BOOT] {}. {} {} {} {}", what, why, a, b, c);
 }
 
 /// Validate A/B, CRC the running slot, then the signature. Enforced refusal does not return.
@@ -274,6 +299,14 @@ pub(crate) fn boot_validate_and_verify_slots() {
                                into the same failure");
                 }
             }
+            if boot_trust_reason == azos_ota::BootTrustReason::BelowFloor {
+                say_ended(TOO_OLD);
+            }
+            // No key is trusted then, so this start has no other reason.
+            #[cfg(feature = "key-rotation")]
+            if KEYS_CUT.load(core::sync::atomic::Ordering::Acquire) {
+                say_ended(KEYS_MISSING);
+            }
             loop { azos_arch::Cpu::wait_for_interrupt(&azos_arch::ARCH); }
         }
 
@@ -347,6 +380,12 @@ fn ask_boot_good() -> bool {
     }
     let mark = azos_ota::ota_mark_boot_good(boot_hold());
     super::floors::on_boot_mark(mark.confirmed());
+    if mark.confirmed() {
+        // tools/gate/prompt_memory.py judges it: nobody at the console may read every program's memory.
+        let total = azos_mm::pmm::total_pages();
+        kprintln!("[MM] Confirmed start: {} of {} pages in use, {} B each",
+            total.saturating_sub(azos_mm::pmm::free_pages()), total, azos_arch::mmu::PAGE_SIZE);
+    }
     let settled = mark.settles(|| {
         super::accounts::erase_retired();
         super::safety_authority::confirm_operator_key();

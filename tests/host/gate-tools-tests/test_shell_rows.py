@@ -265,7 +265,7 @@ class LoginRows(unittest.TestCase):
     def verdict(self, guest, expect):
         with tempfile.TemporaryDirectory(dir=os.environ.get("AZOS_OUT")) as tmp:
             work = Path(tmp)
-            (work / "build/x86_64").mkdir(parents=True)
+            (work / "build/x86_64").mkdir(parents=True)  # out-dir-lint: ok (a scratch tree)
             (work / "qemu").write_text(LOGIN_QEMU)
             (work / "qemu").chmod(0o755)
             label = 'python3() { case "$1" in *companion_pin_provision.py) echo 0123ABCDWXYZ ;; *) command python3 "$@" ;; esac; }'

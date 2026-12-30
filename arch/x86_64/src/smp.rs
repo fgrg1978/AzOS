@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use azos_arch_api::{BootTable, BootToken, HartStartError};
 
 use crate::irq::encode;
+use crate::mmu::cpu::{read_cr0, read_cr3, read_cr4, CR4_LA57};
 use crate::mmu::{fill_image_map, image_phys, ImageMapError, KERNEL_VA_OFFSET};
 use crate::firmware::platform::platform;
 
@@ -209,30 +210,11 @@ pub unsafe fn install(image_start: usize, image_end: usize) -> Result<u64, Insta
         put32((&raw const x86_ap_tr_gdtr).add(2), here(&raw const x86_ap_gdt));
         put32(&raw const x86_ap_tr_far32, here(&raw const x86_ap_start32));
         put32(&raw const x86_ap_tr_far64, here(&raw const x86_ap_start64));
-        let la57 = read_cr4() & (1 << 12) != 0;
+        let la57 = read_cr4() & CR4_LA57 != 0;
         put32(&raw const x86_ap_tr_cr3, if la57 { pml5 } else { pml4 } as u32);
         put32(&raw const x86_ap_tr_la57, la57 as u32);
     }
     Ok(tramp)
-}
-
-fn read_cr0() -> u64 {
-    let v: u64;
-    // SAFETY: reading a control register at CPL0.
-    unsafe { core::arch::asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
-}
-fn read_cr3() -> u64 {
-    let v: u64;
-    // SAFETY: as above.
-    unsafe { core::arch::asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
-}
-fn read_cr4() -> u64 {
-    let v: u64;
-    // SAFETY: as above.
-    unsafe { core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
 }
 
 fn publish(entry: usize, arg: usize) {

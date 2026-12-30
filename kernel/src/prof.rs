@@ -284,7 +284,8 @@ pub(crate) fn scan_chain(out: &mut [usize]) -> usize {
 }
 
 /// Print this CPU's call chain on the console, from the caller's frame up:
-/// `[PANIC] backtrace: 0x... 0x...` and why the walk stopped. Raw console
+/// `[PANIC] backtrace: 0x... 0x...` and why the walk stopped, each frame as `image+0x...` where Kconfig `KASLR_PRINT_SLIDE`
+/// keeps the place of the image to itself. Raw console
 /// writes only (no lock, no allocation), for the panic path.
 #[inline(never)]
 pub(crate) fn backtrace() {
@@ -305,8 +306,14 @@ pub(crate) fn backtrace() {
     azos_console::uart::puts("[PANIC] backtrace:");
     // Frame 0 is this function; the report starts at its caller.
     for &f in &frames[1..w.depth] {
-        azos_console::uart::puts(" ");
-        puts_hex(f);
+        if azos_limits::KASLR_PRINT_SLIDE {
+            azos_console::uart::puts(" ");
+            puts_hex(f);
+        } else {
+            // The walk only gives addresses in the text of the image.
+            azos_console::uart::puts(" image+");
+            puts_hex(f - &raw const crate::_text_start as u64);
+        }
     }
     azos_console::uart::puts(" (stopped: ");
     azos_console::uart::puts(w.stop.name());

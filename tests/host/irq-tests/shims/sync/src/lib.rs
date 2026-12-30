@@ -62,9 +62,6 @@ impl<T> SpinLock<T> {
 
 }
 
-// `get_mut_unchecked` is absent. A faithful stand-in would cast a shared reference to a mutable one, which is UB on the host and rejected by `invalid_reference_casting`.
-// If a future module needs it, back this type with `UnsafeCell` instead of `Mutex` rather than casting.
-
 /// The real crate also exposes `azos_sync::spinlock::SpinLock` beside the root re-export.
 pub mod spinlock {
     pub use super::{Guard, IrqSaveGuard, SpinLock, SpinLockGuard};

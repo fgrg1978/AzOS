@@ -19,7 +19,7 @@ class FwRamMarkers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.functions = gate_rows.functions(azos_tools.gate_text(REPO))
-        cls.lib = "\n".join(cls.functions[name][2] for name in ("kconf_val", "fw_ram_markers", "ram_sweep_log"))
+        cls.lib = 'qgrep() { local rc; grep "$@"; rc=$?; cat >/dev/null; return "$rc"; }\n' + "\n".join(cls.functions[name][2] for name in ("kconf_val", "fw_ram_markers", "ram_sweep_log"))
 
     def markers(self, config_lines, base, mib):
         with tempfile.TemporaryDirectory() as tmp:

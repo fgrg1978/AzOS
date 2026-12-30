@@ -40,11 +40,11 @@ ntest_cut_row() { # ntest_cut_row <label> <isa: rv|arm|x86> [runtime canary: the
         verdict="a boot panicked"
     elif [ "${told:-0}" -lt 3 ]; then
         verdict="boot 1 announced ${told:-no} records, want 3"
-    elif [ -z "$whole" ] && ! tr -d '\r' <"$log2" | grep -aqE '^\[NTEST\] cut: synced record 1$'; then
+    elif [ -z "$whole" ] && ! tr -d '\r' <"$log2" | qgrep -aqE '^\[NTEST\] cut: synced record 1$'; then
         verdict="boot 2 neither judged the log nor missed it"
     elif [ "${whole:-0}" -lt "$told" ]; then
         verdict="lost: boot 1 announced $told records, boot 2 found ${whole:-no log}"
-    elif ! tr -d '\r' <"$log2" | grep -aqxF "[NTEST] done: 1 ok, 0 failed"; then
+    elif ! tr -d '\r' <"$log2" | qgrep -aqxF "[NTEST] done: 1 ok, 0 failed"; then
         verdict="boot 2 found $whole whole records and refused what follows them"
     else
         verdict="kept"
@@ -71,7 +71,7 @@ cut_boot() { # cut_boot <log> <stop ERE> [qemu args...]: ntest_cut_row's disk an
     esac
     pid=$!
     while [ "$i" -lt 900 ]; do
-        tr -d '\r' <"$log" | grep -aqE "$stop" && break
+        tr -d '\r' <"$log" | qgrep -aqE "$stop" && break
         kill -0 "$pid" 2>/dev/null || break
         i=$((i + 1)); sleep 0.2
     done

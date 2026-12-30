@@ -505,7 +505,7 @@ fn release(src: Src, r: &az::Release) {
     e::record_ingress_refusal(t, why, cause, r.arming);
 }
 
-#[allow(unused_variables)]
+#[allow(unused_variables, reason = "a build without an ingress leaves its peer unread")]
 fn send_status(frame: &[u8; az::STATUS_LEN], peers: (Option<(u8, [u8; 6])>, Option<([u8; 4], u16)>)) {
     #[cfg(feature = "estop-ingress-eth")]
     if let Some(f) = ETH_TX.get() {

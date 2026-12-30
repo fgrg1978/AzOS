@@ -3,7 +3,7 @@
 # arch-hal: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 arch/**	arch-hal
 kernel/src/entry/**	arch-hal
-kernel/src/trap/{fault,frame,kernel,mod,ras}.rs	arch-hal
+kernel/src/trap/{fault,frame,kernel,mod,ras,shown_addr}.rs	arch-hal
 kernel/src/main.rs	arch-hal
 kernel/src/boot/placement.rs	arch-hal
 kernel/linker-common.ld	arch-hal

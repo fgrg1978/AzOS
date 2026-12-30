@@ -2,3 +2,4 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
 bti pads lint	@src tools/lint/bti_pads.tsv
+a53 errata checks	tools/lint/a53_843419.py tools/lint/a53_835769.py

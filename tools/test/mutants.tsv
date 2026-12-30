@@ -285,6 +285,7 @@ dt-no-map-ignored	crates/drivers/dtb/src/dt_memory.rs	*no_map = true;	*no_map = 
 dt-reservation-dropped	crates/drivers/dtb/src/dt_memory.rs	            Err(MemMapError::TooManyReservations)	            Ok(())	dtb-tests	reservation_never_dropped	-
 dt-descriptors-over-tree	crates/drivers/dtb/src/dt_memory.rs	                Some(next) => at = next,\n	                Some(_) => return Some(at),\n	dtb-tests	descriptors_clear_of_reservations	-
 console-address-guessed	crates/drivers/board/src/lib.rs	None if configured && !described =>	None if configured =>	board-tests	unnamed_console_is_silent	-
+board-published-twice	crates/drivers/board/src/lib.rs	BOARD.try_put(b).map(|()| board())	let _ = BOARD.try_put(b);\n    Ok(board())	board-tests	the_board_is_published_once	-
 pci-default-window-kept	crates/drivers/pci/src/window.rs	        Some(_) => (None, None),	        Some(_) => (Some(default_mem32), default_mem64),	pci-tests	stated_bridge_takes_no_default	-
 virt-timer-line-fixed	crates/drivers/dtb/src/lib.rs	decode_gic_ppi(entry, [cell(0), cell(1), cell(2)]).map(LineId::Ppi)	Some(LineId::Ppi(27))	dtb-tests	tick_line_from_node	-
 virt-timer-names-ignored	crates/drivers/dtb/src/lib.rs	(CpuLine::VirtTimer, Some(n)) => n.split(|&b| b == 0).position(|s| s == b"virt")?,	(CpuLine::VirtTimer, Some(_)) => 2,	dtb-tests	tick_line_from_node	-
@@ -419,6 +420,7 @@ x86-ir-iommu-optional	arch/x86_64/src/firmware/ir_policy.rs	    (None, None) if 
 x86-ir-no-iommu-unsaid	arch/x86_64/src/firmware/ir_policy.rs	    (None, None) if policy.allowed() => (false, IrNote::NoIommu),	    (None, None) if policy.allowed() => (false, IrNote::Silent),	x86-platform-tests	no_iommu_boots_and_notes	-
 x86-far-table-wrong-gib	arch/x86_64/src/mmu.rs	    fill_boot_gib(pd, (gib as u64) << 30, u64::MAX);	    fill_boot_gib(pd, (BOOT_MAP_GIB as u64) << 30, u64::MAX);	arch-tests	far_table_gib_maps_itself	-
 x86-far-table-remapped	arch/x86_64/src/mmu.rs	    if pdpt[gib] != 0 {\n        return true;	    if pdpt[gib] != 0 && false {\n        return true;	arch-tests	far_table_gib_maps_itself	-
+x86-cr4-bit-alone	arch/x86_64/src/mmu.rs	if on { cr4 | self as u64 }	if on { self as u64 }	arch-tests	cr4_bit_leaves_others	-
 x86-pcid-erratum-ignored	arch/x86_64/src/cpu/errata.rs	    (runs < fixed).then_some((runs, fixed))	    (runs < fixed && false).then_some((runs, fixed))	x86-platform-tests	pcid_waits_for_fixed_microcode	-
 x86-pcid-erratum-gracemont	arch/x86_64/src/cpu/errata.rs	(0xBE, 0x11), 	(0xBE, 0x10), 	x86-platform-tests	pcid_waits_for_fixed_microcode	-
 x86-power-key-status-kept	arch/x86_64/src/firmware/power.rs	        let pending = io.inw(status);\n        io.outw(status, pending);	        let pending = io.inw(status);	x86-platform-tests	power_key_arms_alone	-
@@ -649,7 +651,7 @@ accept-undeclared-caps-taken	crates/core/ipc/src/ep_queue.rs	|| !V1 && carries(i
 srv-accept-declares-none	userspace/lib/srv/src/lib.rs	MsgDesc { n_caps: H::TAKES, ..MsgDesc::default() }	MsgDesc::default()	srv-tests	accept_declares_handler_caps	-
 libsys-accept-stale-count	crates/core/libsys/src/ipc.rs	    accept_msg_taking(msg, 0)\n	    accept_msg_taking(msg, msg.n_caps)\n	libsys-tests	accept_declares_its_caps	-
 idl-caps-max-last-op	crates/core/idl-macros/src/lib.rs	if Self::OPS[i].req_caps > most {	if true {	idl-tests	most_request_caps_is_named	-
-port-source-narrow	crates/core/syscall/src/ipc_handlers.rs	copy_from_slice(&event.source_id.to_le_bytes());	copy_from_slice(&u64::from(event.source_id as u32).to_le_bytes());	syscall-tests	an_irq_event_carries_its_cpu_on_the_wire	-
+port-source-narrow	crates/core/syscall/src/ipc_handlers.rs	copy_from_slice(&event.source_id.to_le_bytes());	copy_from_slice(&u64::from(event.source_id as u32).to_le_bytes());	syscall-tests	irq_event_carries_its_cpu	-
 call-notice-half-handle	crates/core/ipc/src/port.rs	PortEvent { key, source_type, source_id: id, code, cpu: 0 }	PortEvent { key, source_type, source_id: id as u32 as u64, code, cpu: 0 }	ipc-tests	a_call_notice_is_one_queued_event_with_the_bindings_key	-
 port-code-budget-errno	crates/core/abi/src/syscall_nr.rs	CALL_NOTICE_BUDGET: u16 = crate::error::Status::Quota as u16	CALL_NOTICE_BUDGET: u16 = 0x8000 | 110	abi-tests	event_code_has_one_meaning	-
 lease-last-deadline	crates/core/caps/src/cap_lease.rs	.chain((sw.expiry_ns != 0).then_some(sw.expiry_ns)).min();	.chain((sw.expiry_ns != 0).then_some(sw.expiry_ns)).max();	cap-tests	bounded_cap_gets_no_lease	-
@@ -882,7 +884,7 @@ tlb-post-to-left	arch/api/src/tlb_req.rs	.filter(|&c| published(c) != 0) {	.filt
 x86-resume-publishes	kernel/src/entry/x86_64/resume.rs	    movq {cr3}(%rdi), %rax\n	    movq {cr3}(%rdi), %rax\n    movq %rax, AZOS_HART_CR3(%rip)\n	sched-policy-tests	returning_cpu_joins_when_reachable	-
 x86-refused-stop-stale	arch/x86_64/src/platform_impl.rs	tlb::stay(cpu, word)	tlb::publish(cpu, word)	sched-policy-tests	refused_stop_flushes_after_publishing	-
 rv-refused-stop-stale	arch/riscv/src/platform_impl.rs	        crate::tlb::publish(cpu, word);\n        crate::cpu::sfence_vma();\n	        crate::tlb::publish(cpu, word);\n	sched-policy-tests	refused_stop_flushes_after_publishing	-
-irq-bind-answers-cpu	crates/core/syscall/src/handlers.rs	Ok(cap) => crate::caps::seal_ret(tid, cap),	Ok(_) => i64::from(bound.cpu),	syscall-tests	an_irq_event_carries_its_cpu_on_the_wire	-
+irq-bind-answers-cpu	crates/core/syscall/src/handlers.rs	Ok(cap) => crate::caps::seal_ret(tid, cap),	Ok(_) => i64::from(bound.cpu),	syscall-tests	irq_event_carries_its_cpu	-
 irq-bind-handle-ignored	crates/core/libsys/src/device.rs	Cap::from_raw(r as azos_abi::cap::HandleWord).map(Some).ok_or(DeviceError::Invalid),	Ok(None),	libsys-tests	wired_bind_returns_ack_handle	-
 vdso-clock-rate-moved	crates/core/abi/src/vdso.rs	pub const VDSO_CLOCK2_RATE_PPB: usize = VDSO_CLOCK2_OFFSET + 24;	pub const VDSO_CLOCK2_RATE_PPB: usize = VDSO_CLOCK2_OFFSET + 20;	abi-tests	vdso_series_offsets_are_disjoint	-
 tlb-pause-is-silence	arch/api/src/tlb_req.rs	.min(self.step);	;	arch-tests	a_pause_is_not_silence	-
@@ -1057,7 +1059,6 @@ pkg-reply-filled-dropped	userspace/lib/packages/src/service.rs	        filled: a
 pkg-no-memory-is-success	userspace/lib/packages/src/service.rs	const NO_MEMORY: [u64; 4] = [status(step::NO_MEMORY, 0), 0, 0, 0];	const NO_MEMORY: [u64; 4] = [0; 4];	pkg-tests	no_memory_refuses_every_request	-
 pkg-no-memory-journalled	userspace/lib/packages/src/service.rs	        let Some(mut mem) = self.vol.memory(HEAD_BUF + SUPERSEDE_FILE_MAX) else { return NO_MEMORY };	        let Some(mut mem) = self.vol.memory(HEAD_BUF + SUPERSEDE_FILE_MAX) else { let _ = self.vol.append(JOURNAL, &[0]); return NO_MEMORY };	pkg-tests	no_memory_refuses_every_request	-
 pkg-memory-of-the-largest	userspace/lib/packages/src/service.rs	vol.memory(JUDGE_BYTES + PKG_BUF.min(len as usize))	vol.memory(REQUEST_MAX)	pkg-tests	requests_give_their_memory_back	-
-pkg-memory-kept	userspace/lib/packages/src/service.rs	let Some(mut io) = vol.memory(UPDATE_IO) else { return NO_MEMORY };	let Some(io) = vol.memory(UPDATE_IO) else { return NO_MEMORY }; let mut io = core::mem::ManuallyDrop::new(io);	pkg-tests	requests_give_their_memory_back	-
 pkgd-request-unbudgeted	crates/core/topology/src/builder/image_budgets.rs	row!(PKGD_ROW, "PKGD", PKGD_REQUEST_PAGES + units(1) + 	row!(PKGD_ROW, "PKGD", units(1) + 	pkg-tests	the_installers_row_budgets_its_working_set	-
 pkg-cli-filled-silent	userspace/lib/packages/src/cli.rs	    if rows.filled != 0 {	    if rows.filled != 0 && false {	pkg-tests	tool_names_filled_rows	-
 account-other-name-silent	crates/core/topology/src/accounts.rs	self.find(row.id).is_some_and(|i| self.held[i].name != row.padded_name())	self.find(row.id).is_some_and(|i| self.held[i].name != row.padded_name() && false)	topology-tests	unnamed_accounts_are_told	-
@@ -3323,6 +3324,7 @@ companion-unsafe-allowed	userspace/services/companion_client/src/main.rs	#![forb
 rpcquic-random-unlinked	userspace/services/rpcquic/src/main.rs	extern crate azos_random_hook as _;	use std as _;	stdrt-tests	shared_random_hook_is_linked	--test=program_copy
 protect-none-safe	crates/core/libsys/src/mem.rs	pub unsafe fn protect(	pub fn protect(	libsys-tests	raw_unmap_requires_unsafe	-
 std-unmap-safe	crates/core/stdrt/src/mem.rs	pub unsafe fn unmap(	pub fn unmap(	libsys-tests	raw_unmap_requires_unsafe	-
+bare-trap-any-number	crates/core/rt-core/src/trap.rs	args_named(NR, &[0; 6], u64::BITS) == 0	true	stdrt-tests	safe_trap_takes_no_arguments	--test=trap
 raw-invoke-safe	crates/core/rt-core/src/trap.rs	pub unsafe fn invoke(	pub fn invoke(	libsys-tests	raw_invoke_requires_unsafe	-
 map-x-safe	crates/core/libsys/src/module.rs	pub unsafe fn map_x(	pub fn map_x(	libsys-tests	raw_invoke_requires_unsafe	-
 thread-pointer-safe	crates/core/libsys/src/lib.rs	pub unsafe fn set_thread_pointer(	pub fn set_thread_pointer(	libsys-tests	raw_invoke_requires_unsafe	-
@@ -3342,6 +3344,7 @@ invoke-name-past-its-end	crates/core/rt-core/src/checked.rs	(name.last() == Some
 record-of-any-size	crates/core/rt-core/src/checked.rs	(Word::Given(a), Word::Given(b)) | (Word::Answer(a), Word::Answer(b)) => a == b,	(Word::Given(_), Word::Given(_)) | (Word::Answer(_), Word::Answer(_)) => true,	libsys-tests	op_takes_only_its_words	-
 absent-address-is-dangling	crates/core/rt-core/src/checked.rs	self.map_or(0, |at| at as *mut SockAddr as u64)	self.map_or(8, |at| at as *mut SockAddr as u64)	libsys-tests	absent_record_is_no_address	-
 foreign-entry-safe	userspace/lib/lx-sys/src/lib.rs	pub unsafe fn foreign_entry(	pub fn foreign_entry(	stdrt-tests	lx_sys_has_them	--test=foreign
+foreign-word-safe	userspace/lib/lx-sys/src/lib.rs	pub unsafe fn new(addr: u64)	pub fn new(addr: u64)	stdrt-tests	lx_sys_has_them	--test=foreign
 startup-cursors-alias	crates/core/rt-core/src/startup.rs	state().places.get(usize::from(role.word()))	state().places.first()	stdrt-tests	init_publishes_adopted_roles	--test=startup
 termd-drops-ignored	crates/core/libsys/src/input_map.rs	self.page.word::<AtomicU32, DROPS_OFFSET>().load(Ordering::Acquire)	0	term-tests	dropped_shift_releases_mouse	-
 mm-outer-guard-first	crates/core/sched/src/group.rs	self.held.is_none() || inner.unwrap_or(0) == 0,	self.held.is_none() || inner.is_none() || inner.is_some(),	sched-policy-tests	mm_lock_outer_goes_last	-
@@ -3906,6 +3909,7 @@ port-silence-is-a-refusal	tools/gate/rows/crypto-ota.sh	sys.exit("nobody refused
 port-answer-is-a-refusal	tools/gate/rows/crypto-ota.sh	sys.exit("the port answers: " + ascii(got) if got else 0)	sys.exit(0)	gate-tools-tests	test_an_answer_is_an_open_port	-
 sshd-unsafe-allowed	userspace/services/sshd/src/main.rs	#![forbid(unsafe_code)]	#![deny(unsafe_code)]	stdrt-tests	daemons_forbid_unsafe	--test=program_copy
 sshd-random-unlinked	userspace/services/sshd/src/main.rs	extern crate azos_random_hook as _;	use std as _;	stdrt-tests	shared_random_hook_is_linked	--test=program_copy
+net-frame-before-tokens-lost	crates/drivers/virtio/src/virtio/net.rs	    MSI_ARMED.store(true, Ordering::Release);\n    RX_PENDING.store(true, Ordering::Release);\n}	    MSI_ARMED.store(true, Ordering::Release);\n}	drivers-tests	early_frame_opens_the_gate	-
 net-refused-nic-disarms	crates/drivers/virtio/src/virtio/net.rs	    if !MSI_ARMED.load(Ordering::Acquire) || MSI_TOKEN.iter().all(|t| t.load(Ordering::Relaxed) != token) {	    if !MSI_ARMED.load(Ordering::Acquire) && token == 0 {	drivers-tests	disarm_ends_msi_answers	-
 snd-refused-card-disarms	crates/drivers/virtio/src/virtio/snd.rs	pub fn disarm(token: u32) {\n    if !MSI_ARMED.load(Ordering::Acquire) || MSI_TOKEN.load(Ordering::Relaxed) != token {	pub fn disarm(token: u32) {\n    if !MSI_ARMED.load(Ordering::Acquire) && token == 0 {	drivers-tests	the_msi_arm_is_lock_free_and_wakes_the_pump_only_with_a_stream_open	-
 imsic-route-tells-nobody	crates/drivers/virtio/src/virtio/pci.rs	            (self.first..self.first + self.count).for_each(disarm);	            let _ = disarm;	irq-tests	handler_leaves_before_its_number	-
@@ -4353,10 +4357,8 @@ select-lint-lines-alone-skipped	tools/lint/gate_select_lint.py	if raw not in ask
 recovery-slot-unsigned-passes	tools/sign/recovery_slot.py	so {lost}: {e}", file=sys.stderr)\n        return 1	so {lost}: {e}", file=sys.stderr)\n        return 0	gate-tools-tests	test_an_image_without_a_signature_stops	-
 recovery-slot-test-key-anywhere	tools/sign/recovery_slot.py	{"CONFIG_BUILD_TYPE_DEV=y", "CONFIG_BOARD_QEMU=y"} <= config	"CONFIG_BUILD_TYPE_DEV=y" in config	gate-tools-tests	test_an_image_without_a_signature_stops	-
 recovery-slot-ordinary-role	tools/sign/recovery_slot.py	image, 1, "recovery")	image, 1, "kernel")	gate-tools-tests	test_an_emulated_image_is_signed_by_the_test_key	-
-recovery-slot-unchecked	tools/sign/recovery_slot.py	        check(read(KEYS	        (lambda *_: None)(read(KEYS	gate-tools-tests	test_a_signature_the_device_refuses_stops	-
 recovery-slot-signer-unread	tools/sign/recovery_slot.py	if sig[8:40] != sigalg.key_id(alg, public):	if False:	gate-tools-tests	test_a_signature_the_device_refuses_stops	-
 recovery-slot-empty-key	tools/sign/recovery_slot.py	 or not any(public):	:	gate-tools-tests	test_an_empty_update_key_checks_nothing	-
-recovery-slot-stale-kept	tools/sign/recovery_slot.py	        clear(a.medium)\n        image, sig	        image, sig	gate-tools-tests	test_the_slot_of_an_earlier_build_does_not_stay	-
 recovery-slot-cut-kept	tools/sign/recovery_slot.py	check=False).stdout != data:	check=False).returncode:	gate-tools-tests	test_a_volume_with_no_room_stops	-
 recovery-slot-unenforced-written	tools/sign/recovery_slot.py	if not {"CONFIG_SECURE_BOOT_ENFORCED=y", "CONFIG_BOOT_SLOTS=y"} <= config:	if "CONFIG_BOOT_SLOTS=y" not in config:	gate-tools-tests	test_a_build_that_enforces_nothing_is_left_alone	-
 recovery-slot-build-skips	mk/kernel.mk	$(MAKE) --no-print-directory recovery-slot,:)	:,:)	gate-tools-tests	test_the_slot_is_there_before_the_disk_is_made	-
@@ -4397,6 +4399,7 @@ promise-counts-tables	crates/core/mm/src/budget.rs	base.saturating_add(tables) }
 over-base-reads-stored-first	crates/core/mm/src/budget.rs	        let used = self.used();\n        let base = self.base();\n	        let stored = { let n = stored(); move || n };\n        let used = self.used();\n        let base = self.base();\n	mm-tests	base_counts_what_is_stored	-
 over-base-is-the-limit	crates/core/mm/src/budget.rs	        let used = self.used();\n        let base = self.base();\n	        let used = self.used();\n        let base = self.limit();\n	mm-tests	base_counts_what_is_stored	-
 short-restore-counted-twice	crates/core/mm/src/budget.rs	if self.short_out.load(Ordering::Relaxed) != 0 {	if self.short_out.load(Ordering::Relaxed) != 0 && false {	mm-tests	short_restore_counts_once	-
+pressure-stored-uncounted	crates/core/mm/src/budget.rs	self.used.load(Ordering::Relaxed).saturating_add(stored),	self.used.load(Ordering::Relaxed).saturating_add(stored & 0),	mm-tests	refused_while_short_is_critical	-
 own-lack-calls-the-look	crates/core/mm/src/shortage.rs	if !w.machine || now.saturating_sub(w.last)	if now.saturating_sub(w.last)	mm-tests	free_frames_end_waiter_alone	-
 settled-wait-kept	crates/core/mm/src/shortage.rs	core::mem::replace(w, Wait::NONE).picked	w.picked	mm-tests	served_program_starts_over	-
 gap-counts-as-wait	crates/core/mm/src/shortage.rs	w.page != page || now.saturating_sub(w.last) >= rules.fresh {	w.page != page {	mm-tests	served_program_starts_over	-
@@ -5201,6 +5204,7 @@ screen-held-program-unseen	tools/gate/screen_row.py	if what in text:	if what in 
 screen-code-on-the-serial-line	tools/gate/screen_row.py	if code in m.text() or TOLD in m.text():	if not code:	gate-tools-tests	test_a_held_start_is_opened_by_its_code_and_obeys_the_keyboard	-
 screen-alone-asks	tools/gate/screen_row.py	must_not(m, (ASKS, "it asked for a yes that opens nothing"), 	must_not(m, 	gate-tools-tests	test_a_held_start_with_nothing_to_open_asks_nobody	-
 screen-keyboard-any-code	tools/gate/screen_row.py	must_not(m, (LET_IN, "another code let the keyboard in"))	pass	gate-tools-tests	test_a_late_keyboard_is_heard_after_its_code	-
+screen-no-plane-unseen	tools/gate/screen_row.py	if hands.plane():	if False:	gate-tools-tests	test_no_plane_code_on_serial	-
 screen-source-left-in	tools/gate/screen_row.py	argv = drop(argv, "-device", "virtio-rng-device") if isa != "x86_64" else argv	argv = list(argv)	gate-tools-tests	test_a_machine_without_a_source_keeps_only_what_places_the_kernel	-
 screen-half-plane-read	tools/gate/screen_text.py	if scale == 0 or (w, h) != 	if scale == 0 or (w, w) == 	gate-tools-tests	test_the_plane_is_read_at_every_scale_and_not_half_drawn	-
 ssh-package-stays-unseen	tools/gate/rows/crypto-ota.sh	"1:removed: package ") return 0	[12]":removed: package ") return 0	gate-tools-tests	test_the_right_passphrase_removes_it_and_no_other	-
@@ -5482,6 +5486,8 @@ test-clock-sleep-still	tests/host/drivers-tests/src/clint.rs	        advance_to_
 test-clock-sleeps-add-up	tests/host/drivers-tests/src/clint.rs	        std::thread::sleep(slice);\n        advance_to_ns(end);	        std::thread::sleep(slice);\n        let _ = end;\n        NS.fetch_add(span_ns(slice), Ordering::SeqCst);	drivers-tests	parallel_sleeps_do_not_add_up	-
 test-clock-frozen-thread-shared	tests/host/drivers-tests/src/clint.rs	    if let Some(t) = VIRTUAL.with(|v| v.get()) {	    if let Some(t) = VIRTUAL.with(|v| v.get()).filter(|_| false) {	drivers-tests	a_frozen_thread_sees_only_its_own_time	-
 test-clock-wait-still	tests/host/drivers-tests/src/clint.rs	        advance_to_ns(end);\n    }\n    r	        let _ = end;\n    }\n    r	drivers-tests	a_timed_out_wait_moves_the_clock	-
+test-clock-receive-still	tests/host/drivers-tests/src/clint.rs	if !slice.is_zero() => advance_to_ns(end),	if !slice.is_zero() => return Err(RecvTimeoutError::Timeout),	drivers-tests	receive_waits_on_this_clock	-
+test-clock-host-receive	tests/host/drivers-tests/src/block_queue_tests.rs	crate::clint::recv_timeout(&rx, 	rx.recv_timeout(	drivers-tests	no_test_reads_the_host_clock	-
 test-clock-host-read	tests/host/drivers-tests/src/kit_tests.rs	        let t0 = crate::clint::Instant::now();	        let t0 = std::time::Instant::now();	drivers-tests	no_test_reads_the_host_clock	-
 usb-ring3-hello-unbounded	crates/drivers/usb/src/ring3/port.rs	        self.sys.now_us() < by && (until.is_some() || parks.get() < REPLY_PARKS)	        until.map_or(parks.get() < REPLY_PARKS, |_| self.sys.now_us() < by)	usb-tests	rung_but_unanswered_hello_ends	-
 preset-boot-sshd-always	tools/gate/rows/arch-hal.sh	        grep -qx 'CONFIG_SSHD=y' "$cfg" && services="$services SSHD.ELF"	        services="$services SSHD.ELF"	gate-tools-tests	test_a_server_without_ssh_boots_and_starts_no_ssh_server	-
@@ -5495,9 +5501,9 @@ boot-token-kept	arch/api/src/boot_table.rs	HELD.store(false, Ordering::Release);
 boot-pair-same	arch/api/src/boot_table.rs	if a.as_ptr() as usize == b.as_ptr() as usize {	if false {	arch-api-tests	one_token_writes_the_tables_assembly_reads	-
 boot-tables-static-mut	arch/riscv/src/mmu/kaslr_boot.rs	static BOOT_L1: BootTable<Table> = BootTable::new(Table([0; 512]));\n	static BOOT_L1: BootTable<Table> = BootTable::new(Table([0; 512]));\nstatic mut BOOT_SPARE: Table = Table([0; 512]);\n	regression-tests	arch_and_kernel_keep_no_static_mut	-
 shared-run-asks-one-page	crates/core/mm/src/pmm.rs	    let first = held.first_frame(bytes)?;	    let first = held.first_frame(PAGE_SIZE)?;	mm-tests	shared_run_frames_in_use	-
-blk-staging-open-inflight	crates/drivers/virtio/src/virtio/blk_proto.rs	    t < slots && t < u32::BITS as usize && busy & 1 << t != 0 && !inflight\n	    t < slots && t < u32::BITS as usize && busy & 1 << t != 0\n	drivers-tests	staging_belongs_to_the_slot_holder	-
-blk-staging-open-unclaimed	crates/drivers/virtio/src/virtio/blk_proto.rs	    t < slots && t < u32::BITS as usize && busy & 1 << t != 0 && !inflight\n	    t < slots && t < u32::BITS as usize && !inflight\n	drivers-tests	staging_belongs_to_the_slot_holder	-
-blk-staging-read-early	crates/drivers/virtio/src/virtio/blk_proto.rs	    t < slots && t < u32::BITS as usize && busy & 1 << t != 0 && inflight && done\n	    t < slots && t < u32::BITS as usize && busy & 1 << t != 0 && inflight\n	drivers-tests	staging_belongs_to_the_slot_holder	-
+blk-staging-open-inflight	crates/drivers/virtio/src/virtio/blk_proto.rs	    claimed(busy, t, slots) && !inflight\n	    claimed(busy, t, slots)\n	drivers-tests	staging_belongs_to_the_slot_holder	-
+blk-staging-open-unclaimed	crates/drivers/virtio/src/virtio/blk_proto.rs	    claimed(busy, t, slots) && !inflight\n	    t < slots && t < u32::BITS as usize && !inflight\n	drivers-tests	staging_belongs_to_the_slot_holder	-
+blk-staging-read-early	crates/drivers/virtio/src/virtio/blk_proto.rs	    claimed(busy, t, slots) && inflight && done\n	    claimed(busy, t, slots) && inflight\n	drivers-tests	staging_belongs_to_the_slot_holder	-
 blk-staging-static-mut	crates/drivers/virtio/src/virtio/blk.rs	static BLK_DMA: Staging = Staging(UnsafeCell::new(BlkDma {	static mut BLK_SPARE: u8 = 0;\nstatic BLK_DMA: Staging = Staging(UnsafeCell::new(BlkDma {	regression-tests	arch_and_kernel_keep_no_static_mut	-
 x86-msr-list-open	arch/x86_64/src/cpu/mod.rs	    matches!(msr, 0x770 | 0x774 | 0xC001_02B1 | 0xC001_02B3 | 0x17A)\n	    true || matches!(msr, 0x770 | 0x774 | 0xC001_02B1 | 0xC001_02B3 | 0x17A)\n	arch-tests	outside_writes_reach_performance_requests_and_bank_words_only	-
 x86-msr-bank-ctl	arch/x86_64/src/cpu/mod.rs	        || (msr > MC0_CTL && msr < MC0_CTL + 4 * crate::ext::mce::MAX_BANKS && msr % 4 != 0)\n	        || (msr > MC0_CTL && msr < MC0_CTL + 4 * crate::ext::mce::MAX_BANKS)\n	arch-tests	outside_writes_reach_performance_requests_and_bank_words_only	-
@@ -5543,7 +5549,7 @@ bench-ring-failure-tag-lost	userspace/bench/vsbench/src/ioring.rs	    abi.write(
 ipctest-realtime-lender	crates/core/topology/src/builder/test_rows.rs	image: TASK_IPCTEST_IMAGE,\n        sched: Sched::Fixed(NAME_BEST_EFFORT, SERVICE_PRIORITY)	image: TASK_IPCTEST_IMAGE,\n        sched: Sched::Fixed(NAME_SOFT_RT, NTEST_CHILD_PRIORITY)	syscall-tests	phase_w_notifies_borrower	--features ipc-endpoint-canary kconfig:CONFIG_USERSPACE_IPCTEST=y+CONFIG_IPC_PORT_NOTICES=y+CONFIG_MM_WRITE_REVOKE_NOTICE_MS=20
 sdkdir-parent-row	crates/core/topology/src/builder/test_rows.rs	image: b"SDKDIR.ELF"	image: b"SDKTEST.ELF"	topology-tests	sdk_child_has_own_row	--features ipc-endpoint-canary kconfig:CONFIG_USERSPACE_SDKTEST=y+CONFIG_FS_SUBDIR_CAPS=y
 fault-reclaim-irqs-off	crates/core/syscall/src/trap/fault.rs	        S::interrupts_on();	        // IRQs stay masked.	trap-tests	user_faults_can_sleep	-
-irq-forged-invalid	crates/core/syscall/src/invoke.rs	Ok(handle) => Cap::<targets::Irq>::from_raw(handle),\n        Err(e) => return e,	Ok(handle) => Cap::<targets::Irq>::from_raw(handle),\n        Err(_) => return Status::Invalid.to_syscall_ret(),	syscall-tests	an_irq_bind_refuses_in_its_documented_order	kconfig:CONFIG_CAP_HANDLE_MASK=y
+irq-forged-invalid	crates/core/syscall/src/invoke.rs	Ok(handle) => Cap::<targets::Irq>::from_raw(handle),\n        Err(e) => return e,	Ok(handle) => Cap::<targets::Irq>::from_raw(handle),\n        Err(_) => return Status::Invalid.to_syscall_ret(),	syscall-tests	irq_bind_refuses_in_order	kconfig:CONFIG_CAP_HANDLE_MASK=y
 ioport-absent-after-open	crates/core/syscall/src/invoke.rs	let opened = if no_ports {	let opened = if false && no_ports {	syscall-tests	the_port_op_answers_enodev_without_a_port_space	kconfig:CONFIG_CAP_HANDLE_MASK=y
 arm-ntest-no-rng	tools/gate/rows/ipc.sh	    "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \\\n        -kernel "$img_copy" ${app[@]+"${app[@]}"} \\\n        -global virtio-mmio.force-legacy=false -device virtio-rng-device	    "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \\\n        -kernel "$img_copy" ${app[@]+"${app[@]}"} \\\n        -global virtio-mmio.force-legacy=false	gate-tools-tests	test_listener_has_entropy	-
 arm-abitest-no-rng	tools/gate/rows/userspace.sh	    "$QEMU_A64" -M virt,gic-version=3 -cpu "$cpu" -smp "$smp" -nographic \\\n        -kernel "$img_copy" \\\n        -global virtio-mmio.force-legacy=false -device virtio-rng-device	    "$QEMU_A64" -M virt,gic-version=3 -cpu "$cpu" -smp "$smp" -nographic \\\n        -kernel "$img_copy" \\\n        -global virtio-mmio.force-legacy=false	gate-tools-tests	test_listener_has_entropy	-
@@ -5644,7 +5650,6 @@ lease-window-short	crates/core/caps/src/cap_chunk.rs	self.place_in(Self::window(
 lease-slots-unswept	crates/core/caps/src/cap_sweep.rs	if self.chunk > FAR {	if self.chunk > FAR.min(crate::cap::MAX_CAPS_PER_TASK / SLOTS - 1) {	cap-tests	full_table_takes_leases	kconfig:CONFIG_CAP_CHUNK_SLOTS=64
 lease-counted-as-own	crates/core/caps/src/cap_chunk.rs	let n = if CapSlotCell::w_ty_is(word, ty::FILE_MAP) { &self.leased } else { &self.own };	let n = if CapSlotCell::w_ty_is(word, ty::FILE_MAP) { &self.own } else { &self.own };	cap-tests	leases_leave_own_slots	
 lease-end-uncounted	crates/core/caps/src/cap_chunk.rs	n.store(if filled { was.saturating_add(1) } else { was.saturating_sub(1) }, Ordering::Relaxed);	n.store(if filled { was.saturating_add(1) } else { was }, Ordering::Relaxed);	cap-tests	leases_leave_own_slots	
-lease-past-room-free	crates/core/caps/src/cap_chunk.rs	usize::from(self.leased.load(Ordering::Relaxed)).saturating_sub(LEASES);	usize::from(self.leased.load(Ordering::Relaxed)).saturating_sub(usize::MAX);	cap-tests	leases_leave_own_slots	
 energy-unstated-mode-flipped	crates/core/energy/src/model.rs	Self::from_kconfig(azos_limits::ENERGY_MODE_BALANCED, 	Self::from_kconfig(!azos_limits::ENERGY_MODE_BALANCED, 	energy-tests	unstated_mode_is_the_presets	-
 energy-unstated-wcet-flipped	crates/core/energy/src/governor.rs	unstated_floor(d, azos_limits::	unstated_floor(d, !azos_limits::	energy-tests	safety_floor_is_the_first_opp_at_the_wcet_reference	-
 elf-damaged-properties-run	crates/core/image/src/elf_bounds.rs	        None if refuse_unread => PadsVerdict::Refuse,	        None if refuse_unread && false => PadsVerdict::Refuse,	sched-wake-tests	damaged_properties_refused	-
@@ -5663,9 +5668,9 @@ service-peer-one-service	tests/host/mcpd-tests/src/service_peer.rs	HandshakeStat
 service-peer-error-met	tests/host/mcpd-tests/src/service_peer.rs	has(PONG) && has(b"\\"result\\"")	has(PONG)	mcpd-tests	wrong_first_words_told	-
 service-peer-any-opening	tests/host/mcpd-tests/src/service_peer.rs	if batch[2] & 0x1f == ZENOH_INIT	if batch[2] != 0	mcpd-tests	wrong_first_words_told	-
 recovery-medium-other-kernel	tools/sign/recovery_slot.py	if image != read(a.kernel, "no kernel"):	if False:	gate-tools-tests	test_a_medium_of_another_kernel_stops	-
-recovery-medium-keeps-slots	tools/sign/recovery_slot.py	clear(a.medium, OTHER_SLOTS + RECORDS)	clear(a.medium, RECORDS)	gate-tools-tests	test_a_medium_starts_recovery_alone	-
-recovery-medium-keeps-record	tools/sign/recovery_slot.py	clear(a.medium, OTHER_SLOTS + RECORDS)	clear(a.medium, OTHER_SLOTS)	gate-tools-tests	test_a_medium_starts_recovery_alone	-
-recovery-medium-names-a	tools/sign/recovery_slot.py	active_slot=r	active_slot=a	gate-tools-tests	test_a_medium_starts_recovery_alone	-
+recovery-medium-keeps-slots	tools/sign/recovery_slot.py	clear(a.medium, OTHER_SLOTS + RECORDS)	clear(a.medium, RECORDS)	gate-tools-tests	test_signed_medium_starts_alone	-
+recovery-medium-keeps-record	tools/sign/recovery_slot.py	clear(a.medium, OTHER_SLOTS + RECORDS)	clear(a.medium, OTHER_SLOTS)	gate-tools-tests	test_signed_medium_starts_alone	-
+recovery-medium-names-a	tools/sign/recovery_slot.py	active_slot=r	active_slot=a	gate-tools-tests	test_signed_medium_starts_alone	-
 recovery-medium-unenforced	tools/sign/recovery_slot.py	return int(a.starts)	return 0	gate-tools-tests	test_a_medium_needs_the_recovery_role	-
 recovery-medium-keeps-id	mk/kernel.mk	make_parted_disk.py --gpt --esp $(RECOVERY_MEDIUM).vol	make_parted_disk.py --gpt --esp --id install $(RECOVERY_MEDIUM).vol	gate-tools-tests	test_a_medium_is_named_by_content	-
 recovery-same-image-is-a	crates/core/ota/src/pure.rs	[record_active, SLOT_A, SLOT_B, SLOT_R].into_iter()	[SLOT_A, SLOT_B, SLOT_R, record_active].into_iter()	ota-tests	own_kernel_slot_by_content	-
@@ -5728,10 +5733,6 @@ repair-loader-unread	crates/core/ota/src/repair.rs	if !is_whole(disk, LOADER_NEW
 repair-floor-record	crates/core/ota/src/repair.rs	Ok(meta) => meta,	Ok(_) => BootMeta::default(),	ota-tests	older_set_is_refused	--lib
 repair-floor-tpm	crates/core/ota/src/repair.rs	.max(medium.sec_epoch)		ota-tests	older_set_is_refused	--lib
 repair-floor-own	crates/core/ota/src/repair.rs	.max(own.min_fw_version)		ota-tests	older_set_is_refused	--lib
-repair-any-owner	crates/core/ota/src/repair.rs	if !same_owner(disk, medium.keys) {	if false {	ota-tests	refusals_leave_the_disk	--lib
-repair-old-floors	crates/core/ota/src/repair.rs	if anchor.is_some() && vouched.is_none() {	if false {	ota-tests	refusals_leave_the_disk	--lib
-repair-key-records	crates/core/ota/src/repair.rs	if !followed || (lost && has_records(disk)) {	if lost && has_records(disk) {	ota-tests	refusals_leave_the_disk	--lib
-repair-lost-keys	crates/core/ota/src/repair.rs	if !followed || (lost && has_records(disk)) {	if !followed {	ota-tests	lost_record_needs_the_tpm	--lib
 repair-other-kernel	crates/core/ota/src/repair.rs	.filter(|_| kernel.sha256 == medium.kernel)		ota-tests	refusals_leave_the_disk	--lib
 repair-old-yes	crates/drivers/block/src/install.rs	let theirs = now < a.until && 	let theirs = 	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
 repair-any-stick	crates/drivers/block/src/install.rs	data_disks::is(a.disk, &a.shown) && !data_disks::held(a.disk)	!data_disks::held(a.disk)	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
@@ -5756,7 +5757,6 @@ absent-line-answers-invalid	crates/core/syscall/src/handlers.rs	        BindErro
 irq-remove-of-nothing-succeeds	crates/core/syscall/src/handlers.rs	    if azos_ipc::irq_bind::irq_remove(&azos_irq::CHIP, irq, tid) {	    if azos_ipc::irq_bind::irq_remove(&azos_irq::CHIP, irq, tid) || true {	syscall-tests	absent_line_binds_nothing	kconfig:CONFIG_IRQ_DESC_MAX=256
 medium-repairs-its-record	crates/core/ota/src/slots.rs	    if from_medium() {\n        return Err(RepairRefusal::Medium);\n    }\n		ota-tests	medium_never_moves_the_anchor	--test=boot_storage
 medium-raise-anchored	crates/core/ota/src/slots.rs	    if rose && !from_medium() {	    if rose {	ota-tests	medium_never_moves_the_anchor	--test=boot_storage
-medium-any-recovery	crates/core/ota/src/slots.rs	.all(|&s| azos_fs::vfs_stat(ota_slot_path(s)).is_none())	.all(|&s| azos_fs::vfs_stat(ota_slot_path(s)).is_none() || true)	ota-tests	medium_never_moves_the_anchor	--test=boot_storage
 boot-floor-no-epoch	crates/core/ota/src/pure.rs	    if !ota_check_rollback_pure(slot_epoch, min_sec_epoch) {	    if slot_epoch != 0 && !ota_check_rollback_pure(slot_epoch, min_sec_epoch) {	ota-tests	unknown_epoch_clears_no_floor	--lib
 kernel-alone-any-floor	crates/core/ota/src/pure.rs	    !enforced || min_sec_epoch == 0	    !enforced || min_sec_epoch != u32::MAX	ota-tests	unknown_epoch_clears_no_floor	--lib
 kernel-alone-unasked	crates/core/ota/src/slots.rs	pure::ota_kernel_alone_starts_pure(REQUIRE_SIG, meta.min_sec_epoch)	pure::ota_kernel_alone_starts_pure(REQUIRE_SIG, 0)	ota-tests	kernel_alone_needs_zero_floor	--features secure-boot-enforced --test=boot_storage
@@ -5776,6 +5776,7 @@ set-arrives-out-of-order	crates/core/recovery/src/ota/receive.rs	        if off 
 set-dir-parent-missing	crates/core/ota/src/vfs_store.rs	                if vfs::vfs_stat(above).is_none() {	                if false {	ota-tests	set_directory_gets_its_parent	--lib
 recv-set-as-kernel	crates/core/recovery/src/ota.rs	        if hdr.flags & azos_ota::OTA_FLAG_SET != 0 {	        if false {	ota-tests	receiver_hands_sets_to_updates	--lib
 recv-set-unread-head	crates/core/recovery/src/ota.rs	    if recv(head).is_err() {	    if false {	ota-tests	receiver_hands_sets_to_updates	--lib
+too-old-says-nothing	kernel/src/boot/ota.rs	if boot_trust_reason == azos_ota::BootTrustReason::BelowFloor {	if false {	ota-tests	old_start_names_the_way	-
 overlay-half-a-set	crates/fs/src/vfs_mount.rs	pub const OVERLAY_NAMES_MAX: usize = 64;	pub const OVERLAY_NAMES_MAX: usize = 32;	fs-tests	what_does_not_fit_changes_nothing	-
 delivered-set-any-key	tools/sign/delivered_set.py	    except InvalidSignature:\n        raise Refused("the update key this kernel trusts did not sign it") from None	    except InvalidSignature:\n        pass	gate-tools-tests	test_a_refused_set_stops	-
 delivered-set-any-platform	tools/sign/delivered_set.py	    if bundle[16] != platform:	    if False:	gate-tools-tests	test_a_refused_set_stops	-
@@ -5792,3 +5793,88 @@ delivered-set-other-kernel	tools/sign/delivered_set.py	        elif on_medium(a.
 delivered-set-parts-unread	tools/sign/repair_set.py	        if hashlib.sha256(data).digest() == bundle[i + 20:i + ENTRY]:	        if True:	gate-tools-tests	test_a_refused_set_stops	-
 recovery-medium-keeps-the-set	tools/sign/recovery_slot.py	            clear_set(a.medium)\n		gate-tools-tests	test_recovery_medium_drops_the_set	-
 delivered-set-after-the-disk	mk/kernel.mk	\t@$(if $(filter y,$(call QEMU_CONFIG,BOOT_SLOTS)),$(MAKE) --no-print-directory system-set,:)\n		gate-tools-tests	test_set_goes_on_before_the_disk	-
+x86-cr4-loader-fsgsbase-kept	arch/x86_64/src/mmu.rs	found & !(CR4_PGE | CR4_FSGSBASE | CR4_PKE)	found & !(CR4_PGE | CR4_PKE)	arch-tests	loader_leaves_ring3_no_cr4	-
+x86-cr4-loader-pke-kept	arch/x86_64/src/mmu.rs	found & !(CR4_PGE | CR4_FSGSBASE | CR4_PKE)	found & !(CR4_PGE | CR4_FSGSBASE)	arch-tests	loader_leaves_ring3_no_cr4	-
+x86-cr4-pcide-tagged-root	arch/x86_64/src/mmu.rs	if caps.pcid && cr3 & CR3_PCID_MASK == 0 {	if caps.pcid {	arch-tests	loader_leaves_ring3_no_cr4	-
+export-wait-cycle-subject	crates/core/decision/src/lib.rs	name: "wait-cycle",\n        subject: "slot",	name: "wait-cycle",\n        subject: "task",	decisions-tests	export_subject_is_a_domain	-
+export-wait-depth-subject	crates/core/decision/src/lib.rs	name: "wait-depth",\n        subject: "slot",	name: "wait-depth",\n        subject: "task",	decisions-tests	export_subject_is_a_domain	-
+export-opp-apply-subject	crates/core/decision/src/lib.rs	name: "opp-apply",\n        subject: "opp-domain",	name: "opp-apply",\n        subject: "domain",	decisions-tests	export_subject_is_a_domain	-
+pkg-memory-kept	userspace/lib/packages/src/service.rs	let Some(mut mem) = vol.memory(UPDATE_BYTES) else { return NO_MEMORY };	let Some(mem) = vol.memory(UPDATE_BYTES) else { return NO_MEMORY }; let mut mem = core::mem::ManuallyDrop::new(mem);	pkg-tests	requests_give_their_memory_back	-
+pkg-delta-base-short	userspace/lib/packages/src/service.rs	UPDATE_IO + update::MANIFEST_MAX + update::MSG_MAX;	UPDATE_IO + update::MANIFEST_MAX;	pkg-tests	delta_base_ends_with_request	-
+acpid-line-handle-acknowledges	userspace/services/acpid/src/events.rs	ack(bound.unwrap_or(line))	ack(bound.map_or(line, |_| line))	acpid-tests	line_takes_its_bindings_handle	-
+acpid-lost-event-is-served	userspace/services/acpid/src/events.rs	if ran { &mut did.served }	if ran || true { &mut did.served }	acpid-tests	failing_event_is_turned_off	-
+acpid-every-event-told	userspace/services/acpid/src/events.rs	now.checked_ilog2() > before.checked_ilog2()	now > before	acpid-tests	served_count_is_told_sparsely	-
+std-programs-symbols-lost	tools/build/sdk_cargo.py	{"CARGO_PROFILE_RELEASE_STRIP": "none"}	{}	gate-tools-tests	test_a_program_keeps_its_symbols	-
+std-programs-symbols-unasked	tools/build/sdk_cargo.py	    env.update(profile_vars)\n		gate-tools-tests	test_a_program_keeps_its_symbols	-
+topo-golden-unbuilt-row-passes	tools/lint/topo_golden.py	for r in rows if r[4] == UNBUILDABLE]	for r in rows if False]	gate-tools-tests	test_a_missing_row_is_an_error	-
+topo-golden-absent-isa-passes	tools/lint/topo_golden.py	for isa in ISAS if isa not in {r[0] for r in rows}]	for isa in ISAS if False]	gate-tools-tests	test_a_missing_row_is_an_error	-
+topo-golden-only-of-nothing	tools/lint/topo_golden.py	return out + ([] if rows else [f"--only {only} names no row"])	return out	gate-tools-tests	test_a_missing_row_is_an_error	-
+topo-golden-refused-unsaid	tools/lint/topo_golden.py	            self.refuse(isa, cell, select, "the gate	            (lambda *_: 0)(isa, cell, select, "the gate	gate-tools-tests	test_a_refused_build_is_said	-
+size-packed-image-measured	tools/lint/size_budget.py	    return sym if os.path.isfile(sym) else elf	    return elf	gate-tools-tests	test_the_self_test_of_the_budget_passes	-
+recovery-slot-unchecked	tools/sign/recovery_slot.py	        check(next((k	        (lambda *_: None)(next((k	gate-tools-tests	test_a_signature_the_device_refuses_stops	-
+recovery-slot-stale-kept	tools/sign/recovery_slot.py	        clear(a.medium)\n        records, keys	        records, keys	gate-tools-tests	test_the_slot_of_an_earlier_build_does_not_stay	-
+repair-any-owner	crates/core/ota/src/repair.rs	if !same_owner(disk, &medium.key_chain) {	if false {	ota-tests	refusals_leave_the_disk	--lib
+repair-retired-owner	crates/core/ota/src/repair.rs	known || sig.names_key(&r.set)	sig.names_key(&r.set)	ota-tests	repaired_disk_gets_key_records	--lib
+repair-old-floors	crates/core/ota/src/repair.rs	    if anew && (medium.vouches_elsewhere || 	    if false && (medium.vouches_elsewhere || 	ota-tests	refusals_leave_the_disk	--lib
+repair-other-disk-dropped	crates/core/ota/src/repair.rs	medium.vouches_elsewhere || 		ota-tests	refusals_leave_the_disk	--lib
+repair-silent-anchor	crates/core/ota/src/repair.rs	        Some(None) => return Err(RepairRefusal::FloorUnknown),	        Some(None) => None,	ota-tests	refusals_leave_the_disk	--lib
+repair-key-chain-ignored	crates/core/ota/src/repair.rs	    if (0..3).any(|i| of_disk[i]	    if false && (0..3).any(|i| of_disk[i]	ota-tests	refusals_leave_the_disk	--lib
+repair-longer-chain-lost	crates/core/ota/src/repair.rs	if !chain.records.starts_with(chain.good(&file[..n])) =>	if false =>	ota-tests	refusals_leave_the_disk	--lib
+repair-forked-chain	crates/core/ota/src/repair.rs	if !chain.records.starts_with(chain.good(&file[..n])) =>	if chain.good(&file[..n]).len() > chain.records.len() =>	ota-tests	refusals_leave_the_disk	--lib
+repair-one-chain-file	crates/core/ota/src/repair.rs	    for path in KEY_RECORDS {	    for path in [KEY_RECORDS[0]] {	ota-tests	refusals_leave_the_disk	--lib
+repair-floors-unvouched	crates/core/ota/src/repair.rs	|tpm| vouch(disk, tpm, &judged.meta)	|tpm| true || vouch(disk, tpm, &judged.meta)	ota-tests	reinstalled_disk_gets_floors	--lib
+repair-anew-any-version	crates/core/ota/src/repair.rs	judged.meta.min_fw_version.max(v.fw_version)	judged.meta.min_fw_version	ota-tests	reinstalled_disk_gets_floors	--lib
+repair-floors-before-system	crates/core/ota/src/repair.rs	    write_record(disk, &judged, &mut text).map_err(storage)?;	    let _ = medium.anchor.map(|tpm| vouch(disk, tpm, &judged.meta));\n    write_record(disk, &judged, &mut text).map_err(storage)?;	ota-tests	cut_reinstalled_disk_repairs_again	--lib
+repair-anew-unsaid	crates/core/ota/src/repair.rs	if anew { FLOORS_ANEW }	if anew { 0 }	ota-tests	untold_floor_is_said	--lib
+repair-other-disk-unasked	crates/core/ota/src/repair_volume.rs	vouches_elsewhere: elsewhere || slots::held_floors_vouched(),	vouches_elsewhere: false,	ota-tests	start_hands_over_its_floors	--lib
+repair-other-disk-unseen	kernel/src/boot/repair_disk.rs	mounted(target, another_is_vouched(&asked.name))	mounted(target, false)	ota-tests	start_hands_over_its_floors	--lib
+repair-look-writes	crates/drivers/block/src/install.rs	        if !self.asked || (!inside	        if (!inside	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-unasked-serial	crates/drivers/block/src/data_disks.rs	    if name.is_none() || !kept {	    if !kept {	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-unasked-dropped	crates/drivers/block/src/data_disks.rs	        in_place(l, |p| p.untold = untold);	        let _ = untold;	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-unasked-overwritten	crates/drivers/block/src/data_disks.rs	.find(|&n| told(&places[n]))	.next()	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-unasked-no-names	crates/drivers/block/src/data_disks.rs	            Ok(_) if named == 0 => Unfit::NoNames,\n		drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-look-no-limit	crates/drivers/block/src/data_disks.rs	        if late() { Err(()) } else { q.read(	        if false { Err(()) } else { q.read(	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-look-no-limit	crates/drivers/block/src/data_disks.rs	        if late() {\n            return Err(Unfit::Slow);\n        }\n		drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-late-is-unread	crates/drivers/block/src/data_disks.rs	if late() { Unfit::Slow } else { Unfit::of(e) }	Unfit::of(e)	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-unread-is-empty	crates/drivers/block/src/data_disks.rs	            Err(_) => why = Unfit::Unread,	            Err(_) => {}	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+repair-damaged-is-unread	crates/drivers/block/src/install.rs	{ Unfit::Unread } else { Unfit::Damaged }	{ Unfit::Unread } else { Unfit::Unread }	drivers-tests	blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue	--features repair-target
+floor-made-unasked	kernel/src/boot/repair_disk.rs	 || super::tpm::floors_made()		ota-tests	untold_floor_is_said	--lib
+floor-made-for-medium-unsaid	kernel/src/boot/tpm.rs	    #[cfg(feature = "blk-repair-target")]\n    FLOORS_MADE.store(new, Ordering::Release);\n		tpm-tests	gone_floor_is_a_loss	--lib
+repair-records-kept-back	crates/core/ota/src/repair.rs	    give_records(disk, &medium.key_chain, buf).map_err(storage)?;\n		ota-tests	repaired_disk_gets_key_records	--lib
+repair-records-before-system	crates/core/ota/src/repair.rs	    write_record(disk, &judged, &mut text).map_err(storage)?;	    give_records(disk, &medium.key_chain, buf).map_err(storage)?;\n    write_record(disk, &judged, &mut text).map_err(storage)?;	ota-tests	repaired_disk_gets_key_records	--lib
+repair-records-uncounted	crates/core/ota/src/repair.rs	    count_records(disk, &medium.key_chain, &mut judged, &mut text).map_err(storage)?;\n		ota-tests	repaired_disk_gets_key_records	--lib
+repair-count-raised-early	crates/core/ota/src/repair.rs	    write_record(disk, &judged, &mut text).map_err(storage)?;	    judged.meta.min_key_seq = medium.key_chain.floors[2];\n    write_record(disk, &judged, &mut text).map_err(storage)?;	ota-tests	repaired_disk_gets_key_records	--lib
+repair-better-records-first	crates/core/ota/src/repair.rs	if has[0].0 > has[1].0 { [1, 0] } else { [0, 1] }	[0, 1]	ota-tests	repaired_disk_gets_key_records	--lib
+repair-records-rewritten	crates/core/ota/src/repair.rs	.filter(|&i| !has[i].1)		ota-tests	repaired_disk_gets_key_records	--lib
+repair-records-beyond-set	crates/core/ota/src/repair.rs	if there(before) { Err(KeyRefusal::Sequence) } else { Ok(()) }	Ok(())	ota-tests	records_end_at_the_set	--lib
+repair-records-of-another-set	crates/core/ota/src/repair.rs	        there(&r.set).then(|| KeyChain {	        Some(KeyChain {	ota-tests	records_end_at_the_set	--lib
+repair-lost-keys	crates/core/ota/src/repair.rs	    if lost && there && medium.key_floors[2] == 0 {	    if false {	ota-tests	lost_record_needs_the_tpm	--lib
+repair-counted-keys-lost	crates/core/ota/src/repair.rs	    if lost && there && medium.key_floors[2] == 0 {	    if lost && there {	ota-tests	lost_record_needs_the_tpm	--lib
+repair-chain-not-in-force	crates/core/ota/src/keyset_dev.rs	KeyChain::of(anchor(), &held, 	KeyChain::of(anchor(), &anchor(), 	ota-tests	start_hands_over_its_floors	--lib
+medium-raises-key-count	crates/core/ota/src/keyset_dev.rs	    if !crate::slots::on_medium() {\n        crate::key_floor	    if true {\n        crate::key_floor	ota-tests	start_hands_over_its_floors	--lib
+floor-zero-unasked	kernel/src/boot/repair_disk.rs	 || super::tpm::floor_at_zero()		ota-tests	untold_floor_is_said	--lib
+repair-anew-unshown	kernel/src/boot/repair_disk.rs	Disk {tag}: its floors began again	Disk {tag}	ota-tests	untold_floor_is_said	--lib
+repair-one-disk-unsaid	kernel/src/boot/repair_disk.rs	                RepairRefusal::NotVouched => ONE_DISK,\n		ota-tests	untold_floor_is_said	--lib
+unasked-disk-untold	kernel/src/boot/repair_disk.rs	            nobody_is_asked(disk.name, disk.sectors, disk.why);\n		ota-tests	unfit_disks_are_told_first	--lib
+unfit-disk-untold	kernel/src/boot/repair_disk.rs	                nobody_is_asked(Some(new.name), new.sectors, why);\n		ota-tests	unfit_disks_are_told_first	--lib
+other-disk-no-limit	kernel/src/boot/repair_disk.rs	install::look_at(name, is_used, &late)	install::look_at(name, is_used, &|| false)	ota-tests	unfit_disks_are_told_first	--lib
+medium-any-recovery	crates/core/ota/src/slots.rs	 && ![SLOT_A, SLOT_B].into_iter().any(there)		ota-tests	medium_never_moves_the_anchor	--test=boot_storage
+keys-missing-says-nothing	kernel/src/boot/ota.rs	if KEYS_CUT.load(core::sync::atomic::Ordering::Acquire) {	if false {	ota-tests	missing_records_say_how	-
+keys-missing-unseen	kernel/src/boot/ota.rs	    #[cfg(feature = "secure-boot-enforced")]\n    KEYS_CUT.store(s.cut, core::sync::atomic::Ordering::Release);\n		ota-tests	missing_records_say_how	-
+recovery-medium-records-kept-back	tools/sign/recovery_slot.py	            if records:\n                put(	            if False:\n                put(	gate-tools-tests	test_medium_gets_key_records	-
+recovery-medium-one-mirror	tools/sign/recovery_slot.py	put(a.medium, (records, records), KEY_RECORDS)	put(a.medium, (records,), KEY_RECORDS)	gate-tools-tests	test_medium_gets_key_records	-
+recovery-medium-retired-signer	tools/sign/recovery_slot.py	    return signers\n	    return [update, *signers]\n	gate-tools-tests	test_medium_gets_key_records	-
+recovery-medium-any-chain	tools/sign/recovery_slot.py	if number != seq or rec[52:ks.FIXED_LEN] not in prevs:	if False:	gate-tools-tests	test_bad_key_records_stop	-
+recovery-medium-any-root	tools/sign/recovery_slot.py	    except (InvalidSignature, ValueError):\n        raise Refused(f"key record {seq} is not signed by the root key of this build") from None\n	    except (InvalidSignature, ValueError):\n        pass\n	gate-tools-tests	test_bad_key_records_stop	-
+recovery-medium-refused-record	tools/sign/recovery_slot.py	if not good or not signers:	if not signers:	gate-tools-tests	test_bad_key_records_stop	-
+recovery-medium-last-key	tools/sign/recovery_slot.py	if not good or not signers:	if not good:	gate-tools-tests	test_bad_key_records_stop	-
+recovery-medium-test-key-retired	tools/sign/recovery_slot.py	if sigalg.signer(KEYS / "test_priv.bin").public not in keys:	if False:	gate-tools-tests	test_bad_key_records_stop	-
+recovery-medium-no-records-unsaid	tools/sign/recovery_slot.py	    if a.starts and "CONFIG_KEY_ROTATION=y" in config:	    if False:	gate-tools-tests	test_medium_without_records_says_so	-
+recovery-medium-records-unpassed	mk/kernel.mk	 --records '$(KEY_RECORDS)' --root	 --root	gate-tools-tests	test_recipe_passes_key_records	-
+dtb-strings-end-cut-to-32	crates/drivers/dtb/src/check.rs	    let strings_end = strings.checked_add(field(header, 8)).ok_or(Damage::Layout)?;\n	    let strings_end = (strings as u32).wrapping_add(field(header, 8) as u32) as usize;\n	dtb-tests	u32_max_header_fields_refused	-
+dtb-seed-range-whole-cells	crates/drivers/dtb/src/lib.rs	        Some(start..start.checked_add(value.len())?)\n	        Some(start..start.checked_add(value.len() & !3)?)\n	dtb-tests	seed_range_is_the_value	-
+elf-table-one-byte-past	crates/core/image/src/elf_bounds.rs	            if ph.checked_add(56).map_or(true, |end| end > elf.len()) {\n	            if ph.checked_add(56).map_or(true, |end| end > elf.len() + 1) {\n	sched-wake-tests	program_table_one_byte_past	-
+imsic-guest-bits-unbounded	arch/riscv/src/irq/imsic.rs	if guest_index_bits > GUEST_INDEX_BITS_MAX {	if guest_index_bits > GUEST_INDEX_BITS_MAX + 1 {	arch-tests	guest_bits_are_bounded	-
+fat-place-outlives-fat-write	crates/fs/src/fat32.rs	e.near.filter(|p| p.gen == gen && 	e.near.filter(|p| 	fs-tests	fat_write_forgets_the_place	-
+fat-place-not-kept	crates/fs/src/fat32.rs	        slot.near = near;	        slot.near = None; let _ = near;	fs-tests	small_reads_keep_their_place	-
+shown-addr-kernel-half-printed	kernel/src/trap/shown_addr.rs	        } else if self.addr >> 63 != 0 {	        } else if self.addr >> 63 > 1 {	trap-tests	kernel_address_is_hidden	-

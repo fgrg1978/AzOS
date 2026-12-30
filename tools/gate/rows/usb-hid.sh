@@ -118,7 +118,7 @@ gate_rows_usb_hid_ring3_without_a_controller() {
         local forbid="$RECOVERY_PROMPT_RE|KERNEL PANIC|HIDDRV\\]|CAP-SEED\\] REFUSED kind=MemObj target=usb\\.hid"
         usb_hid3_def "$def"
         USH_X86_DEFCONFIG="$def" USH_QEMU_EXTRA="-nic none ${3:-}" USH_FORBID="$forbid" \
-            ushell_row "$1" x86 "" "$2" "echo no-usb-ok" 150 "[USB-HID] HIDDRV.ELF not needed: no USB controller is up" "no-usb-ok"
+            ushell_row "$1" x86 "" "$2" "echo no-usb-ok" 150 "HIDDRV.ELF not needed: no USB controller is up" "no-usb-ok"
     }
     usb_hid3_unarmed_row() { # usb_hid3_unarmed_row <label>
         local def="$CI_LOG_DIR/ush-x86-hid3-unarmed.defconfig"

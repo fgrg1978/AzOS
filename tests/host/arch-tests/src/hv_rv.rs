@@ -1075,10 +1075,17 @@ mod aia_pool {
 mod aia_layout {
     use super::imsic::*;
 
+    /// The device tree's word past the binding's 7 gives no layout; it shifted a page out of the address. Mutant `imsic-guest-bits-unbounded`.
+    #[test]
+    fn guest_bits_are_bounded() {
+        assert_eq!(GroupLayout::stride_for_guest_bits(7), Some(4096 << 7));
+        assert_eq!([8, 52, u32::MAX].map(GroupLayout::stride_for_guest_bits), [None; 3]);
+    }
+
     /// QEMU `virt,aia=aplic-imsic,aia-guests=3`: 2 guest-index bits, so a
     /// hart's block is four pages (supervisor file + 3 guest files).
     fn virt() -> GroupLayout {
-        GroupLayout { base: 0x2800_0000, num_ids: 255, hart_stride: GroupLayout::stride_for_guest_bits(2) }
+        GroupLayout { base: 0x2800_0000, num_ids: 255, hart_stride: GroupLayout::stride_for_guest_bits(2).unwrap() }
     }
 
     #[test]
@@ -1090,7 +1097,7 @@ mod aia_layout {
 
     #[test]
     fn a_group_without_guest_index_bits_has_no_guest_files() {
-        let l = GroupLayout { base: 0x2800_0000, num_ids: 255, hart_stride: GroupLayout::stride_for_guest_bits(0) };
+        let l = GroupLayout { base: 0x2800_0000, num_ids: 255, hart_stride: GroupLayout::stride_for_guest_bits(0).unwrap() };
         assert_eq!(l.guest_files(), 0);
     }
 

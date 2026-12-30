@@ -1407,16 +1407,18 @@ pub struct SleepCtx {
 }
 
 pub fn sleep_check(c: SleepCtx, held: &[Held], here: Held) -> Option<Report> {
-    let last = |f: &dyn Fn(&Held) -> bool| held.iter().rev().find(|h| f(h)).copied();
+    fn last(held: &[Held], f: impl Fn(&Held) -> bool) -> Option<Held> {
+        held.iter().rev().find(|h| f(h)).copied()
+    }
     if c.in_isr {
         Some(Report::new(What::SleepInIrq, Held::EMPTY, here))
     } else if c.window {
         Some(Report::new(What::UserWindow, Held::EMPTY, here))
-    } else if let Some(h) = last(&|h| matches!(h.kind, Kind::Spin | Kind::Rcu | Kind::Raw) && !h.irq_ctx) {
+    } else if let Some(h) = last(held, |h| matches!(h.kind, Kind::Spin | Kind::Rcu | Kind::Raw) && !h.irq_ctx) {
         Some(Report::new(What::SleepUnderSpin, h, here))
     } else if !c.irqs_on {
         Some(Report::new(What::SleepIrqsOff, Held::EMPTY, here))
-    } else if let Some(h) = last(&|h| c.device && h.kind == Kind::Mutex) {
+    } else if let Some(h) = last(held, |h| c.device && h.kind == Kind::Mutex) {
         Some(Report::new(What::MutexAcrossDeviceWait, h, here))
     } else {
         None

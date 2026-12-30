@@ -91,11 +91,17 @@ def tree_digest(h, paths):
                         h.update(f.read())
 
 
+# What `std` is compiled from, outside sdk/: test_sdk_build.py follows every path dependency, `#[path]` and
+# `include!` from crates/core/stdrt and refuses a file these do not hold.
+PORT_SOURCES = ["crates/core/abi", "crates/core/bytepipe", "crates/core/crypto/crng", "crates/core/rings", "crates/core/rt-core", "crates/core/stdrt",
+                "userspace/lib/ualloc", "crates/core/common/src/sipround.rs",
+                *(f"crates/core/libsys/src/{f}.rs" for f in ("caps", "domain", "lock", "mem", "pipe", "pure", "rand", "spawn"))]
+
+
 def port_digest():
     """The sources -Zbuild-std takes as fixed: the port layer and what it calls."""
     h = hashlib.sha256()
-    tree_digest(h, ["crates/core/abi", "crates/core/crypto/crng", "crates/core/rt-core", "crates/core/stdrt", "userspace/lib/ualloc",
-                    "crates/core/libsys/src/pure.rs", "crates/core/libsys/src/rand.rs"])
+    tree_digest(h, PORT_SOURCES)
     return h.hexdigest()[:12]
 
 
@@ -134,14 +140,16 @@ def sdk_key(isa, kconfig, shared=False):
     return h.hexdigest()
 
 
-def shared_env(sdk, shared, env):
-    """`(variables, flags)` of a build under Kconfig SHARED_SYSIMAGE. The SDK's libraries hold machine code,
+def profile_env(sdk, shared, env):
+    """`(variables, flags)` of a release build. Whatever a program's own profile says, its symbols stay: the makefile keeps
+    them beside the image, which it strips itself. Under Kconfig SHARED_SYSIMAGE the SDK's libraries hold machine code,
     which STDIMG.ELF is linked from, and their bitcode, for a program that takes LTO. A program's link is recorded."""
+    kept = {"CARGO_PROFILE_RELEASE_STRIP": "none"}
     if not sdk and shared:
-        return {"CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1"}, ["-Cembed-bitcode=yes"]
+        return {**kept, "CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1"}, ["-Cembed-bitcode=yes"]
     if sdk and shared and env.get("AZOS_SYSIMG_RECORD"):
-        return {}, ["-Clinker=" + os.path.join(ROOT, "tools/build/sysimage_ld.py")]
-    return {}, []
+        return kept, ["-Clinker=" + os.path.join(ROOT, "tools/build/sysimage_ld.py")]
+    return kept, []
 
 
 def main():
@@ -211,9 +219,9 @@ def main():
     if a.vendored:
         # getrandom 0.4 (rand 0.10, quinn-proto) has no backend for target_os = "azos": the program provides one.
         flags += ["--cfg=getrandom_backend=\"custom\""]
-    shared_vars, shared_flags = shared_env(sdk, a.shared, env)
-    env.update(shared_vars)
-    flags += shared_flags
+    profile_vars, profile_flags = profile_env(sdk, a.shared, env)
+    env.update(profile_vars)
+    flags += profile_flags
     rustflags = toml_array(flags)
     isa_flags = user_isa_flags(a.isa, kconfig)
     if isa_flags:

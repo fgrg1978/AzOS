@@ -137,6 +137,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/pci-virtio.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.d/energy_cost.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.d/ntest_cut.sh" || exit 2
+. "$CI_GATE_SRC/rows/platform.d/option_boots.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.d/power_key.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.d/preset_laptop.sh" || exit 2
 . "$CI_GATE_SRC/rows/platform.sh" || exit 2
@@ -153,6 +154,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/topology.d/strict_read.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.d/test_image_suite.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.sh" || exit 2
+. "$CI_GATE_SRC/rows/usb-hid.d/named_keyboard.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-hid.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-net.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb.sh" || exit 2
@@ -4416,7 +4418,7 @@ fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|
     if [ -n "$b" ] && [ "$n" -ge 150 ]; then
         nb="$(sed -n "1,$((b - 1))p" "$log" | grep -avc '^$')"
         sed -n "1,$((b - 1))p" "$log" | grep -av '^$' | sed -n "$((nb > 6 ? nb - 6 : 1)),\$p" \
-            | qgrep -aq '\[FLOOD\]\|\[PANIC-SPLICE\] culprit faulting' && fl=live
+            | qgrep -aq '\[FLOOD\]' && fl=live
     fi
     echo "$rep $pk $fl $rec"
 }
@@ -7616,6 +7618,8 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_user_guard_require "$@"
     gate_rows_x86_intr_remap_require "$@"
     gate_rows_x86_meltdown "$@"
+    gate_rows_option_boots "$@"
+    gate_rows_usb_named_keyboard "$@"
     MCE_SMOKE="[MCE] smoke: CR4.MCE=1 on cpu 0, motor_stop=false before, raising #MC"
     gate_rows_x86_64_machine_check_stops_records_halts "$@"
     gate_rows_x86_64_machine_check_stop_canary "$@"

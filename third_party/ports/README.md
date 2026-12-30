@@ -42,7 +42,8 @@ makes the program build there; `make ports` builds all of them for the three ISA
 - ripgrep: no source change (it builds as published; `memmap2` falls back to its stub). The `pcre2` feature
   is gone from its manifest and `grep` is taken from `third_party/patches/grep` (the same crate
   without the optional PCRE2 engine), so no C library is in the lock or the vendor tree. The
-  release profile has `debug = 0`, `strip` and `panic = "abort"` instead of `debug = 1`.
+  release profile has `debug = 0`, `strip` and `panic = "abort"` instead of `debug = 1`; the build
+  overrides `strip` in every program, so the symbols stay beside the image.
 - fd-find: `ctrlc` (signal handlers) is a dependency of `cfg(any(unix, windows))` and
   its one call in `src/walk.rs` has the same cfg; the device-type probes in
   `src/filesystem.rs` (`is_block_device` and the other three) answer `false` on every

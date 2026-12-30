@@ -742,6 +742,23 @@ impl<F: FnMut() -> Option<usize>> TableMem for DirectMap<F> {
     }
 }
 
+/// The features of CR4 that change no translation and nothing a page allows: a CPU switches one at any time.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum Cr4Bit {
+    /// A machine check is an exception, not a shutdown.
+    Mce = 1 << 6,
+    /// `rdpmc` from ring 3.
+    Pce = azos_arch_api::pmu::X86_CR4_PCE,
+    Cet = 1 << 23,
+}
+
+impl Cr4Bit {
+    pub const fn put(self, cr4: u64, on: bool) -> u64 {
+        if on { cr4 | self as u64 } else { cr4 & !(self as u64) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PagingCaps {
     /// CR4.PCIDE (Kconfig `X86_PCID`, CPUID.1:ECX[17]).
@@ -774,6 +791,27 @@ pub struct PagingState {
     pub pat: u64,
 }
 
+pub const CR4_PGE: u64 = 1 << 7;
+pub const CR4_PCIDE: u64 = 1 << 17;
+/// Kept clear. The vDSO reads it as `HWCAP_X86_FSGSBASE`.
+pub const CR4_FSGSBASE: u64 = 1 << 16;
+/// Kept clear. The vDSO reads it as `HWCAP_X86_PKU`.
+pub const CR4_PKE: u64 = 1 << 22;
+
+/// CR4 for the kernel's address spaces, from what the CPU has. A loader may have left on what lets ring 3 write its GS base and
+/// PKRU: no switch saves them, so the next task would find them.
+pub const fn paging_cr4(found: u64, caps: &PagingCaps, cr3: u64) -> u64 {
+    let mut cr4 = found & !(CR4_PGE | CR4_FSGSBASE | CR4_PKE);
+    if caps.global {
+        cr4 |= CR4_PGE;
+    }
+    // PCIDE with CR3[11:0] nonzero is a #GP. boot.S's root and every kernel root carry PCID 0.
+    if caps.pcid && cr3 & CR3_PCID_MASK == 0 {
+        cr4 |= CR4_PCIDE;
+    }
+    cr4
+}
+
 #[cfg(target_arch = "x86_64")]
 pub mod cpu {
     //! Every caller is CPL 0.
@@ -781,17 +819,13 @@ pub mod cpu {
     use super::*;
     use core::arch::asm;
 
+    pub use super::{CR4_FSGSBASE, CR4_PKE};
+
     pub const CR0_WP: u64 = 1 << 16;
-    pub const CR4_PGE: u64 = 1 << 7;
-    pub const CR4_PCIDE: u64 = 1 << 17;
     pub const CR4_SMEP: u64 = 1 << 20;
     pub const CR4_SMAP: u64 = 1 << 21;
     pub const CR4_UMIP: u64 = 1 << 11;
     pub const CR4_LA57: u64 = 1 << 12;
-    /// Not set. The vDSO reads it as `HWCAP_X86_FSGSBASE`.
-    pub const CR4_FSGSBASE: u64 = 1 << 16;
-    /// Not set. The vDSO reads it as `HWCAP_X86_PKU`.
-    pub const CR4_PKE: u64 = 1 << 22;
     /// Ring 0's IBT sets it (`cpu/cfi.rs`). It says nothing about ring 3.
     pub const CR4_CET: u64 = 1 << 23;
     pub const IA32_EFER: u32 = 0xC000_0080;
@@ -844,6 +878,11 @@ pub mod cpu {
     fn write_cr4(v: u64) {
         // SAFETY: callers set or clear bits the probe allowed.
         unsafe { asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags)) };
+    }
+
+    /// CPUID names the feature, or the write is a #GP.
+    pub(crate) fn switch(bit: Cr4Bit, on: bool) {
+        write_cr4(bit.put(read_cr4(), on));
     }
 
     #[inline(always)]
@@ -942,12 +981,7 @@ pub mod cpu {
         if cr0 & CR0_WP == 0 {
             write_cr0(cr0 | CR0_WP);
         }
-        let mut cr4 = if caps.global { read_cr4() | CR4_PGE } else { read_cr4() & !CR4_PGE };
-        // PCIDE with CR3[11:0] nonzero is a #GP. boot.S's root and every kernel root carry PCID 0.
-        if caps.pcid && read_cr3() & CR3_PCID_MASK == 0 {
-            cr4 |= CR4_PCIDE;
-        }
-        write_cr4(cr4);
+        write_cr4(paging_cr4(read_cr4(), caps, read_cr3()));
         read_cr4()
     }
 

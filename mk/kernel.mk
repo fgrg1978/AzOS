@@ -96,14 +96,17 @@ efi-disk: $(if $(PKG_VOLUME_ON),pkg-volume)
 
 # A USB image a person starts recovery from on a UEFI machine, for `dd` onto a stick: the volume of `make build` with the
 # recovery slot alone, and the signed set it repairs the machine's own disk with (tools/sign/repair_set.py; REPAIR_SET=<file>
-# brings one). Its GUIDs come from its content, so they are not those of the machine's disk.
+# brings one). Its GUIDs come from its content, so they are not those of the machine's disk. KEY_RECORDS=<file> brings the
+# records of the update key changes so far, the newest KEYSET.A of a machine: one that counts more of them refuses the medium.
 RECOVERY_MEDIUM := $(OUT_BUILD)/recovery-medium.img
 REPAIR_SET ?=
+KEY_RECORDS ?=
 .PHONY: recovery-medium
 recovery-medium:
 	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),:,echo "[RECOVERY] a recovery medium needs the kernel's own EFI application that knows its slot (X86_BOOT_EFI)" >&2; exit 1)
 	cp $(SYSTEM_VOLUME) $(RECOVERY_MEDIUM).vol
-	@$(call recovery_slot,$(SYSTEM_KCONFIG),$(X86_EFI_PAYLOAD),$(RECOVERY_MEDIUM).vol) --starts
+	@$(call recovery_slot,$(SYSTEM_KCONFIG),$(X86_EFI_PAYLOAD),$(RECOVERY_MEDIUM).vol) --starts \
+	    --records '$(KEY_RECORDS)' --root "$(or $(ROOT_PUBKEY_PATH),tools/keys/root_pub.bin)" --module '$(MODULE_PUBKEY_PATH)'
 	mmd -i $(RECOVERY_MEDIUM).vol ::EFI ::EFI/BOOT
 	mcopy -i $(RECOVERY_MEDIUM).vol $(X86_EFI_IMG) ::EFI/BOOT/BOOTX64.EFI
 	@$(PYTHON) tools/sign/repair_set.py --kconfig $(SYSTEM_KCONFIG) --kernel $(X86_EFI_PAYLOAD) --loader $(X86_EFI_IMG) --medium $(RECOVERY_MEDIUM).vol \

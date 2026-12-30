@@ -1295,7 +1295,7 @@ SPACES = [
     Space("decision present bits", "bits", [("decision", r"const PRESENT_\w+")], ("type", "decision", "field ProvenanceRecord.present")),
     Space("capability rights", "bits", [("cap", r"const CapPerms::(?:READ|WRITE|EXEC|DUP|TRANSFER|MAP)")], None,
           ("cap", "const CapPerms::ALL")),
-    Space("mmap flags", "bits", [("abi_types", r"const MapFlags::(?:SHARED|PRIVATE|POPULATE|LOCKED|EXACT)")], None,
+    Space("mmap flags", "bits", [("abi_types", r"const MapFlags::(?:SHARED|PRIVATE|POPULATE|LOCKED|EXACT|GUARDS)")], None,
           ("abi_types", "const MapFlags::ALL")),
     Space("hypervisor invariants", "bits", [("hyp", r"const hyp::INV_(?!BOOT_LOCKED)\w+")], None),
 ]
@@ -1823,8 +1823,8 @@ def a_frozen_surface_only_grows():
                 "const ROLE_NEWEST": "u16=8", "const STARTUP_ROLES": ex["startup"]["const STARTUP_ROLES"].replace("=5+", "=6+")}),
             ("abi_types", "syscall", "const ABI", {
                 "const op::NEWEST": "u64=21", "const LOGIN_OPS": types["const LOGIN_OPS"] + "|1<<op::NEWEST",
-                "const NEXT_FREE": "u8=9", "const MapFlags::NEWEST": "Self=Self(32)",
-                "const MapFlags::ALL": types["const MapFlags::ALL"].replace(")", "|32)")})):
+                "const NEXT_FREE": "u8=9", "const MapFlags::NEWEST": "Self=Self(64)",
+                "const MapFlags::ALL": types["const MapFlags::ALL"].replace(")", "|64)")})):
         new = {s: dict(d) for s, d in ex.items()}
         new[surf].update(add)
         if refused(new, surf) != sorted(add):
@@ -2305,8 +2305,8 @@ def self_test():
          ["vdso"], "vdso task minors: minor 3 is named by"),
         (abi + "vdso.rs", "pub const VDSO_TASK_RESERVED_UNUSED: u16 = 1;", "",
          ["vdso"], "vdso task minors: no constant names minor 1"),
-        (abi + "io_ring.rs", "pub const IO_RING_MINOR: u16 = IO_RING_MINOR_RESTRICT;", "pub const IO_RING_MINOR: u16 = 9;", ["io_ring"],
-         "IO_RING_MINOR says minor 9 but the highest named minor is 8"),
+        (abi + "io_ring.rs", "pub const IO_RING_MINOR: u16 = IO_RING_MINOR_FIXED_BLOCK;", "pub const IO_RING_MINOR: u16 = 10;", ["io_ring"],
+         "IO_RING_MINOR says minor 10 but the highest named minor is 9"),
         (abi + "ushell.rs", "pub const STARTUP_MINOR: u16 = 0;", "pub const STARTUP_MINOR: u16 = 1;", ["startup"],
          "STARTUP_MINOR says minor 1 but the highest named minor is 0"),
         (abi + "ipc_msg.rs", "LABEL_USER: u32 = 1 << 2;", "LABEL_USER: u32 = 1 << 1;", ["ipc_msg"], "ipc label bits: LABEL_"),

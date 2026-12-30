@@ -89,7 +89,7 @@ class LeaseUnsaid(unittest.TestCase):
 
     def test_a_machine_with_an_address_of_its_own_asks_nobody(self):
         self.assertEqual(self.judge("canary", OF_ITS_OWN), "")
-        for console, why in ((OF_ITS_OWN + SENT, "asked for a lease"), (BUILT_IN, "does not begin at 10.0.2.99"),
+        for console, why in ((OF_ITS_OWN + SENT, "to ask for a lease asked"), (BUILT_IN, "does not begin at 10.0.2.99"),
                              (OF_ITS_OWN.replace("settled", "start"), "did not come up")):
             self.assertIn(why, self.judge("canary", console))
 

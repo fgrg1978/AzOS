@@ -14,7 +14,8 @@ the target and the Kconfig values std is built with, and nothing else:
      program is built for) changes the key; one that does not (the log level) leaves it;
   3. under Kconfig SHARED_SYSIMAGE the SDK holds machine code and bitcode, its
      key says so, and a program's link is recorded; a std program refuses an SDK whose key is not the current one;
-  4. with --build: `sdk_build.py` twice builds nothing the second time, and builds
+  4. every source file `std` is compiled from is in the key: one left out would leave the old `std` in an image;
+  5. with --build: `sdk_build.py` twice builds nothing the second time, and builds
      again after a symbol that changes std.
 """
 import os
@@ -23,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -43,6 +45,26 @@ def check(cond, what):
     print(("PASS " if cond else "FAIL ") + what)
     if not cond:
         FAILS.append(what)
+
+
+def std_sources(start="crates/core/stdrt"):
+    """Every source file reached from the crate `start` by a path dependency, a `#[path]` or an `include!`, relative to the tree."""
+    crates, files, seen = [os.path.join(ROOT, start)], [], set()
+    while crates or files:
+        q = os.path.normpath((crates or files).pop())
+        if q in seen:
+            continue
+        seen.add(q)
+        if os.path.isdir(q):
+            with open(os.path.join(q, "Cargo.toml"), "rb") as f:
+                deps = tomllib.load(f).get("dependencies", {})
+            crates += [os.path.join(q, d["path"]) for d in deps.values() if isinstance(d, dict) and "path" in d]
+            files += [os.path.join(dp, n) for dp, _, ns in os.walk(os.path.join(q, "src")) for n in ns if n.endswith(".rs") and " " not in n]
+            continue
+        with open(q, encoding="utf-8") as f:
+            files += [os.path.join(os.path.dirname(q), m)
+                      for m in re.findall(r'^\s*(?:#\[path = |include(?:_str|_bytes)?!\()"([^"]+)"', f.read(), re.M)]
+    return sorted(os.path.relpath(x, ROOT) for x in seen if os.path.isfile(x))
 
 
 def expand(tmp, isa, name, edits=()):
@@ -73,6 +95,9 @@ def main():
     try:
         base = {isa: expand(tmp, isa, f"{isa}.config") for isa in DEFCONFIGS}
         keys = {isa: sdk_cargo.sdk_key(isa, base[isa]) for isa in DEFCONFIGS}
+        used = std_sources()
+        left = [f for f in used if not any(f == p or f.startswith(p + "/") for p in sdk_cargo.PORT_SOURCES)]
+        check(len(used) > 20 and not left, f"every source std is compiled from is in the key ({len(used)} files; left out: {left})")
         check(len(set(keys.values())) == 3, "the three ISAs have three SDK keys")
         check(keys["riscv64"] == sdk_cargo.sdk_key("riscv64", base["riscv64"]), "the key is the same on a second run")
 
@@ -89,13 +114,13 @@ def main():
               "the HashMap entropy wait deadline reaches std")
         check(sdk_cargo.sdk_key("riscv64", base["riscv64"], True) != keys["riscv64"], "a shared SDK has a key of its own")
         record = {"AZOS_SYSIMG_RECORD": "/records"}
-        env, flags = sdk_cargo.shared_env(None, True, {})
+        env, flags = sdk_cargo.profile_env(None, True, {})
         check(env.get("CARGO_PROFILE_RELEASE_LTO") == "false" and flags == ["-Cembed-bitcode=yes"],
               "a shared SDK holds machine code and bitcode")
-        env, flags = sdk_cargo.shared_env("/sdk", True, record)
-        check(env == {} and len(flags) == 1 and flags[0].endswith("/tools/build/sysimage_ld.py"),
+        env, flags = sdk_cargo.profile_env("/sdk", True, record)
+        check(env == {"CARGO_PROFILE_RELEASE_STRIP": "none"} and len(flags) == 1 and flags[0].endswith("/tools/build/sysimage_ld.py"),
               "a program on a shared SDK records its link")
-        check(sdk_cargo.shared_env(None, False, record) == sdk_cargo.shared_env("/sdk", True, {}) == ({}, []),
+        check(sdk_cargo.profile_env(None, False, record) == sdk_cargo.profile_env("/sdk", True, {}) == ({"CARGO_PROFILE_RELEASE_STRIP": "none"}, []),
               "a static SDK and a static program build as before")
         inputs = lambda cfg, *more: subprocess.run([sys.executable, os.path.join(HERE, "sdk_cargo.py"), "--isa", "riscv64", "--kconfig",
                                                     cfg, *more, "--inputs"], cwd=ROOT, capture_output=True, text=True).stdout

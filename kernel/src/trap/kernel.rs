@@ -587,7 +587,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
         azos_ipc::irq_shared::tick(azos_time::now_ms);
     }
 
-    #[cfg_attr(not(feature = "personality-linux"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "personality-linux"), expect(unused_variables, reason = "only a Linux task takes a signal here"))]
     fn user_return_work(frame: &mut F) {
         // A task told to stop (`SYS_STOP` force) that computes
         // without a syscall ends here, a safe point: it holds no kernel lock

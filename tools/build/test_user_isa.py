@@ -62,14 +62,13 @@ def sdk_cargo_refuses(tmp):
 
 
 def image_configs_follow_arch(tmp):
-    out = OUT
     for cfg_isa in ISAS:
         cfg = os.path.join(tmp, cfg_isa + "-stub.config")
         with open(cfg, "w") as f:
             f.write(f"CONFIG_ARCH_{cfg_isa.upper()}=y\nCONFIG_USERSPACE_WHY=y\n")  # a std program: an SDK image in the table
         for arch in ISAS:
             table = "image_hashes.rs" if arch == "riscv64" else f"image_hashes_{arch}.rs"
-            r = make(["-n", f"ARCH={arch}", f"KCONFIG_CONFIG={cfg}", os.path.join(out, "build", table)], out)
+            r = make(["-n", f"ARCH={arch}", f"KCONFIG_CONFIG={cfg}", os.path.join(OUT, "build", table)], OUT)
             seen = re.findall(r"sdk_cargo\.py --isa (\w+) --kconfig (\S+)", r.stdout)
             wrong = []
             for isa, path in seen:

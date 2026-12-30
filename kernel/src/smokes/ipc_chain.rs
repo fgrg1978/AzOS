@@ -931,9 +931,9 @@ fn untimed_proxy_client(_: usize) {
 azos_ktest::ktest_late! {
     fn untimed_proxy_exhausts_reservation() {
         deterministic_clock()?;
-        azos_sched::task_create_affinity("ipc-proxy-srv", untimed_proxy_server, 0, BUD_SERVER_PRIO, 0);
+        azos_sched::task_create_affinity("ipc-proxy-srv", untimed_proxy_server, 0, BUD_SERVER_PRIO, azos_sched::place::boot());
         crate::ktest::wait("the server never bound its port", || PROXY_READY.load(Ordering::Acquire))?;
-        azos_sched::task_create_affinity("ipc-proxy-cli", untimed_proxy_client, 0, PRIO, 0);
+        azos_sched::task_create_affinity("ipc-proxy-cli", untimed_proxy_client, 0, PRIO, azos_sched::place::boot());
         crate::ktest::wait("the client never returned", || PROXY_RESULT.load(Ordering::Acquire) != NOT_YET)?;
         match PROXY_RESULT.load(Ordering::Acquire) {
             1 => Ok(()),
@@ -1132,9 +1132,9 @@ mod stop_lands {
     azos_ktest::ktest_late! {
         fn ipc_chain_withdrawn_ceiling_binds() {
             sl_reset();
-            azos_sched::task_create_affinity("r1-sg-srv", sl_server, 1, BUD_SERVER_PRIO, 0);
+            azos_sched::task_create_affinity("r1-sg-srv", sl_server, 1, BUD_SERVER_PRIO, azos_sched::place::boot());
             crate::ktest::wait("the server never claimed its endpoint", || SL_READY.load(Ordering::Acquire))?;
-            azos_sched::task_create_affinity("r1-sg-cli", sl_client, 1, PRIO, 0);
+            azos_sched::task_create_affinity("r1-sg-cli", sl_client, 1, PRIO, azos_sched::place::boot());
             let finished = crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire));
             if finished.is_err() {
                 SL_GIVE_UP.store(true, Ordering::Release);

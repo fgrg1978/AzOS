@@ -449,7 +449,7 @@ mod chain {
         after(include_str!("../../../../kernel/src/boot/board.rs"), &["replay_boot(&mut files)", "if replay.may_hold_key_change {", "logger_seed_key_changes(open)", "logger::logger_init()"]);
         after(include_str!("../../../../kernel/src/boot/keys.rs"), &["== KeyAct::SshKeySet && !azos_syscall::first_user::has_ssh_key()", "logs nobody in any more", "super::accounts::settle();", "tell_cut_changes();"]);
         after(include_str!("../../../../kernel/src/boot/accounts.rs"), &["first_user::install_ssh_change(tell_ssh_change)", "first_user::install_ssh("]);
-        after(include_str!("../../../../crates/core/ota/src/keyset_dev.rs"), &["trust::last_known(", "trust::tell_new(", "ota_raise_key_floors(", "key_floor::commit_keys("]);
+        after(include_str!("../../../../crates/core/ota/src/keyset_dev.rs"), &["trust::last_known(", "trust::tell_new(", "ota_raise_key_floors(", "commit_keys(proven);"]);
         after(include_str!("../../../../kernel/src/boot/ota.rs"), &["KeyWhy::FoundNew", "&mut tell_new_record)"]);
         after(include_str!("../../../../crates/core/recovery/src/keys.rs"), &["key_change_begin(&change)", "azos_ota::key_set_apply(rec, &mut tell", "key_change_end(&change, true)"]);
     }

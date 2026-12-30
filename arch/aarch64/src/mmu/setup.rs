@@ -167,6 +167,12 @@ pub struct WindowTables {
     pub l3: *mut PageTable,
 }
 
+/// The store of a live boot entry. `azos_mm::pt`, the funnel of page-table words, is above this crate.
+#[cfg(target_arch = "aarch64")]
+fn store_live(entry: &AtomicU64, word: u64) {
+    entry.store(word, Ordering::Relaxed);
+}
+
 /// Take what `is_ram(start, end)` denies out of the DRAM window. A Normal mapping lets the CPU read ahead, and a read
 /// ahead of a device register is an access. Blocks become Device in the identity map `id`, where the console the boot
 /// is about to drive may sit, and leave the upper-half `alias`. The first block goes page by page, unmapped in both.
@@ -187,18 +193,18 @@ pub unsafe fn restrict_dram_window(
         for i in 0..ENTRIES {
             let pa = base_pa + (i as u64) * PAGE_SIZE;
             if !is_ram(pa, pa + PAGE_SIZE) {
-                live_entry(id.l3, i).store(0, Ordering::Relaxed);
-                live_entry(alias.l3, i).store(0, Ordering::Relaxed);
+                store_live(live_entry(id.l3, i), 0);
+                store_live(live_entry(alias.l3, i), 0);
             }
         }
         for (i, _) in holes() {
-            live_entry(id.l2, i).store(0, Ordering::Relaxed);
-            live_entry(alias.l2, i).store(0, Ordering::Relaxed);
+            store_live(live_entry(id.l2, i), 0);
+            store_live(live_entry(alias.l2, i), 0);
         }
         core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         sysregs::tlbi_vmalle1is();
         for (i, pa) in holes() {
-            live_entry(id.l2, i).store(pa | device, Ordering::Relaxed);
+            store_live(live_entry(id.l2, i), pa | device);
         }
         core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
     }
@@ -241,7 +247,7 @@ pub unsafe fn identity_map_device_block(
                 let link = spare_pa | TABLE_DESC;
                 let slot = live_entry(l1, root);
                 match slot.load(Ordering::Relaxed) {
-                    0 => slot.store(link, Ordering::Relaxed),
+                    0 => store_live(slot, link),
                     v if v == link => {}
                     _ => return false,
                 }
@@ -250,7 +256,7 @@ pub unsafe fn identity_map_device_block(
         };
         let entry = live_entry(table, index);
         match entry.load(Ordering::Relaxed) {
-            0 => entry.store(block | device, Ordering::Relaxed),
+            0 => store_live(entry, block | device),
             v if v == block | device => {}
             _ => return false,
         }

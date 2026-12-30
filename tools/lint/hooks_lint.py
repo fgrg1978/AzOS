@@ -56,7 +56,8 @@ SCAN_ROOTS = ("arch", "crates", "kernel", "micro")
 
 FN_RE = re.compile(r"^[ \t]*pub(?:\([a-z]+\))?[ \t]+(?:unsafe[ \t]+)?fn[ \t]+"
                    r"((?:set|install|register)_\w*?(?:hook|hooks|sink|sinks)\w*)[ \t]*(?:<[^>]*>)?\(([^)]*)", re.M)
-RO_RE = re.compile(r"ro_hook!\s*\{(.*?)\n\s*\}", re.S)
+# The body holds statics and no braces, on one line or many.
+RO_RE = re.compile(r"ro_hook!\s*\{([^{}]*)\}")
 STATIC_RE = re.compile(r"static\s+(?:mut\s+)?(\w+)\s*:")
 OWN_STATIC_RE = re.compile(r"^(?:pub(?:\([a-z]+\))?[ \t]+)?static[ \t]+(\w+)[ \t]*:", re.M)
 
@@ -116,7 +117,7 @@ def scan(root, files=None):
         for m in call.finditer(t):
             qual, name, dotset = m.groups()
             defs = by_name[name]
-            if name.isupper() != bool(dotset) or (qual is None and name in own):
+            if name.isupper() != bool(dotset) or (qual is None and (name in own or q in defs)):
                 continue
             if len(defs) > 1:
                 same = [d for d in defs if qual in stems(d)] or [d for d in defs if crate_dir(d) == crate_dir(q)]
@@ -240,6 +241,15 @@ def self_test():
         report("a file that sets its own static of the name installs nothing, and a qualified set still counts",
                scan(td)[("crates/core/a/src/lib.rs", "WAKE_HOOK")] == ["arch/x/src/far.rs"])
 
+        put(td, "arch/x/src/one.rs", "azos_common::ro_hook! { static ONE_HOOK: fn(); }\nstatic COUNT: u32 = 0;\n"
+            "pub fn set_one_hooks(f: fn()) {}\nfn x() {\n}\n")
+        put(td, "arch/x/src/two.rs", "pub fn set_one_hooks(f: fn()) {}\n")
+        subprocess.run(["git", "-C", td, "add", "-A"], check=True)
+        f4 = scan(td)
+        report("a one-line ro_hook! takes its own statics only",
+               ("arch/x/src/one.rs", "ONE_HOOK") in f4 and ("arch/x/src/one.rs", "COUNT") not in f4)
+        report("a file that defines the name installs no namesake",
+               f4[("arch/x/src/one.rs", "set_one_hooks")] == [] and f4[("arch/x/src/two.rs", "set_one_hooks")] == [])
         put(td, "MAINTAINERS.tsv", "**\tbuild-gate\ncrates/core/b/**\tb\n")
         put(td, "tools/lint/areas/build-gate/hooks.tsv", "crates/core/b/src/lib.rs\tH\t-\tconst\tn\n")
         report("a row placed in an area that does not own its file goes red",

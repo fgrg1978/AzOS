@@ -84,7 +84,7 @@ def _read_ota_max_image_size() -> int:
 
     Reads `$KCONFIG_CONFIG` if set (matches what a `make defconfig-<x>` or
     the CI gate expanded), else the workspace `.config`, else falls back to
-    the Kconfig default (8 MiB) — never to the removed 2 MiB figure.
+    the Kconfig default (64 MiB) — never to the removed 2 MiB figure.
     """
     cfg_path = os.environ.get(
         "KCONFIG_CONFIG",
@@ -97,7 +97,7 @@ def _read_ota_max_image_size() -> int:
                     return int(line.strip().split("=", 1)[1]) * 1024 * 1024
     except (OSError, ValueError):
         pass
-    return 8 * 1024 * 1024  # Kconfig default (crates/core/ota/Kconfig.ota: OTA_MAX_IMAGE_SIZE_MB default 8)
+    return 64 * 1024 * 1024  # Kconfig default (crates/core/ota/Kconfig.ota: OTA_MAX_IMAGE_SIZE_MB default 64)
 
 
 OTA_MAX_IMAGE_SIZE = _read_ota_max_image_size()

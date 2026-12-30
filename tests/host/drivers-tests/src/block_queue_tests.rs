@@ -1818,7 +1818,7 @@ fn two_tasks_on_one_hart_do_not_starve(sched: Sched) {
         });
     }
     for _ in 0..2 {
-        rx.recv_timeout(std::time::Duration::from_secs(60)).expect("both transfers finish: no deadlock on a shared hart queue");
+        crate::clint::recv_timeout(&rx, std::time::Duration::from_secs(60)).expect("both transfers finish: no deadlock on a shared hart queue");
     }
 }
 

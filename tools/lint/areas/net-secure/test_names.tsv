@@ -11,11 +11,13 @@ tests/host/quic-tests/src/rpc.rs	4
 tests/host/quic-tests/src/rsa.rs	2
 tests/host/sshd-tests/src/interop.rs	7
 tests/host/sshd-tests/src/t_auth.rs	21
-tests/host/sshd-tests/src/t_conn.rs	34
+tests/host/sshd-tests/src/t_conn.rs	35
+tests/host/sshd-tests/src/t_faults.rs	1
 tests/host/sshd-tests/src/t_kex.rs	1
 tests/host/sshd-tests/src/t_packet.rs	8
 tests/host/sshd-tests/src/t_policy.rs	9
-tests/host/sshd-tests/src/t_session.rs	24
+tests/host/sshd-tests/src/t_session.rs	29
+tests/host/sshd-tests/src/t_wiped.rs	1
 tests/host/sshd-tests/src/t_wire.rs	2
 tests/host/tls-tests/tests/data.rs	8
 tests/host/tls-tests/tests/installer.rs	3

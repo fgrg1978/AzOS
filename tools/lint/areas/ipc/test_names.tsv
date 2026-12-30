@@ -4,16 +4,18 @@
 # per file. A file may not have more; tools/dev/rename_tests.py shortens them
 # and `test_names.py --write` records the drop in the same commit.
 # file	over
-crates/core/ipc/src/cap_seed.rs	13
-crates/core/ipc/src/endpoint/tests.rs	49
+crates/core/ipc/src/cap_seed.rs	12
+crates/core/ipc/src/endpoint/tests.rs	50
 crates/core/ipc/src/ep_queue.rs	72
-crates/core/ipc/src/inspect_region.rs	5
+crates/core/ipc/src/inspect_region.rs	6
 crates/core/ipc/src/io_ring/tests.rs	45
-crates/core/ipc/src/io_ring/tests/generation.rs	8
-crates/core/ipc/src/io_ring/tests/queued.rs	30
+crates/core/ipc/src/io_ring/tests/fixed_block.rs	4
+crates/core/ipc/src/io_ring/tests/generation.rs	7
+crates/core/ipc/src/io_ring/tests/queued.rs	32
 crates/core/ipc/src/irq_bind.rs	29
+crates/core/ipc/src/irq_shared.rs	1
 crates/core/ipc/src/kregion.rs	6
-crates/core/ipc/src/port/tests.rs	47
+crates/core/ipc/src/port/tests.rs	48
 crates/core/syscall/src/ioring_ops.rs	1
 tests/host/ipc-fast-tests/src/b4.rs	3
 tests/host/ipc-fast-tests/src/rights.rs	2

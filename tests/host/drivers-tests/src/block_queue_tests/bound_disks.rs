@@ -330,12 +330,13 @@ fn data_disks_are_reached_by_guid_and_die_alone() {
 
 /// Part of the test above, for its hooks. The kernel's repair of a used disk: only after the yes to that question, in its time, on the disk
 /// that was shown, inside one partition, and until it says it is over.
-/// Canary `repair-any-sector-canary`. Mutants `repair-old-yes`, `repair-any-stick`, `repair-over-ignored`, `repair-mounted-disk`, `repair-disk-left-open`.
+/// Canary `repair-any-sector-canary`. Mutants `repair-old-yes`, `repair-any-stick`, `repair-over-ignored`, `repair-mounted-disk`, `repair-disk-left-open`,
+/// `repair-look-writes`.
 #[cfg(feature = "repair-target")]
 fn a_repair_writes_one_partition() {
     use crate::blkdev::Medium;
     use crate::data_disks;
-    use crate::install::{self, answer, answered, ask_repair, repair_due, repair_over, waiting, writing, Answer, Why};
+    use crate::install::{self, answer, answered, ask_repair, look_at, repair_due, repair_over, waiting, writing, Answer, Unfit};
     use crate::queue::Bound;
     use azos_drv_api::block::{DiskId, DiskPath};
     install::reset_for_tests();
@@ -358,18 +359,24 @@ fn a_repair_writes_one_partition() {
     };
     let gone = |d: &'static Fake| data_disks::device_gone(Bound::Host(d));
     let d = found();
-    let ask_for = |name: &DiskName| ask_repair(name, ME, |_| false);
+    let ask_for = |name: &DiskName| ask_repair(name, ME, |_| false, &|| false);
     let asked = || ask_for(&name).unwrap().question;
     let due = |now| repair_due(ME, now);
 
-    assert_eq!(ask_for(&other), Err(Why::NoDisk));
-    assert_eq!(ask_repair(&name, ME, |guid| *guid == [0xC7; 16]), Err(Why::Table), "a signed row uses the partition");
+    assert_eq!(ask_for(&other), Err(Unfit::Gone));
+    assert_eq!(ask_repair(&name, ME, |guid| *guid == [0xC7; 16], &|| false), Err(Unfit::NoSystem), "a signed row uses the partition");
     d.inner.lock().unwrap().cache[40 * SECTOR + 82] = 0;
-    assert_eq!(ask_for(&name), Err(Why::Table), "no FAT32 volume");
+    assert_eq!(ask_for(&name), Err(Unfit::NoSystem), "no FAT32 volume");
     d.inner.lock().unwrap().cache[40 * SECTOR + 82] = b'F';
+    // What the TPM knows of it is read before anybody is asked, and nothing is written.
+    let seen = look_at(&name, |_| false, &|| false).unwrap();
+    assert_eq!(look_at(&other, |_| false, &|| false).err(), Some(Unfit::Gone));
+    assert_eq!(look_at(&name, |guid| *guid == [0xC7; 16], &|| false).err(), Some(Unfit::NoSystem));
+    seen.read(40, &mut [0; SECTOR]).unwrap();
+    assert_eq!((seen.write(40, &[7; SECTOR], 0), answered()), (Err(BlockError::Refused), Answer::None));
     let first = asked();
     assert!(waiting(first) && !waiting(first + 1));
-    assert_eq!((ask_for(&name), answered(), writing()), (Err(Why::Busy), Answer::Waiting, None));
+    assert_eq!((ask_for(&name), answered(), writing()), (Err(Unfit::Busy), Answer::Waiting, None));
     assert!(due(0).is_none(), "before the answer");
     assert!(!answer(first, false, END) && due(0).is_none());
 
@@ -403,7 +410,7 @@ fn a_repair_writes_one_partition() {
     disk.write(40, &one, 0).unwrap();
     repair_over(ME);
     assert_eq!((disk.write(40, &one, 0), answered(), writing()), (Err(BlockError::NoDevice), Answer::None, None), "written after the repair");
-    assert_eq!(ask_for(&name), Err(Why::Used), "once in a start");
+    assert_eq!(ask_for(&name), Err(Unfit::Held), "once in a start");
     gone(d);
 
     // The kernel put a volume on it between the yes and the repair.
@@ -422,6 +429,85 @@ fn a_repair_writes_one_partition() {
     gone(d);
     crate::registry::reset_for_tests();
     install::reset_for_tests();
+    a_disk_nobody_is_asked_about_is_told();
+}
+
+/// Part of the test above. Each disk that a person cannot be asked about is told once, or is turned down when it is looked at, with its
+/// reason; and none is read past its time.
+/// Mutants `repair-unasked-serial`, `repair-unasked-dropped`, `repair-unasked-overwritten`, `repair-unasked-no-names`, `repair-look-no-limit`,
+/// `repair-late-is-unread`, `repair-unread-is-empty`, `repair-damaged-is-unread`.
+#[cfg(feature = "repair-target")]
+fn a_disk_nobody_is_asked_about_is_told() {
+    use crate::data_disks::{self, untold};
+    use crate::install::{ask_repair, look_at, Unasked, Unfit};
+    use crate::queue::Bound;
+    use azos_drv_api::block::{DiskId, DiskPath};
+    let name = DiskName { path: DiskPath::Pci { function: 0x38, port: None }, id: DiskId::serial(b"ODD ONE             ").unwrap() };
+    let with = |name: Option<DiskName>, change: &dyn Fn(&mut [u8])| -> &'static Fake {
+        let d: &'static Fake = Box::leak(Box::new(Fake { name, ..Fake::new(256, 8, 3) }));
+        let gpt = gpt_of(&[0xC8; 16]);
+        let mut g = d.inner.lock().unwrap();
+        g.cache[..gpt.len()].copy_from_slice(&gpt);
+        change(&mut g.cache);
+        drop(g);
+        d
+    };
+    let mbr = |disk: &mut [u8]| {
+        disk[SECTOR..3 * SECTOR].fill(0);
+        disk[446 + 4] = 0x0C;
+        disk[454..458].copy_from_slice(&40u32.to_le_bytes());
+        disk[458..462].copy_from_slice(&60u32.to_le_bytes());
+    };
+    let damaged = |disk: &mut [u8]| disk[SECTOR + 40] ^= 1;
+    let told = |name, why| Some(Unasked { name, sectors: 256, why });
+    while untold().is_some() {}
+
+    // No serial number: a person could not say which one they mean. Two of them, and the second does not take the first one's place.
+    for _ in 0..2 {
+        let d = with(None, &|_| {});
+        data_disks::add(Bound::Host(d)).unwrap();
+        data_disks::device_gone(Bound::Host(d));
+    }
+    assert_eq!([untold(), untold(), untold()], [told(None, Unfit::NoSerial), told(None, Unfit::NoSerial), None]);
+
+    // One that cannot be used at all is told as it comes, or, where an installer may have it, when it is looked at.
+    let unread = with(Some(name), &|_| {});
+    *unread.bad.lock().unwrap() = (0, u32::MAX);
+    for (d, why) in [(with(Some(name), &mbr), Unfit::NoNames), (with(Some(name), &damaged), Unfit::Damaged), (unread, Unfit::Unread)] {
+        let _ = data_disks::add(Bound::Host(d));
+        let found = untold().map(|u| (u.name, u.why)).or_else(|| Some((Some(name), look_at(&name, |_| false, &|| false).err()?)));
+        assert_eq!(found, Some((Some(name), why)));
+        assert_eq!(untold(), None, "told twice");
+        data_disks::device_gone(Bound::Host(d));
+    }
+
+    // It came whole, and fails or is slow when it is looked at.
+    let d = with(Some(name), &|_| {});
+    data_disks::add(Bound::Host(d)).unwrap();
+    assert_eq!(untold(), None);
+    let look = |late: &dyn Fn() -> bool| look_at(&name, |_| false, late).err();
+    assert_eq!(look(&|| false), Some(Unfit::NoSystem));
+    *d.bad.lock().unwrap() = (40, u32::MAX);
+    assert_eq!(look(&|| false), Some(Unfit::Unread), "its system may be there");
+    *d.bad.lock().unwrap() = (0, 0);
+    let reads = || d.starts.load(Ordering::SeqCst);
+    let before = reads();
+    look(&|| false);
+    let whole = reads() - before;
+    // Its time is over after so many reads: it is not read once more, whichever read that is.
+    for most in 0..whole {
+        let before = reads();
+        let late = || reads() - before >= most;
+        assert_eq!(look(&late), Some(Unfit::Slow), "{most} of {whole}");
+        assert_eq!(reads() - before, most, "read after its time");
+    }
+    assert_eq!(ask_repair(&name, 11, |_| false, &|| true).err(), Some(Unfit::Slow));
+    data_disks::device_gone(Bound::Host(d));
+    crate::registry::reset_for_tests();
+
+    for why in [Unfit::Busy, Unfit::Gone, Unfit::Held, Unfit::NoSerial, Unfit::NoNames, Unfit::Damaged, Unfit::Unread, Unfit::Slow, Unfit::NoSystem] {
+        assert!(why.words().len() <= 40, "{why:?} is cut on the screen");
+    }
 }
 
 /// Part of the test above, for its hooks. An installer's disk: one with nothing on it that says which it is, only after the person's yes to

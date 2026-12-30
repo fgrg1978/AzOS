@@ -84,17 +84,17 @@ struct Slot {
 // Every handover is a release store read by an acquire compare-exchange.
 unsafe impl Sync for Slot {}
 
-#[allow(clippy::declare_interior_mutable_const)]
-const EMPTY: Slot = Slot {
-    state: AtomicU8::new(FREE),
-    stamp: AtomicU32::new(0),
-    len: AtomicU32::new(0),
-    root_len: AtomicU32::new(0),
-    tid: AtomicU32::new(0),
-    root: UnsafeCell::new([0; TREE_PATH_MAX]),
-    bytes: UnsafeCell::new([0; SLOT_BYTES]),
-};
-static SLOTS: [Slot; RING] = [EMPTY; RING];
+static SLOTS: [Slot; RING] = [const {
+    Slot {
+        state: AtomicU8::new(FREE),
+        stamp: AtomicU32::new(0),
+        len: AtomicU32::new(0),
+        root_len: AtomicU32::new(0),
+        tid: AtomicU32::new(0),
+        root: UnsafeCell::new([0; TREE_PATH_MAX]),
+        bytes: UnsafeCell::new([0; SLOT_BYTES]),
+    }
+}; RING];
 static CLOCK: AtomicU32 = AtomicU32::new(0);
 /// Dumps overwritten before their file was written, and dumps that did not fit.
 static DROPPED: AtomicU32 = AtomicU32::new(0);

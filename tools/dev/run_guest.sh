@@ -72,8 +72,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 case "$ISA" in
-    riscv64) BANNER='AzOS Rust kernel booted!' ;;
-    aarch64) BANNER='AzOS Rust kernel booted! (aarch64)' ;;
+    riscv64) BANNER='AzOS booted!' ;;
+    aarch64) BANNER='AzOS booted! (aarch64)' ;;
 esac
 # The guest's lines: `[vm0] ` first, the banner of the guest kernel after it.
 guest_banner() { tr -d '\r' <"$1" | awk -v b="$BANNER" 'index($0, "[vm0] ") == 1 && index($0, b) { print; exit }'; }

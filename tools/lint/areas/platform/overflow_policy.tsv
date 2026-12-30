@@ -11,4 +11,4 @@ crates/drivers/dtb/src/dt_spi.rs	3
 crates/drivers/dtb/src/dt_thermal.rs	21
 crates/drivers/dtb/src/dt_topology.rs	10
 crates/drivers/dtb/src/fdt.rs	9
-crates/drivers/dtb/src/lib.rs	134
+crates/drivers/dtb/src/lib.rs	133

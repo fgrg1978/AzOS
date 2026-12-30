@@ -324,7 +324,7 @@ pub fn motor_set_reporting(id: u32, dir: MotorDir, speed_pct: u32) -> (i32, Opti
 
 /// [`motor_set_reporting`] for a caller that decided under `permit`: the arming number it read before its first check (the syscall's entry, a control loop's tick). This never reads a newer number to decide with, so a stop and its signed release since then leave the write retracted.
 pub fn motor_set_reporting_at(permit: azos_common::order::Permit, id: u32, dir: MotorDir, speed_pct: u32) -> (i32, Option<u32>) {
-    // A panicked machine has already been coasted by `motor_stop_panic`. Another hart must not undo that.
+    // A panicked machine has already been coasted by `motor_safe_state`. Another hart must not undo that.
     if azos_common::is_panicked() { return (-1, None); }
     if id as usize >= MAX_MOTORS { return (-1, None); }
     let (pwm_ch, dir_a, dir_b) = {
@@ -413,7 +413,7 @@ pub fn motor_set_reporting_at(permit: azos_common::order::Permit, id: u32, dir: 
         let mut motors = MOTORS.lock_irqsave();
         let m = &mut motors[id as usize];
         settle(m, id);
-        // `motor_safe_state` or `motor_stop_panic` may have landed after the table was read, while this command was still on its way to the pins. The drivers hold their level, so those writes were refused or written back, and the table records it. Looked at with the table held: a stop that lands later finds it held and leaves its mark in `SAFED`.
+        // `motor_safe_state` may have landed after the table was read, while this command was still on its way to the pins. The drivers hold their level, so those writes were refused or written back, and the table records it. Looked at with the table held: a stop that lands later finds it held and leaves its mark in `SAFED`.
         if overtaken(dir_a, level_a, dir_b, level_b, pwm_ch, speed) {
             let held = Left {
                 a: azos_drv_gpio::gpio::gpio_held(dir_a),
@@ -514,33 +514,6 @@ pub fn motor_rest_wheels(wheels: u32, rest: impl Fn(u32) -> MotorDir) -> u32 {
 
 pub fn motor_stop_reporting(id: u32) -> (i32, Option<u32>) {
     motor_set_reporting(id, MotorDir::Coast, 0)
-}
-
-/// Panic stop. Skips every lock on the way to the pins. Waiting would spin forever, and the panic would never reach UART.
-///
-/// # Safety
-/// May race with a concurrent `motor_init`/`motor_set` on another hart
-/// for the same `id`, producing a torn read of `Motor` (e.g. a stale
-/// `pwm_ch` paired with a fresher `dir_pin_a`). Only call this from the
-/// panic handler.
-pub fn motor_stop_panic(id: u32) {
-    if id as usize >= MAX_MOTORS { return; }
-
-    let (pwm_ch, dir_a, dir_b, initialized) = {
-        // SAFETY: the panic path cannot take `MOTORS`: the holder may be the
-        // code this hart interrupted, and a `try_lock` that fails would leave
-        // the motor running. A race with a concurrent `motor_init`/`motor_set`
-        // is the price, stated above: the fields read are three `u32`s and a
-        // `bool`, each stored whole, so the worst case is a stale mix of them.
-        let motors = unsafe { MOTORS.get_mut_unchecked() };
-        let m = &motors[id as usize];
-        (m.pwm_ch, m.dir_pin_a, m.dir_pin_b, m.initialized)
-    };
-    if !initialized { return; }
-
-    azos_drv_gpio::gpio::gpio_write_panic(dir_a, 0);
-    azos_drv_gpio::gpio::gpio_write_panic(dir_b, 0);
-    azos_drv_actuator::pwm::pwm_set_duty_pct_panic(pwm_ch, 0);
 }
 
 /// Coast wheel `id` without waiting on `MOTORS`, `GPIO`, or `PWM`. `false` if it is not initialised, or an output refused the coast twice. The writers hold the pins and channel at the coast until [`motor_release`], and the JH7110 GPIO re-asserts held pins after any locked read-modify-write of their word.

@@ -14,6 +14,8 @@ description = "Host-side regression tests for kernel bugs found and fixed. Exclu
 # locks the regression so future refactors can't silently reintroduce it.
 
 [features]
+# Named by a source this crate pulls in; no run here turns it on.
+dtb-check-skip-canary = []
 # The recovery console's build options its pulled-in `unbuilt.rs` reads (src/unbuilt.rs).
 driver-swap = []
 boot-slots = []

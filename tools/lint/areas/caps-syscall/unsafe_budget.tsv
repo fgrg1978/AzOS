@@ -13,7 +13,7 @@
 crates/core/caps	5	0	0	0	0	23
 crates/core/syscall	15	1	1	0	0	22
 userspace/tests/abichild	24	1	0	2	0	-
-userspace/tests/abitest	28	1	0	1	0	-
+userspace/tests/abitest	27	1	0	1	0	-
 userspace/tests/captest	13	1	1	1	0	-
 userspace/tests/hello	4	0	0	2	0	-
 userspace/tests/syscall_test	9	5	0	2	0	-

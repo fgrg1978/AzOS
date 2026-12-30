@@ -7,6 +7,8 @@
 //! add up, and a busy host only slows it down.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Condvar, LockResult, MutexGuard, WaitTimeoutResult};
 use std::time::Duration;
 
@@ -106,6 +108,20 @@ pub fn wait_timeout<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>, d: Duration) -> L
     r
 }
 
+/// `rx.recv_timeout` on this clock: a host too busy to run the sender slows the deadline too.
+#[cfg(test)]
+pub fn recv_timeout<T>(rx: &Receiver<T>, d: Duration) -> Result<T, RecvTimeoutError> {
+    let deadline = Instant::now() + d;
+    loop {
+        let slice = deadline.saturating_duration_since(Instant::now()).min(SLICE);
+        let end = now_ns().saturating_add(span_ns(slice));
+        match rx.recv_timeout(slice) {
+            Err(RecvTimeoutError::Timeout) if !slice.is_zero() => advance_to_ns(end),
+            got => return got,
+        }
+    }
+}
+
 /// While alive, this thread's clock moves only by [`advance_us`], its own sleeps and a tick
 /// per read: other threads' sleeps do not reach it.
 #[cfg(test)]
@@ -190,6 +206,20 @@ mod tests {
         assert!(t0.elapsed() >= Duration::from_millis(5), "50 slices of waiting moved the clock {:?}", t0.elapsed());
     }
 
+    #[test]
+    fn receive_waits_on_this_clock() {
+        let _virt = VirtualTime::start();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t0 = Instant::now();
+        assert_eq!(recv_timeout::<u8>(&rx, Duration::from_millis(5)), Err(RecvTimeoutError::Timeout));
+        let took = t0.elapsed();
+        assert!((Duration::from_millis(5)..Duration::from_millis(7)).contains(&took), "waited 5 ms, the clock moved {took:?}");
+        tx.send(7).unwrap();
+        assert_eq!(recv_timeout(&rx, Duration::ZERO), Ok(7), "a message that is there needs no time");
+        drop(tx);
+        assert_eq!(recv_timeout(&rx, Duration::from_secs(60)), Err(RecvTimeoutError::Disconnected));
+    }
+
     /// The tests and fakes of this crate measure time only on this clock.
     #[test]
     fn no_test_reads_the_host_clock() {
@@ -210,7 +240,8 @@ mod tests {
                 seen += 1;
                 let text = std::fs::read_to_string(&p).unwrap();
                 for (n, line) in text.lines().enumerate() {
-                    let host_clock = ["SystemTime", "std::time::Instant", "time::{Duration, Instant}", "thread::sleep("]
+                    let host_clock = ["SystemTime", "std::time::Instant", "time::{Duration, Instant}", "thread::sleep(",
+                                      ".recv_timeout(", ".wait_timeout(", ".wait_timeout_while(", "park_timeout("]
                         .iter()
                         .any(|w| line.contains(w));
                     if host_clock {

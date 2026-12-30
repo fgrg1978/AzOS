@@ -41,8 +41,6 @@ pub mod robot {
 
     pub fn motor_stop_reporting(_id: u32) -> (i32, Option<u32>) { (-1, None) }
 
-    pub fn motor_stop_panic(_id: u32) {}
-
     pub fn motor_safe_state(_id: u32) -> bool { false }
     pub fn motor_safe_brake(_id: u32) -> bool { false }
 

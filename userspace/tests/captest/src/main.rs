@@ -373,6 +373,13 @@ fn energy_setters() {
     expect_errno(b"energy set_parked(0, 0) [read-only endpoint]", oc(p.set_parked(0, 0)), O_DENIED);
     expect_errno(b"energy set_qos_domains(0, 0, 1) [read-only endpoint]", oc(p.set_qos_domains(0, 0, 1)), O_DENIED);
     expect_errno(b"energy report_battery(100, 0) [read-only endpoint]", oc(p.report_battery(100, 0)), O_DENIED);
+    // A value nobody keeps: refused as an argument, or for all of them in a kernel without ENERGY.
+    let refused = |rc: isize| [sys::dev::outcome::BAD_ARGUMENT, sys::dev::outcome::UNSUPPORTED].iter().any(|&o| rc == -(o as isize));
+    let (state, stats) = (oc(p.state(u32::MAX)), oc(p.stats(u32::MAX)));
+    // covers: EnergyPolicy.state refused
+    report(b"energy state(MAX) is refused", refused(state), state);
+    // covers: EnergyPolicy.stats refused
+    report(b"energy stats(MAX) is refused", refused(stats), stats);
 }
 
 /// A camera frame arrives on the `frame` endpoint, into a buffer this task
@@ -1005,6 +1012,9 @@ pub extern "C" fn _start() -> ! {
             expect_errno(b"i2c read WHO_AM_I -> 1 byte", got, 1);
             report(b"WHO_AM_I reads 0x68 (only the real device says this)",
                    who[0] == 0x68, who[0] as isize);
+            let row = sys::dev::value(i2c.row()).unwrap_or_default();
+            report(b"i2c row(0.0x68) names the IMU and no shunt",
+                   row.words() == [sys::dev::i2c::chip::MPU6050, 0, 0], row.chip as isize);
             // Longer than any inline read: registers 0 to 0x75 in one transaction, the last one the same WHO_AM_I. Sending a
             // byte is a write to this endpoint, even one that only sets the register.
             let mut regs = [0u8; 0x76];

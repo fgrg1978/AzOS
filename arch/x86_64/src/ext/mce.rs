@@ -397,11 +397,7 @@ mod hw {
         if !has_mce(cpuid(1, 0).3) {
             return false;
         }
-        let cr4 = crate::mmu::cpu::read_cr4();
-        if cr4 & CR4_MCE == 0 {
-            // SAFETY: CPL 0; CR4.MCE is architectural when CPUID.1:EDX.MCE.
-            unsafe { core::arch::asm!("mov cr4, {}", in(reg) cr4 | CR4_MCE, options(nostack, preserves_flags)) };
-        }
+        crate::mmu::cpu::switch(crate::mmu::Cr4Bit::Mce, true);
         crate::mmu::cpu::read_cr4() & CR4_MCE != 0
     }
 

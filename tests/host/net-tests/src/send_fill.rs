@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The ring-3 stream filler (`ntfiles/fill.rs`): every byte a send took is counted, the last one too.
 
 #[path = "../../../../userspace/tests/ntest/src/bin/ntfiles/fill.rs"]

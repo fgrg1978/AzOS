@@ -499,12 +499,12 @@ hv_guest_judge() {
         sfx=""; [ "$isa" = aarch64 ] && sfx=" (aarch64)"
         # The host kernel's own banner, with no `[vm0] ` in front, must NOT pass
         # for the guest's...
-        printf '  AzOS Rust kernel booted!%s\n[HV] guest azos\n' "$sfx" >"$canned"
+        printf '  AzOS booted!%s\n[HV] guest azos\n' "$sfx" >"$canned"
         if bash "$REPO_ROOT/tools/dev/run_guest.sh" "$isa" --judge "$canned"; then
             bad; echo "      canary ($isa): the host's own banner passed for the guest's"; return
         fi
         # ...and the same line behind the prefix must.
-        printf '  AzOS Rust kernel booted!%s\n[vm0]   AzOS Rust kernel booted!%s\n' "$sfx" "$sfx" >"$canned"
+        printf '  AzOS booted!%s\n[vm0]   AzOS booted!%s\n' "$sfx" "$sfx" >"$canned"
         if ! bash "$REPO_ROOT/tools/dev/run_guest.sh" "$isa" --judge "$canned"; then
             bad; echo "      the judge ($isa) does not see a guest banner behind the [vm0] prefix"; return
         fi

@@ -329,7 +329,7 @@ fn setup(start: usize, end: usize) -> Result<(), &'static str> {
 azos_ktest::ktest_late! {
     fn x86_ring3_syscall_fork_fp() {
         setup((&raw const x86_ring3_code_start) as usize, (&raw const x86_ring3_code_end) as usize)?;
-        let own = azos_abi::invoke::DOMAIN_SELF.to_wire();
+        let own = azos_abi::invoke::DOMAIN_SELF.to_word() as u64;
         tell(WAIT_HANDLE, if canary!("x86-clone-wait-handle-cut") { own as u32 as u64 } else { own });
         azos_sched::task_create("x86-ring3", user_task, 0, azos_sched::DEFAULT_PRIORITY);
         let told = crate::ktest::wait("the ring-3 process never wrote its verdict", || result(4) != 0);
@@ -455,9 +455,10 @@ azos_ktest::ktest_late! {
         FLOOD_SENT.store(0, Ordering::Release);
         FLOOD_OVER.store(0, Ordering::Release);
         let (from_ring3, in_entry) = (NMIS_FROM_RING3.load(Ordering::Acquire), NMIS_IN_ENTRY.load(Ordering::Acquire));
-        azos_sched::task_create_affinity("x86-flooded", user_task, TOUCH_PAGES, azos_sched::DEFAULT_PRIORITY, 1);
+        let flooded = i8::from(azos_percpu::cpu_online(1));
+        azos_sched::task_create_affinity("x86-flooded", user_task, TOUCH_PAGES, azos_sched::DEFAULT_PRIORITY, flooded);
         crate::ktest::wait("ring 3 made no round", || result(0) != 0 || result(4) != 0)?;
-        azos_sched::task_create_affinity("x86-nmi-flood", flood_task, 0, azos_sched::DEFAULT_PRIORITY, 0);
+        azos_sched::task_create_affinity("x86-nmi-flood", flood_task, 0, azos_sched::DEFAULT_PRIORITY, azos_sched::place::boot());
         while FLOOD_OVER.load(Ordering::Acquire) == 0 {
             let sent = FLOOD_SENT.load(Ordering::Acquire);
             crate::ktest::wait("the sender stopped", || FLOOD_OVER.load(Ordering::Acquire) != 0 || FLOOD_SENT.load(Ordering::Acquire) != sent)?;

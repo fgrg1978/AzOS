@@ -4,7 +4,7 @@
 """The recovery slot of an image: KERN_R.BIN and its signature for that role, on the medium a machine boots from.
 
     python3 tools/sign/recovery_slot.py --kconfig CFG --kernel RAW --medium FAT-IMAGE|DIRECTORY --pub KEY
-        --request FILE [--recovery FILE] [--starts]
+        --request FILE [--recovery FILE] [--starts [--records FILE --root KEY [--module KEY]]]
 
 A kernel that enforces signatures retires an update key only when a recovery kernel is there and a key that stays has
 signed it. So a build with SECURE_BOOT_ENFORCED and BOOT_SLOTS either writes the slot here or stops (exit 1):
@@ -19,6 +19,12 @@ Any other configuration writes nothing. What an earlier build put in the slot is
 With --starts the medium is one a person starts recovery from (`make recovery-medium`): it holds the recovery slot, no
 other one, and a new boot record that names it. A kernel knows its slot by content, so the slot has to hold --kernel, the
 one the EFI application carries; and a build that enforces no signatures has no recovery role, so it gets no such medium.
+
+  --records FILE    the records of update key changes (a whole KEYSET.A of a machine, or the records of keyset_record.py one
+                    after the other), for a build with KEY_ROTATION. Both mirrors of the medium get them. They are followed
+                    here as the device does, from the update key, --module and --root: the recovery kernel has to be signed
+                    by a key they leave. A machine that counts more records than its medium has does not start from it, and
+                    a disk is only repaired with all of its own.
 """
 
 import argparse
@@ -34,6 +40,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import keyset_record as ks  # noqa: E402
 import sigalg  # noqa: E402
 
 KEYS = Path(azos_tools.TOOLS) / "keys"
@@ -42,7 +49,10 @@ OTHER_SLOTS = tuple(f"KERN_{s}.{e}" for s in "AB" for e in ("BIN", "SIG", "TPL")
 # Slot A's signed system set (tools/sign/delivered_set.py).
 SET_DIR = "PKG/SYS_A"
 # What a start wrote: the medium begins as a new volume.
-RECORDS = ("BOOTMETA", "BOOTMETA.A", "BOOTMETA.B", "FLOORS.A", "FLOORS.B")
+RECORDS = ("BOOTMETA", "BOOTMETA.A", "BOOTMETA.B", "FLOORS.A", "FLOORS.B", "KEYSET.A", "KEYSET.B")
+KEY_RECORDS = RECORDS[-2:]
+# What a mirror holds (crates/core/ota/src/trust.rs, CHAIN_MAX).
+KEY_RECORDS_MAX = 24 * 180
 STARTS_R = b"format=1\nfactory=1\nactive_slot=r\nboot_count=0\nlast_good=r\nfw_version_a=0\nfw_version_b=0\n"
 
 
@@ -83,15 +93,92 @@ def read(path, what):
         raise Refused(f"{what}: {e.strerror}: {path}") from None
 
 
-def slot_files(a, config):
-    """(image, signature, who signed it) for the slot, or why there is none."""
-    emulated = {"CONFIG_BUILD_TYPE_DEV=y", "CONFIG_BOARD_QEMU=y"} <= config
+def emulated(config):
+    """Is it a development image for QEMU? Its update key is the TEST key."""
+    return {"CONFIG_BUILD_TYPE_DEV=y", "CONFIG_BOARD_QEMU=y"} <= config
+
+
+def one_record(rec, seq, prevs, root):
+    """(operation, role, epoch, operand) of record `seq`, which the root signed after one of `prevs`."""
+    alg, key_len, sig_len = sigalg.info()
+    if len(rec) < ks.FIXED_LEN or rec[:8] != ks.MAGIC + struct.pack("<HH", alg, sig_len):
+        raise Refused(f"key record {seq} is cut, or none")
+    number, op, role, form, epoch = struct.unpack_from("<IBBHI", rec, 40)
+    end = ks.FIXED_LEN + (0 if op == ks.OPS["raise"] else key_len)
+    if form != ks.FORMAT or op not in ks.OPS.values() or role not in ks.ROLES.values() or len(rec) < end + sig_len:
+        raise Refused(f"key record {seq} is cut, or none")
+    if number != seq or rec[52:ks.FIXED_LEN] not in prevs:
+        raise Refused(f"key record {seq} does not follow " + ("the one before it" if seq > 1 else "the keys of this build"))
+    try:
+        Ed25519PublicKey.from_public_bytes(root).verify(rec[end:end + sig_len], ks.DOMAIN + rec[:end])
+    except (InvalidSignature, ValueError):
+        raise Refused(f"key record {seq} is not signed by the root key of this build") from None
+    return op, role, epoch, rec[ks.FIXED_LEN:end]
+
+
+def keys_after(records, update, modules, root, room):
+    """The update keys that `records` leave, followed as `KeySet::apply` does in a set with `room` keys; or the record it stops at.
+    `modules`: what the build may embed as its module key."""
+    alg, _, sig_len = sigalg.info()
+    # Which of them it is, the first record says.
+    start = {ks.genesis(alg, update, m, root): m for m in (ks.NO_KEY, *modules)}
+    keys, floors, prevs, at, seq = {update: (0, 0, True)}, [0, 0], set(start), 0, 0
+    while at < len(records):
+        seq += 1
+        op, role, epoch, operand = one_record(records[at:], seq, prevs, root)
+        module = start[records[52:ks.FIXED_LEN]]
+        if seq == 1 and module != ks.NO_KEY:
+            keys[module] = (1, 0, True)
+        good = epoch > floors[role]
+        if op in (ks.OPS["rotate"], ks.OPS["raise"]):
+            floors[role] = epoch
+            keys = {k: v for k, v in keys.items() if v[0] != role or v[1] >= epoch}
+        if op == ks.OPS["add"]:
+            good = epoch >= floors[role]
+        if op in (ks.OPS["add"], ks.OPS["rotate"]):
+            good = good and ks.usable_key(operand) and operand not in keys and len(keys) < room
+            keys[operand] = (role, epoch, True)
+        if op == ks.OPS["revoke"]:
+            # The key keeps its place until the floor is above its epoch.
+            gone = [k for k, v in keys.items() if sigalg.key_id(alg, k) == operand and v[::2] == (role, True)]
+            good = epoch == 0 and bool(gone)
+            keys.update((k, (role, keys[k][1], False)) for k in gone)
+        signers = [k for k, v in keys.items() if v[::2] == (0, True)]
+        if not good or not signers:
+            raise Refused(f"key record {seq} is one the device refuses")
+        end = at + ks.FIXED_LEN + len(operand) + sig_len
+        prevs, at = {hashlib.sha256(records[at:end]).digest()}, end
+    return signers
+
+
+def key_records(a, config):
+    """The records for the medium, and the update keys its recovery kernel may be signed by."""
+    if not (a.records or a.recovery or emulated(config)):
+        return b"", []
+    update = read(KEYS / "test_pub.bin" if emulated(config) else a.pub, "no update key to check it with")
+    if not a.records:
+        return b"", [update]
+    if "CONFIG_KEY_ROTATION=y" not in config:
+        raise Refused("this build follows no key records (KEY_ROTATION)")
+    records, root = read(a.records, "no key records"), read(a.root, "no root key to check the key records with")
+    if not 0 < len(records) <= KEY_RECORDS_MAX:
+        raise Refused(f"{len(records)} bytes of key records: a machine keeps 1 to {KEY_RECORDS_MAX}")
+    named = [a.module] if a.module else [KEYS / "module_pub.bin", KEYS / "test_module_pub.bin"]
+    modules = [Path(m).read_bytes() for m in named if Path(m).is_file()]
+    room = next(int(line.split("=")[1]) for line in config if line.startswith("CONFIG_KEY_SET_MAX="))
+    return records, keys_after(records, update, [m for m in modules if m != update], root, room)
+
+
+def slot_files(a, config, keys):
+    """(image, signature, who signed it) for the slot, or why there is none. `keys`: the update keys that may sign it."""
     if a.recovery:
         image, sig = read(a.recovery, "no recovery kernel"), read(a.recovery + ".sig", "no signature of the recovery kernel")
-        check(read(KEYS / "test_pub.bin" if emulated else a.pub, "no update key to check it with"), image, sig)
+        check(next((k for k in keys if sig[8:40] == sigalg.key_id(sigalg.info()[0], k)), keys[0]), image, sig)
         return image, sig, f"{a.recovery}, signed for recovery by the update key"
     image = read(a.kernel, "no kernel")
-    if emulated:
+    if emulated(config):
+        if sigalg.signer(KEYS / "test_priv.bin").public not in keys:
+            raise Refused("its key records retired the TEST key, which signs a development image: bring RECOVERY_KERNEL")
         return image, sigalg.rsig(sigalg.signer(KEYS / "test_priv.bin"), image, 1, "recovery"), "signed with the TEST key: a development image"
     a.request.parent.mkdir(parents=True, exist_ok=True)
     a.request.write_bytes(image)
@@ -133,7 +220,12 @@ def main(argv):
     p.add_argument("--request", type=Path, required=True, help="where the kernel to sign is left")
     p.add_argument("--recovery", default="", help="a recovery kernel, its signature beside it as FILE.sig")
     p.add_argument("--starts", action="store_true", help="the medium starts this slot and holds no other")
+    p.add_argument("--records", default="", help="with --starts: the records of update key changes")
+    p.add_argument("--root", default=str(KEYS / "root_pub.bin"), help="the root key the kernel embeds, which signed them")
+    p.add_argument("--module", default="", help="the module key the kernel embeds")
     a = p.parse_args(argv)
+    if a.records and not a.starts:
+        p.error("--records are for a medium that starts recovery (--starts)")
     config = set(a.kconfig.read_text(encoding="utf-8").splitlines())
     if not {"CONFIG_SECURE_BOOT_ENFORCED=y", "CONFIG_BOOT_SLOTS=y"} <= config:
         if a.starts:
@@ -143,19 +235,26 @@ def main(argv):
         if not a.medium.exists():
             raise Refused(f"no medium {a.medium}")
         clear(a.medium)
-        image, sig, who = slot_files(a, config)
+        records, keys = key_records(a, config)
+        image, sig, who = slot_files(a, config, keys)
         if a.starts:
             if image != read(a.kernel, "no kernel"):
                 raise Refused("the EFI application carries another kernel than the signed one")
             clear(a.medium, OTHER_SLOTS + RECORDS)
             clear_set(a.medium)
             put(a.medium, (STARTS_R,), RECORDS)
+            if records:
+                put(a.medium, (records, records), KEY_RECORDS)
         put(a.medium, (image, sig))
     except Refused as e:
         lost = "it starts no recovery" if a.starts else "update keys could not be retired on this machine"
         print(f"[RECOVERY] stop: no recovery kernel on {a.medium}, so {lost}: {e}", file=sys.stderr)
         return 1
     print(f"[RECOVERY] {a.medium}: KERN_R.BIN ({len(image)} bytes), {who}")
+    if a.starts and "CONFIG_KEY_ROTATION=y" in config:
+        print(f"[RECOVERY] {a.medium}: {len(records)} bytes of key records" if records else
+              f"[RECOVERY] {a.medium} has no key records: a machine whose update keys were ever changed does not start from it "
+              "(KEY_RECORDS=<its newest KEYSET.A>)")
     return 0
 
 

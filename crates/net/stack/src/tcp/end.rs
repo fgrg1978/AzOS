@@ -20,7 +20,7 @@ const CAUSE_BITS: u32 = 2;
 static ENDS: [AtomicU32; TCP_MAX_CONNS] = [const { AtomicU32::new(0) }; TCP_MAX_CONNS];
 
 fn word(gen: u32, end: End) -> u32 {
-    (gen << CAUSE_BITS) | end as u32
+    gen.wrapping_shl(CAUSE_BITS) | end as u32
 }
 
 /// Records that generation `gen` of slot `idx` was cut by `end`, and answers the state it leaves the slot in.

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The machine's namespace: its start, its events, and what the kernel asks of the firmware.
 
-use crate::events::{wake_event, Events};
+use crate::events::{wake_event, Events, Looked};
 use crate::firmware::{Firmware, Hardware};
 use alloc::vec::Vec;
 use azos_aml::{eisa_name, Error, Id, Kind, Limits, Namespace, Object, Seg};
@@ -180,9 +180,9 @@ impl<'a, H: Hardware, P: PortIo> Service<'a, H, P> {
         n
     }
 
-    /// The kernel says an event fired. How many events were given up.
-    pub fn fired(&mut self) -> usize {
-        self.events.as_mut().map_or(0, |e| e.serve(&mut self.ns, &mut self.fw))
+    /// The kernel says an event fired.
+    pub fn fired(&mut self) -> Looked {
+        self.events.as_mut().map_or(Looked::default(), |e| e.serve(&mut self.ns, &mut self.fw))
     }
 
     fn value(&mut self, of: Id, name: &Seg) -> Option<Object> {

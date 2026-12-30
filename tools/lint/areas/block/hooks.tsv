@@ -6,3 +6,4 @@ crates/drivers/block/src/blkdev.rs	RT_IO_REFUSAL	-	trait-pending	BlockDev contra
 crates/drivers/block/src/queue.rs	RT_CLASS_SRC	-	trait-pending	WaitSeam of azos_sync
 crates/drivers/block/src/queue.rs	TIMEOUT_SINK	-	trait-pending	azos_records sink
 crates/drivers/block/src/queue.rs	set_timeout_sink	kernel/src/drv_supervisor.rs	trait-pending	azos_records sink
+crates/drivers/block/src/install.rs	DRAW	-	trait-pending	the entropy source of a disk number (installed by install::set_draw in kernel/src/boot/install_target.rs)

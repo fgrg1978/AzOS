@@ -40,7 +40,7 @@ impl<'a> Page<'a> {
 
     /// The service: the root bridge that starts at `bus` gives the errors below it to the kernel, or keeps them.
     pub fn answer_errors(&self, bus: u8, given: bool) {
-        self.0[ERRORS + usize::from(bus)].store(if given { YES } else { NO }, Ordering::Relaxed);
+        self.0[ERRORS..][usize::from(bus)].store(if given { YES } else { NO }, Ordering::Relaxed);
     }
 
     /// The service: every root bridge was asked.
@@ -54,7 +54,7 @@ impl<'a> Page<'a> {
 
     /// The answer about `bus`. `None`: no root bridge starts there, or it is no answer.
     pub fn errors_given(&self, bus: u8) -> Option<bool> {
-        match self.0[ERRORS + usize::from(bus)].load(Ordering::Relaxed) {
+        match self.0[ERRORS..][usize::from(bus)].load(Ordering::Relaxed) {
             YES => Some(true),
             NO => Some(false),
             _ => None,

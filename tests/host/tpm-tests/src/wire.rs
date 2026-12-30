@@ -311,7 +311,7 @@ fn key_count_is_read_again() {
 /// An index the TPM does not have is made without a word on a new volume alone. Elsewhere it is a loss, as a floor with a
 /// part of it undefined is, and only a person's yes puts either back where the build waits for one.
 /// **Mutants** `floor-gone-made-again`, `floor-gone-unsettled`, `floor-gone-costs-nothing`, `floor-gone-made-unasked`,
-/// `floor-broken-reopened-unasked`, `floor-gone-raised`, `floor-gone-begun-unasked`, `floor-gone-cost-unsaid`: red.
+/// `floor-made-for-medium-unsaid`, `floor-broken-reopened-unasked`, `floor-gone-raised`, `floor-gone-begun-unasked`, `floor-gone-cost-unsaid`: red.
 #[test]
 fn gone_floor_is_a_loss() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
@@ -325,6 +325,8 @@ fn gone_floor_is_a_loss() {
     assert!(anchor.contains("ABSENT.fetch_or(place_of(FLOOR_ANCHOR_INDEX), ") && !anchor.contains("provision("));
     let settle = body("fn settle_floors(");
     before(settle, "    if !new {\n        for index in members(absent) {\n            let receipt = floor_gone(index, 3);", "    if new || !floor::updates_refused() {\n        define_floors();");
+    // A recovery medium is a new volume: whoever it asks about the machine's disk hears that the TPM had no floors.
+    before(settle, "let new = new_volume();", "FLOORS_MADE.store(new, ");
     let gone = body("fn floor_gone(");
     assert!(gone.contains("FLOOR_LOST.fetch_max(LOST, ") && gone.contains("ON_NO_FLOOR.apply();"));
     assert!(body("fn floor_broken(").contains("floor_gone(index, 1)"), "a floor with a part undefined costs less");

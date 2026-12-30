@@ -35,12 +35,18 @@ ROOT = azos_tools.ROOT
 # The other gate scripts whose builds name a selection.
 OTHERS = [os.path.join(ROOT, f) for f in ("tools/gate/gate_tier.sh", "tools/gate/check_fast.sh")]
 ARCHES = ("riscv64", "aarch64", "x86_64")
-_QUOTED = re.compile(r'"([^"\n]*)"')
+# One shell string, its `\"` included: a string symbol's value is quoted in the line that sets it.
+_STRING = r'"(?:\\.|[^"\\\n])*"'
+_QUOTED = re.compile(_STRING)
 _VAR = re.compile(r"\$(\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9@])")
 _TOKEN = re.compile(r"^(CONFIG_[A-Z0-9_]+=\S+|[a-z0-9][a-z0-9_-]*(/[a-z0-9_-]+)?)$")
 
 
-_ARG = re.compile(r'(?:\bkbuild|\ba64_kbuild|\ba64_kbuild_out|\bx86_kbuild|--select)\s+("[^"\n]*"|[^\s"]+)')
+_ARG = re.compile(r'(?:\bkbuild|\ba64_kbuild|\ba64_kbuild_out|\bx86_kbuild|--select)\s+(' + _STRING + r'|[^\s"]+)')
+
+
+def unquote(word):
+    return word[1:-1].replace('\\"', '"') if word.startswith('"') else word
 
 
 def selections(text, feats):
@@ -50,8 +56,8 @@ def selections(text, feats):
     single quoted word counts only when it is a test hook: otherwise it is a
     row's label or the lines of a configuration as often as a selection."""
     out = set()
-    raws = [r for r in _QUOTED.findall(text) if "," in r or (r in feats and k2c.TEST_HOOK_RE.search(r))]
-    asked = {a.strip('"') for a in _ARG.findall(text)}
+    raws = [r for r in map(unquote, _QUOTED.findall(text)) if "," in r or (r in feats and k2c.TEST_HOOK_RE.search(r))]
+    asked = {unquote(a) for a in _ARG.findall(text)}
     raws += asked
     # `"$feats,more"` adds to a list: kernel_variants.py reads the whole of it.
     raws = [r for r in raws if not re.match(r"\$\w+,", r)]
@@ -152,9 +158,10 @@ def self_test(work, extra, feats):
         return 1
     found = selections('kbuild "qemu,CONFIG_AZ_MODULES=n,module-wx-canary" x\npar_row r "qemu,CONFIG_AZ_MODULES=y,module-wx-canary$x"\n'
                        'x86_kbuild "CONFIG_KEY_ROTATION=y" "$kimg"\n'
+                       'par_row r "qemu,CONFIG_DTB_IMAGE_FILE=\\"a.dtb\\",module-wx-canary"\n'
                        'echo "not a, selection"\nfeats="$feats,iommu-virtio"\nbuild "rvv" --select CONFIG_RV_V_PROBE=y\n', feats)
     refused = ["CONFIG_KEY_ROTATION=y", "qemu,CONFIG_AZ_MODULES=n,module-wx-canary"]
-    want = sorted([*refused, "CONFIG_RV_V_PROBE=y", "qemu,CONFIG_AZ_MODULES=y,module-wx-canary"])
+    want = sorted([*refused, "CONFIG_RV_V_PROBE=y", 'qemu,CONFIG_DTB_IMAGE_FILE="a.dtb",module-wx-canary', "qemu,CONFIG_AZ_MODULES=y,module-wx-canary"])
     if found != want:
         print(f"gate_select_lint self-test FAILED: found {found}, want {want}")
         return 1

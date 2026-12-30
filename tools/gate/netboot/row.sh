@@ -141,8 +141,8 @@ riscv_setup() {
     . "$nb/riscv64_machine.sh"
 }
 
-X86_BANNER='AzOS Rust kernel booted! \(x86_64\)'
-X86_STOP='AzOS Rust kernel booted|PANIC|Press a key|System halted|failed to load Boot000[0-9] "UEFI HTTPv4'
+X86_BANNER='AzOS booted! \(x86_64\)'
+X86_STOP='AzOS booted|PANIC|Press a key|System halted|failed to load Boot000[0-9] "UEFI HTTPv4'
 
 case "$case_" in
   x86-pxe|x86-pxe-nofile|x86-pxe-badkernel|x86-pxe-badconfig)
@@ -158,7 +158,7 @@ case "$case_" in
     stop="$X86_STOP"
     # The missing file is the firmware's TFTP error at once; waiting for it to
     # give up on every boot option takes minutes.
-    [ "$case_" = x86-pxe-nofile ] && stop='PXE-E[0-9]+|AzOS Rust kernel booted'
+    [ "$case_" = x86-pxe-nofile ] && stop='PXE-E[0-9]+|AzOS booted'
     run_qemu "$here/tools/gate/qemu_x86.py" "$stop" --tcg "${X86_QEMU[@]}" \
         -netdev "user,id=n0,tftp=$work/root,bootfile=$file" -device virtio-net-pci,netdev=n0
     # The firmware's PXE client is the one that fetched Limine; Limine fetched
@@ -225,7 +225,7 @@ case "$case_" in
     esac
     # shellcheck disable=SC2086
     bash "$nb/stage_riscv64.sh" "$kernel" "$work/st" $tamper >/dev/null || fail "stage_riscv64.sh failed"
-    RV_BANNER='AzOS Rust kernel booted'
+    RV_BANNER='AzOS booted'
     RV_STOP="$RV_BANNER|\[netboot\] FAILED|PANIC|panic"
     # No disk: the script U-Boot runs is put in RAM where its boot.scr is read
     # to, the device tree carries the key.

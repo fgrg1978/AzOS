@@ -181,7 +181,7 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     let related = if cfg!(feature = "child-cap-ancestry-canary") {
         azos_sched::scheduler::task_is_ancestor(me, tid)
     } else {
-        azos_sched::scheduler::parent_of_tid(tid) == me
+        azos_sched::scheduler::parent_of_tid(tid) == azos_sched::current_proc_tid()
     };
     if tid == me || Some(theirs) == own || !related {
         return esrch;

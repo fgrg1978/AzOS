@@ -228,6 +228,7 @@ static QUEUE_TID: [core::sync::atomic::AtomicU32; azos_drv_net::net_queue::RX_QU
     [const { core::sync::atomic::AtomicU32::new(0) }; azos_drv_net::net_queue::RX_QUEUES];
 
 /// The vector of receive queue `queue` came (`net_queue::pci_msi_irq`): wake its poller. Whether a task was dispatched.
+#[cfg(feature = "pci")]
 pub(crate) fn net_queue_wake(queue: usize) -> bool {
     if queue == 0 {
         return net_msi_wake();

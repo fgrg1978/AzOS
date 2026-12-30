@@ -3,19 +3,26 @@
 //! The repair of a machine's disk from the medium that started it (`repair.rs`): every refusal, the order of the writes, and a
 //! cut at each of them. The disk is `/repair` of the update tests' volume, the medium is its `/fat`.
 
-use crate::floor_anchor::extended;
+use crate::floor_anchor::{self, extended, Backend, FloorSet};
 use crate::pure::*;
 use crate::repair::*;
+use crate::trust::CHAIN_MAX;
+use crate::trust_tests::{pk, record as key_record, sk, R};
 use crate::update::*;
 use crate::update_tests::{bundle, bundle_with, data, kernel_sig, part, pubkey, spec, Bytes, Mem, Spec, ISSUED, MONTH};
-use azos_crypto::sha256::sha256;
+use azos_crypto::keyset::{KeySet, Op};
+use azos_crypto::sha256::{sha256, Digest};
+use azos_crypto::sig::{Rsig, RsigKind};
 use ed25519_dalek::SigningKey;
+use std::cell::Cell;
 
 const DISK: &[u8] = b"/repair";
 const APP: &str = "/repair/EFI/BOOT/BOOTX64.EFI";
 const APP_NEW: &str = "/repair/EFI/BOOT/BOOTX64.NEW";
 const A: &str = "/repair/BOOTMETA.A";
 const B: &str = "/repair/BOOTMETA.B";
+const KEYS: [&str; 2] = ["/repair/KEYSET.A", "/repair/KEYSET.B"];
+const FLOORS: [&str; 2] = ["/repair/FLOORS.A", "/repair/FLOORS.B"];
 /// A line no record of this version has.
 const LATER: &[u8] = b"later=5\n";
 
@@ -30,6 +37,54 @@ impl Volume for Mem {
         self.files.insert(to.to_vec(), f);
         Ok(())
     }
+}
+
+/// The machine's TPM, as the medium's start finds it.
+#[derive(Clone, Copy)]
+struct Tpm {
+    anchor: Option<Digest>,
+    /// The anchor is bound to the loader and kernel of the machine's disk.
+    moved: bool,
+    /// Its owner has a password, and it says so.
+    owned: bool,
+    /// It refuses, and that is known when it is tried.
+    refuses: bool,
+}
+
+const TPM_OF_ANOTHER_DISK: Tpm = Tpm { anchor: Some([9; 32]), moved: true, owned: false, refuses: false };
+
+thread_local!(static TPM: Cell<Tpm> = const { Cell::new(TPM_OF_ANOTHER_DISK) });
+static TPM_SIDE: Backend = Backend {
+    read: || TPM.get().anchor,
+    extend: |data| takes(TPM.get().moved, |tpm| tpm.anchor.map(|old| extended(&old, data))),
+    moved: || TPM.get().moved,
+    renewable: || !TPM.get().owned,
+    renew: |data| takes(TPM.get().owned, |_| Some(extended(&[0; 32], data))),
+};
+
+fn takes(refused: bool, new: impl FnOnce(Tpm) -> Option<Digest>) -> bool {
+    let tpm = TPM.get();
+    let on = !refused && !tpm.refuses;
+    if on {
+        TPM.set(Tpm { anchor: new(tpm), moved: false, ..tpm });
+    }
+    on
+}
+
+/// The machine has this TPM from here on.
+fn has(tpm: Tpm) -> Option<&'static Backend> {
+    TPM.set(tpm);
+    Some(&TPM_SIDE)
+}
+
+fn anchored(anchor: Digest) -> Option<&'static Backend> {
+    has(Tpm { anchor: Some(anchor), ..TPM_OF_ANOTHER_DISK })
+}
+
+/// The floors of the disk, where the TPM vouches for them: without, its system is refused as too old.
+fn held(m: &Mem) -> Option<FloorSet> {
+    let anchor = TPM.get().anchor.unwrap();
+    FLOORS.iter().find_map(|f| floor_anchor::vouched(m.files.get(f.as_bytes())?, &anchor).map(|(_, set)| set))
 }
 
 /// The set of epoch `epoch`, with the application that carries its kernel.
@@ -76,23 +131,67 @@ fn disk() -> Mem {
     m
 }
 
-fn medium<'a>(keys: &'a [u8; 32], epoch: u32) -> Medium<'a, [u8; 32]> {
+fn medium<'a>(keys: &'a [u8; 32], epoch: u32) -> Medium<'a, [u8; 32], 4> {
     Medium {
         keys,
         kernel: sha256(&spec(epoch, epoch).parts[0].bytes),
         record: BootMeta::default(),
         sec_epoch: 0,
         key_floors: [0; 3],
+        key_chain: KeyChain::none(KeySet::anchor(&pubkey(), &pk(R))),
         anchor: None,
+        vouches_elsewhere: false,
         floor_unknown: false,
         platform: OTA_PLATFORM_QEMU,
         clock: ISSUED,
     }
 }
 
-fn with(m: &mut Mem, s: &Spec, medium: &Medium<'_, [u8; 32]>) -> Result<Verified, Refused> {
-    let mut buf = [0u8; 4096];
-    repair(&mut At::new(m, DISK), &mut Bytes(bundle(s)), medium, &mut Work::new(), &mut buf)
+fn with(m: &mut Mem, s: &Spec, medium: &Medium<'_, [u8; 32], 4>) -> Result<Verified, Refused> {
+    ended(m, s, medium).map(|done| done.set)
+}
+
+fn ended(m: &mut Mem, s: &Spec, medium: &Medium<'_, [u8; 32], 4>) -> Result<Repaired, Refused> {
+    carried(m, bundle(s), medium)
+}
+
+fn carried(m: &mut Mem, bundle: Vec<u8>, medium: &Medium<'_, [u8; 32], 4>) -> Result<Repaired, Refused> {
+    repair(&mut At::new(m, DISK), &mut Bytes(bundle), medium, &mut Work::new(), &mut [0; CHAIN_MAX])
+}
+
+/// The key set `file` leads to.
+fn set_of(file: &[u8]) -> KeySet<4> {
+    KeySet::replay(&pubkey(), &pk(R), file, 0, |_| {}).set
+}
+
+/// The chain of a start that has the records of `file`.
+fn chain(file: &[u8]) -> KeyChain<'_, 4> {
+    KeyChain::of(KeySet::anchor(&pubkey(), &pk(R)), &set_of(file), file).unwrap()
+}
+
+/// The set of epoch 7, all of it signed by key `who`.
+fn set_by(who: u8) -> Vec<u8> {
+    let mut s = set(7);
+    let kernel = s.parts[0].bytes.clone();
+    s.parts[1].bytes = crate::signed_set::sidecar(&sk(who), RsigKind::Kernel, 7, &kernel, kernel.len());
+    bundle_with(&s, &sk(who))
+}
+
+fn give(m: &mut Mem, files: [&[u8]; 2]) {
+    for (path, bytes) in KEYS.into_iter().zip(files).filter(|(_, bytes)| !bytes.is_empty()) {
+        put(m, path, bytes);
+    }
+}
+
+/// Does the disk start by the keys its own records lead to? Then whether it is the new system.
+fn trusted(m: &Mem) -> Option<bool> {
+    let set = KEYS.map(|f| set_of(m.files.get(f.as_bytes()).map_or(&[][..], Vec::as_slice))).into_iter().max_by_key(|set| set.seq())?;
+    let new = m.files[APP.as_bytes()] == app(7);
+    let kernel = if new { spec(7, 7).parts[0].bytes.clone() } else { old_kernel() };
+    let file = |slot: char, ext: &str| m.files.get(format!("/repair/KERN_{slot}.{ext}").as_bytes());
+    let slot = ['A', 'B'].into_iter().find(|&slot| file(slot, "BIN") == Some(&kernel))?;
+    let signed = Rsig::parse(file(slot, "SIG")?)?.names_key(&set);
+    (signed && set.seq() >= meta_of(m).min_key_seq).then_some(new)
 }
 
 fn run(m: &mut Mem, epoch: u32) -> Result<Verified, Refused> {
@@ -248,7 +347,7 @@ fn older_set_is_refused() {
     let older = Refused { why: RepairRefusal::Older, set: Some(Refusal::EpochFloor) };
     let older_fw = Refused { why: RepairRefusal::Older, set: Some(Refusal::FwFloor) };
     let keys = pubkey();
-    let refused = |m: Mem, medium: Medium<'_, [u8; 32]>, want| {
+    let refused = |m: Mem, medium: Medium<'_, [u8; 32], 4>, want| {
         let mut m = m;
         let before = m.files.clone();
         assert_eq!(with(&mut m, &set(7), &medium).err(), Some(want));
@@ -263,19 +362,122 @@ fn older_set_is_refused() {
     refused(disk(), Medium { sec_epoch: 8, ..medium(&keys, 7) }, older);
     refused(disk(), Medium { record: BootMeta { min_fw_version: 8, ..used() }, ..medium(&keys, 7) }, older_fw);
     // What the TPM vouches for, whatever the record says.
-    let (m, anchor) = vouched(b"min_fw_version=8\n");
-    refused(m, Medium { anchor: Some(anchor), ..medium(&keys, 7) }, older_fw);
+    let (mut m, anchor) = vouched(b"min_fw_version=8\n");
+    let seen = |m: &mut Mem, anchor| crate::repair::vouched(&mut At::new(m, DISK), &anchor).map(|set| set.get(b"min_fw_version"));
+    assert_eq!((seen(&mut m, anchor), seen(&mut m, [9; 32]), seen(&mut disk(), anchor)), (Some(8), None, None));
+    refused(m, Medium { anchor: anchored(anchor), ..medium(&keys, 7) }, older_fw);
+    // Floors that begin again never go below the TPM's epoch.
+    refused(disk(), Medium { anchor: has(TPM_OF_ANOTHER_DISK), sec_epoch: 8, ..medium(&keys, 7) }, older);
     // A medium whose own record is refused adds no floor, and is no way around the disk's.
     let lost = Medium { record: BootMeta::refused(), ..medium(&keys, 7) };
     assert!(with(&mut disk(), &set(7), &lost).is_ok());
 }
 
 /// The disk with a floor file the anchor vouches for.
-fn vouched(lines: &[u8]) -> (Mem, azos_crypto::sha256::Digest) {
+fn vouched(lines: &[u8]) -> (Mem, Digest) {
     let prev = [3u8; 32];
     let mut m = disk();
     put(&mut m, "/repair/FLOORS.B", [&b"AZF1"[..], &prev, lines].concat());
     (m, extended(&prev, &sha256(lines)))
+}
+
+fn reinstalled() -> Mem {
+    let mut m = disk();
+    let mut meta = BootMeta { good: 0, min_fw_version: 0, min_sec_epoch: 0, ..used() };
+    meta.raise_mod_floor(b"ADC", 4).unwrap();
+    [(A, 1), (B, 2)].into_iter().for_each(|(file, seq)| record(&mut m, file, meta, seq));
+    m
+}
+
+/// An older image was installed over the disk, and the TPM vouches for the floors of the one before: they begin again at the
+/// medium's version, and only then does the disk start. A disk whose floors it vouches for leaves the TPM alone.
+/// Mutants `repair-floors-unvouched`, `repair-anew-any-version`.
+#[test]
+fn reinstalled_disk_gets_floors() {
+    let keys = pubkey();
+    for moved in [true, false] {
+        let mut m = reinstalled();
+        let medium = Medium { anchor: has(Tpm { moved, ..TPM_OF_ANOTHER_DISK }), record: BootMeta::refused(), sec_epoch: 7, ..medium(&keys, 7) };
+        assert!(held(&m).is_none(), "the premise");
+        let done = ended(&mut m, &set(7), &medium).unwrap();
+        assert!(done.anew);
+        assert_eq!((done.set.slot, starts(&m, 7)), (SLOT_B, SLOT_B));
+        let floors = held(&m).expect("the repaired disk is refused as too old");
+        assert_eq!([&b"min_fw_version"[..], b"min_issued", b"azfloor.ADC"].map(|name| floors.get(name)), [7, ISSUED, 4]);
+        assert_eq!((meta_of(&m).min_fw_version, meta_of(&m).min_sec_epoch, TPM.get().moved), (7, 7, false));
+        assert_eq!(m.files[FLOORS[0].as_bytes()], m.files[FLOORS[1].as_bytes()], "in one file only");
+        assert_eq!(m.files["/repair/HOME.TXT".as_bytes()], b"a file of a person");
+
+        let anchor = TPM.get().anchor;
+        let again = ended(&mut m, &set(8), &Medium { kernel: sha256(&spec(8, 8).parts[0].bytes), ..medium }).unwrap();
+        assert!(!again.anew && TPM.get().anchor == anchor, "the TPM vouched for this disk already");
+    }
+}
+
+/// Every write and the TPM's step cut: the older system never starts, and the same repair ends. Mutant `repair-floors-before-system`.
+#[test]
+fn cut_reinstalled_disk_repairs_again() {
+    let keys = pubkey();
+    let medium = Medium { anchor: Some(&TPM_SIDE), sec_epoch: 7, ..medium(&keys, 7) };
+    let app_of = |files: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>| files[APP.as_bytes()].clone();
+    TPM.set(TPM_OF_ANOTHER_DISK);
+    let mut whole = reinstalled();
+    whole.trail = Some(Vec::new());
+    ended(&mut whole, &set(7), &medium).unwrap();
+    for files in whole.trail.as_ref().unwrap() {
+        assert!(app_of(files) == app(7) || !files.contains_key(FLOORS[0].as_bytes()), "floors for the older system");
+    }
+    let mut unvouched = 0;
+    for at in 1..=whole.ops {
+        TPM.set(TPM_OF_ANOTHER_DISK);
+        let mut m = reinstalled();
+        m.crash_at = Some(at);
+        let cut = ended(&mut m, &set(7), &medium);
+        m.reboot();
+        // One file is enough, and the start writes the other.
+        assert_eq!(cut.is_ok(), held(&m).is_some(), "cut at {at}");
+        assert!(held(&m).is_none() || app_of(&m.files) == app(7), "cut at {at}: the older system starts");
+        unvouched += usize::from(app_of(&m.files) == app(7) && held(&m).is_none());
+        ended(&mut m, &set(7), &medium).unwrap_or_else(|e| panic!("cut at {at}, and again: {e:?}"));
+        starts(&m, 7);
+        assert!(held(&m).is_some() && app_of(&m.files) == app(7), "cut at {at}, and again");
+    }
+    assert!(unvouched > 0, "no cut between the application and the TPM");
+
+    // A TPM that refuses when it is tried: the person is told, and the same repair is made again.
+    let mut m = reinstalled();
+    TPM.set(Tpm { refuses: true, ..TPM_OF_ANOTHER_DISK });
+    assert_eq!(ended(&mut m, &set(7), &medium).err(), Some(RepairRefusal::Storage.into()));
+    TPM.set(TPM_OF_ANOTHER_DISK);
+    assert!(ended(&mut m, &set(7), &medium).unwrap().anew && held(&m).is_some());
+}
+
+/// An image as it is delivered has the plain record alone, marked as the factory's: every write cut, and the same repair ends.
+#[test]
+fn delivered_image_is_repaired() {
+    let keys = pubkey();
+    let medium = Medium { anchor: Some(&TPM_SIDE), sec_epoch: 7, ..medium(&keys, 7) };
+    let delivered = || {
+        TPM.set(TPM_OF_ANOTHER_DISK);
+        let mut m = disk();
+        for file in [A, B] {
+            m.files.remove(file.as_bytes());
+        }
+        put(&mut m, "/repair/BOOTMETA", b"format=1\nfactory=1\nactive_slot=a\n".to_vec());
+        m
+    };
+    let mut whole = delivered();
+    assert!(ended(&mut whole, &set(7), &medium).unwrap().anew);
+    for at in 1..=whole.ops {
+        let mut m = delivered();
+        m.crash_at = Some(at);
+        let _ = ended(&mut m, &set(7), &medium);
+        m.reboot();
+        ended(&mut m, &set(7), &medium).unwrap_or_else(|e| panic!("cut at {at}, and again: {e:?}"));
+        starts(&m, 7);
+        let floors = held(&m).unwrap_or_else(|| panic!("cut at {at}: refused as too old"));
+        assert_eq!((floors.get(b"min_fw_version"), meta_of(&m).min_sec_epoch), (7, 7), "cut at {at}");
+    }
 }
 
 /// Mutant `repair-lost-keys`.
@@ -290,44 +492,99 @@ fn lost_record_needs_the_tpm() {
     let mut m = lose(disk());
     assert_eq!(run(&mut m, 7).err(), Some(RepairRefusal::RecordLost.into()));
     // Zeros: the TPM vouches for nothing yet.
-    let blank = Medium { anchor: Some([0; 32]), ..medium(&keys, 7) };
+    let blank = Medium { anchor: anchored([0; 32]), ..medium(&keys, 7) };
     assert_eq!(with(&mut m, &set(7), &blank).err(), Some(RepairRefusal::RecordLost.into()));
+    let other = Medium { anchor: has(TPM_OF_ANOTHER_DISK), ..medium(&keys, 7) };
+    assert_eq!(with(&mut m, &set(7), &other).err(), Some(RepairRefusal::RecordLost.into()), "nothing says which floors it had");
     let (m, anchor) = vouched(b"min_fw_version=6\n");
-    let held = Medium { anchor: Some(anchor), ..medium(&keys, 7) };
+    let held = Medium { anchor: anchored(anchor), ..medium(&keys, 7) };
     let mut m = lose(m);
-    // How many key records there were went with the record.
-    put(&mut m, "/repair/KEYSET.A", b"a record".to_vec());
-    assert_eq!(with(&mut m, &set(7), &held).err(), Some(RepairRefusal::KeyRecords.into()));
-    m.files.remove("/repair/KEYSET.A".as_bytes());
+    // How many key records there were went with the record, unless the TPM counts them.
+    let added = key_record(R, 1, Op::Add, 0, &pk(NEW));
+    put(&mut m, KEYS[0], added.clone());
+    let follows = Medium { key_chain: chain(&added), ..held };
+    assert_eq!(with(&mut m, &set(7), &follows).err(), Some(RepairRefusal::RecordLost.into()));
+    assert!(with(&mut m.clone(), &set(7), &Medium { key_floors: [0, 0, 1], ..follows }).is_ok());
+    m.files.remove(KEYS[0].as_bytes());
     with(&mut m, &set(7), &held).unwrap();
     assert_eq!((starts(&m, 7), meta_of(&m).min_fw_version, meta_of(&m).good), (SLOT_B, 6, 1), "no new volume");
 }
 
 /// Where this build goes on without the TPM's floors, the person who is asked reads so and the record says it, whatever the end.
-/// Mutants `repair-floor-unsaid`, `repair-floor-unrecorded`.
+/// Mutants `repair-floor-unsaid`, `repair-floor-unrecorded`, `repair-anew-unsaid`, `floor-made-unasked`,
+/// `floor-zero-unasked`, `repair-anew-unshown`, `repair-one-disk-unsaid`.
 #[test]
 fn untold_floor_is_said() {
     let [screen, serial] = floor_warning(true).expect("nobody is told");
     assert!(screen.len() <= 40 && screen.contains("not known"), "{screen}");
     assert!(serial.contains("the TPM does not say which versions are too old"));
     assert_eq!(floor_warning(false), None);
-    let ends = [None, Some(Refusal::Truncated), Some(Refusal::Io(Io::Dir)), Some(Refusal::LoaderSlot)];
-    for set in ends {
-        let code = set.map_or(0, |r| r.code());
-        assert_eq!((record_detail(set, false), record_detail(set, true)), (code, code + FLOOR_UNTOLD));
+    for set in [Refusal::Truncated, Refusal::Io(Io::Dir), Refusal::LoaderSlot] {
+        let end = Err(Refused { why: RepairRefusal::Set, set: Some(set) });
+        assert_eq!((record_detail(&end, false), record_detail(&end, true)), (set.code(), set.code() + FLOOR_UNTOLD));
     }
+    let set = run(&mut disk(), 7).unwrap();
+    let detail = |anew, untold| record_detail(&Ok(Repaired { set, anew }), untold);
+    assert_eq!([detail(false, false), detail(false, true), detail(true, false)], [0, FLOOR_UNTOLD, FLOORS_ANEW]);
     // Both ends are recorded by the state the question was asked in.
     let repair = include_str!("../../../../kernel/src/boot/repair_disk.rs");
-    assert!(repair.contains("show_repair(&asked, floor_untold)") && repair.contains("super::tpm::floor_lost()"));
-    assert_eq!(repair.matches("floor_untold)]);").count(), 2);
+    assert!(repair.contains("show_repair(&asked, floor_untold)") && repair.contains("super::tpm::floor_lost() || super::tpm::floors_made() || super::tpm::floor_at_zero();"));
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    assert!(tpm.contains("fn floor_at_zero() -> bool {\n    floor::active() && floor::lift(0) == 0\n}"), "a cleared TPM looks healthy in the second start");
+    // And the person reads that the older floors count no more, and what to do where another disk has them.
+    assert!(repair.contains("(Text::<40>::of(format_args!(\"Disk {tag}: its floors began again\")), DONE, \" Its floors began again.\")"));
+    assert!(repair.contains("RepairRefusal::NotVouched => ONE_DISK,"));
+    assert!(repair.contains("record_detail(&ended, floor_untold)"));
+    assert_eq!(repair.matches(", detail]);").count(), 2);
+}
+
+/// The volume side hands over what only this start knows.
+/// Mutants `repair-other-disk-unasked`, `repair-other-disk-unseen`, `repair-chain-not-in-force`, `medium-raises-key-count`.
+#[test]
+fn start_hands_over_its_floors() {
+    let volume = include_str!("../../../../crates/core/ota/src/repair_volume.rs");
+    for told in ["sec_epoch: floor::lift(0),", "key_floors: key_floor::keys(),", "        key_chain,\n", "anchor: floor_anchor::backend(),",
+        "vouches_elsewhere: elsewhere || slots::held_floors_vouched(),", "floor_unknown: floor::updates_refused(),"] {
+        assert!(volume.contains(told), "{told}");
+    }
+    // The records behind the keys that judge the set, not what the medium's files say by now.
+    assert!(volume.contains("    with_chain_in_force(|key_chain| {\n"));
+    let keys = include_str!("../../../../crates/core/ota/src/keyset_dev.rs");
+    let body = keys.split("pub fn with_chain_in_force").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    let steps = ["CHAIN.try_acquire()?", "InForce::Set(held) = *SET.lock() else { return None }", "KeyChain::of(anchor(), &held, "].map(|s| body.find(s).expect(s));
+    assert!(steps.is_sorted());
+    // A start of the medium that ends in a no leaves the machine's disk with as many records as the TPM counts.
+    assert!(keys.contains("    if !crate::slots::on_medium() {\n        crate::key_floor::commit_keys(proven);\n"));
+    assert_eq!(keys.matches("key_floor::commit_keys(").count(), 1);
+    let task = include_str!("../../../../kernel/src/boot/repair_disk.rs");
+    assert!(task.contains("mounted(target, another_is_vouched(&asked.name))") && task.contains("REPAIR_PATH, elsewhere, clock, "));
+}
+
+/// The person is told of each disk that nobody can be asked about before the first question, and none is read past its time.
+/// Mutants `unasked-disk-untold`, `unfit-disk-untold`, `other-disk-no-limit`.
+#[test]
+fn unfit_disks_are_told_first() {
+    let task = include_str!("../../../../kernel/src/boot/repair_disk.rs");
+    let body = |name: &str| task.split(name).nth(1).and_then(|b| b.split("\n}\n").next()).unwrap_or_else(|| panic!("{name}"));
+    let turn = body("fn repair_task(");
+    let steps = ["= data_disks::untold() {\n            nobody_is_asked(disk.name, disk.sectors, disk.why);", "install::look_at(&new.name, is_used, &time_is_over()) {\n                nobody_is_asked(Some(new.name), new.sectors, why);",
+        "if one(&blank) {"].map(|s| turn.find(s).expect(s));
+    assert!(steps.is_sorted());
+    assert!(body("fn one(").contains("Err(why) => {\n            nobody_is_asked(Some(disk.name), disk.sectors, why);"));
+    let said = body("fn nobody_is_asked(");
+    assert!(said.contains("keep_up(&[NOT_ASKED.as_bytes(), place.bytes(), why.as_bytes()]") && said.matches("kwarn!(").count() == 2);
+    assert!(body("fn time_is_over(").contains("saturating_add(install_target::ASK_MS)"));
+    let other = body("fn another_is_vouched(");
+    assert!(other.contains("install::look_at(name, is_used, &late)") && other.contains("mount(target, late)"));
 }
 
 /// Each reason, and nothing written with it.
-/// Mutants `repair-any-owner`, `repair-old-floors`, `repair-key-records`, `repair-other-kernel`.
+/// Mutants `repair-any-owner`, `repair-old-floors`, `repair-other-disk-dropped`, `repair-silent-anchor`, `repair-key-records`,
+/// `repair-key-chain-ignored`, `repair-longer-chain-lost`, `repair-forked-chain`, `repair-one-chain-file`, `repair-other-kernel`.
 #[test]
 fn refusals_leave_the_disk() {
     let keys = pubkey();
-    let refused = |m: &mut Mem, s: &Spec, medium: Medium<'_, [u8; 32]>, want: RepairRefusal| {
+    let refused = |m: &mut Mem, s: &Spec, medium: Medium<'_, [u8; 32], 4>, want: RepairRefusal| {
         let before = m.files.clone();
         let got = with(m, s, &medium).expect_err("repaired");
         assert_eq!(got.why, want);
@@ -347,8 +604,12 @@ fn refusals_leave_the_disk() {
     put(&mut m, A, vec![b'x'; META_RECORD_MAX_BYTES]);
     refused(&mut m, &set(7), medium(&keys, 7), RepairRefusal::OtherFormat);
 
+    // Other floors, which the TPM's owner or another disk of this machine keep there: with the wrong disk chosen, the right one
+    // would start no more.
     let (mut m, _) = vouched(b"min_fw_version=1\n");
-    refused(&mut m, &set(7), Medium { anchor: Some([9; 32]), ..medium(&keys, 7) }, RepairRefusal::NotVouched);
+    refused(&mut m, &set(7), Medium { anchor: has(Tpm { owned: true, ..TPM_OF_ANOTHER_DISK }), ..medium(&keys, 7) }, RepairRefusal::NotVouched);
+    refused(&mut m, &set(7), Medium { anchor: has(TPM_OF_ANOTHER_DISK), vouches_elsewhere: true, ..medium(&keys, 7) }, RepairRefusal::NotVouched);
+    refused(&mut m, &set(7), Medium { anchor: has(Tpm { anchor: None, ..TPM_OF_ANOTHER_DISK }), ..medium(&keys, 7) }, RepairRefusal::FloorUnknown);
     refused(&mut disk(), &set(7), Medium { floor_unknown: true, ..medium(&keys, 7) }, RepairRefusal::FloorUnknown);
 
     for changed in [
@@ -359,12 +620,38 @@ fn refusals_leave_the_disk() {
         let mut m = disk();
         record(&mut m, B, changed, 8);
         refused(&mut m, &set(7), medium(&keys, 7), RepairRefusal::KeyRecords);
-        assert!(with(&mut m, &set(7), &Medium { record: changed, ..medium(&keys, 7) }).is_ok(), "the medium follows them too");
     }
     for i in 0..3 {
         let mut key_floors = [0; 3];
         key_floors[i] = 1;
         refused(&mut disk(), &set(7), Medium { key_floors, ..medium(&keys, 7) }, RepairRefusal::KeyRecords);
+    }
+    // A medium that follows one record does not reach the second, whoever has or counts it, nor another one in its place.
+    let first = key_record(R, 1, Op::Add, 0, &pk(NEW));
+    let second = [first.clone(), key_record(R, 2, Op::Add, 0, &pk(NEWER))].concat();
+    let follows = Medium { key_chain: chain(&first), record: BootMeta::refused(), ..medium(&keys, 7) };
+    for i in 0..3 {
+        let mut key_floors = [0, 0, 1];
+        key_floors[i] += 1;
+        refused(&mut disk(), &set(7), Medium { key_floors, ..follows }, RepairRefusal::KeyRecords);
+    }
+    let mut m = disk();
+    record(&mut m, B, BootMeta { min_key_seq: 2, ..used() }, 8);
+    let counts = || Medium { key_floors: [0, 0, 1], ..follows };
+    refused(&mut m, &set(7), counts(), RepairRefusal::KeyRecords);
+    for i in 0..2 {
+        let mut m = disk();
+        put(&mut m, KEYS[i], second.clone());
+        refused(&mut m, &set(7), counts(), RepairRefusal::KeyRecords);
+        let mut m = disk();
+        put(&mut m, KEYS[i], key_record(R, 1, Op::Add, 0, &pk(NEWER)));
+        refused(&mut m, &set(7), counts(), RepairRefusal::KeyRecords);
+    }
+    // The same one, or what is left of one, is none that it lacks.
+    for left in [&first[..], &second[..first.len() + 9], &first[..9]] {
+        let mut m = disk();
+        give(&mut m, [left, left]);
+        assert!(with(&mut m, &set(7), &counts()).is_ok());
     }
 
     refused(&mut disk(), &set(8), medium(&keys, 7), RepairRefusal::OtherSystem);
@@ -372,9 +659,92 @@ fn refusals_leave_the_disk() {
 
     let mut m = disk();
     let forged = bundle_with(&set(7), &theirs);
-    let got = repair(&mut At::new(&mut m, DISK), &mut Bytes(forged), &medium(&keys, 7), &mut Work::new(), &mut [0; 4096]);
+    let got = repair(&mut At::new(&mut m, DISK), &mut Bytes(forged), &medium(&keys, 7), &mut Work::new(), &mut [0; CHAIN_MAX]);
     assert_eq!(got.err(), Some(Refused { why: RepairRefusal::Set, set: Some(Refusal::Signature) }));
     assert_eq!((m.ops, m.settled), (0, false));
+}
+
+/// Keys of later releases.
+const NEW: u8 = crate::trust_tests::B;
+const NEWER: u8 = 0x43;
+
+/// The disk is given the records of the medium in both files, after its application, and a cut at any write leaves the old system, or
+/// a disk the same repair ends on. The one with an older image, signed by a key that was retired since, is this owner's too.
+/// Mutants `repair-records-kept-back`, `repair-records-before-system`, `repair-records-uncounted`, `repair-count-raised-early`,
+/// `repair-better-records-first`, `repair-records-rewritten`, `repair-retired-owner`.
+#[test]
+fn repaired_disk_gets_key_records() {
+    const OLD: u8 = crate::trust_tests::A;
+    let first = key_record(R, 1, Op::Add, 0, &pk(NEW));
+    let both = [first.clone(), key_record(R, 2, Op::Rotate, 1, &pk(NEWER))].concat();
+    let more = [first.clone(), key_record(R, 2, Op::Add, 0, &pk(NEWER))].concat();
+    let none: &[u8] = &[];
+    // The medium's records and who signed its set, the disk's files and who signed its system, and may a cut leave it with neither?
+    for (i, (records, by, files, was, waits)) in [
+        (&both, NEWER, [none, none], OLD, true),
+        (&both, NEWER, [&first[..], &first[..]], OLD, true),
+        (&both, NEWER, [&first[..], &both[..40]], OLD, true),
+        (&both, NEWER, [&both[..], &first[..]], NEWER, false),
+        (&both, NEWER, [&both[..], &both[..]], NEWER, false),
+        (&more, NEW, [&first[..], none], OLD, false),
+        (&more, NEW, [none, &first[..]], OLD, false),
+    ].into_iter().enumerate() {
+        let start = || {
+            let mut m = disk();
+            put(&mut m, "/repair/KERN_A.SIG", crate::signed_set::sidecar(&sk(was), RsigKind::Kernel, 2, &old_kernel(), old_kernel().len()));
+            give(&mut m, files);
+            m
+        };
+        let keys = pk(by);
+        let medium = Medium { key_chain: chain(records), key_floors: [0, 0, set_of(files[0]).seq()], ..medium(&keys, 7) };
+        let given = |m: &Mem| KEYS.iter().all(|f| m.files.get(f.as_bytes()) == Some(records)) && trusted(m) == Some(true);
+        assert_eq!(trusted(&start()), Some(false), "{i}: the premise");
+        let mut whole = start();
+        whole.trail = Some(Vec::new());
+        carried(&mut whole, set_by(by), &medium).unwrap_or_else(|e| panic!("{i}: {e:?}"));
+        assert!(given(&whole), "{i}");
+        let floors = set_of(records);
+        assert_eq!((meta_of(&whole).min_key_seq, meta_of(&whole).min_key_epoch), (floors.seq(), floors.floor()), "{i}: judged again at its start");
+        let trail = whole.trail.as_ref().unwrap();
+        for (f, had) in KEYS.iter().zip(files).filter(|(_, had)| had == records) {
+            assert!(trail.iter().all(|t| t[f.as_bytes()] == had), "{i}: written over itself");
+        }
+        let renamed = trail.iter().position(|t| t[APP.as_bytes()] == app(7)).unwrap();
+        let mut neither = 0;
+        // Before the rename one disk is as another.
+        for at in if i == 0 { 1 } else { renamed }..=whole.ops {
+            let mut m = start();
+            m.crash_at = Some(at);
+            assert!(carried(&mut m, set_by(by), &medium).is_err(), "{i}: cut at {at}, and told that it is repaired");
+            m.reboot();
+            let new = m.files[APP.as_bytes()] == app(7);
+            assert!(new || trusted(&m) == Some(false), "{i}: cut at {at}, the old system does not start");
+            neither += usize::from(trusted(&m).is_none());
+            carried(&mut m, set_by(by), &medium).unwrap_or_else(|e| panic!("{i}: cut at {at}, and again: {e:?}"));
+            assert!(given(&m), "{i}: cut at {at}, and again");
+        }
+        assert_eq!(neither != 0, waits, "{i}: {neither} cuts leave no system");
+        for f in KEYS.iter().zip(files).filter(|(_, had)| had != records).map(|(f, _)| f) {
+            let mut m = start();
+            m.corrupt = Some(f.as_bytes().to_vec());
+            assert_eq!(carried(&mut m, set_by(by), &medium).err(), Some(RepairRefusal::Storage.into()), "{i}: {f}");
+        }
+    }
+}
+
+/// The records of a start end where its set does, and a file that leads to another set has none of them.
+/// Mutants `repair-records-beyond-set`, `repair-records-of-another-set`.
+#[test]
+fn records_end_at_the_set() {
+    let first = key_record(R, 1, Op::Add, 0, &pk(NEW));
+    let more = [first.clone(), key_record(R, 2, Op::Rotate, 1, &pk(NEWER))].concat();
+    let anchor = KeySet::<4>::anchor(&pubkey(), &pk(R));
+    let of = |held: &KeySet<4>, file| KeyChain::of(anchor, held, file).map(|c| (c.records.len(), c.floors));
+    assert_eq!(of(&set_of(&first), &more), Some((first.len(), [0, 0, 1])));
+    assert_eq!(of(&set_of(&more), &more), Some((more.len(), [1, 0, 2])));
+    assert_eq!(of(&anchor, &more), Some((0, [0; 3])));
+    assert_eq!(of(&set_of(&more), &first), None);
+    assert_eq!(of(&set_of(&first), &key_record(R, 1, Op::Add, 0, &pk(NEWER))), None);
 }
 
 /// What the volume's check has to end first is ended, and then the set is judged as any update.

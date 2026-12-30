@@ -3,6 +3,7 @@
 //! The start of the devices, and the events.
 
 use crate::asm::{device, dword, field, join, method, named, pkg, region, table};
+use crate::events::{acknowledge, told, Looked};
 use crate::machine::{service, with_tables, Acpid, Block, GPE};
 
 fn sb(body: &[u8]) -> Vec<u8> {
@@ -106,12 +107,32 @@ fn fired_event_runs_its_method() {
         b.status = [0x02, 0x00];
         b.enable[0] = 0;
     }
-    assert_eq!(s.fired(), 0);
+    assert_eq!(s.fired(), Looked { served: 1, lost: 0 });
     assert_eq!(s.fw.hw.memory[0][..2], [0, 7], "its own method, to the end");
     assert_eq!((block.0.borrow().status[0], block.0.borrow().enable), (0, [0x02, 0x04]));
     block.0.borrow_mut().status = [0x00, 0x04];
-    assert_eq!(s.fired(), 0);
+    assert_eq!(s.fired(), Looked { served: 1, lost: 0 });
     assert_eq!(s.fw.hw.memory[0][0], 5, "the edge event ran too");
+}
+
+#[test]
+fn served_count_is_told_sparsely() {
+    let (mut s, _block) = with_events();
+    assert_eq!(s.fired(), Looked::default(), "nothing fired");
+    let said: Vec<u32> = (0..100).filter(|&n| told(n, n + 1)).map(|n| n + 1).collect();
+    assert_eq!(said, [1, 2, 4, 8, 16, 32, 64]);
+    assert!(told(0, 3) && !told(5, 5) && !told(0, 0) && !told(u32::MAX, u32::MAX));
+}
+
+/// The kernel takes the binding's handle and refuses the line's own (`seed_cannot_ack` of irq-tests holds that side).
+#[test]
+fn line_takes_its_bindings_handle() {
+    const LINE: u32 = 1;
+    const BINDING: u32 = 2;
+    let kernel = |of: u32| move |h: u32| if h == of { Ok(()) } else { Err(h) };
+    assert_eq!(acknowledge(Some(BINDING), LINE, kernel(BINDING)), Ok(()));
+    assert_eq!(acknowledge(None, LINE, kernel(LINE)), Ok(()), "a binding that answered none");
+    assert_eq!(acknowledge(None, LINE, kernel(BINDING)), Err(LINE), "a refusal is handed on");
 }
 
 /// A method the budget or a refused access stops would be run for ever by its own event.
@@ -124,7 +145,7 @@ fn failing_event_is_turned_off() {
     let block = Block::default();
     assert_eq!(s.take_events(block.clone(), GPE.0, GPE.1), 2);
     block.0.borrow_mut().status[0] = 0x18;
-    assert_eq!(s.fired(), 1);
+    assert_eq!(s.fired(), Looked { served: 1, lost: 1 });
     assert_eq!(block.0.borrow().enable, [0x10, 0]);
     assert!(s.fw.hw.written.is_empty(), "the SMI port is nobody's");
 }

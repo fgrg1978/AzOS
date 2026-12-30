@@ -15,14 +15,18 @@ pub const BLK_TIMEOUT_US: u64 = 500_000;
 /// For a command whose time scales with device state, not with one request.
 pub const BLK_LONG_TIMEOUT_US: u64 = 4 * BLK_TIMEOUT_US;
 
+const fn claimed(busy: u32, t: usize, slots: usize) -> bool {
+    t < slots && t < u32::BITS as usize && busy & 1u32.wrapping_shl(t as u32) != 0
+}
+
 /// Slot `t`'s staging bytes are the CPU's to write: its holder claimed it (`busy` bit) and no command of it is in the device.
 pub const fn staging_open(busy: u32, inflight: bool, t: usize, slots: usize) -> bool {
-    t < slots && t < u32::BITS as usize && busy & 1 << t != 0 && !inflight
+    claimed(busy, t, slots) && !inflight
 }
 
 /// Slot `t`'s staging bytes are the CPU's to read: still claimed, and the device returned its command.
 pub const fn staging_returned(busy: u32, inflight: bool, done: bool, t: usize, slots: usize) -> bool {
-    t < slots && t < u32::BITS as usize && busy & 1 << t != 0 && inflight && done
+    claimed(busy, t, slots) && inflight && done
 }
 
 /// Flush writes the whole volatile cache. Discard can erase or remap and is only a hint, so neither may be what kills the driver.

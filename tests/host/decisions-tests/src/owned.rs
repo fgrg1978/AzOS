@@ -169,5 +169,8 @@ fn export_subject_is_a_domain() {
     assert_eq!(subject_of(rule("call-admission"), 7), Subject::Task(7));
     assert_eq!(subject_of(rule("kmem-charge"), 0x0002_0001), Subject::Domain(0x0002_0001));
     assert_eq!(subject_of(rule("device-admission"), 3), Subject::None);
+    for other in ["wait-cycle", "wait-depth", "opp-apply"] {
+        assert_eq!(subject_of(rule(other), 3), Subject::None, "{other}: a task slot or a clock domain, no task id and no Domain key");
+    }
     assert_eq!(subject_of(250, 3), Subject::None, "an unknown rule");
 }

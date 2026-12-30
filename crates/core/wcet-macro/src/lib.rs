@@ -180,7 +180,7 @@ pub fn wcet(attr: TokenStream, item: TokenStream) -> TokenStream {
         // Format: (fn_name_str, budget_us_u32).  Pure data — works on any
         // target, including host.
         #[doc(hidden)]
-        #[allow(non_upper_case_globals)]
+        #[allow(non_upper_case_globals, reason = "the marker carries the function's own name")]
         pub const #decl_const_name: (&str, u32) = (#fn_name_str, #budget_us);
     };
 

@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const SLOT_UNKNOWN: u32 = 0xFF;
 
+use super::floor_anchor::module_key;
 use super::*;
 use azos_records::kerr;
 
@@ -350,6 +351,12 @@ pub fn ota_load_held_floors() {
     *HELD_FLOORS.lock() = held;
 }
 
+/// Does the TPM's anchor vouch for the floor files of this volume?
+#[cfg(feature = "repair-target")]
+pub(crate) fn held_floors_vouched() -> bool {
+    matches!(&*HELD_FLOORS.lock(), Ok(Some(set)) if !set.lines().is_empty())
+}
+
 /// `false` when the floors are lost. **Canary:** `update-canary-anchor-ignored` lifts nothing.
 fn lift_held_floors(meta: &mut BootMeta) -> bool {
     let held = *HELD_FLOORS.lock();
@@ -399,22 +406,7 @@ fn repair_held_floors(meta: &BootMeta) -> bool {
     if HELD_FLOORS.lock().is_ok() {
         return true;
     }
-    let mut set = floor_anchor::FloorSet::EMPTY;
-    let mut fits = set.raise(b"min_fw_version", meta.min_fw_version).is_some() && set.raise(b"min_issued", meta.min_issued).is_some();
-    for f in &meta.mod_floors {
-        fits &= module_key(f.name(), |key| set.raise(key, f.epoch).is_some());
-    }
-    fits && commit_held_floors(&set)
-}
-
-/// `f` of the name module `name`'s floor goes by, at most [`pure::MOD_FLOOR_NAME_MAX`] bytes.
-fn module_key<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
-    const PREFIX: &[u8] = b"azfloor.";
-    let mut key = [0u8; PREFIX.len() + pure::MOD_FLOOR_NAME_MAX];
-    let len = PREFIX.len() + name.len();
-    key[..PREFIX.len()].copy_from_slice(PREFIX);
-    key[PREFIX.len()..len].copy_from_slice(name);
-    f(&key[..len])
+    floor_anchor::FloorSet::of_record(meta).is_some_and(|set| commit_held_floors(&set))
 }
 
 /// While BOOTMETA is refused, write only the plain file U-Boot reads, as [`BootMeta::refused`] (slot R). The dual records stay. True when the file reads back as R. With BOOTMETA owned.
@@ -525,8 +517,13 @@ fn known_floors(stored: &BootMeta) -> Option<KnownFloors> {
 /// Does this start run from a recovery medium? The entry carries recovery's kernel and its volume has no other slot. A machine
 /// that starts this way from its own disk keeps slot A there.
 fn from_medium() -> bool {
-    own_kernel() && running_slot() == Some(SLOT_R)
-        && [SLOT_A, SLOT_B].iter().all(|&s| azos_fs::vfs_stat(ota_slot_path(s)).is_none())
+    running_slot() == Some(SLOT_R) && on_medium()
+}
+
+/// [`from_medium`] before the slots are judged: by the files alone, of which the recovery kernel is there.
+pub(crate) fn on_medium() -> bool {
+    let there = |s| azos_fs::vfs_stat(ota_slot_path(s)).is_some();
+    own_kernel() && there(SLOT_R) && ![SLOT_A, SLOT_B].into_iter().any(there)
 }
 
 /// Rewrite a refused BOOTMETA from the signed recovery image. Both files and the plain one, this build's format, every floor at what the boot can still read ([`pure::ota_repair_allowed_pure`]). The record, read back.

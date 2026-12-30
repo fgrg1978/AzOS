@@ -63,8 +63,9 @@ fn lx_sys_has_them() {
     let src = fs::read_to_string(root().join("userspace/lib/lx-sys/src/lib.rs")).unwrap();
     for f in [
         "pub unsafe fn foreign_entry(", "pub fn foreign_fork(", "pub unsafe fn foreign_resume(", "pub fn futex_pi_name(",
-        "pub unsafe fn futex_lock_pi_foreign_addr(", "pub unsafe fn futex_unlock_pi_foreign_addr(",
-        "pub unsafe fn foreign_set_clear_tid(", "pub fn domain_child_cap(",
+        "pub fn futex_lock_pi_foreign_addr(word: ForeignWord,", "pub fn futex_unlock_pi_foreign_addr(word: ForeignWord)",
+        "pub fn foreign_set_clear_tid(word: ForeignWord)", "pub struct ForeignWord(u64);", "pub unsafe fn new(addr: u64) -> Self {",
+        "pub fn domain_child_cap(",
     ] {
         assert!(src.contains(f), "lx-sys lacks `{f}`");
     }

@@ -12,7 +12,7 @@ pub(crate) fn rvv_bench_task(_: usize) {
     use azos_arch::fp;
 
     // A region needs this task's area; without one the vector kernels run their scalar path.
-    if !super::fp::attach_current(false) {
+    if !crate::entry::riscv64::fp::attach_current(false) {
         kprintln!("[RVV] no vector area for this task: the rvv columns below are the scalar path");
     }
     kprintln!("[RVV] ========================================");
@@ -93,7 +93,7 @@ pub(crate) fn rvv_isolation_probe_task(idx: usize) {
             ok = false;
         }
     }
-    let on = if super::fp::attach_current(true) { fp::VectorAccess::enable() } else { None };
+    let on = if crate::entry::riscv64::fp::attach_current(true) { fp::VectorAccess::enable() } else { None };
     let Some(on) = on else {
         kprintln!("[RVV] ISOLATION FAILED task={} has no vector area", idx);
         RVV_ISO_DONE[idx].store(true, Ordering::SeqCst);

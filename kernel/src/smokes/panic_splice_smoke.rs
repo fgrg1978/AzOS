@@ -109,11 +109,9 @@ fn masked_task(_: usize) {
 fn culprit_task(_: usize) {
     wait_for_lines(&FLOODED, FLOOD_BEFORE);
     wait_for_lines(&MASKED, MASKED_BEFORE);
-    kprintln!("[PANIC-SPLICE] culprit panicking, {} flood lines out",
-        FLOODED.load(Ordering::Acquire));
+    // Prints nothing first: a task's line waits for the owner of the console, and the owner drains for as long as the flood lasts.
     let g = HELD.lock();
     if *g == 0 && canary!("panic-splice-fatal") {
-        kprintln!("[PANIC-SPLICE] culprit faulting in the kernel");
         // No kernel mapping covers a task stack's guard page, on any ISA.
         let bad = azos_sched::scheduler::stack_guard_addr(0) as *const u64;
         // SAFETY: none; the fault is the point. The read never returns.

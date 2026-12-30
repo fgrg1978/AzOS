@@ -64,7 +64,7 @@ pub(super) const NON_ISSUING_MODULES: &[&str] = &[
 ];
 // A path can continue through an associated item of a root type.
 pub(super) const ROOT_TYPE_PATHS: &[&str] = &[
-    "BytesProducer", "Cap", "CapPerms", "CapRef", "Claim", "ClockId", "Lock", "MapFlags", "Move", "MsgDesc", "Name", "OpenFlags",
+    "BytesProducer", "Cap", "CapPerms", "CapRef", "Claim", "ClockId", "ForeignWord", "Lock", "MapFlags", "Move", "MsgDesc", "Name", "OpenFlags",
     "NodeKind", "Prot", "Publish", "RingSleep", "RingStats", "RingStep", "Role", "ServedError", "SharedMap", "SockAddr", "SocketKind",
     "SpawnReq", "Status", "StopReason",
 ];

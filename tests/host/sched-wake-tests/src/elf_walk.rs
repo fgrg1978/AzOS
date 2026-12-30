@@ -142,6 +142,27 @@ fn the_entry_must_lie_in_the_file_backed_part_of_an_executable_segment() {
 }
 
 #[test]
+fn program_table_one_byte_past() {
+    let m = EM_X86_64;
+    let good = image(m, 0x20_0000, &[(PT_LOAD, RX, 0x1000, 0x20_0000, 0x100, 0x100)], 0x2000);
+    // The one program header moved so that its last byte is the file's last, then one further.
+    let moved = |past: usize| {
+        let mut img = good.clone();
+        let at = img.len() - 56 + past;
+        img.copy_within(64..120 - past, at);
+        img[32..40].copy_from_slice(&(at as u64).to_le_bytes());
+        img
+    };
+    assert!(matches!(walk(&moved(0), m, false).0.as_slice(), [Ok(_)]));
+    let img = moved(1);
+    assert_eq!(walk(&img, m, false).0, vec![Err(WalkReject::ProgramTable)]);
+    let hdr = parse_header(&img, m).unwrap();
+    let taken = fill_runs(&img, img.len(), hdr, params(m, false), 0..img.len(), false, |_, _, _, _| panic!("a run"));
+    // The canary's own loop skips the entry instead of refusing the table.
+    assert_eq!(taken, cfg!(feature = "elf-fill-canary"));
+}
+
+#[test]
 fn a_truncated_program_table_refuses_the_image() {
     for m in MACHINES {
         let mut img = image(m, 0x20_0000, &[(PT_LOAD, RX, 0x1000, 0x20_0000, 0x100, 0x100)], 0x2000);

@@ -10,6 +10,11 @@ pub fn pin(p: Place) -> i8 {
     azos_percpu::place::pin_avoiding(p, azos_sync::qsbr::rt_cpus())
 }
 
+/// The boot CPU, by its class: for tasks that must share one CPU.
+pub fn boot() -> i8 {
+    pin(Place::Boot)
+}
+
 pub const NET_POLL: Place = Place::of_kconfig(azos_limits::TASK_NET_POLL_PLACE);
 pub const AUTORUN: Place = Place::of_kconfig(azos_limits::TASK_AUTORUN_PLACE);
 pub const SYS_WDT: Place = Place::of_kconfig(azos_limits::TASK_SYS_WDT_PLACE);

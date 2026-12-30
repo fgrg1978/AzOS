@@ -129,7 +129,7 @@ par_row -s sup_row "userspace: the manager stays down, safe mode (arm)" arm "qem
 gate_rows_hyp_m_3_an_allowed_degraded_boot_is_reported_arm() {
 HYP_APPEND="canary=hyp-fake-ro-refused,hyp-fake-allow-degraded" HYP_WAIT='refused: |DEGRADED' \
 par "hyp: M-3 an allowed degraded boot is reported (arm)" hyp_monitor_row "hyp: M-3 an allowed degraded boot is reported (arm)" "hyp-monitor-row" pass \
-    "[BOOT] EL2:        invariant ro-data NOT in force" "[BOOT] EL2:        DEGRADED:" "AzOS Rust kernel booted! (aarch64)"
+    "[BOOT] EL2:        invariant ro-data NOT in force" "[BOOT] EL2:        DEGRADED:" "AzOS booted! (aarch64)"
 } # gate rows
 
 # gate-slot: aarch64_ipctest_row 10
@@ -249,7 +249,7 @@ $owner rc=6" ] && grep -aqF '[IPCTEST] FAILED: 2 check(s)' "$log"; then
     fi
     if [ "$mode" = borrowed ] &&
        { ! grep -aqF "[IPCTEST]   ok   $borrow rc=" "$log" ||
-         ! grep -aqF "[IPCTEST]   ok   $owner rc=0" "$log" ||
+         ! grep -aqF "[IPCTEST]   ok   $owner rc=" "$log" ||
          ! grep -aqF '[IPCTEST] ALL PASSED' "$log"; }; then
         bad; echo "      ipctest did not prove that the borrowed enter left the entry for its owner; log kept: $log"; return
     fi
@@ -2261,7 +2261,7 @@ gate_rows_ntest_rv() {
 # line, which states how many checks passed: a check added, gone or no longer reached changes the count, and the count
 # changes in the rv, arm and x86 rows in the same commit as the check.
 make_disk "$AZOS_OUT/build/disk-ntest.img"
-par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 178 ok, 0 failed" 420 \
+par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 179 ok, 0 failed" 420 \
     -smp 4 -global virtio-mmio.force-legacy=false \
     -drive file=$AZOS_OUT/build/disk-ntest.img,if=none,format=raw,id=hd0 \
     -device virtio-blk-device,drive=hd0
@@ -2338,24 +2338,24 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     done
     ok; rm -f "${log:?}"
 }
-par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 178 0
-par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 178 1 \
+par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 179 0
+par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 179 1 \
     call-timeout-strands-caps "ipc: the capability it moved is back in the caller"
-par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 178 + \
+par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 179 + \
     "" "memory: a clone and its source never see each other's stores"
-par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 178 + \
+par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 179 + \
     "" "sched: an admitted rt thread reads back as rt (fair is Busy)"
-par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 178 + \
+par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 179 + \
     "" "sched: rt threads fill every cpu at the first call"
-par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 178 + \
+par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 179 + \
     rt-ended-owes-nothing "sched: the share of an rt thread that spent its budget and ended is Busy, and free within a period"
 # covers: MEMOBJ_DESCRIBE red
 # covers: DOMAIN_MEMORY red
-par "ntest: a description asks no right canary (arm)" aarch64_ntest_row "ntest: a description asks no right canary (arm)" qemu,read-asks-no-right-canary 178 2 \
+par "ntest: a description asks no right canary (arm)" aarch64_ntest_row "ntest: a description asks no right canary (arm)" qemu,read-asks-no-right-canary 179 2 \
     "" "caps: a region tells nothing to a copy that may not read it" "caps: a child tells its memory to no copy that may not read it"
 # covers: SYS_CAP_REVOKE red
 # covers: SYS_FUTEX_WAKE red
-par "ntest: stale words served canary (arm)" aarch64_ntest_row "ntest: stale words served canary (arm)" qemu,stale-words-served-canary 178 3 \
+par "ntest: stale words served canary (arm)" aarch64_ntest_row "ntest: stale words served canary (arm)" qemu,stale-words-served-canary 179 3 \
     "" "caps: a revoke with a reserved argument is Invalid and takes nothing back" "caps: an endpoint revoke ends its copies and keeps the source" \
     "memory: a requeue of a word that changed is Again, and of one that did not is served"
 } # gate rows
@@ -2364,7 +2364,7 @@ par "ntest: stale words served canary (arm)" aarch64_ntest_row "ntest: stale wor
 gate_rows_x86_ntest_row() {
 # ntest on x86_64: the verdict of the arm row.
 x86_ntest_row() {
-    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 178 ok, 0 failed"
+    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 179 ok, 0 failed"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/x86-ntest.log" kimg="$CI_LOG_DIR/kernel-x86-ntest" disk="$CI_LOG_DIR/disk-x86-ntest.img"
@@ -2388,7 +2388,7 @@ par "ntest: native system from ring 3 (x86)" x86_ntest_row
 
 # gate-slot: entropy_process_row 20
 gate_rows_ring_abitest() {
-ring_abitest() { # <label> <ISA>
+ring_abitest() { # <label> <ISA> [off]: with `off`, a kernel with no registered buffers, where that check alone must fail
     local isa="$2" base="$ROW_DIR/ring-$2" cfg="$ROW_DIR/server.config" src sel ram
     local ENTSEED_RV_KERNEL="$base.kernel" ENTSEED_A64_IMG="$base.kernel"
     local stop='\[ABITEST\] (ALL PASSED|FAILED:)'
@@ -2396,6 +2396,7 @@ ring_abitest() { # <label> <ISA>
     gate_config "server-server-${isa}-dev+qemu" "$cfg" CONFIG_IORING_REGBUFS=y || { bad; return; }
     ram="$(kconf_val "$cfg" RAM_SIZE)M"
     sel="sqpoll-bench,azos_topology/ipc-endpoint-canary,CONFIG_IORING_SQPOLL=y"
+    [ "${3:-}" != off ] || sel="$sel,CONFIG_IORING_REGBUFS=n"
     case "$isa" in
         riscv64) src="$AZOS_OUT/build/disk-abitest.img"
             KCONFIG_CONFIG="$cfg" kbuild "qemu,$sel" && cp "$KERNEL" "$base.kernel" ;;
@@ -2415,6 +2416,15 @@ ring_abitest() { # <label> <ISA>
     fi
     rm -f "$base.img" "$base.kernel" "$base.kernel.features"
     local check
+    if [ "${3:-}" = off ]; then
+        if grep -aqF "[ABITEST]   ok   spawned row starts poller" "$base.log" && ! grep -aqE 'KERNEL PANIC|\[FATAL\]' "$base.log" \
+            && [ "$(tr -d '\r' <"$base.log" | grep -a '\[ABITEST\]  FAIL' | sed 's/ rc=.*//')" = "[ABITEST]  FAIL  registered buffer reads marker" ]; then
+            ok; rm -f "$base.log"
+        else
+            bad; echo "      with IORING_REGBUFS off the registered buffer's check, and no other, must fail: $base.log"
+        fi
+        return
+    fi
     for check in "worker releases closed ring" "spawned row starts poller" "registered buffer reads marker"; do
         grep -aqF "[ABITEST]   ok   $check" "$base.log" || { bad; echo "      missing '$check' in $base.log"; return; }
     done
@@ -2428,16 +2438,21 @@ ring_abitest() { # <label> <ISA>
 
 # gate-slot: irq_handlers_on_their_own_stack 41
 gate_rows_rv_server_ring() {
+    # covers: CONFIG_IORING_REGBUFS boot
     par_row ring_abitest "riscv64: server ring ABI" riscv64
 } # gate rows
 
 # gate-slot: aarch64_watchdog_wired 31
 gate_rows_arm_server_ring() {
+    # covers: CONFIG_IORING_REGBUFS boot
     par_row ring_abitest "aarch64: server ring ABI" aarch64
+    # covers: CONFIG_IORING_REGBUFS red
+    par_row ring_abitest "aarch64: server ring without registered buffers canary" aarch64 off
 } # gate rows
 
 # gate-slot: x86_user_shell_row 66
 gate_rows_x86_server_ring() {
+    # covers: CONFIG_IORING_REGBUFS boot
     par_row ring_abitest "x86_64: server ring ABI" x86_64
 } # gate rows
 

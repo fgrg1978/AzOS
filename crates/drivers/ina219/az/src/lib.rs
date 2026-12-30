@@ -26,7 +26,6 @@ struct Chip {
     bus: KitI2c,
 }
 
-/// `None` until the entry call.
 struct Shared(UnsafeCell<Option<Chip>>);
 // SAFETY: the host calls the module from one thread at a time.
 unsafe impl Sync for Shared {}
@@ -42,9 +41,7 @@ fn with<R: Default>(f: impl FnOnce(&mut Chip) -> R) -> R {
     slot(|c| c.as_mut().map(f)).unwrap_or_default()
 }
 
-/// Bind the I2C grant and configure the chip for the shunt its row names; without one the module refuses to start. A chip that
-/// does not answer is not a refusal: the host retries through [`azmod_init`].
-///
+/// A chip that does not answer is not a refusal: the host retries through [`azmod_init`].
 /// # Safety
 /// `grants` points to `n` grants (the host's entry call).
 #[no_mangle]

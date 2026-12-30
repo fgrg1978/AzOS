@@ -844,6 +844,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
     boot::hwbus::bind_pci(&["e1000e"], &mut pci_bind);
     #[cfg(feature = "igc")]
     boot::hwbus::bind_pci(&["igc"], &mut pci_bind);
+    boot::line_handlers::register_net_vectors();
     #[cfg(feature = "usb-xhci")]
     boot::hwbus::bind_pci(&["xhci"], &mut pci_bind);
     // Before `boot::fb::init`, which asks the driver for its display.

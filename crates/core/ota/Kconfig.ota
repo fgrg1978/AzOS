@@ -387,7 +387,7 @@ config OTA_BOOT_GOOD_STEADY_S
 config OTA_MAX_IMAGE_SIZE_MB
     int "Maximum OTA image size (MiB)"
     range 1 64
-    default 8
+    default 64
     help
       Hard limit on firmware image size accepted by the OTA receiver.
       Images larger than this are rejected before writing to FAT.

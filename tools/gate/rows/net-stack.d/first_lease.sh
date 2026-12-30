@@ -72,16 +72,22 @@ dhcp_boot_judge() { # dhcp_boot_judge <log> <pass|canary>: why the boot fails th
 
 # `net: a lease with no dhcp line (server <isa>)`: the server preset as it is. Its CONFIG.INI says nothing of dhcp and the
 # address it names is the built-in one, so the lease is asked for by NET_DHCP_DEFAULT alone. The canary gives the machine an
-# address of its own, still with no dhcp line: it must keep it and ask nobody.
-lease_unsaid_row() { # lease_unsaid_row <riscv64|aarch64|x86_64> <pass|canary>
+# address of its own, still with no dhcp line: it must keep it and ask nobody. `off` is `pass` in a build without
+# NET_DHCP_DEFAULT: nobody asks for a lease.
+lease_unsaid_row() { # lease_unsaid_row <riscv64|aarch64|x86_64> <pass|canary|off>
     local isa="$1" want="$2" label="net: a lease with no dhcp line (server $1)" medium pid why="" i
     [ "$want" = canary ] && label="net: an address of its own asks for no lease canary (server $1)"
+    [ "$want" = off ] && label="net: no lease by default canary (server $1)"
     local cfg="$ROW_DIR/server.config" log="$ROW_DIR/console.log" vol="$ROW_DIR/server.img" own="$ROW_DIR/medium.img" ini="$ROW_DIR/CONFIG.INI"
     printf "  %-26s" "${label}..."
     preset_gated server "$isa" || return
     preset_cell_build server "$isa" "$cfg" "$ROW_DIR/make.log" || { bad; echo "      $PRESET_WHY"; return; }
     grep -qx 'CONFIG_NET_DHCP_DEFAULT=y' "$cfg" || { bad; echo "      the server preset lost NET_DHCP_DEFAULT on $isa"; return; }
     local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
+    if [ "$want" = off ]; then
+        preset_cell_lines "$cfg" "$ROW_DIR/make.log" CONFIG_NET_DHCP_DEFAULT=n || { bad; echo "      $PRESET_WHY"; return; }
+        "${mk[@]}" build </dev/null >"$ROW_DIR/make.log" 2>&1 || { bad; echo "      make build failed (log kept: $ROW_DIR/make.log)"; return; }
+    fi
     medium="$("${mk[@]}" -s --no-print-directory print-QEMU_MEDIUM)"
     # The server has a package volume, so its system volume is partition 1, at LBA 2048.
     if ! cp "$medium" "$own" || { [ "$want" = canary ] && ! dhcp_image "$own@@1M" net_ip=10.0.2.99; } || ! mcopy -n -i "$own@@1M" ::CONFIG.INI "$ini"; then
@@ -98,7 +104,7 @@ lease_unsaid_row() { # lease_unsaid_row <riscv64|aarch64|x86_64> <pass|canary>
     for i in $(seq 1 480); do
         grep -aqE '\[NET-CLIENTS\] (DHCP lease kept|no DHCP lease yet)|KERNEL PANIC|\[FATAL\]' "$log" && break
         # Nobody says that no lease is asked for: long after the machine is up, none was.
-        [ "$want" = canary ] && grep -aqE '\[compmgr\] settled ' "$log" && { sleep 30; break; }
+        [ "$want" != pass ] && grep -aqE '\[compmgr\] settled ' "$log" && { sleep 30; break; }
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.5
     done
@@ -111,15 +117,15 @@ lease_unsaid_row() { # lease_unsaid_row <riscv64|aarch64|x86_64> <pass|canary>
     grep -aE '\[DHCP\]|\[CFG\]|\[NET-CLIENTS\]|\[NET\] (Stack|VirtIO)|PANIC|FATAL' "$log" | tr -d '\r' | sed -n '1,14p' | sed 's/^/        /'
     echo "      log kept: $log"
 }
-lease_unsaid_judge() { # lease_unsaid_judge <log> <pass|canary>: why the boot fails the row, nothing when it does not
+lease_unsaid_judge() { # lease_unsaid_judge <log> <pass|canary|off>: why the boot fails the row, nothing when it does not
     local at=10.0.2.15
     [ "$2" = canary ] && at=10.0.2.99
     if grep -aqE 'KERNEL PANIC|\[FATAL\]' "$1"; then echo "the kernel stopped"
     elif ! grep -aqF 'CONFIG.SIG v2 verified' "$1"; then echo "the boot did not take its CONFIG.INI: the row proves nothing"
     elif ! grep -aqF "[CFG] net: $at gw" "$1"; then echo "the machine does not begin at $at"
-    elif [ "$2" = canary ]; then
+    elif [ "$2" != pass ]; then
         if ! grep -aqF '[compmgr] settled ' "$1"; then echo "canary: the machine did not come up"
-        elif grep -aqF '[DHCP] ' "$1"; then echo "canary: a machine with an address of its own asked for a lease"; fi
+        elif grep -aqF '[DHCP] ' "$1"; then echo "canary: a machine that was not to ask for a lease asked"; fi
     elif ! grep -aqF '[DHCP] DISCOVER sent' "$1"; then echo "the boot sent no DISCOVER"
     elif ! grep -aqF "[DHCP] ACK: bound to $at " "$1"; then echo "no lease was bound"
     elif ! grep -aqF '[NET-CLIENTS] DHCP lease kept' "$1"; then echo "nobody keeps the lease"; fi
@@ -201,6 +207,8 @@ gate_rows_net_lease_with_no_dhcp_line() {
 par -s "net: a lease with no dhcp line (server riscv64)" lease_unsaid_row riscv64 pass
 par -s "net: a lease with no dhcp line (server aarch64)" lease_unsaid_row aarch64 pass
 par -s "net: a lease with no dhcp line (server x86_64)" lease_unsaid_row x86_64 pass
+# covers: CONFIG_NET_DHCP_DEFAULT red
+par -s "net: no lease by default canary (server aarch64)" lease_unsaid_row aarch64 off
 par -s "net: an address of its own asks for no lease canary (server riscv64)" lease_unsaid_row riscv64 canary
 par -s "net: an address of its own asks for no lease canary (server aarch64)" lease_unsaid_row aarch64 canary
 par -s "net: an address of its own asks for no lease canary (server x86_64)" lease_unsaid_row x86_64 canary

@@ -401,12 +401,14 @@ impl PageBudget {
         self.cut_short.store(cut_short, Ordering::Relaxed);
     }
 
-    /// The level the charge puts the Domain at, given the level last reported.
+    /// The level the charge puts the Domain at, given the level last reported. What it has stored counts while memory is short,
+    /// as it does for a request ([`note_short`](Self::note_short)): a Domain refused at its limit is told `Critical`.
     #[must_use]
     pub fn pressure(&self) -> Pressure {
+        let stored = self.short_out.load(Ordering::Relaxed);
         pressure_after(
             self.reported(),
-            self.used.load(Ordering::Relaxed),
+            self.used.load(Ordering::Relaxed).saturating_add(stored),
             self.low.load(Ordering::Relaxed),
             self.high.load(Ordering::Relaxed),
             self.limit.load(Ordering::Relaxed),

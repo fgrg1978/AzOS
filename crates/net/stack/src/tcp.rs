@@ -999,7 +999,7 @@ pub fn flush_held_acks(due_only: bool) -> usize {
             let mac = t.our_mac;
             let stop = (idx + SWEEP).min(len);
             while idx < stop && n < BATCH {
-                let c = &mut t.conns[idx];
+                let (at, c) = (idx, &mut t.conns[idx]);
                 idx += 1;
                 if !c.ack_pending { continue; }
                 if !matches!(c.state, TcpState::Established | TcpState::CloseWait
@@ -1012,7 +1012,7 @@ pub fn flush_held_acks(due_only: bool) -> usize {
                     continue;
                 }
                 if due_only { timer_fired(c.ack_due, now); }
-                out[n] = Some((Ref { idx: idx - 1, gen: Some(c.gen) }, c.take_ack(now)));
+                out[n] = Some((Ref { idx: at, gen: Some(c.gen) }, c.take_ack(now)));
                 n += 1;
             }
             mac

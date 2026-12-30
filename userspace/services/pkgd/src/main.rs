@@ -44,8 +44,6 @@ const _: () = assert!(!FETCH_TFTP || azos_limits::BUILD_TYPE_DEV, "PKG_FETCH_TFT
 
 static WORK: sys::Claim<Work> = sys::Claim::new(Work::new());
 static TOPOLOGY: sys::Claim<azos_topology::Topology<'static>> = sys::Claim::new(azos_topology::Topology::empty());
-/// The table and the requests the restore points are read into (`.bss`).
-static SNAP_BUF: sys::Claim<[u8; snap::BUF]> = sys::Claim::new([0; snap::BUF]);
 
 /// The levels the shared table (`azos_pkg::api`) restates for the interfaces this program's own libraries serve: a drift between the restatement and the libraries is a build error here, and the kernel's boot-time apply reads the same table.
 const _: () = {
@@ -349,10 +347,16 @@ fn device_context() -> azos_topology::signed::DeviceContext {
     azos_topology::signed::DeviceContext::bound(id, floor)
 }
 
+/// `f` over the memory the restore points are read into, given back after. `None` when there is none: the next request asks again.
+fn with_points<T>(f: impl FnOnce(&mut [u8; snap::BUF]) -> T) -> Option<T> {
+    let mut mem = sys::mem::scratch(snap::BUF).ok()?;
+    mem.as_mut().first_chunk_mut().map(f)
+}
+
 fn main() -> ExitCode {
     println!("[pkgd] AzOS package installer (Packages on endpoint.packages)");
     let table = azos_pkg::api::device_api();
-    let (Some(work), Some(topo), Some(buf)) = (WORK.take(), TOPOLOGY.take(), SNAP_BUF.take()) else { return ExitCode::from(1) };
+    let (Some(work), Some(topo)) = (WORK.take(), TOPOLOGY.take()) else { return ExitCode::from(1) };
     // Staged packages and the journal go to the native volume when the topology mounts one for them, else to the boot volume.
     let Some(files) = SysFiles::new() else {
         println!("[pkgd] no root directory granted");
@@ -366,13 +370,13 @@ fn main() -> ExitCode {
     let mut svc = Service::new(vol, Sources::<_, FETCH_TFTP>::new(HttpsRemote::device().tls13_only(azos_limits::PKG_TLS13_ONLY)), work, topo, *core::hint::black_box(&TRUSTED_PUBKEY), Device::this(&table));
     svc.ctx = device_context();
 
-    match snap::list(&mut snaps, buf) {
-        Ok(p) if p.kept != 0 || p.trial => {
+    match with_points(|buf| snap::list(&mut snaps, buf)) {
+        Some(Ok(p)) if p.kept != 0 || p.trial => {
             println!("[pkgd] restore points kept{}", if p.trial { ", a trial on probation" } else { "" });
         }
         _ => {}
     }
-    let _ = snap::prune(&mut snaps, snap::KEPT, buf);
+    let _ = with_points(|buf| snap::prune(&mut snaps, snap::KEPT, buf));
 
     loop {
         let mut req = sys::MsgDesc::default();
@@ -392,6 +396,6 @@ fn main() -> ExitCode {
         let _ = sys::ipc::reply_msg(call, &mut rep);
         drop(awake);
         // An install or a removal changes what the next boot applies: keep the restore points to the retention.
-        let _ = snap::prune(&mut snaps, snap::KEPT, buf);
+        let _ = with_points(|buf| snap::prune(&mut snaps, snap::KEPT, buf));
     }
 }

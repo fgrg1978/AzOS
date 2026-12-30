@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
+#![forbid(unsafe_code)]
 
 pub mod pid;
 pub mod motor;
@@ -11,7 +12,7 @@ pub mod motor_cmd;
 
 pub use pid::{Pid, Fixed, FIXED_ONE, fixed_mul, fixed_to_i32};
 pub use motor::{
-    motor_init, motor_set, motor_stop, motor_stop_wheels, motor_rest_wheels, motor_stop_panic, motor_safe_state, motor_safe_brake, motor_release, motor_brake,
+    motor_init, motor_set, motor_stop, motor_stop_wheels, motor_rest_wheels, motor_safe_state, motor_safe_brake, motor_release, motor_brake,
     motor_set_reporting, motor_set_reporting_at, motor_stop_reporting, motor_state, motor_halted, motor_arming,
     Motor, MotorDir, MAX_MOTORS, MOTOR_REFUSED_HALTED,
 };

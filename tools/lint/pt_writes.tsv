@@ -3,14 +3,14 @@
 # tools/lint/pt_writes_lint.py: the raw write sites of the scanned files that are
 # not page-table words, per file: <file><TAB><count><TAB><what they are>. Edited by
 # hand: a page-table word goes through pt_set, pt_store or pt_cas instead.
-arch/aarch64/src/mmu/setup.rs	5	the boot tables' own statics and the fresh pages they zero, written before the MMU is on (arch cannot reach the mm funnel)
+arch/aarch64/src/mmu/setup.rs	2	the zeroing of fresh pages not yet linked, and store_live, the one store of a live boot entry (arch cannot reach the mm funnel)
 arch/x86_64/src/mmu.rs	3	the x86_64 boot table writers, used before the kernel's tables exist (the monitor is aarch64 only)
 arch/x86_64/src/mmu/kaslr_boot.rs	2	two words of the boot PDPT, written before the MMU's final tables exist
 crates/core/mm/src/pager.rs	2	object slot words, the stale epoch and the codec cell (MemObj state), not page-table words
 crates/core/mm/src/pager_fault.rs	2	object slot words, the stale epoch and the codec cell (MemObj state), not page-table words
 crates/core/mm/src/pager_ops.rs	3	object slot words, the stale epoch and the codec cell (MemObj state), not page-table words
 crates/core/mm/src/pager_reclaim.rs	2	object slot words, the stale epoch and the codec cell (MemObj state), not page-table words
-crates/core/mm/src/vmm_boot.rs	3	a local counter of mapped windows; the soft window's copy of a level-0 table into a fresh page that is not yet linked
+crates/core/mm/src/vmm_boot.rs	1	the soft window's copy of a level-0 table into a fresh page that is not yet linked
 kernel/src/entry/aarch64/asm/boot.S	6	the relocated words of the image, the early console word and the entry-EL byte, the stack paint, the bss clear and the early UART data register, not tables
 kernel/src/entry/aarch64/asm/context_switch.S	30	the saves into a task's own context block
 kernel/src/entry/aarch64/asm/trap_entry.S	1	the trap frame's pointer save

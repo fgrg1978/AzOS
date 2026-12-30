@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """What a freshly booted image holds at its prompt, against a recorded number.
 
-The console's `inspect memory/page_size` and `inspect memory/pages_used` answers, after the component manager settled, are
+The kernel's line `[MM] Confirmed start: N of M pages in use, P B each`, once the start is confirmed, is
 every frame the machine has in use: the kernel image and its tables, every program and the shared library it maps, page
 tables and heaps. tools/gate/prompt_memory.tsv records that in KiB per cell (`<isa>/<preset>`). More than TOLERANCE over the
 number is red; more than TOLERANCE under it is red too until it is recorded, so a gain cannot silently go back.
@@ -23,7 +23,7 @@ HEADER = (
     "# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
     "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
     "# Memory in use at the prompt of a freshly booted cell (tools/gate/prompt_memory.py): the kernel, every program, the\n"
-    "# shared library and page tables, from the console's `inspect memory/pages_used`. A raise keeps its reason.\n"
+    "# shared library and page tables, from the kernel's line at the confirmed start. A raise keeps its reason.\n"
     "# isa/preset\tKiB[\twhy it was raised]\n"
 )
 
@@ -59,19 +59,14 @@ def write_table(path, table):
             f.write(f"{cell}\t{kib}" + (f"\t{why}" if why else "") + "\n")
 
 
-def answer(text, leaf):
-    """The last `memory/<leaf> = N` the console printed, or None."""
-    found = re.findall(rf"^memory/{leaf} = ([0-9]+)\r?$", text, re.M)
-    return int(found[-1]) if found else None
-
-
 def measured_kib(text):
-    """-> (KiB in use, None) or (None, why not)."""
-    page, used = answer(text, "page_size"), answer(text, "pages_used")
-    if not page or page & (page - 1):
-        return None, "the console gave no page size (inspect memory/page_size)"
-    if not used:
-        return None, "the console gave no pages in use (inspect memory/pages_used)"
+    """-> (KiB in use, None) or (None, why not), from the last confirmed start of the console log."""
+    found = re.findall(r"^\[MM\] Confirmed start: ([0-9]+) of ([0-9]+) pages in use, ([0-9]+) B each\r?$", text, re.M)
+    if not found:
+        return None, "the kernel did not say what is in use at the confirmed start"
+    used, total, page = map(int, found[-1])
+    if not page or page & (page - 1) or not 0 < used <= total:
+        return None, f"{used} of {total} pages of {page} B is no measure"
     return used * page // 1024, None
 
 

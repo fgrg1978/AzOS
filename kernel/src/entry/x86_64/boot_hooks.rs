@@ -46,7 +46,7 @@ const fn boot_protocol() -> &'static str {
 pub fn boot_banner(hart_id: usize, fw_table: usize) {
     kprintln!();
     kprintln!("========================================");
-    kprintln!("  AzOS Rust kernel booted! (x86_64)");
+    kprintln!("  AzOS booted! (x86_64)");
     kprintln!("========================================");
     kprintln!();
     kprintln!("[BOOT] Hart ID:    {}", hart_id);
@@ -1750,7 +1750,7 @@ pub fn install_resume() {
 /// ktest `user_visible_state_is_set_on_every_cpu` (`boot/sched/ktests/user_state.rs`): the
 /// state [`user_visible_state_wrong`] reads, by its `bad` index.
 #[cfg(feature = "ktest")]
-pub(crate) const USER_STATE: &[&str] = &["LDTR", "FS/GS selectors", "IA32_FS_BASE", "IA32_TSC_AUX", "CR4.MCE"];
+pub(crate) const USER_STATE: &[&str] = &["LDTR", "FS/GS selectors", "IA32_FS_BASE", "IA32_TSC_AUX", "CR4.MCE", "CR4.FSGSBASE/PKE"];
 
 /// ktest `user_visible_state_is_set_on_every_cpu`: `bad(i, value)` for each
 /// item of [`USER_STATE`] CPU `cpu` holds at a value ring 3 can reach and no
@@ -1759,7 +1759,8 @@ pub(crate) const USER_STATE: &[&str] = &["LDTR", "FS/GS selectors", "IA32_FS_BAS
 /// `cpu::enable_syscall`, `azos_sched::fp::switch_thread_pointer`), and
 /// `IA32_TSC_AUX` this CPU's number where it exists (`cpu::init_tsc_aux`),
 /// and CR4.MCE set where the CPU reports machine checks (`ext::mce`), which is
-/// not ring-3 state but is set by the same per-CPU bring-up.
+/// not ring-3 state but is set by the same per-CPU bring-up. CR4.FSGSBASE and
+/// CR4.PKE are clear (`mmu::paging_cr4`).
 #[cfg(feature = "ktest")]
 pub(crate) fn user_visible_state_wrong(cpu: usize, bad: &mut dyn FnMut(usize, u64)) {
     use azos_arch::cpu::{rdmsr, tsc_aux_value, user_selectors, IA32_FS_BASE, IA32_TSC_AUX};
@@ -1786,6 +1787,9 @@ pub(crate) fn user_visible_state_wrong(cpu: usize, bad: &mut dyn FnMut(usize, u6
     let cr4 = azos_arch::mmu::cpu::read_cr4();
     if azos_arch::ext::mce::has_mce(azos_arch::firmware::platform::cpuid(1, 0).3) && cr4 & azos_arch::ext::mce::CR4_MCE == 0 {
         bad(4, cr4);
+    }
+    if cr4 & (azos_arch::mmu::CR4_FSGSBASE | azos_arch::mmu::CR4_PKE) != 0 {
+        bad(5, cr4);
     }
 }
 
@@ -1886,7 +1890,9 @@ mod tlb_request_ktests {
 mod fs_base_ktests {
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-    const BASE: u64 = 0x7d1d_0000_0f50_0000;
+    const BASE: u64 = 0x7d1d_0f50_0000;
+    // `wrmsr` of any other base is a #GP on hardware, though not under QEMU's emulation.
+    const _: () = assert!(azos_arch::cpu::is_user_tls_base(BASE));
     static READY: AtomicBool = AtomicBool::new(false);
     static LOADED: AtomicBool = AtomicBool::new(false);
     static DONE: AtomicUsize = AtomicUsize::new(0);

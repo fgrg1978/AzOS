@@ -24,7 +24,7 @@ pub use checked::{invoke_args, invoke_desc_values, invoke_name, invoke_reads, in
 #[cfg(target_arch = "riscv32")]
 pub use rv32::*;
 #[cfg(target_arch = "riscv32")]
-use rv32::{syscall1, syscall3, syscall4, syscall5, syscall6, syscall_replies};
+use rv32::{is_kept, syscall1, syscall3, syscall4, syscall5, syscall6, syscall_replies};
 #[cfg(not(target_arch = "riscv32"))]
 use azos_rt_core::{syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies};
 
@@ -157,6 +157,7 @@ pub use net::{SockAddr, SocketKind, NO_DEADLINE, SOCKADDR_LEN, SOCK_RECV_MAX};
 
 word64! {
 pub mod rand;
+use mem::is_kept;
 
 /// `#[main]` and `#[test]`; import this crate as `azos` to write `#[azos::main]`.
 pub use azos_libsys_macros::{main, test};
@@ -636,7 +637,7 @@ pub fn exit(code: i32) -> ! {
 }
 
 pub fn yield_now() {
-    unsafe { syscall0(SYS_YIELD); }
+    syscall0::<SYS_YIELD>();
 }
 
 pub fn sleep(ms: u64) {

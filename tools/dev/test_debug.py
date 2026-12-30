@@ -121,6 +121,15 @@ class Symbolize(unittest.TestCase):
         self.assertRegex(out, r"leaf at .*t\.c:2")
         self.assertIn("slide 0x200000", out)
 
+    def test_offsets_into_the_image_need_no_slide(self):
+        log = "[KASLR] image slid, 9 bits, seed: yes - dt -\n[PANIC] backtrace: image+0x%x image+0x%x (stopped: root)\n" % (
+            self.leaf + 8 - LINK, self.top + 24 - LINK)
+        for more in ([], ["--slide", "0x400000"]):
+            rc, out, _ = run_tool(self.elf, log, *more)
+            self.assertEqual(rc, 0, out)
+            self.assertRegex(out, r"#0 .*leaf at .*t\.c:2")
+            self.assertRegex(out, r"#1 .*top at .*t\.c:4")
+
     def test_canary_slid_log_without_its_slide_is_refused(self):
         slide = 0x200000
         rc, out, err = run_tool(self.elf, self.line(self.leaf + 8 + slide))

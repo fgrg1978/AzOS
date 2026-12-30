@@ -86,7 +86,6 @@ kernel/src/boot/early.rs	mapped_pages	1	kernel	boot checks
 kernel/src/boot/early.rs	mm_image_data_alias_unmapped	1	kernel	boot checks
 kernel/src/entry/aarch64/boot_hooks.rs	verify_guards	1	kernel	boot checks
 kernel/src/entry/aarch64/ext/hyp_monitor.rs	pt_probe	2	kernel	a probe page of the kernel table
-kernel/src/entry/x86_64/boot_hooks.rs	unmap_direct_map_holes	1	kernel	boot checks
 kernel/src/entry/x86_64/boot_hooks.rs	verify_guards	1	kernel	boot checks
 kernel/src/entry/x86_64/boot_hooks.rs	x86_low_half_maps_no_ram	2	private	a root made for the check
 kernel/src/boot/dt_ram.rs	mm_fdt_ram_map	1	kernel	the kernel's map of RAM

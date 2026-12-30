@@ -600,9 +600,16 @@ def program_statics(elf):
     return None
 
 
+def as_linked(elf):
+    """The ELF the linker made of image `elf`. The shared system image packs the images in place, so an image alone
+    would be one size before that step and another after it."""
+    sym = os.path.splitext(elf)[0] + ".sym"
+    return sym if os.path.isfile(sym) else elf
+
+
 def measure_programs(elfs):
     out = {}
-    for elf in elfs:
+    for elf in map(as_linked, elfs):
         name = os.path.splitext(os.path.basename(elf))[0]
         if name in out:
             raise SystemExit(f"size_budget: {name} given twice")
@@ -772,7 +779,7 @@ def programs(root, args):
     rest = {n: m for n, m in cur.items() if n not in own}
     cur = {n: m for n, m in cur.items() if n in own}
     others = f"; {len(rest)} held to the {plain} numbers" if isa != plain else ""
-    padding = {os.path.splitext(os.path.basename(e))[0]: relro_padding(e) for e in args}
+    padding = {os.path.splitext(os.path.basename(e))[0]: relro_padding(as_linked(e)) for e in args}
     if update:
         kept = update_programs(sizes, isa, cur, reason) + update_ceilings(sizes, plain, isa, rest, reason)
         write_programs(path, sizes, statics)
@@ -848,9 +855,11 @@ def self_test_programs(eq):
         put(elf, small, relro=2 * PADDING_MAX)
         red("RELRO padding over a page", "only pad RELRO to a page")
         eq("the padding is told apart", relro_padding(elf), 2 * PADDING_MAX)
-        put(elf, small)
         put(elf, large)
         red("a program that grew", "grew from 8192 B")
+        put(os.path.join(root, "svc.sym"), small)
+        eq("an image packed after its link is measured as linked", says(elf)[0], 0)
+        os.remove(os.path.join(root, "svc.sym"))
         red("no raise without a reason", "not raised", "--update", elf)
         eq("the number did not go up", read_programs(table)[0]["aarch64", "svc"][0], 8192)
         eq("a raise with a reason", says("--update", "--reason", "a table", elf)[0], 0)

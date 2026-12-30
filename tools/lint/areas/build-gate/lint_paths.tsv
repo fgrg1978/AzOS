@@ -78,3 +78,4 @@ pub caller lint	@src *.py @areas @maint tools/lint/pub_caller_allow.tsv
 kconfig range lint	@kconfig *.rs *.frag *.fragment
 topology deps	Makefile crates/core/topology/src/**
 linux vdso objects	crates/core/linux-vdso/** crates/core/crypto/crng/** crates/core/linux-abi/** crates/core/abi/src/vdso.rs tests/host/linux-vdso-tests/test_elf.py mk/userspace.mk
+driver matrix lint	crates/** userspace/** tests/host/** Documentation/drivers.md tools/lint/driver_matrix.py tools/gate/** tools/lint/areas/devhost/driver_matrix.tsv @areas @maint

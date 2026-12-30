@@ -63,13 +63,6 @@ impl<T> SpinLock<T> {
 
 }
 
-// NOTE: the real `SpinLock` also has `get_mut_unchecked()` (the panic-path
-// escape hatch). It is deliberately absent here: none of the modules this
-// suite compiles calls it, and a faithful stand-in would have to cast a
-// shared reference to a mutable one, which is UB on the host and rejected by
-// `invalid_reference_casting`. If a future module needs it, back this type
-// with `UnsafeCell` instead of `Mutex` rather than casting.
-
 /// The real crate exposes `azos_sync::spinlock::SpinLock` as well as the
 /// root re-export; `cap_store.rs` uses the module path.
 pub mod spinlock {

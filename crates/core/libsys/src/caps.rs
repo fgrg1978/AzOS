@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-#[cfg(not(target_arch = "riscv32"))]
-use core::num::NonZeroUsize;
-
 use azos_abi::call_error::{is_error_word, TableError};
 use azos_abi::cap::{
     rights::{Has, Rights},
@@ -19,6 +16,7 @@ use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, 
 use super::{invoke_desc_values, syscall1, syscall4, syscall5, syscall_replies};
 
 word64! {
+use core::num::NonZeroUsize;
 use azos_abi::cap::DirRights;
 use azos_abi::syscall_nr::CAP_INFO_QUERY;
 }
@@ -70,11 +68,12 @@ impl Handle for HandleWord {
     }
 }
 
+word64! {
 /// The handle a call that mints a `T` answered with, `None` for an answer that is no word.
-#[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub(crate) fn minted<T: CapTarget>(r: isize) -> Option<Cap<T>> {
     NonZeroUsize::new(r.max(0) as HandleWord).map(Cap::from_nonzero)
+}
 }
 
 /// The caller's `T` handle on `resource`, as a view: the table keeps the slot, so nothing closes it.

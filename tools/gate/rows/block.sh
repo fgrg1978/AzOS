@@ -127,7 +127,7 @@ blk_reset_row() { # blk_reset_row <label> <riscv64|aarch64> <kernel image> <once
             [ "$latched" = yes ] && break
             if [ "$mode" = once ] && [ "$resets" -ge 1 ]; then
                 # The boot's end: what it read after the reset is in the log.
-                grep -aqE "$stop" "$log" 2>/dev/null && sed -n "/$reset_re/,\$p" "$log" | grep -aqE "$stop" && break
+                grep -aqE "$stop" "$log" 2>/dev/null && sed -n "/$reset_re/,\$p" "$log" | qgrep -aqE "$stop" && break
             elif [ "$stops" -lt "$BLK_STALL_STOPS" ] && grep -aqF "[VIRTIO-BLK] Found block device" "$log" 2>/dev/null; then
                 kill -STOP "$pid" 2>/dev/null; sleep 1.2; kill -CONT "$pid" 2>/dev/null
                 stops=$((stops + 1)); sleep 0.5
@@ -151,7 +151,7 @@ blk_reset_row() { # blk_reset_row <label> <riscv64|aarch64> <kernel image> <once
         # `once`: a reset after the boot's last read of the volume shows
         # nothing about the disk after it.
         [ "$mode" = once ] && [ "$resets" -eq 1 ] && [ "$latched" = no ] \
-            && ! sed -n "/$reset_re/,\$p" "$log" | grep -aqE "$served_re" && continue
+            && ! sed -n "/$reset_re/,\$p" "$log" | qgrep -aqE "$served_re" && continue
         break
     done
     local lines; lines="$(grep -aE "VIRTIO-BLK\]|\[BLK\]" "$log" | tr -d '\r' | sed -n '1,8p' | sed 's/^/        /')"
@@ -165,7 +165,7 @@ blk_reset_row() { # blk_reset_row <label> <riscv64|aarch64> <kernel image> <once
             echo "$lines"; echo "      log kept: $log"; return
         fi
         if ! grep -aqE "\[BLK\] virtio-blk timed out after [0-9]+ ms: device reset, back in service" "$log" \
-            || ! sed -n "/$reset_re/,\$p" "$log" | grep -aqE "$served_re"; then
+            || ! sed -n "/$reset_re/,\$p" "$log" | qgrep -aqE "$served_re"; then
             bad; echo "      the reset left no record, or the disk did not serve the boot after it:"
             echo "$lines"; echo "      log kept: $log"; return
         fi

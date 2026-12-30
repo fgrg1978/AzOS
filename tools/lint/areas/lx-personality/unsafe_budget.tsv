@@ -15,5 +15,5 @@ crates/core/linux-vdso	3	2	0	1	0	-
 crates/core/linux-vdso/object	1	0	0	0	0	-
 crates/core/personality	0	0	0	0	1	0
 userspace/lib/linux_rt	10	2	1	0	0	100
-userspace/lib/lx-sys	5	1	0	0	0	-
-userspace/services/lxrt	27	3	1	3	0	-
+userspace/lib/lx-sys	4	3	0	0	0	-
+userspace/services/lxrt	28	3	0	3	0	-

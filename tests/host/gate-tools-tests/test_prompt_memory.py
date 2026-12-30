@@ -16,8 +16,7 @@ CELL = "riscv64/server"
 
 
 def console(pages, page_size=4096):
-    return f"[compmgr] settled started=9\r\nazos$ inspect memory/page_size\r\nmemory/page_size = {page_size}\r\n" \
-           f"azos$ inspect memory/pages_used\r\nmemory/pages_used = {pages}\r\nazos$ "
+    return f"[compmgr] settled started=9\r\n[OTA] Boot marked good (slot=A)\r\n[MM] Confirmed start: {pages} of 262144 pages in use, {page_size} B each\r\nazos$ "
 
 
 class PromptMemory(unittest.TestCase):
@@ -48,7 +47,7 @@ class PromptMemory(unittest.TestCase):
         self.record(20480)
         self.assertEqual(self.run_tool()[0], 0)
         self.assertEqual(self.run_tool(pages=1280, page_size=16384)[0], 0)
-        self.assertEqual(prompt_memory.measured_kib("memory/page_size = 4096\nmemory/pages_used = 9\nmemory/pages_used = 10\n"), (40, None))
+        self.assertEqual(prompt_memory.measured_kib(console(9) + "\n" + console(10)), (40, None))
 
     def test_a_program_with_one_mib_more_is_red(self):
         self.record(20480)
@@ -73,16 +72,16 @@ class PromptMemory(unittest.TestCase):
         self.assertEqual(self.run_tool("--update", "--reason", "a new service", pages=8192)[0], 0)
         self.assertEqual(prompt_memory.read_table(self.table)[CELL], (32768, "a new service"))
 
-    def test_a_log_without_the_answers_is_red(self):
+    def test_a_log_without_the_line_is_red(self):
         self.record(20480)
         with open(self.log, "w") as f:
             f.write("azos$ inspect memory/pages_used\r\ninspect: off (no introspection region granted)\r\n")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = prompt_memory.main([CELL, self.log, "--table", self.table])
-        self.assertEqual((rc, "no page size" in out.getvalue()), (1, True), out.getvalue())
-        self.assertEqual(prompt_memory.measured_kib("memory/page_size = 4096\n")[0], None)
-        self.assertEqual(prompt_memory.measured_kib("memory/page_size = 3000\nmemory/pages_used = 9\n")[0], None)
+        self.assertEqual((rc, "did not say" in out.getvalue()), (1, True), out.getvalue())
+        self.assertEqual(prompt_memory.measured_kib("[MM] At scheduler start: PMM 9 of 10 pages free\n")[0], None)
+        self.assertEqual(prompt_memory.measured_kib(console(9, 3000))[0], None)
 
     def test_the_canary_table_is_lowered_past_the_line(self):
         self.record(20480)

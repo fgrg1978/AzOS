@@ -900,6 +900,9 @@ azos_ktest::ktest! {
         if !azos_mm::kheap_guard::ENABLED {
             return Err("the heap guard (Kconfig KHEAP_GUARD_*) is off in this kernel");
         }
+        if azos_arch::ArchPlatform::mem_tags_on(&azos_arch::ARCH) {
+            return azos_ktest::skip!("the CPU's memory tags stop the bad write before the guard sees it");
+        }
         azos_mm::kheap::guard_drain();
         let (_, clean) = expect(|| drop(core::hint::black_box(Box::new([7u8; 40]))));
         let (_, over) = expect(|| {
@@ -933,6 +936,9 @@ azos_ktest::ktest! {
         use azos_mm::kheap_guard::expect;
         if !azos_mm::kheap_guard::ENABLED {
             return Err("the heap guard (Kconfig KHEAP_GUARD_*) is off in this kernel");
+        }
+        if azos_arch::ArchPlatform::mem_tags_on(&azos_arch::ARCH) {
+            return azos_ktest::skip!("the CPU's memory tags stop the bad write before the guard sees it");
         }
         azos_mm::kheap::guard_drain();
         let (_, uaf) = expect(|| {
@@ -1087,19 +1093,21 @@ azos_ktest::ktest! {
             return Err("the heap leak tracker (Kconfig KHEAP_LEAKS) is off in this kernel");
         }
         let m = mark();
-        let mut out = [Leak::default(); 4];
-        drop(core::hint::black_box(Box::new([1u8; 24])));
-        if since(m, None, &mut out).0 != 0 {
-            return Err("a block that was freed is reported as a leak");
-        }
+        // Found by address: other tasks allocate meanwhile. The list has the pointer without its memory tag and the size the heap served.
+        let listed = |p: usize| {
+            let mut out = [Leak::default(); 16];
+            let n = since(m, None, &mut out).0.min(out.len());
+            out[..n].iter().find(|l| azos_mm::addr::untag(l.addr) == azos_mm::addr::untag(p)).map(|l| l.size)
+        };
+        let served = azos_mm::kheap_tags::served(core::alloc::Layout::new::<[u8; 24]>()).size();
         let p = core::hint::black_box(Box::into_raw(Box::new([2u8; 24])));
-        let (n, bytes) = since(m, None, &mut out);
+        let seen = listed(p as usize);
         // SAFETY: `p` came from `Box::into_raw` above and is freed once.
         unsafe { drop(Box::from_raw(p)) };
-        if (n, bytes) != (1, 24) || out[0].addr != p as usize || out[0].size != 24 {
+        if seen != Some(served) {
             return Err("the leaked block was not reported with its address and size");
         }
-        if since(m, None, &mut out).0 != 0 {
+        if listed(p as usize).is_some() {
             return Err("the block is still reported after it was freed");
         }
         if canary!("kheap-leak-kept") {

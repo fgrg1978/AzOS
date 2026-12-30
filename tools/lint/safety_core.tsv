@@ -69,6 +69,7 @@ core	crates/core/actuation/src/power_down.rs	what an orderly power-off or reboot
 core	crates/core/actuation/src/providers.rs	effect providers and the stop sequence
 core	crates/core/actuation/src/safe_state.rs	deadline watch, safe-state drive, hold and release
 core	crates/core/actuation/src/sys_wdt.rs	the watchdog and the kill-switch poll
+core	crates/core/actuation/src/unfinished.rs	what a control machine whose actuation code is not finished does at a start: said, or said and the latch held
 core	crates/core/actuation/src/verdict.rs	the gate's verdicts
 core	crates/core/actuation/src/watchdog.rs	the watchdog
 

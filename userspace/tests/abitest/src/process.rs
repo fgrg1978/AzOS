@@ -13,7 +13,7 @@ pub(crate) fn check_process() {
     expect_true(b"a process has a label", label != 0);
     expect_eq(b"a native program is refused a process id", azos_lx_sys::null_call() as isize, -(sys::Status::Unsupported as isize));
     // SAFETY: 0 names no word.
-    expect_eq(b"and a word its end clears", unsafe { azos_lx_sys::foreign_set_clear_tid(0) }, -(sys::Status::Unsupported as isize));
+    expect_eq(b"and a word its end clears", azos_lx_sys::foreign_set_clear_tid(azos_lx_sys::ForeignWord::NONE), -(sys::Status::Unsupported as isize));
 
     // Free pages, not bytes.
     expect_pos(b"meminfo() > 0 (free PAGES, not bytes)", free_pages());

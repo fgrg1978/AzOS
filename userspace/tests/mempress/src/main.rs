@@ -439,8 +439,15 @@ fn run_into_the_limit(p: &mut Pressure, chunk: usize) {
         fail(b"limit FAIL the range was refused", &[]);
     };
     let mut refused = 0u64;
+    let mut small = 0u64;
     while map(chunk).is_some() {}
-    while map(1).is_some() {}
+    let why = loop {
+        let r = map_word(sys::page_size() as u64, RW);
+        if r <= 0 {
+            break r;
+        }
+        small += 1;
+    };
     while map(1).is_none() && refused < 4 {
         refused += 1;
     }
@@ -451,7 +458,10 @@ fn run_into_the_limit(p: &mut Pressure, chunk: usize) {
         fail(b"limit FAIL refused away from its own limit", &[(b"used", used as u64), (b"limit", limit as u64)]);
     }
     if !p.wait_level(2) {
-        fail(b"pressure FAIL never told critical", &[(b"level", p.level as u64)]);
+        fail(
+            b"pressure FAIL never told critical",
+            &[(b"level", p.level as u64), (b"used", used as u64), (b"limit", limit as u64), (b"small", small), (b"error", why.unsigned_abs() as u64)],
+        );
     }
     say(b"pressure told at the limit", &[(b"told", p.told)]);
     if cfg!(feature = "pressure-freeze-test") {

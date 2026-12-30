@@ -41,6 +41,7 @@ pci_net_rx_wake_riscv64	port 47123	datagrams reach the guest through this port
 preset_boot_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 preset_disk_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 preset_lines_row	dir	the same machine as preset_boot_row, which it calls
+preset_master_free_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 preset_stack_row	dir	the preset's kernel is built and read in the gate's directory
 prompt_memory_row	dir	the same machine as preset_boot_row, which it calls; it reads pages, not time
 receipts_cost_canary_row	clock	a measured cost against its bound
@@ -54,6 +55,7 @@ release_off_row	dir	the preset's cell is built and its volume read in the gate's
 release_sound_row	clock	the guest plays into a device that keeps time
 release_ssh_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 release_usb_row	dir	the preset's cell is built and its volume read in the gate's directory
+release_without_row	dir	the preset's cell is built and its volume read in the gate's directory
 repro_row	host	two full builds that compete for CPU and disk with anything beside them
 ring3_actuation_scenario	clock	the peer drives for a number of seconds
 ring3_encrypted_link_scenario	clock	the link must take new keys after a number of seconds

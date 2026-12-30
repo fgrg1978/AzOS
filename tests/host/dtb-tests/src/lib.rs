@@ -1729,6 +1729,22 @@ mod tests {
     }
 
     #[test]
+    fn seed_range_is_the_value() {
+        for len in [0, 1, 9] {
+            let seed = vec![0x5a; len];
+            let mut t = Fdt::new();
+            t.begin("").begin("chosen").prop("rng-seed", &seed).end().end();
+            let blob = t.blob();
+            let range = azos_dtb::check(&blob).unwrap().seed_range().unwrap();
+            // The value is the last property: after it, its padding and three tokens, then the strings.
+            let strings = u32::from_be_bytes(blob[12..16].try_into().unwrap()) as usize;
+            let start = strings - 12 - len.next_multiple_of(4);
+            assert_eq!(range, start..start + len);
+            assert_eq!(blob[range], seed[..]);
+        }
+    }
+
+    #[test]
     fn rejects_truncation_and_zero_prefix() {
         let original = chosen_seed_blob(&[0, 0, 0, 0, 1]);
         for cut in 0..original.len() {

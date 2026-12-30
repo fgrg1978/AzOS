@@ -11,4 +11,5 @@ azos_abi = { workspace = true }
 azos_rt_core = { workspace = true }
 
 [lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

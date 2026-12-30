@@ -65,7 +65,8 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
         restart) until="\[RESTART\] (PASS|FAIL)" ;;
         restart-canary) until="\[RESTART\] (PASS|FAIL)" ;;
         swap-lost) until="\[SWAPLOST\] (PASS|FAIL)"; canary_arg="canary=swap-flip-kill" ;;
-        swap-kept) until="\[SWAPLOST\] (PASS|FAIL)"; canary_arg="canary=swap-flip-kill,swap-flip-old-kept" ;;
+        # The kept server fills its row's one place, so the restart is what names it, at the latest.
+        swap-kept) until="\[SWAPLOST\] (PASS|FAIL)|\[SUP\] gave up on /fat/COMPMGR"; canary_arg="canary=swap-flip-kill,swap-flip-old-kept" ;;
     esac
     local src_why=""
     if [ "$isa" = "rv" ]; then
@@ -143,7 +144,7 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
             grep -aqF "died as it took over; a restart is due" "$log" || why="${why:-no lost flip with a restart due}"
             ;;
         swap-kept)
-            grep -aqE "\[SWAPLOST\] FAIL the old server tid=[0-9]+ still runs after its successor tid=[0-9]+ died in the flip" "$log" \
+            grep -aqE "\[SWAPLOST\] FAIL the old server tid=[0-9]+ still runs after its successor tid=[0-9]+ died in the flip|spawn REFUSED: COMPMGR.ELF -- its row already has 1 of 1 live instance" "$log" \
                 || why="the canary did not fail on the old server left running"
             grep -aqF "died as it took over; a restart is due" "$log" || why="${why:-no lost flip with a restart due}"
             ;;

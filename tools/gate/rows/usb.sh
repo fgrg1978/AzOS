@@ -609,13 +609,15 @@ gate_rows_usb_attached_drive_ush_isa() {
 # gate-slot: usb_mount_row 90
 gate_rows_release_usb_stick_desktop_x86_64() {
 # A person and a USB stick on the desktop preset (tools/gate/preset_release.tsv), on the preset's own build: the volume on
-# NVMe (QEMU_DISK=nvme), which brings the machine's IOMMU (AMD-Vi on q35, SMMUv3 on aarch64's virt), the stick on a
+# NVMe (QEMU_DISK=nvme), which brings the machine's IOMMU (AMD-Vi on q35, SMMUv3 or a RISC-V IOMMU on virt), the stick on a
 # qemu-xhci, so the xHCI masters the bus only through its IOMMU domain (DMA_MASTER_NEEDS_IOMMU). The desktop is Hardened
 # and no [usb.*] row names the stick, so the prompt asks about it (USB_APPROVE). Allowed: its volume mounts and a file is
 # read. Refused: nothing mounts and it is not asked about again. Not answered: nothing mounts and the next prompt asks
-# again. Each canary types the other answer.
-release_usb_row() { # release_usb_row <label> <x86|arm> <read|refused|waiting> <what is typed: yes|no|(nothing)> <PASS|FAIL>
-    # The console asks the login service with Login.allow_usb and Login.refuse_usb.
+# again. Each canary types the other answer. Before the answer that counts, the other one with a wrong passphrase: it must
+# change nothing, and the question must come back.
+release_usb_row() { # release_usb_row <label> <x86|arm|rv> <read|refused|waiting> <what is typed: yes|no|(nothing)> <PASS|FAIL>
+    # The console asks the login service with Login.allow_usb and Login.refuse_usb, which goes to the kernel with
+    # Keys.device_answer.
     local dir="$ROW_DIR/release-usb-$2-$3-$5" stick want="$3" typed="$4" script forbid="volume mounted at|stick says hello"
     local asked=1 shells=1 nl=$'\n'   # the preset's first user typed one passphrase and got one shell
     local -a markers
@@ -627,15 +629,25 @@ release_usb_row() { # release_usb_row <label> <x86|arm> <read|refused|waiting> <
         script+="${nl}#count $1 ^login: ${nl}!gate"; usb_passphrase
         shells=$((shells + 1)); script+="${nl}#count $shells gate@azos"
     }
-    script="#wait \[USB\] .* waits for an administrator${nl}#ctl ]${nl}#wait Allow it until it is unplugged${nl}!$typed"
+    script="#wait \[USB\] .* waits for an administrator${nl}#ctl ]${nl}#wait Allow it until it is unplugged${nl}!"
+    local other=no
+    [ "$want" != refused ] || other=yes
+    if [ "$want" != waiting ]; then
+        asked=$((asked + 1))
+        script+="$other${nl}#wait administrator: ${nl}!gate${nl}#count $asked passphrase: ${nl}!not the passphrase"
+        script+="${nl}#wait Wrong name or passphrase${nl}#count 2 Allow it until it is unplugged${nl}!$typed${nl}#count 2 administrator: ${nl}!gate"
+        usb_passphrase
+        typed=""
+    fi
+    script+="$typed"
     if [ -n "$typed" ]; then script+="${nl}#wait administrator: ${nl}!gate"; usb_passphrase; fi
     usb_login 1
     case "$want" in
         read) forbid="volume not mounted"
-            markers=("Your yes is taken." "[USB] mass storage" "[USB] volume mounted at /usb: FAT32 at LBA 2048 (1 partition(s))" "stick says hello")
+            markers=("Wrong name or passphrase. Nothing changed." "Your yes is taken." "[USB] mass storage" "[USB] volume mounted at /usb: FAT32 at LBA 2048 (1 partition(s))" "stick says hello")
             script+="${nl}#wait \[USB\] volume (mounted|not mounted)|Refused until${nl}cat /usb/HELLO.TXT" ;;
         refused)
-            markers=("Refused until it is unplugged" "re:^not-asked-again")
+            markers=("Wrong name or passphrase. Nothing changed." "Refused until it is unplugged" "re:^not-asked-again")
             script+="${nl}cat /usb/HELLO.TXT${nl}#ctl ]"; usb_login 2; script+="${nl}echo not-asked-again" ;;
         waiting)
             markers=("what it can do: storage" "re:^asked-again")
@@ -648,6 +660,8 @@ release_usb_row() { # release_usb_row <label> <x86|arm> <read|refused|waiting> <
     rm -rf "${dir:?}"
 }
 # covers: Login.allow_usb good
+# covers: Login.refuse_usb refused
+# covers: Keys.device_answer good
 par -s "release: a USB stick read (desktop x86_64)" release_usb_row \
     "release: a USB stick read (desktop x86_64)" x86 read yes PASS
 # covers: Login.allow_usb red
@@ -663,6 +677,12 @@ par -s "release: a USB stick refused (desktop aarch64)" release_usb_row \
     "release: a USB stick refused (desktop aarch64)" arm refused no PASS
 par -s "release: a USB stick refused (desktop aarch64) canary" release_usb_row \
     "release: a USB stick refused (desktop aarch64) canary" arm refused yes FAIL
+# covers: Login.allow_usb good
+par -s "release: a USB stick read (desktop riscv64)" release_usb_row \
+    "release: a USB stick read (desktop riscv64)" rv read yes PASS
+# covers: Login.refuse_usb good
+par -s "release: a USB stick refused (desktop riscv64)" release_usb_row \
+    "release: a USB stick refused (desktop riscv64)" rv refused no PASS
 par -s "release: a USB stick not answered (desktop aarch64)" release_usb_row \
     "release: a USB stick not answered (desktop aarch64)" arm waiting "" PASS
 par -s "release: a USB stick not answered (desktop aarch64) canary" release_usb_row \

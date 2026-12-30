@@ -571,7 +571,7 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // Subject is the waiter's task slot. `kind` is the `EdgeKind`. `owner` is the slot that closes the cycle. `links` is how many owner links the walk followed, 0 when the task was queued already.
         name: "wait-cycle",
-        subject: "task",
+        subject: "slot",
         fields: ["kind", "owner", "links"],
         rejected_if_yes: "-",
         rejected_if_no: "let the task sleep: the owners it would wait behind end at the task itself, so nobody could ever release the object",
@@ -1005,7 +1005,7 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // Subject is the performance domain. `choice` is the governor's OPP, `target` what the apply step asked (255: no apply step answered), `outcome` `azos_energy::opp::GovApply::code` (6: overdue). Refuse: the actuator refused. Deny: overdue, written from the tick. Admit: reached again.
         name: "opp-apply",
-        subject: "domain",
+        subject: "opp-domain",
         fields: ["choice", "target", "outcome"],
         rejected_if_yes: "keep counting the choice as lost: the clock is at it again",
         rejected_if_no: "count the choice as applied: the clock did not move, so the governor's decision would be a number nobody acted on",
@@ -1281,7 +1281,7 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // Subject is the waiter's task slot. `kind` is the `azos_sync::waitgraph::EdgeKind`, `owner` the first slot past the bound, `links` the bound. An admitted IPC call names the declared caller, and `links` is `LEND_DEPTH`.
         name: "wait-depth",
-        subject: "task",
+        subject: "slot",
         fields: ["kind", "owner", "links"],
         rejected_if_yes: "refuse the wait: a kernel mutex cannot fail, so its caller would have no answer to act on; a call past its caller's budget is slower, not wrong",
         rejected_if_no: "let the task sleep behind the chain: its priority would stop at the bound, an inversion nobody is told of",

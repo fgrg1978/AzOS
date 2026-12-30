@@ -6,7 +6,7 @@
 //!
 //! The real-time and warrant checks run in children: their row holds `WRITE` on `time`, the parent's holds nothing of it.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as O};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering as O};
 
 use azos_abi::cap::CapError;
 use azos_libsys as sys;
@@ -88,6 +88,24 @@ pub fn run(t: &mut Tap) {
         exit_order(t, order);
     }
     leader_first(t);
+    thread_parent(t);
+}
+
+/// How the child of [`thread_parent`] ended, or `i32::MIN` until its starter says.
+static CHILD_OF_THREAD: AtomicI32 = AtomicI32::new(i32::MIN);
+
+extern "C" fn starter(_: u64, _: u64, _: u64) -> ! {
+    let code = run_child(b"sched", b"brief", WAIT_MS);
+    CHILD_OF_THREAD.store(code as i32, O::Release);
+    sys::thread_exit(0)
+}
+
+/// A program a thread starts is its process's child: that thread waits for it and hears how it ended.
+// covers: DOMAIN_WAIT good
+fn thread_parent(t: &mut Tap) {
+    let started = start(0, starter, 0).is_ok() && join(0, 2 * WAIT_MS);
+    let code = CHILD_OF_THREAD.load(O::Acquire);
+    t.check(b"a thread waits for the program it started", started && code == i32::from(LAST_CODE), code as isize);
 }
 
 /// What a program ran ahead of its budgets stays booked after it ended, for less than one of its periods.
@@ -103,6 +121,11 @@ pub fn child(mode: &[u8]) {
         b"dlspin" => sys::exit(dlspin_child()),
         b"debt" => sys::exit(debt_child()),
         b"norights" => sys::exit(norights()),
+        b"brief" => {
+            // Alive when the first wait looks, so a wait that finds no child says so at once.
+            let _ = sys::time::sleep_until(now_ns().saturating_add(50_000_000));
+            sys::exit(i32::from(LAST_CODE))
+        }
         b"leadexit" => lead(true),
         b"leadlast" => lead(false),
         _ => {}

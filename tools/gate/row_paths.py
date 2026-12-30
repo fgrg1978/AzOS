@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """The images and logs a row could share with a row that runs beside it, for gate_rows.py --check.
 
-A path is the row's own when it starts at $ROW_DIR or at a folder of `mktemp -d`, straight, through names that only ever
+A path is the row's own when it starts at $ROW_DIR or at a folder mktemp -d made, straight, through names that only ever
 hold such a path, or through what every caller hands a function. Two more are no artifact of a row: a volume only the
 helpers of ci/disk.sh read, and what the one maker of a folder writes there (`if mkdir "$dir"`) for the others to `cat`."""
 from collections import Counter
@@ -21,8 +21,8 @@ ROW_PATHS = Path(azos_tools.ROOT) / "tools/gate/row_paths.tsv"
 ARTIFACT_RE = re.compile(
     r'''(?:^|[\s='"<>,])((?:\$\{[^}\n]*\}|[\w/.$:+@%~-])+\.(?:log|img|qcow2|raw))(?=$|[\s'";,):])'''
 )
-VOLUME = r"\$\{?AZOS_OUT(?::\?)?\}?/build/disk[^\s\";|&)]*\.img"
-# The volume a helper of tools/gate/ci/disk.sh makes or copies under its lock: only the row's copy is an artifact of the row.
+VOLUME = r"\$\{?AZOS_OUT(?::\?)?\}?/build/(?:disk|kernel-)[^\s\";|&)]*\.img"
+# The volume or kernel image a helper of tools/gate/ci/disk.sh makes or copies under its lock: only the row's copy is an artifact of the row.
 HELPER_VOLUME = re.compile(r'\b((?:row|make|try|fresh|job)_disk)((?:\s+"?' + VOLUME + r'"?)+)')
 PRIVATE_PATH = re.compile(r"^(?:\$ROW_DIR|\$\{ROW_DIR(?::\?)?\})/")
 SHELL_VALUE = re.compile(r'(?:^|[\s;(])(\w+)=("[^"\n]*"|[^\s;]*)|\bfor\s+(\w+)\s+in\b', re.M)

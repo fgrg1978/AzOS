@@ -54,9 +54,9 @@ power_off_durable_row "$1" pass
             py.write_text('#!/bin/sh\ncase "$1" in */python_ok.py) exit 0;; esac\n'
                           'echo "fixture error in $2" >&2\nexit 1\n')
             py.chmod(0o755)
-            (root / "build").mkdir()
-            (root / "build/aarch64").mkdir()
-            (root / "build/aarch64/hello.elf").touch()
+            (root / "build").mkdir()  # out-dir-lint: ok (a scratch tree)
+            (root / "build/aarch64").mkdir()  # out-dir-lint: ok (a scratch tree)
+            (root / "build/aarch64/hello.elf").touch()  # out-dir-lint: ok (a scratch tree)
             output = self.shell(work, """
 row_disk() { touch "$2"; }
 par_shared() { :; }
@@ -83,8 +83,8 @@ pkgset_row aarch64
     def package_disk(self, work, topology):
         """What `pkgup_volume` runs over a topology of `topology`: its output and the tools' calls."""
         root = Path(work)
-        (root / "build/aarch64").mkdir(parents=True)
-        (root / "build/aarch64/hello.elf").touch()
+        (root / "build/aarch64").mkdir(parents=True)  # out-dir-lint: ok (a scratch tree)
+        (root / "build/aarch64/hello.elf").touch()  # out-dir-lint: ok (a scratch tree)
         (root / "w/tftp").mkdir(parents=True)
         (root / "disk.img").write_text("fat")
         (root / "topology").write_text(topology)

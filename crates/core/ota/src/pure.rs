@@ -1180,11 +1180,12 @@ pub enum RepairRefusal {
     RecordLost = 6,
     /// Its boot record is of another version.
     OtherFormat = 7,
-    /// Its floors are not the ones the TPM vouches for: an old copy was put back.
+    /// Its floors are not the ones the TPM vouches for, an old copy was put back, and the TPM takes no others: its owner has a
+    /// password, or it vouches for another volume of this machine.
     NotVouched = 8,
     /// The TPM does not say its floors in this start.
     FloorUnknown = 9,
-    /// Its update keys were changed by records this start does not follow.
+    /// Its update keys were changed by records the medium does not have.
     KeyRecords = 10,
     /// The set to repair with is older than that disk's floors.
     Older = 11,

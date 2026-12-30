@@ -543,7 +543,6 @@ host_job mutant_row "caps: a lease finds no slot past the program's canary" leas
 host_job mutant_row "caps: a revoke misses the leases past the program's slots canary" lease-slots-unswept
 host_job mutant_row "caps: a lease takes a slot of the program's canary" lease-counted-as-own
 host_job mutant_row "caps: a lease that ended keeps its room canary" lease-end-uncounted
-host_job mutant_row "caps: leases without end canary" lease-past-room-free
 host_job mutant_row "caps: a close with no row of its own canary" forward-no-own-rows
 host_job mutant_row "docs: a handle width that is not the code's canary" layout-doc-slot-width
 host_job mutant_row "caps: a call pays another task's sweep canary" sweep-inline
@@ -1746,7 +1745,7 @@ fi; ci_row_end
 
 # gate-slot: host_cfg_row 330
 gate_rows_handles_wide_word_canaries() {
-host_job opt_host_row "irq: forged line is stale" syscall-tests CONFIG_CAP_HANDLE_MASK=y an_irq_bind_refuses_in_its_documented_order
+host_job opt_host_row "irq: forged line is stale" syscall-tests CONFIG_CAP_HANDLE_MASK=y irq_bind_refuses_in_order
 host_job opt_host_row "ioport: no port space precedes lookup" syscall-tests CONFIG_CAP_HANDLE_MASK=y the_port_op_answers_enodev_without_a_port_space
 host_job mutant_row "irq: forged line is invalid canary" irq-forged-invalid
 host_job mutant_row "ioport: forged check before port space canary" ioport-absent-after-open

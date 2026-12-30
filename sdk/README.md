@@ -81,7 +81,7 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
   `set_current_dir`) and opened beneath the task's root `Cap<Dir>`, so a program reaches only
   what its row grants; `..` is resolved lexically and stops at the root. `File` reads, writes,
   seeks, syncs, resizes and reads metadata through its open handle. `read_dir` lists a snapshot.
-  `metadata`, `create_dir`, `remove_*` and `rename` act on names. Unsupported operations include
+  `metadata`, `create_dir`, `remove_*` and `rename` act on names. Not served, and `Unsupported`:
   setting times, locking, `try_clone`, links, permissions and
   `OpenOptions::create_new` (the native open cannot refuse an existing file).
 - **Output.** stdout and stderr are the console handle's `WRITE` op (a handle
